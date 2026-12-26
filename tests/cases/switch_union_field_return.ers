@@ -1,0 +1,25 @@
+// Regression: a `return` inside a switch case released the case
+// test temporaries of *later* cases — slots that path never
+// assigned — corrupting the heap (the caller's object was freed
+// early). Check temporaries are released inside their own check
+// blocks now.
+type Ev =
+  | { kind: "message", text: string }
+  | { kind: "join", user: string };
+function label(e: Ev): string {
+  switch (e.kind) {
+    case "message": return e.text;
+    case "join": return e.user;
+  }
+  return "?";
+}
+function main(): void {
+  const ev: Ev = { kind: "message", text: "hello" };
+  console.log(label(ev));
+  console.log(label(ev));
+  const ev2: Ev = { kind: "join", user: "bob" };
+  console.log(label(ev2));
+  console.log(label(ev2));
+  console.log("alive");
+}
+main();

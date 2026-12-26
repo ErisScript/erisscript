@@ -1702,18 +1702,23 @@ impl<'a> Lowerer<'a> {
     /// Whether codegen's `convert` for `source -> target` re-uses the
     /// source value's own heap reference — a pure re-interpretation
     /// with no new object: the nullable wrap of the same inner type
-    /// (`wrap_nullable` returns the value itself), a nullable-to-
-    /// nullable conversion whose inner conversion re-uses, and a
-    /// class value viewed as one of its base classes (codegen's
-    /// `is_ancestor` arm). Productive conversions (union/interface
-    /// boxing, shape copies, string materialisation) build a new
-    /// value and are NOT transfers: the source keeps its ownership.
+    /// (`wrap_nullable` returns the value itself), the nullable
+    /// unwrap of the same inner type (`unwrap_nullable` returns the
+    /// value itself for heap payloads), a nullable-to-nullable or
+    /// nullable-to-inner conversion whose inner conversion re-uses,
+    /// and a class value viewed as one of its base classes
+    /// (codegen's `is_ancestor` arm). Productive conversions
+    /// (union/interface boxing, shape copies, string
+    /// materialisation) build a new value and are NOT transfers:
+    /// the source keeps its ownership.
     fn convert_transfers_source(&self, source: &Type, target: &Type) -> bool {
         match (source, target) {
             (s, Type::Nullable(inner)) if **inner == *s => true,
             (Type::Nullable(a), Type::Nullable(b)) => {
                 self.convert_transfers_source(a, b)
             }
+            (Type::Nullable(inner), t) if **inner == *t => true,
+            (Type::Nullable(inner), t) => self.convert_transfers_source(inner, t),
             (Type::Named(..), Type::Named(..)) => {
                 self.named_convert_transfers(source, target)
             }
@@ -2036,6 +2041,35 @@ impl<'a> Lowerer<'a> {
     /// `unwind_finallys`). Returns true when a finally exited, which
     /// replaces the pending exit.
     fn unwind_finallys(&mut self, b: &mut BodyB<'a>, all: bool, span: Span) -> LResult<bool> {
+        // The HandlerPop for an exit is emitted per exit path: the
+        // runtime handler is live on every path through the try body,
+        // so each return/break/continue lowered here needs its own
+        // pop in its own blocks. `handler_gone` therefore only
+        // describes the path currently being emitted (it is set
+        // while this exit's finally runs, when the pop has already
+        // been emitted on this path); it is restored before
+        // returning so that sibling exits lowered later still see
+        // the handler as live. (Marking it permanently made the
+        // second and later exits of a try body skip their pop,
+        // leaving a stale handler on the runtime stack that a later
+        // throw would longjmp into.)
+        let mut flipped: Vec<usize> = Vec::new();
+        let result = self.unwind_finallys_inner(b, all, span, &mut flipped);
+        for i in flipped {
+            if i < b.trys.len() {
+                b.trys[i].handler_gone = false;
+            }
+        }
+        result
+    }
+
+    fn unwind_finallys_inner(
+        &mut self,
+        b: &mut BodyB<'a>,
+        all: bool,
+        span: Span,
+        flipped: &mut Vec<usize>,
+    ) -> LResult<bool> {
         let mut i = b.trys.len();
         while i > 0 {
             i -= 1;
@@ -2047,6 +2081,7 @@ impl<'a> Lowerer<'a> {
             }
             if !b.trys[i].handler_gone {
                 b.trys[i].handler_gone = true;
+                flipped.push(i);
                 b.emit(MirStmtKind::HandlerPop, span);
             }
             if let Some(finally) = b.trys[i].finally {
@@ -2092,6 +2127,11 @@ impl<'a> Lowerer<'a> {
                 (c.in_catch, c.in_finally, c.handler_gone, c.finally, c.var_depth, c.temp_mark)
             };
             if in_catch || in_finally {
+                // Same per-path discipline as `unwind_finallys`: a
+                // pop emitted here belongs to this throw's path only;
+                // restore the flag so sibling paths lowered later
+                // still see the handler state of their own region.
+                let was_gone = handler_gone;
                 if !handler_gone {
                     b.trys[i].handler_gone = true;
                     b.emit(MirStmtKind::HandlerPop, span);
@@ -2103,11 +2143,17 @@ impl<'a> Lowerer<'a> {
                         if i < b.trys.len() {
                             b.trys[i].in_finally = false;
                         }
+                        if i < b.trys.len() {
+                            b.trys[i].handler_gone = was_gone;
+                        }
                         result?;
                         if b.dead {
                             return Ok(());
                         }
                     }
+                }
+                if i < b.trys.len() {
+                    b.trys[i].handler_gone = was_gone;
                 }
                 continue;
             }
@@ -2781,28 +2827,62 @@ impl<'a> Lowerer<'a> {
         for (order, &i) in test_indices.iter().enumerate() {
             let check_bb = check_bbs[i].unwrap();
             b.switch_to(check_bb);
+            // Temporaries produced while lowering this check (the
+            // test expression's, chiefly) belong to this block
+            // alone: they are released at its end, on exactly the
+            // paths that created them. Leaving them on the shared
+            // temp stack let a case body's exit release them in a
+            // block whose path never ran this check (a release of a
+            // never-assigned slot), and dropped their releases on
+            // the paths that did run it.
+            let mark = b.temps.len();
             let disc_val = b.produce_reg(&disc_ty, MirOp::RawLoad(disc_local), span, false);
             let test = cases[i].test.as_ref().unwrap();
             let (test_val, test_ty) = self.expr(b, test)?;
-            let disc_u = b.produce_reg(
-                &test_ty,
-                MirOp::UnwrapLiteralUnion { src: disc_val, target: test_ty.clone() },
-                span,
-                false,
-            );
-            let disc_u_ty = b.local_ty(disc_u).clone();
-            let test_u = b.produce_reg(
-                &disc_u_ty,
-                MirOp::UnwrapLiteralUnion { src: test_val, target: disc_u_ty.clone() },
-                span,
-                false,
-            );
-            let eq = b.produce_reg(
-                &Type::Bool,
-                MirOp::ValuesEqual { l: disc_u, r: test_u },
-                span,
-                false,
-            );
+            let eq = if matches!(disc_ty, Type::Nullable(_)) || matches!(test_ty, Type::Nullable(_)) {
+                // Nullable comparison: compare at the nullable
+                // level, exactly like `===` — the non-nullable side
+                // converts up to the nullable type and codegen's
+                // nullable equality checks presence before the inner
+                // value. (Unwrapping the discriminant to the test's
+                // inner type instead drops the presence bit, so
+                // `null` compared equal to the inner type's zero
+                // value — `null` matched `case false:` for `bool?`.)
+                let (l, r) = if matches!(disc_ty, Type::Nullable(_)) {
+                    let r = self.convert(b, test_val, &disc_ty, span);
+                    (disc_val, r)
+                } else {
+                    let l = self.convert(b, disc_val, &test_ty, span);
+                    (l, test_val)
+                };
+                b.produce_reg(
+                    &Type::Bool,
+                    MirOp::ValuesEqual { l, r },
+                    span,
+                    false,
+                )
+            } else {
+                let disc_u = b.produce_reg(
+                    &test_ty,
+                    MirOp::UnwrapLiteralUnion { src: disc_val, target: test_ty.clone() },
+                    span,
+                    false,
+                );
+                let disc_u_ty = b.local_ty(disc_u).clone();
+                let test_u = b.produce_reg(
+                    &disc_u_ty,
+                    MirOp::UnwrapLiteralUnion { src: test_val, target: disc_u_ty.clone() },
+                    span,
+                    false,
+                );
+                b.produce_reg(
+                    &Type::Bool,
+                    MirOp::ValuesEqual { l: disc_u, r: test_u },
+                    span,
+                    false,
+                )
+            };
+            b.release_temps_from(mark, span);
             let next = test_indices
                 .get(order + 1)
                 .map(|&j| check_bbs[j].unwrap())

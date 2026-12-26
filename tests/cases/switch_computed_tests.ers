@@ -1,0 +1,30 @@
+// Regression: case tests that compute heap values (calls, concats)
+// produce temporaries owned by their check block. They must be
+// released on exactly the paths that ran the check — not at a
+// return in an earlier case body, whose path never created them.
+function tag(s: string): string { return s + "!"; }
+function pick(s: string): int {
+  switch (s) {
+    case tag("a"): return 1;
+    case tag("b"): return 2;
+    case tag("c"): return 3;
+  }
+  return 0;
+}
+function pick2(s: string): int {
+  let r = 0;
+  switch (s) {
+    case tag("x"): r = 1; break;
+    case tag("y"): r = 2; break;
+    default: r = 9;
+  }
+  return r;
+}
+function main(): void {
+  for (let i = 0; i < 20; i++) {
+    console.log(pick("a!") + pick("b!") + pick("c!") + pick("z"));
+    console.log(pick2("x!") + pick2("y!") + pick2("w"));
+  }
+  console.log("alive");
+}
+main();

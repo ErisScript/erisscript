@@ -1,0 +1,33 @@
+// Regression: only the first exit lowered inside a `try` body got
+// a handler pop; later returns skipped theirs, leaving a stale
+// runtime handler that a subsequent throw longjmped into (crash).
+// Every exit path must pop the handler exactly once.
+class Box {
+  v: string;
+  constructor(v: string) { this.v = v; }
+}
+function pick(n: int): Box {
+  try {
+    if (n === 1) { return new Box("one"); }
+    if (n === 2) { return new Box("two"); }
+    return new Box("other");
+  } catch (e) {
+    return new Box("caught");
+  }
+}
+function boom(): void { throw new Error("bang"); }
+function main(): void {
+  // Each call below takes a different return path out of the try;
+  // the throw afterwards must land in main's handler every time.
+  for (let k = 1; k <= 3; k++) {
+    try {
+      console.log(pick(k).v);
+      boom();
+      console.log("BAD");
+    } catch (e) {
+      console.log("caught: " + e.message);
+    }
+  }
+  console.log("alive");
+}
+main();

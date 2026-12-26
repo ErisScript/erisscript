@@ -1,0 +1,43 @@
+// Regression: switching over a nullable discriminant unwrapped it
+// to the inner type before comparing, dropping the presence bit —
+// `null` matched `case false:` for `bool?` (and every value
+// shifted by one case). Nullable discriminants compare at the
+// nullable level, like `===`.
+function f(b: bool?): int {
+  switch (b) {
+    case null: return 0;
+    case false: return 1;
+    case true: return 2;
+  }
+  return -1;
+}
+function g(s: string?): int {
+  switch (s) {
+    case null: return 0;
+    case "x": return 1;
+    case "y": return 2;
+  }
+  return -1;
+}
+function h(n: int?): int {
+  switch (n) {
+    case null: return 0;
+    case 0: return 1;
+    case 42: return 2;
+  }
+  return -1;
+}
+function main(): void {
+  console.log(f(null));
+  console.log(f(false));
+  console.log(f(true));
+  console.log(g(null));
+  console.log(g("x"));
+  console.log(g("y"));
+  console.log(g("z"));
+  console.log(h(null));
+  console.log(h(0));
+  console.log(h(42));
+  console.log(h(7));
+}
+main();

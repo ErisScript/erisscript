@@ -1,0 +1,47 @@
+// Regression: a heap value crossing a `T?` return, an unwrap
+// return, and a `T?` field store in sequence was released one time
+// too many (runtime refcount underflow). The nullable unwrap
+// conversion re-uses the source's own reference, so the return
+// cleanup must treat it as a transfer.
+class Node {
+  kind: int;
+  child: Node? = null;
+  constructor(kind: int) { this.kind = kind; }
+}
+class M {
+  maybeArrow(v: int): Node? {
+    if (v > 0) {
+      return this.finish(v);
+    }
+    return null;
+  }
+  finish(v: int): Node {
+    if (v > 1) {
+      const inner = this.assign(v - 1);
+      const n = new Node(v);
+      n.child = inner;
+      return n;
+    }
+    return new Node(v);
+  }
+  assign(v: int): Node {
+    const arrow = this.maybeArrow(v);
+    if (arrow !== null) {
+      return arrow;
+    }
+    return new Node(0);
+  }
+}
+function main(): void {
+  const m = new M();
+  let total = 0;
+  for (let i = 0; i < 100; i++) {
+    const n = m.assign(2);
+    total += n.kind;
+    const c = n.child;
+    if (c !== null) { total += c.kind; }
+  }
+  console.log(total);
+  console.log("alive");
+}
+main();

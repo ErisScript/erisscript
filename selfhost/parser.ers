@@ -1235,56 +1235,6 @@ function describeKind(token: Token): string {
   }
 }
 
-// Port-around (stage0 ownership defect, see the Stage 2 report):
-// the Rust `try_parse_arrow` returns `Option<Expr>`, but a heap
-// value that crosses a nullable return, an unwrap return, and a
-// nullable field store in sequence is released one time too many
-// by stage0's codegen (runtime refcount underflow). The arrow
-// probe therefore returns this shared sentinel Expr (kind -1,
-// never a real node kind) instead of null, keeping the hot
-// expression path free of nullable conversions.
-// Deep-clones a TypeExpr, giving the clone `span` (nested nodes
-// keep their own spans). Used where the Rust original moves a
-// TypeExpr out of a discarded owner (parenthesized types).
-function cloneTypeWithSpan(ty: TypeExpr, span: Span): TypeExpr {
-  const copy = new TypeExpr(ty.kind, span);
-  copy.name = ty.name;
-  for (const arg of ty.args) {
-    copy.args.push(cloneTypeWithSpan(arg, arg.span));
-  }
-  const lit = ty.literal;
-  if (lit !== null) {
-    copy.literal = new Literal(lit.kind, lit.text, lit.boolValue);
-  }
-  const inner = ty.inner;
-  if (inner !== null) {
-    copy.inner = cloneTypeWithSpan(inner, inner.span);
-  }
-  for (const member of ty.types) {
-    copy.types.push(cloneTypeWithSpan(member, member.span));
-  }
-  for (const member of ty.members) {
-    const memberCopy = new ObjectTypeMember(member.name, cloneTypeWithSpan(member.ty, member.ty.span), member.span);
-    memberCopy.optional = member.optional;
-    copy.members.push(memberCopy);
-  }
-  for (const param of ty.fnParams) {
-    const paramCopy = new FunctionTypeParam(cloneTypeWithSpan(param.ty, param.ty.span));
-    const paramName = param.name;
-    if (paramName !== null) {
-      paramCopy.name = new Ident(paramName.name, paramName.span);
-    }
-    copy.fnParams.push(paramCopy);
-  }
-  const ret = ty.fnReturn;
-  if (ret !== null) {
-    copy.fnReturn = cloneTypeWithSpan(ret, ret.span);
-  }
-  return copy;
-}
-
-const ARROW_NONE: Expr = new Expr(-1, new Span(0, 0, 1, 1));
-
 // ------------------------------------------------------------------
 // The parser.
 
@@ -2484,7 +2434,7 @@ export class Parser {
 
   parseAssignment(noIn: bool): Expr {
     const arrow = this.tryParseArrow();
-    if (arrow !== ARROW_NONE) {
+    if (arrow !== null) {
       return arrow;
     }
     const left = this.parseConditional(noIn);
@@ -3002,7 +2952,7 @@ export class Parser {
       // An async arrow was normally recognized by parseAssignment;
       // this fallback covers parenthesized/member contexts.
       const arrow = this.tryParseArrow();
-      if (arrow !== ARROW_NONE) {
+      if (arrow !== null) {
         return arrow;
       }
       this.bump();
@@ -3266,7 +3216,7 @@ export class Parser {
 
   // ----- arrows -----
 
-  tryParseArrow(): Expr {
+  tryParseArrow(): Expr? {
     const start = this.currentSpan();
 
     // `async => ...`: here `async` is the sole parameter name.
@@ -3291,7 +3241,7 @@ export class Parser {
     if (this.at(K.Async) && this.peekKindIs(1, K.LParen)) {
       const checkpoint = this.checkpoint();
       this.bump();
-      let result: Expr = ARROW_NONE;
+      let result: Expr? = null;
       let failed = false;
       try {
         result = this.tryParseParenthesizedArrow(true, start);
@@ -3301,11 +3251,11 @@ export class Parser {
         }
         failed = true;
       }
-      if (!failed && result !== ARROW_NONE) {
+      if (!failed && result !== null) {
         return result;
       }
       this.restore(checkpoint);
-      return ARROW_NONE;
+      return null;
     }
 
     // Single identifier: `x => ...`.
@@ -3319,7 +3269,7 @@ export class Parser {
     // opening token also starts a parenthesized expression.
     if (this.at(K.LParen)) {
       const checkpoint = this.checkpoint();
-      let result: Expr = ARROW_NONE;
+      let result: Expr? = null;
       let failed = false;
       try {
         result = this.tryParseParenthesizedArrow(false, start);
@@ -3329,24 +3279,24 @@ export class Parser {
         }
         failed = true;
       }
-      if (!failed && result !== ARROW_NONE) {
+      if (!failed && result !== null) {
         return result;
       }
       this.restore(checkpoint);
-      return ARROW_NONE;
+      return null;
     }
 
-    return ARROW_NONE;
+    return null;
   }
 
-  tryParseParenthesizedArrow(isAsync: bool, start: Span): Expr {
+  tryParseParenthesizedArrow(isAsync: bool, start: Span): Expr? {
     const params = this.parseParams();
     let returnType: TypeExpr? = null;
     if (this.eat(K.Colon)) {
       returnType = this.parseType();
     }
     if (!this.eat(K.Arrow)) {
-      return ARROW_NONE;
+      return null;
     }
     return this.finishArrow(params, returnType, isAsync, start);
   }
@@ -3545,53 +3495,64 @@ export class Parser {
   }
 
   parseParenthesizedOrFunctionType(): TypeExpr {
-    // No checkpoint/try here (unlike the Rust original): every
-    // error inside a parenthesized type is fatal to the whole
-    // parse, so the Rust restore-before-propagate is unobservable.
-    // Omitting it is also load-bearing — a heap value returned
-    // from inside a `try` block trips a stage0 ownership defect
-    // on a later error unwind (see the Stage 2 report).
+    const checkpoint = this.checkpoint();
     const start = this.currentSpan();
-    this.expect(K.LParen, "`(`");
-    const params: FunctionTypeParam[] = [];
-    if (!this.at(K.RParen)) {
-      while (true) {
-        // A parameter is either `name: Type` or a bare `Type`.
-        let param: FunctionTypeParam;
-        if (this.currentKind() === K.Ident && this.peekKindIs(1, K.Colon)) {
-          const name = this.parseIdent();
-          this.bump(); // :
-          const paramTy = this.parseType();
-          param = new FunctionTypeParam(paramTy);
-          param.name = name;
-        } else {
-          const bareTy = this.parseType();
-          param = new FunctionTypeParam(bareTy);
-        }
-        params.push(param);
-        if (!this.eat(K.Comma)) {
-          break;
+    try {
+      this.expect(K.LParen, "`(`");
+      const params: FunctionTypeParam[] = [];
+      if (!this.at(K.RParen)) {
+        while (true) {
+          // A parameter is either `name: Type` or a bare `Type`.
+          let param: FunctionTypeParam;
+          if (this.currentKind() === K.Ident && this.peekKindIs(1, K.Colon)) {
+            const name = this.parseIdent();
+            this.bump(); // :
+            const paramTy = this.parseType();
+            param = new FunctionTypeParam(paramTy);
+            param.name = name;
+          } else {
+            const bareTy = this.parseType();
+            param = new FunctionTypeParam(bareTy);
+          }
+          params.push(param);
+          if (!this.eat(K.Comma)) {
+            break;
+          }
         }
       }
+      this.expect(K.RParen, "`)` in type");
+      if (this.eat(K.Arrow)) {
+        const returnType = this.parseType();
+        const ty = new TypeExpr(TK.Function, spanJoin(start, returnType.span));
+        ty.fnParams = params;
+        ty.fnReturn = returnType;
+        return ty;
+      }
+      if (params.length === 1 && params[0].name === null) {
+        // Rust moves the inner TypeExpr's kind out and rebuilds
+        // the node with the joined span; the port rebuilds the
+        // node the same way, reusing the payload as-is.
+        const only = params[0].ty;
+        const ty = new TypeExpr(only.kind, spanJoin(start, only.span));
+        ty.name = only.name;
+        ty.args = only.args;
+        ty.literal = only.literal;
+        ty.inner = only.inner;
+        ty.types = only.types;
+        ty.members = only.members;
+        ty.fnParams = only.fnParams;
+        ty.fnReturn = only.fnReturn;
+        return ty;
+      }
+      this.fail(this.errorHere("parenthesized type must contain one type or be a function type"));
+      // Unreachable (fail throws); the checker needs a return.
+      return new TypeExpr(TK.Named, start);
+    } catch (e) {
+      // Restore before reporting so callers do not observe a
+      // partially consumed token stream, as in the Rust original.
+      this.restore(checkpoint);
+      throw e;
     }
-    this.expect(K.RParen, "`)` in type");
-    if (this.eat(K.Arrow)) {
-      const returnType = this.parseType();
-      const ty = new TypeExpr(TK.Function, spanJoin(start, returnType.span));
-      ty.fnParams = params;
-      ty.fnReturn = returnType;
-      return ty;
-    }
-    if (params.length === 1 && params[0].name === null) {
-      // Rust moves the inner TypeExpr out and rebuilds it with
-      // the joined span; the port deep-clones it so the returned
-      // node owns its payload outright.
-      const only = params[0].ty;
-      return cloneTypeWithSpan(only, spanJoin(start, only.span));
-    }
-    this.fail(this.errorHere("parenthesized type must contain one type or be a function type"));
-    // Unreachable (fail throws); the checker needs a return.
-    return new TypeExpr(TK.Named, start);
   }
 
   parseTypeArgs(): TypeExpr[] {
