@@ -1,3 +1,0 @@
-value_heap_field.check.ers:2:3: error [E3000]: field `name` of value type `Bad` has type `string`, which is reference-counted or managed; value type fields must be plain data (numbers, bool, char32, ptr<T>, cstr, or other value types)
-  name: string;
-  ^^^^

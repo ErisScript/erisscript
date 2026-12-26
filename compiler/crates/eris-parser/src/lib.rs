@@ -196,7 +196,7 @@ pub struct ClassDecl {
     pub implements: Vec<TypeExpr>,
     pub members: Vec<ClassMember>,
     pub span: Span,
-    /// A `value class` (Phase 9): a C-layout value type — stored
+    /// A `struct` (Phase 9): a C-layout value type — stored
     /// inline, copied on assignment, no reference counting, no
     /// inheritance. Doubles as the representation of imported C
     /// structs.
@@ -704,9 +704,15 @@ impl Parser {
             let (body, span) = self.parse_block_statements()?;
             return Ok(Stmt { kind: StmtKind::Unsafe(body), span });
         }
-        // `value class Name { ... }` (Phase 9): a class declaration
-        // with the `value` modifier — a C-layout value type.
-        if self.at_ident("value") && self.peek_kind_is(1, &TokenKind::Class) {
+        // `struct Name { ... }` (Phase 9, renamed from `value class`
+        // 2026-12-26 by the user's decision): a C-layout value type.
+        // `struct` is contextual — it is a declaration only when
+        // followed by a name and `{`; everywhere else it stays an
+        // ordinary identifier.
+        if self.at_ident("struct")
+            && matches!(self.peek_kind(1), Some(TokenKind::Ident(_)))
+            && self.peek_kind_is(2, &TokenKind::LBrace)
+        {
             self.bump();
             return self.parse_class_declaration(true);
         }
@@ -896,7 +902,13 @@ impl Parser {
     }
 
     fn parse_class_declaration(&mut self, is_value: bool) -> PResult<Stmt> {
-        let start = self.expect(&TokenKind::Class, "`class`")?.span;
+        // For `struct` declarations the keyword was already consumed
+        // by the caller; the body grammar is the class body grammar.
+        let start = if is_value {
+            self.current_span()
+        } else {
+            self.expect(&TokenKind::Class, "`class`")?.span
+        };
         let name = self.parse_binding_ident()?;
         let type_params = if self.at(&TokenKind::Lt) { self.parse_type_params()? } else { Vec::new() };
         let mut extends = None;

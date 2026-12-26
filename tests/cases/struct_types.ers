@@ -1,9 +1,9 @@
-// Phase 9: value types (`value class`) - plain-data types with
+// Phase 9: value types (`struct`) - plain-data types with
 // C layout: stored inline, copied on assignment, no refcounting.
 // Construction is by object literal; methods receive `this` as a
 // pointer to the value's storage, so mutation lands in place.
 
-value class Vec3 {
+struct Vec3 {
   x: float64;
   y: float64;
   z: float64;
@@ -27,7 +27,7 @@ value class Vec3 {
   }
 }
 
-value class Rect {
+struct Rect {
   origin: Vec3;
   width: int32;
   height: int32 = 10;

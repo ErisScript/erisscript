@@ -7,7 +7,7 @@
 //!
 //! - functions with mappable signatures → `export declare function`
 //!   (internal-linkage `static` functions are skipped);
-//! - complete struct definitions → `export value class` (C layout,
+//! - complete struct definitions → `export struct` (C layout,
 //!   verified field-by-field against libclang's offsets; a struct
 //!   is skipped when verification fails, when it has bitfields, a
 //!   union anywhere inside, an array-of-struct field, or a field
@@ -21,7 +21,7 @@
 //!   string literals without escapes. Function-like macros and
 //!   everything else are skipped;
 //! - typedefs resolve to their underlying type, except record
-//!   typedefs, which name the generated value class.
+//!   typedefs, which name the generated struct.
 //!
 //! Type mapping (LP64): `_Bool`→bool, plain `char`→int8,
 //! `signed char`→int8, `unsigned char`→uint8, short/int/long/long
@@ -345,7 +345,7 @@ impl Cx {
     }
 
     /// Map a C type to its ErisScript type name. `good` holds the
-    /// names of structs that will be generated as value classes.
+    /// names of structs that will be generated as structes.
     fn map_type(&self, ty: CXType, good: &HashSet<String>) -> Option<String> {
         if let Some(scalar) = self.map_scalar(ty) {
             return Some(scalar);
@@ -787,7 +787,7 @@ impl Cx {
             if !used_names.insert(name.clone()) {
                 continue;
             }
-            out.push_str(&format!("export value class {name} {{\n"));
+            out.push_str(&format!("export struct {name} {{\n"));
             for (fname, fty) in fields {
                 out.push_str(&format!("  {fname}: {fty};\n"));
             }

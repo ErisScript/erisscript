@@ -141,7 +141,7 @@ pub struct CheckOutput {
     /// symbol to call and whether it is variadic. Filled from the
     /// declarations the checker validated; consumed by MIR lowering.
     pub c_functions: HashMap<String, CFnInfo>,
-    /// Phase 9: value types (`value class` declarations and imported
+    /// Phase 9: value types (`struct` declarations and imported
     /// C structs), keyed by merged name: their fields in declaration
     /// order with resolved types. Consumed by MIR lowering/codegen
     /// for layout and type resolution.
@@ -244,7 +244,7 @@ pub enum Type {
     /// no ownership, no length; convert to `string` explicitly
     /// through `std:c`.
     CString,
-    /// Phase 9: a value type (`value class` declaration or an
+    /// Phase 9: a value type (`struct` declaration or an
     /// imported C struct): the type name plus its fields in
     /// declaration order with resolved types. Stored inline and
     /// copied by value; fields are plain data only (scalars,
@@ -636,7 +636,7 @@ struct AliasInfo {
     target: TypeExpr,
 }
 
-/// Phase 9: a declared value type (`value class` or imported C
+/// Phase 9: a declared value type (`struct` or imported C
 /// struct). Unlike classes there is no inheritance: the field list
 /// is exactly the declaration's own fields.
 #[derive(Debug, Clone)]
@@ -694,8 +694,8 @@ struct Checker {
     class_decls: HashMap<String, eris_parser::ClassDecl>,
     interface_decls: HashMap<String, eris_parser::InterfaceDecl>,
     // Phase 9 declaration registries.
-    /// `value class` declarations (and imported C structs, which are
-    /// generated as value classes), by merged name.
+    /// `struct` declarations (and imported C structs, which are
+    /// generated as structes), by merged name.
     value_decls: HashMap<String, eris_parser::ClassDecl>,
     /// Built value-type infos (fields/methods/statics), by name.
     value_infos: HashMap<String, ValueInfo>,
@@ -1345,7 +1345,7 @@ impl Checker {
         Some(info)
     }
 
-    /// Phase 9: the info of a value type (`value class` or imported
+    /// Phase 9: the info of a value type (`struct` or imported
     /// C struct). Building resolves the field types; a value type
     /// that (transitively) contains itself by value is an error —
     /// its size would be infinite, exactly as in C.
@@ -3313,7 +3313,7 @@ impl Checker {
     /// Check a class declaration: field initializers, method and
     /// constructor bodies, `super(...)` discipline, and the
     /// `implements` conformance of the class against its interfaces.
-    /// Phase 9: check a `value class` declaration: field
+    /// Phase 9: check a `struct` declaration: field
     /// initializers (no `this` — a value has no identity while it is
     /// being built), static initializers, and method bodies with
     /// `this` bound to the value type. Info (fields and signatures)

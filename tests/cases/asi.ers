@@ -1,0 +1,27 @@
+// Semicolons are optional; statement boundaries follow JS ASI rules.
+const a = 1
+const b = 2
+console.log(a + b)
+function f(): int {
+  return a
+    + b
+}
+console.log(f())
+let y = 1
+let z = 2
+y
+++
+z
+console.log(y, z)
+class P {
+  hp: int = 100
+  name: string = "x"
+}
+const p = new P()
+console.log(p.hp, p.name)
+const s = "abcd"
+const t = s
+  .length
+console.log(t)
+const add = (m: int, n: int) => m + n
+console.log(add(1, 2))

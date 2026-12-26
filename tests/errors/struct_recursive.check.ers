@@ -1,4 +1,4 @@
-value class Node {
+struct Node {
   next: Node;
   value: int32;
 }

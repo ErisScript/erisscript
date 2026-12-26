@@ -40,7 +40,7 @@ unsafe {
   console.log(v.y);
 }
 
-value class Vec2 {
+struct Vec2 {
   x: int32;
   y: int32;
 }

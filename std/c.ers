@@ -30,7 +30,7 @@ declare function _cstrToString(p: cstr): string;
 
 // An owned, NUL-terminated copy of a string, as a value type:
 // the handle is copied by value, the buffer is not.
-export value class CString {
+export struct CString {
   // The buffer: a `char*` owned by this handle (null after free).
   ptr: cstr;
 
