@@ -1,0 +1,23 @@
+// Scenarios: two-name types, numeric semantics, stringview->string,
+// empty literals need annotations, any/unknown rejected.
+const a: number = 1.5;
+const b: float64 = a;
+const c: int = 1;
+const d: int64 = c;
+const e: byte = 255;
+const f: boolean = true;
+const g: char = 'x';
+function takesString(s: string): void {}
+function view(): str { return "v"; }
+takesString(view());
+const empty1 = [];
+const empty2: int[] = [];
+const emptyObj = {};
+interface P { x: int }
+const emptyOk: P = { x: 1 };
+function badAny(x: any): void {}
+function badUnknown(x: unknown): void {}
+const n1: int = 10 / 3;
+const n2 = 10 % 3;
+const big: int128 = 100;
+const u: uint8 = 200;

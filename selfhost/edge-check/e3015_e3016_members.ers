@@ -1,0 +1,10 @@
+// E3015/E3016: unknown fields and members.
+interface P { x: int }
+const p: P = { x: 1 };
+console.log(p.y);
+p.z = 2;
+const s = "abc";
+console.log(s.nope);
+console.log(s.nope());
+const arr: int[] = [1];
+arr.nope();

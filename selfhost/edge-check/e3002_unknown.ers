@@ -1,0 +1,4 @@
+// E3002: unknown names in expression and type positions.
+console.log(nope);
+const x: Missing = 1;
+nope2(1, 2);

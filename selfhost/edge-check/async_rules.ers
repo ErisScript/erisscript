@@ -1,0 +1,19 @@
+// Async: await outside async, async constructors (error paths),
+// Promise annotation spellings, async methods, Promise combinators.
+async function fetchNum(): int { return 42; }
+function notAsync(): int {
+  const p = fetchNum();
+  return 1;
+}
+const v = await fetchNum();
+console.log(v);
+async function withPromise(): Promise<int> { return 7; }
+class Worker {
+  async run(): int { return await fetchNum(); }
+}
+async function combos(): int {
+  const all = await Promise.all([fetchNum(), fetchNum()]);
+  const race = await Promise.race([fetchNum()]);
+  const one = await Promise.resolve(3);
+  return all[0] + race + one;
+}

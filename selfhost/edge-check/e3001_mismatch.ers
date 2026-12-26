@@ -1,0 +1,8 @@
+// E3001 in several contexts: initializer, argument, return, array element.
+const a: int = "s";
+function f(x: int): void {}
+f("s");
+function g(): int { return "s"; }
+const arr: int[] = [1, "s"];
+let b: string = 3;
+b = true;

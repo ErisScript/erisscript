@@ -1,0 +1,27 @@
+// Scenarios: defaults and optional params, rest params, contextual
+// param types, return inference, spread call arity, shadowing.
+function f(a: int, b: int = 5, c?: string): int { return a + b; }
+console.log(f(1));
+console.log(f(1, 2, "x"));
+console.log(f(1, 2, 3));
+function sum(...nums: int[]): int {
+  let t = 0;
+  for (const n of nums) { t += n; }
+  return t;
+}
+console.log(sum(1, 2, 3));
+const args: int[] = [1, 2];
+console.log(sum(...args));
+console.log(sum(...args, ...args));
+function inferred(x: int) { return x + 1; }
+function inferredBad() { return; }
+const nums: int[] = [1, 2, 3];
+const doubled = nums.map((n) => n * 2);
+const strs = nums.map((n) => `${n}`);
+let shadow = 1;
+if (true) {
+  let shadow = 2;
+  console.log(shadow);
+}
+console.log(shadow);
+const f2 = (a, b) => a + b;

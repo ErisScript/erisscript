@@ -1,0 +1,9 @@
+// E3007/E3008/E3009: optional operators on non-nullable values.
+const s: string = "a";
+console.log(s?.length);
+const n: int = 1;
+console.log(n ?? 2);
+let m: int = 1;
+m ??= 2;
+const f: () => int = () => 1;
+console.log(f?.());

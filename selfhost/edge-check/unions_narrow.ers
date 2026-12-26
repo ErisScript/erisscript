@@ -1,0 +1,23 @@
+// Discriminated unions: narrowing by tag, by typeof, by equality,
+// union assignment compatibility, non-discriminated unions.
+interface Circle { kind: "circle", r: int }
+interface Square { kind: "square", s: int }
+type Shape = Circle | Square;
+function area(sh: Shape): int {
+  if (sh.kind === "circle") {
+    return sh.r;
+  }
+  return sh.s;
+}
+type V = int | string | bool;
+function show(v: V): string {
+  if (typeof v === "string") { return v; }
+  if (typeof v === "int") { return "n"; }
+  return "b";
+}
+const c: Shape = { kind: "circle", r: 3 };
+console.log(area(c));
+const bad: Shape = { kind: "square", r: 1 };
+type W = int | string;
+const w1: W = 1;
+const w2: W = true;

@@ -1,0 +1,27 @@
+// Classes: inheritance, super calls, override compatibility,
+// implements checks, statics, definite assignment.
+interface Named { name: string, label(): string }
+class Base {
+  name: string;
+  constructor(n: string) { this.name = n; }
+  label(): string { return this.name; }
+  describe(): string { return "base"; }
+}
+class Child extends Base implements Named {
+  extra: int = 0;
+  constructor(n: string) { super(n); }
+  describe(): string { return "child"; }
+}
+const c = new Child("x");
+console.log(c.label());
+console.log(c.describe());
+class Bad implements Named {
+  name: string = "";
+}
+class Unassigned {
+  x: int;
+  constructor() {}
+}
+class WrongSuper {
+  constructor() { super(); }
+}

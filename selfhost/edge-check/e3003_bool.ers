@@ -1,0 +1,6 @@
+// E3003: conditions must be bool.
+if (1) { console.log("x"); }
+while ("s") { break; }
+const t = 1 ? 2 : 3;
+for (let i = 0; i; i++) { break; }
+const y = 1 && true;

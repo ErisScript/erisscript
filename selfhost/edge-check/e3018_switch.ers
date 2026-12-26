@@ -1,0 +1,12 @@
+// E3018: switch over a finite discriminant must be exhaustive.
+type U = "a" | "b" | "c";
+function f(u: U): int {
+  switch (u) {
+    case "a": return 1;
+    case "b": return 2;
+  }
+}
+const b: bool = true;
+switch (b) {
+  case true: console.log("t");
+}

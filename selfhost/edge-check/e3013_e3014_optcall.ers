@@ -1,0 +1,5 @@
+// E3013/E3014: optional call misuse.
+const f: (() => int)? = null;
+f();
+const g: () => int = () => 1;
+g?.();

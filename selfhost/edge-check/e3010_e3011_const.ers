@@ -1,0 +1,8 @@
+// E3010/E3011: assignment to const and to read-only properties.
+const x = 1;
+x = 2;
+const arr: int[] = [1];
+arr.length = 3;
+interface P { size: int }
+const p: P = { size: 1 };
+p.size = 2;

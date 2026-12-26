@@ -1,0 +1,19 @@
+// Generic classes with type arguments in fields, arrays of generics,
+// nested generics, generic function returning generic class.
+class Stack<T> {
+  items: T[] = [];
+  push(item: T): void { this.items.push(item); }
+  pop(): T? { return this.items.pop(); }
+}
+function makeStack<T>(first: T): Stack<T> {
+  const s = new Stack<T>();
+  s.push(first);
+  return s;
+}
+const a = makeStack(1);
+console.log(a.pop() ?? -1);
+const m = new Map<string, int[]>();
+m.set("k", [1, 2]);
+console.log(m.get("k")?.length ?? -1);
+function wrap<T>(x: T): T[] { return [x]; }
+console.log(wrap(wrap(1)).length);

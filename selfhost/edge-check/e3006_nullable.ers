@@ -1,0 +1,9 @@
+// E3006: member access / call on a nullable value without narrowing.
+function maybe(): int? { return null; }
+const v = maybe();
+console.log(v.toString());
+const s: string? = null;
+console.log(s.length);
+interface Box { x: int }
+const b: Box? = null;
+console.log(b.x);

@@ -1,0 +1,26 @@
+// Flow narrowing: early returns, logical operators, else branches,
+// loops, assignment invalidation, closure capture limits.
+function f(x: int?): int {
+  if (x === null) { return -1; }
+  return x + 1;
+}
+function g(x: int?): int {
+  if (x !== null && x > 2) { return x; }
+  return 0;
+}
+function h(x: int?): int {
+  let y = x;
+  if (y === null) { y = 5; }
+  return y;
+}
+function k(s: string | int): int {
+  if (typeof s === "string") {
+    return s.length;
+  } else {
+    return s;
+  }
+}
+function m(x: int?): int {
+  while (x === null) { return 1; }
+  return x;
+}

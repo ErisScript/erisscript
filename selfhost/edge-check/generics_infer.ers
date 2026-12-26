@@ -1,0 +1,21 @@
+// Generics: inference from arguments, explicit type arguments,
+// partial inference failure, generic classes and methods on them.
+function id<T>(x: T): T { return x; }
+console.log(id(42));
+console.log(id("s"));
+console.log(id<int>(42));
+console.log(id<int>("s"));
+function pair<A, B>(a: A, b: B): [A, B] { return [a, b]; }
+console.log(pair(1, "x"));
+console.log(pair<string>(1, "x"));
+function uninferable<T>(x: int): T? { return null; }
+console.log(uninferable(1));
+class Box<T> {
+  value: T;
+  constructor(v: T) { this.value = v; }
+  get(): T { return this.value; }
+}
+const b = new Box(42);
+console.log(b.get());
+const bs = new Box<string>("hi");
+console.log(bs.get());

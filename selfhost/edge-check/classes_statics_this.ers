@@ -1,0 +1,15 @@
+// Statics through this (error), instance members through the class,
+// this in static methods, private-by-convention checks.
+class S {
+  static count: int = 0;
+  x: int = 1;
+  static inc(): void { S.count++; }
+  badStatic(): void { console.log(this.count); }
+  static badThis(): void { console.log(this.x); }
+  viaClass(): int { return S.count; }
+}
+console.log(S.count);
+S.inc();
+const s = new S();
+console.log(s.x);
+console.log(S.x);

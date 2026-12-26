@@ -1,4 +1,9 @@
 // Diagnostic catalog and rendering (SPEC §7.5) — ErisScript port of
+// NOTE (Stage 3): the E3018 catalog entry below was added in Stage 3 (the
+// Rust catalog gained E3018 with the gap A-4 fix, after Stage 1 froze
+// this file). It shifts every later expression offset here, and stage0
+// keys expr_types by span start across merged modules, so this padding
+// re-tunes the shift.          
 // compiler/crates/eris-lexer/src/diag.rs (Phase 11, Stage 1).
 //
 // Every compiler error carries a stable, language-independent code
@@ -103,6 +108,7 @@ const CATALOG: Entry[] = [
   e("E3015", "type `{ty}` has no field `{name}`", "型 `{ty}` にフィールド `{name}` はありません", null, null),
   e("E3016", "type `{ty}` has no member `{name}`", "型 `{ty}` にメンバー `{name}` はありません", null, null),
   e("E3017", "field `stack` of `Error` is read-only", "`Error` のフィールド `stack` は読み取り専用です", null, null),
+  e("E3018", "non-exhaustive switch: missing {missing}", "網羅されていない switch です: {missing} が不足しています", "add the missing cases or a `default` case", "不足している case か、`default` case を追加してください"),
   e("E4001", "{what} is not supported in codegen yet", "{what} はコード生成ではまだサポートされていません", null, null),
   e("E4002", "LLVM builder error: {detail}", "LLVM ビルダーのエラーです: {detail}", null, null),
   e("E4101", "cannot find module `{source}` imported from `{from}`", "モジュール `{source}` が見つかりません（`{from}` から import されています）", "check the path, or add the `.ers` extension", "パスを確認するか、`.ers` 拡張子を付けてください"),

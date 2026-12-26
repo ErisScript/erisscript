@@ -1,0 +1,30 @@
+// Scenarios: try/catch/throw rules, loops (for-of/for-in/classic),
+// control-flow placement (break/continue/return outside), switch.
+function mayThrow(x: int): int {
+  if (x < 0) { throw new Error("neg"); }
+  if (x === 0) { throw "zero"; }
+  return x;
+}
+try {
+  console.log(mayThrow(1));
+} catch (e) {
+  console.log(e.message);
+} finally {
+  console.log("done");
+}
+throw 42;
+break;
+continue;
+return 1;
+const arr: int[] = [1, 2, 3];
+for (const n of arr) { console.log(n); }
+for (const k in arr) { console.log(k); }
+const obj = { a: 1, b: 2 };
+for (const key in obj) { console.log(key); }
+for (const v of obj) { console.log(v); }
+let i = 0;
+while (i < 3) { i++; }
+do { i--; } while (i > 0);
+label: for (const n of arr) {
+  if (n > 1) { break label; }
+}

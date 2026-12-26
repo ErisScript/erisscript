@@ -1,0 +1,7 @@
+// E3004/E3005: arity errors on declared functions and builtins.
+function f(a: int, b: int): void {}
+f(1);
+f(1, 2, 3);
+console.log();
+Math.max();
+parseInt();

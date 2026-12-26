@@ -1,0 +1,30 @@
+// Scenarios: destructuring and rest, templates and string methods,
+// JSON typing, assignment targets, comparisons, declaration rules.
+const [a, b, ...rest] = [1, 2, 3, 4];
+console.log(a + b + rest.length);
+const { x, y: renamed, z = 9 } = { x: 1, y: 2 };
+console.log(x + renamed + z);
+const [bad] = 42;
+const name = "world";
+console.log(`hello ${name} ${1 + 2}`);
+console.log("abc".toUpperCase());
+console.log("a,b,c".split(",").length);
+console.log("x".repeat(3));
+interface User { name: string, age: int }
+const u = JSON.parse<User>("{}");
+console.log(u.name);
+const noType = JSON.parse("{}");
+const prim = JSON.parse<int>("3");
+console.log(JSON.stringify(u));
+let v: int = 0;
+v += 3;
+v -= 1;
+v *= 2;
+1 = v;
+v.length = 2;
+console.log(1 < "a");
+console.log("a" === 1);
+console.log([1] === [1]);
+const dup = 1;
+const dup = 2;
+var old = 1;

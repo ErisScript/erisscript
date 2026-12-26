@@ -1,0 +1,6 @@
+// E3017: Error.stack is read-only.
+try {
+  throw new Error("x");
+} catch (e) {
+  e.stack = "y";
+}

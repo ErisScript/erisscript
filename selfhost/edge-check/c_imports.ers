@@ -1,0 +1,20 @@
+// C imports: declare functions via c$ and std$ prefixes, unsafe
+// gating of pointer operations, variadic C calls.
+declare function c$strlen(s: cstr): usize;
+declare function c$printf(fmt: cstr, ...rest: int[]): int;
+declare function std$io$read_file(path: string): string;
+function useC(): void {
+  unsafe {
+    const n = c$strlen("hello");
+    console.log(n);
+  }
+  const m = c$strlen("hello");
+}
+function ptrOps(p: ptr<int>): void {
+  const q = p + 1;
+  unsafe {
+    const r = p + 1;
+    const v = *r;
+    console.log(v);
+  }
+}
