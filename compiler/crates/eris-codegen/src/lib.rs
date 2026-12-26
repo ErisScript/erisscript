@@ -68,6 +68,23 @@
 //!   scope exit and temporary cleanup release. Function parameters are
 //!   borrowed — a callee retains what it keeps. Release is
 //!   deterministic (count reaching zero frees immediately, recursively);
+//! - call arguments (the caller side of the borrow convention):
+//!   `gen_call_args` evaluates each argument into an owned temporary,
+//!   consumes it from the temporary table and hands it back in
+//!   `CallArgs::releases`; every call site releases those values
+//!   immediately after the call returns (`release_call_args`), because
+//!   the callee only borrowed them (`bind_value_var` retains a
+//!   reference per parameter and releases it at scope exit, so the
+//!   pair is self-balanced). The fresh array built for a rest
+//!   parameter (or a spread tail) is a caller-owned argument like any
+//!   other and is released the same way. On the throw path the
+//!   releases are skipped by the longjmp, exactly like the frame's
+//!   other locals and temporaries (the v1 limitation noted below).
+//!   Sinks that *store* a value (runtime Map/Set insertion, which
+//!   retains keys/values for the container) likewise never consume
+//!   the caller's temporary — it is released at frame end; only true
+//!   transfers (variable/field/element stores, returns, throws)
+//!   consume.
 //! - arrays: literals, indexing (out-of-bounds throws), index
 //!   assignment and `++`/`--`/compound assignment, `.length`, `push`,
 //!   `pop`, `at`, `slice`, `indexOf`, `includes`, `join`, `for-of` and
@@ -805,6 +822,16 @@ struct TryCtx<'ast> {
 struct TempEntry<'ctx> {
     obj: PointerValue<'ctx>,
     consumed: bool,
+}
+
+/// The result of generating a call's arguments: the flattened leaves
+/// to pass to the callee, plus the argument values the caller still
+/// owns and must release once the call returns (parameters are
+/// borrowed — see the ownership convention in the crate docs).
+/// Release them with `release_call_args` after the call instruction.
+struct CallArgs<'ctx> {
+    leaves: Vec<BasicMetadataValueEnum<'ctx>>,
+    releases: Vec<TVal<'ctx>>,
 }
 
 struct Gen<'ctx, 'ast> {
@@ -6110,13 +6137,14 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                 let mut call_args: Vec<BasicMetadataValueEnum<'ctx>> = vec![data.into()];
                 let out_slots = self.prepare_out_args(&mut call_args, &m.ret, span)?;
                 let no_defaults: Vec<Option<&'ast Expr>> = vec![None; m.param_tys.len()];
-                let leaves =
+                let gen_args =
                     self.gen_call_args(&m.param_tys, &no_defaults, None, arguments, span)?;
-                call_args.extend(leaves);
+                call_args.extend(gen_args.leaves);
                 let call = be(
                     self.builder.build_indirect_call(fn_ty, fn_ptr, &call_args, "icall"),
                     span,
                 )?;
+                self.release_call_args(&gen_args.releases, span)?;
                 self.finish_call(call, out_slots, &m.ret, span)
             }
             Type::Object(_) => {
@@ -7274,12 +7302,21 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                             let entry = self.load_element(&elem_ty, ep, true, span)?;
                             let key = self.load_named_field(&entry, "0", span)?;
                             let val = self.load_named_field(&entry, "1", span)?;
-                            let key_buf = self.map_key_buf(&key_ty, key, span)?;
+                            let key_buf = self.map_key_buf(&key_ty, key.clone(), span)?;
                             let val_buf = self.entry_alloca_bytes(val_size.max(1) as u32, "newmap.val", span)?;
                             let val = self.convert(val, &val_ty, span)?;
                             self.store_element(&val_ty, val_buf, &val, false, span)?;
                             self.consume_temp(&val);
                             self.call_runtime("eris_map_set", None, &[pt, pt, pt], &[map.into(), key_buf.into(), val_buf.into()], span)?;
+                            // The map retained its own references to
+                            // the key and value; the loads' references
+                            // (and the entry tuple's) end here, inside
+                            // the loop — frame-end cleanup would only
+                            // run once for all iterations.
+                            self.release_val(&val, span)?;
+                            self.consume_temp(&key);
+                            self.release_val(&key, span)?;
+                            self.release_val(&entry, span)?;
                             let next = be(self.builder.build_int_add(i, i64ty.const_int(1, false), "next"), span)?;
                             be(self.builder.build_store(idx_slot, next), span)?;
                             be(self.builder.build_unconditional_branch(cond_bb), span)?;
@@ -7352,7 +7389,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                 let new_fn = self.ctor_fns[&key];
                 let sig = self.ctor_sigs.get(&key).cloned().unwrap();
                 let empty: &[CallArgument] = &[];
-                let args = self.gen_call_args(
+                let call_args = self.gen_call_args(
                     &sig.param_tys,
                     &sig.param_defaults,
                     sig.rest,
@@ -7360,8 +7397,9 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                     span,
                 )?;
                 self.frame_push(&format!("new {class_name}"), span)?;
-                let call = be(self.builder.build_call(new_fn, &args, "new"), span)?;
+                let call = be(self.builder.build_call(new_fn, &call_args.leaves, "new"), span)?;
                 self.frame_pop(span)?;
+                self.release_call_args(&call_args.releases, span)?;
                 let obj = call
                     .try_as_basic_value()
                     .basic()
@@ -9068,9 +9106,9 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                 let parent_key = (parent_name.clone(), args_key(parent_args));
                 let parent_init = self.ctor_inits[&parent_key];
                 let parent_sig = self.ctor_sigs.get(&parent_key).cloned().unwrap();
-                let super_args: Vec<BasicMetadataValueEnum<'ctx>> =
+                let super_args: CallArgs<'ctx> =
                     match self.super_call_args(ctor_sig.function, &parent_sig, &ctor_sig, span)? {
-                        Some(leaves) => leaves,
+                        Some(call_args) => call_args,
                         None => {
                             // No explicit constructor (or no super
                             // call): forward our parameters when the
@@ -9078,20 +9116,24 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                             // the parent's defaults.
                             if ctor_sig.function.is_none() {
                                 let mut leaves = Vec::new();
+                                let mut releases = Vec::new();
                                 for (pname, pty) in
                                     ctor_sig.param_names.iter().zip(ctor_sig.param_tys.iter())
                                 {
                                     let var = self.lookup_var(pname).unwrap();
                                     let value = self.load_var(&var, span)?;
                                     let value = self.convert(value, pty, span)?;
-                                    self.consume_temp(&value);
+                                    if value.temp.is_some() {
+                                        self.consume_temp(&value);
+                                        releases.push(value.clone());
+                                    }
                                     leaves.extend(
                                         Self::flatten(&value.val).into_iter().map(
                                             |v: BasicValueEnum<'ctx>| -> BasicMetadataValueEnum<'ctx> { v.into() },
                                         ),
                                     );
                                 }
-                                leaves
+                                CallArgs { leaves, releases }
                             } else {
                                 self.gen_call_args(
                                     &parent_sig.param_tys,
@@ -9104,8 +9146,12 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                         }
                     };
                 let mut call_args: Vec<BasicMetadataValueEnum<'ctx>> = vec![this_ptr.into()];
-                call_args.extend(super_args);
+                call_args.extend(super_args.leaves);
                 be(self.builder.build_call(parent_init, &call_args, ""), span)?;
+                // The parent constructor borrowed the arguments;
+                // the loads/defaults above are ours to release (the
+                // parameter variables keep their own references).
+                self.release_call_args(&super_args.releases, span)?;
             }
         }
 
@@ -9113,6 +9159,17 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         let this_var = self.lookup_var("this").unwrap();
         let this_val = self.load_var(&this_var, span)?;
         let this_obj = self.expect_heap(&this_val, span)?;
+        // Only the raw pointer is needed below; the load's own
+        // reference ends here. (The initializer's temporaries live
+        // in the swapped-in temp table, which is restored — not
+        // released — when this function returns, so a reference
+        // left registered here would leak once per construction.
+        // The object stays alive throughout initialization on the
+        // allocation's reference, held by the `new` wrapper.)
+        if this_val.temp.is_some() {
+            self.consume_temp(&this_val);
+            self.release_val(&this_val, span)?;
+        }
         for member in &decl.members {
             if let ClassMember::Field { name: fname, init: Some(init), is_static: false, .. } =
                 member
@@ -9175,7 +9232,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         parent_sig: &CtorSig<'ast>,
         _own_sig: &CtorSig<'ast>,
         span: Span,
-    ) -> GResult<Option<Vec<BasicMetadataValueEnum<'ctx>>>> {
+    ) -> GResult<Option<CallArgs<'ctx>>> {
         let Some(ctor) = ctor else { return Ok(None) };
         let Some(first) = ctor.body.first() else { return Ok(None) };
         let StmtKind::Expression(expr) = &first.kind else { return Ok(None) };
@@ -9185,14 +9242,14 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         if !matches!(callee.kind, ExprKind::Super) {
             return Ok(None);
         }
-        let leaves = self.gen_call_args(
+        let call_args = self.gen_call_args(
             &parent_sig.param_tys,
             &parent_sig.param_defaults,
             parent_sig.rest,
             arguments,
             span,
         )?;
-        Ok(Some(leaves))
+        Ok(Some(call_args))
     }
 
     /// Call a method through the receiver's method table (dynamic
@@ -9214,11 +9271,12 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         let fn_ty = self.llvm_method_type(param_tys, ret);
         let mut args: Vec<BasicMetadataValueEnum<'ctx>> = vec![obj.into()];
         let out_slots = self.prepare_out_args(&mut args, ret, span)?;
-        let leaves = self.gen_call_args(param_tys, param_defaults, rest, arguments, span)?;
-        args.extend(leaves);
+        let call_args = self.gen_call_args(param_tys, param_defaults, rest, arguments, span)?;
+        args.extend(call_args.leaves);
         self.frame_push(method, span)?;
         let call = be(self.builder.build_indirect_call(fn_ty, fn_ptr, &args, "mcall"), span)?;
         self.frame_pop(span)?;
+        self.release_call_args(&call_args.releases, span)?;
         self.finish_call(call, out_slots, ret, span)
     }
 
@@ -9233,17 +9291,18 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
     ) -> GResult<TVal<'ctx>> {
         let mut args: Vec<BasicMetadataValueEnum<'ctx>> = vec![obj.into()];
         let out_slots = self.prepare_out_args(&mut args, &info.ret, span)?;
-        let leaves = self.gen_call_args(
+        let call_args = self.gen_call_args(
             &info.param_tys,
             &info.param_defaults,
             info.rest,
             arguments,
             span,
         )?;
-        args.extend(leaves);
+        args.extend(call_args.leaves);
         self.frame_push(&info.name.clone(), span)?;
         let call = be(self.builder.build_call(info.llvm, &args, "mcall"), span)?;
         self.frame_pop(span)?;
+        self.release_call_args(&call_args.releases, span)?;
         self.finish_call(call, out_slots, &info.ret, span)
     }
 
@@ -9288,10 +9347,21 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         }
     }
 
+    /// Release the argument values a call borrowed, in reverse
+    /// order. Call this immediately after the call instruction (and
+    /// after `frame_pop`): the callee retained its own references
+    /// for whatever it kept, so the caller's are due back.
+    fn release_call_args(&mut self, releases: &[TVal<'ctx>], span: Span) -> GResult<()> {
+        for value in releases.iter().rev() {
+            self.release_val(value, span)?;
+        }
+        Ok(())
+    }
+
     /// Evaluate call arguments against a signature, filling defaults
     /// and collecting trailing/spread arguments into the rest array.
     /// Returns the flattened argument leaves (without out-parameters
-    /// or receivers).
+    /// or receivers) plus the values to release after the call.
     fn gen_call_args(
         &mut self,
         param_tys: &[Type],
@@ -9299,7 +9369,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         rest: Option<usize>,
         arguments: &'ast [CallArgument],
         span: Span,
-    ) -> GResult<Vec<BasicMetadataValueEnum<'ctx>>> {
+    ) -> GResult<CallArgs<'ctx>> {
         if arguments.iter().any(|a| matches!(a, CallArgument::Spread(_))) {
             return self.gen_call_args_spread(param_tys, param_defaults, rest, arguments, span);
         }
@@ -9334,6 +9404,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
             }
         }
         let mut out: Vec<BasicMetadataValueEnum<'ctx>> = Vec::new();
+        let mut releases: Vec<TVal<'ctx>> = Vec::new();
         for i in 0..fixed {
             let value = match values.get(i).and_then(|v| v.as_ref()) {
                 Some(v) => v.clone(),
@@ -9345,7 +9416,14 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                 },
             };
             let value = self.convert(value, &param_tys[i], span)?;
-            self.consume_temp(&value);
+            // The callee borrows the argument: consume the temporary
+            // (frame-end cleanup must not release it — the call may
+            // sit inside a larger expression) and record it for the
+            // post-call release instead.
+            if value.temp.is_some() {
+                self.consume_temp(&value);
+                releases.push(value.clone());
+            }
             for leaf in Self::flatten(&value.val) {
                 out.push(leaf.into());
             }
@@ -9379,10 +9457,8 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                     be(self.builder.build_conditional_branch(has, body_bb, end_bb), span)?;
                     self.builder.position_at_end(body_bb);
                     let elem_ptr = self.array_elem_ptr(source, i, &source_elem, span)?;
-                    let piece = self.load_element(&source_elem, elem_ptr, true, span)?;
-                    self.array_push_value(arr, &elem, &piece, span)?;
-                    self.consume_temp(&piece);
-                    self.release_val(&piece, span)?;
+                    let piece = self.load_element(&source_elem, elem_ptr, false, span)?;
+                    self.array_push_retained(arr, &elem, &piece, span)?;
                     let next = be(self.builder.build_int_add(i, i64ty.const_int(1, false), "next"), span)?;
                     be(self.builder.build_store(idx_slot, next), span)?;
                     be(self.builder.build_unconditional_branch(cond_bb), span)?;
@@ -9390,8 +9466,13 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                 }
             }
             out.push(arr.into());
+            // The rest array is a caller-owned argument value like
+            // any other: the callee borrows it, so it is released
+            // after the call (freeing it releases the elements the
+            // pushes transferred into it).
+            releases.push(TVal::plain(rest_ty.clone(), Val::Heap(arr)));
         }
-        Ok(out)
+        Ok(CallArgs { leaves: out, releases })
     }
 
     /// Call arguments with at least one spread. The arguments
@@ -9408,7 +9489,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         rest: Option<usize>,
         arguments: &'ast [CallArgument],
         span: Span,
-    ) -> GResult<Vec<BasicMetadataValueEnum<'ctx>>> {
+    ) -> GResult<CallArgs<'ctx>> {
         let Some(rest_index) = rest else {
             return unsupported(span, "spread arguments without a rest parameter");
         };
@@ -9425,6 +9506,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         let static_count = first_spread.min(fixed);
         let i64ty = self.context.i64_type();
         let mut out: Vec<BasicMetadataValueEnum<'ctx>> = Vec::new();
+        let mut releases: Vec<TVal<'ctx>> = Vec::new();
         // Static prefix: plain values for the first fixed params.
         for i in 0..static_count {
             let CallArgument::Expression(e) = &arguments[i] else {
@@ -9432,7 +9514,10 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
             };
             let v = self.gen_expr(e)?;
             let v = self.convert(v, &param_tys[i], span)?;
-            self.consume_temp(&v);
+            if v.temp.is_some() {
+                self.consume_temp(&v);
+                releases.push(v.clone());
+            }
             for leaf in Self::flatten(&v.val) {
                 out.push(leaf.into());
             }
@@ -9471,10 +9556,8 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                         be(self.builder.build_conditional_branch(has, body_bb, end_bb), span)?;
                         self.builder.position_at_end(body_bb);
                         let elem_ptr = self.array_elem_ptr(src, j, &elem, span)?;
-                        let piece = self.load_element(&elem, elem_ptr, true, span)?;
-                        self.array_push_value(tail, &rest_elem, &piece, span)?;
-                        self.consume_temp(&piece);
-                        self.release_val(&piece, span)?;
+                        let piece = self.load_element(&elem, elem_ptr, false, span)?;
+                        self.array_push_retained(tail, &rest_elem, &piece, span)?;
                         let next = be(
                             self.builder.build_int_add(j, i64ty.const_int(1, false), "next"),
                             span,
@@ -9531,6 +9614,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
             self.builder.position_at_end(end_bb);
             let v = self.load_result_slots_owned(&slots, &param_ty, span)?;
             self.consume_temp(&v);
+            releases.push(v.clone());
             for leaf in Self::flatten(&v.val) {
                 out.push(leaf.into());
             }
@@ -9540,6 +9624,10 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         let consumed = (fixed - static_count) as u64;
         if consumed == 0 {
             out.push(tail.into());
+            releases.push(TVal::plain(
+                Type::Array(Box::new(rest_elem.clone())),
+                Val::Heap(tail),
+            ));
         } else {
             let rest_arr = self.new_array(&rest_elem, span)?;
             let j_slot = self.entry_alloca(i64ty.into(), "spread.j", span)?;
@@ -9560,17 +9648,27 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
             be(self.builder.build_conditional_branch(has, body_bb, end_bb), span)?;
             self.builder.position_at_end(body_bb);
             let elem_ptr = self.array_elem_ptr(tail, j, &rest_elem, span)?;
-            let piece = self.load_element(&rest_elem, elem_ptr, true, span)?;
-            self.array_push_value(rest_arr, &rest_elem, &piece, span)?;
-            self.consume_temp(&piece);
-            self.release_val(&piece, span)?;
+            let piece = self.load_element(&rest_elem, elem_ptr, false, span)?;
+            self.array_push_retained(rest_arr, &rest_elem, &piece, span)?;
             let next = be(self.builder.build_int_add(j, i64ty.const_int(1, false), "next"), span)?;
             be(self.builder.build_store(j_slot, next), span)?;
             be(self.builder.build_unconditional_branch(cond_bb), span)?;
             self.builder.position_at_end(end_bb);
             out.push(rest_arr.into());
+            releases.push(TVal::plain(
+                Type::Array(Box::new(rest_elem.clone())),
+                Val::Heap(rest_arr),
+            ));
+            // The tail was a caller-side scratch array: its elements
+            // were copied out with fresh retains (fixed parameters and
+            // the rest remainder), so the tail itself is dead now.
+            let tail_val = TVal::plain(
+                Type::Array(Box::new(rest_elem.clone())),
+                Val::Heap(tail),
+            );
+            self.release_val(&tail_val, span)?;
         }
-        Ok(out)
+        Ok(CallArgs { leaves: out, releases })
     }
 
 
@@ -9609,6 +9707,34 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         let buf = self.entry_alloca_bytes(size.max(1) as u32, "push.buf", span)?;
         self.store_element(elem, buf, &converted, false, span)?;
         self.consume_temp(&converted);
+        let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
+        self.call_runtime("eris_array_push", None, &[pt, pt], &[arr.into(), buf.into()], span)?;
+        Ok(())
+    }
+
+    /// Push a value onto an array while the source keeps its own
+    /// ownership (a borrowed element load, typically): the array
+    /// receives a fresh retained reference of the converted value.
+    /// A temporary the conversion itself created (e.g. materialising
+    /// a `string` from a view, boxing into an interface) is disposed
+    /// here — the array's retained reference replaces it. Contrast
+    /// `array_push_value`, which takes over the value's reference.
+    fn array_push_retained(
+        &mut self,
+        arr: PointerValue<'ctx>,
+        elem: &Type,
+        value: &TVal<'ctx>,
+        span: Span,
+    ) -> GResult<()> {
+        let converted = self.convert(value.clone(), elem, span)?;
+        self.retain_val(&converted, span)?;
+        let (size, _) = elem_layout(elem).unwrap_or((8, EK_HEAP));
+        let buf = self.entry_alloca_bytes(size.max(1) as u32, "push.buf", span)?;
+        self.store_element(elem, buf, &converted, false, span)?;
+        if converted.temp.is_some() && converted.temp != value.temp {
+            self.consume_temp(&converted);
+            self.release_val(&converted, span)?;
+        }
         let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
         self.call_runtime("eris_array_push", None, &[pt, pt], &[arr.into(), buf.into()], span)?;
         Ok(())
@@ -10692,11 +10818,12 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         let mut args: Vec<BasicMetadataValueEnum<'ctx>> = vec![obj.into()];
         let out_slots = self.prepare_out_args(&mut args, &ret, span)?;
         let no_defaults: Vec<Option<&'ast Expr>> = vec![None; param_tys.len()];
-        let leaves = self.gen_call_args(&param_tys, &no_defaults, None, arguments, span)?;
-        args.extend(leaves);
+        let call_args = self.gen_call_args(&param_tys, &no_defaults, None, arguments, span)?;
+        args.extend(call_args.leaves);
         self.frame_push("<anonymous>", span)?;
         let call = be(self.builder.build_indirect_call(fn_ty, fn_ptr, &args, "ccall"), span)?;
         self.frame_pop(span)?;
+        self.release_call_args(&call_args.releases, span)?;
         self.finish_call(call, out_slots, &ret, span)
     }
 
@@ -10709,17 +10836,18 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
     ) -> GResult<TVal<'ctx>> {
         let mut args: Vec<BasicMetadataValueEnum<'ctx>> = Vec::new();
         let out_slots = self.prepare_out_args(&mut args, &info.ret, span)?;
-        let leaves = self.gen_call_args(
+        let call_args = self.gen_call_args(
             &info.param_tys,
             &info.param_defaults,
             info.rest,
             arguments,
             span,
         )?;
-        args.extend(leaves);
+        args.extend(call_args.leaves);
         self.frame_push(&info.name.clone(), span)?;
         let call = be(self.builder.build_call(info.llvm, &args, "call"), span)?;
         self.frame_pop(span)?;
+        self.release_call_args(&call_args.releases, span)?;
         self.finish_call(call, out_slots, &info.ret, span)
     }
 
@@ -10963,7 +11091,8 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                     let val_buf =
                         self.entry_alloca_bytes(val_size.max(1) as u32, "map.val", span)?;
                     self.store_element(&val_ty, val_buf, &item, false, span)?;
-                    self.consume_temp(&item);
+                    // `eris_map_set` retains the value for the map;
+                    // the item's temporary is released at frame end.
                     self.call_runtime(
                         "eris_map_set",
                         None,
@@ -12085,7 +12214,10 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
     }
 
     /// Store a key value into a fresh stack slot for a runtime
-    /// Map/Set call (the value's temporary is consumed).
+    /// Map/Set call. The key's temporary is NOT consumed: the
+    /// runtime only reads the key for lookups, and retains its own
+    /// reference when inserting — either way the caller's reference
+    /// is released at frame end like any other borrowed value.
     fn map_key_buf(
         &mut self,
         key_ty: &Type,
@@ -12096,7 +12228,6 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         let (size, _) = elem_layout(key_ty).unwrap_or((8, EK_HEAP));
         let buf = self.entry_alloca_bytes(size.max(1) as u32, "map.key", span)?;
         self.store_element(key_ty, buf, &key, false, span)?;
-        self.consume_temp(&key);
         Ok(buf)
     }
 
@@ -12198,7 +12329,8 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                 let (val_size, _) = elem_layout(&val_ty).unwrap_or((8, EK_HEAP));
                 let val_buf = self.entry_alloca_bytes(val_size.max(1) as u32, "map.val", span)?;
                 self.store_element(&val_ty, val_buf, &value, false, span)?;
-                self.consume_temp(&value);
+                // `eris_map_set` retains the value for the map; the
+                // caller's temporary is released at frame end.
                 self.call_runtime(
                     "eris_map_set",
                     None,

@@ -1,0 +1,69 @@
+// Memory stress check for call-argument ownership (the Phase 5
+// borrow convention): function parameters are borrowed — the callee
+// retains what it keeps, and the caller releases its argument
+// temporaries after the call. Every scenario below passes a fresh
+// heap value per iteration through a different call path. When any
+// of these paths leaked one reference per call (as all of them did
+// before the fix), peak RSS grew linearly with the iteration count
+// (tens of megabytes at these counts); with the convention honoured
+// it stays flat, at the level of a trivial program.
+//
+// Like memory_stress.ers this is not a tests/cases entry (the runner
+// diffs stdout); it is exercised manually as acceptance evidence:
+// build it, run it under /usr/bin/time -v (or any peak-RSS meter),
+// and compare "Maximum resident set size" against a trivial program.
+// The printed checksum must be 5994450.
+
+function slen(s: string): int {
+  return s.length;
+}
+
+class Summer {
+  sum(xs: int[]): int {
+    let t: int = 0;
+    for (const x of xs) { t += x; }
+    return t;
+  }
+}
+
+class Named {
+  name: string;
+  constructor(name: string) { this.name = name; }
+  len(): int { return this.name.length; }
+}
+
+class Derived extends Named {
+  extra: int;
+  constructor(name: string, extra: int) {
+    super(name);
+    this.extra = extra;
+  }
+}
+
+function collect(first: string, ...rest: string[]): int {
+  let t: int = first.length;
+  for (const r of rest) { t += r.length; }
+  return t;
+}
+
+const summer = new Summer();
+const clos = (s: string): int => s.length;
+let total = 0;
+for (let i = 0; i < 100000; i++) {
+  total += slen("item" + i.toString());            // named function, string arg
+  total += summer.sum([i % 10, 1, 2]);             // method, array arg
+  total += clos("item" + i.toString());            // closure, string arg
+  const n = new Named("item" + i.toString());      // constructor, string field arg
+  total += n.len();
+  const d = new Derived("item" + i.toString(), 3); // super(...) forwarding
+  total += d.len() + d.extra;
+  const parts: string[] = ["a" + i.toString(), "bb"];
+  total += collect("head", ...parts);              // spread + rest array
+  const m = new Map<string, string>();             // Map/Set insertion paths
+  m.set("k" + i.toString(), "v");
+  total += m.size;
+  const st = new Set<string>();
+  st.add("s" + i.toString());
+  total += st.size;
+}
+console.log(total);
