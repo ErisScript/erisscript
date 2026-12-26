@@ -1,0 +1,37 @@
+// Regression: a closure that mutates a captured local must survive
+// being called any number of times. The closure body borrows the
+// capture cells from its environment; it must not release them at
+// exit (an early version consumed the environment's reference on
+// the first call and freed the cell under the live closure on the
+// second, corrupting the heap).
+function accumulate(): string {
+  let acc = "";
+  const cb = (s: string) => { const t = acc + s; acc = t; };
+  const x = "aaaa" + "bbbb";
+  for (let i = 0; i < 10; i++) { cb(x); }
+  return acc;
+}
+console.log(accumulate());
+
+// The natural Map.forEach shape: the callback writes through a
+// captured cell on every entry.
+const src = new Map<string, int>();
+for (let i = 0; i < 20; i++) { src.set("k" + i.toString(), i); }
+let total = 0;
+let keys = "";
+src.forEach((v, k) => { total += v; keys = keys + k; });
+console.log(total);
+console.log(keys);
+
+// A closure that escapes its declaring scope keeps its cells alive
+// and independent per factory call.
+function make(): () => string {
+  let acc = "";
+  return () => { const t = acc + "ab"; acc = t; return acc; };
+}
+const f = make();
+const g = make();
+console.log(f());
+console.log(f());
+console.log(g());
+console.log(f());

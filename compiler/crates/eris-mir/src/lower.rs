@@ -1461,6 +1461,20 @@ impl<'a> BodyB<'a> {
         for i in (depth..self.scopes.len()).rev() {
             let order = self.scopes[i].order.clone();
             for local in order.iter().rev() {
+                // Env-prefix capture locals are borrowed from the
+                // closure's environment: the body never acquires a
+                // reference to a capture cell (codegen binds the
+                // cell pointer straight out of the env struct), so
+                // it must not release one either — releasing here
+                // consumed the env's own reference on the first call
+                // and freed the cell under the still-live closure on
+                // the second. The env owns the cells and releases
+                // them when the closure object dies.
+                if matches!(self.prefix, BodyPrefix::Env)
+                    && (*local as usize) < self.capture_count
+                {
+                    continue;
+                }
                 let info = &self.locals[*local];
                 if info.kind == LocalKind::Cell || is_heap_owning(&info.ty) {
                     self.emit(MirStmtKind::Release(*local), span);

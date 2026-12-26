@@ -26,10 +26,11 @@
 //   becomes a plain `Set<string>` of display-string pairs joined
 //   by U+0001, a character type displays never contain raw.
 //
-// Stage0 port-around: Map.forEach callbacks that mutate captured
-// locals corrupt the heap in the bootstrap compiler (writes through
-// the captured cell land in a stale buffer). All map iterations in
-// this port therefore use for-of over entries.
+// (A former port-around avoided Map.forEach callbacks that mutate
+// captured locals: the bootstrap compiler's closure bodies released
+// their capture cells at exit, freeing them under the live closure.
+// That stage0 defect is fixed at the root in eris-mir, and this port
+// uses the natural forEach shape again.)
 //
 // Error flow: the Rust checker never throws; it accumulates
 // `TypeError`s. The port does the same (`CheckError` list on the
@@ -3010,9 +3011,7 @@ export function substSig(sig: FnSig, map: Map<string, Ty>): FnSig {
 
 function cloneNarrowed(map: Map<int, Ty>): Map<int, Ty> {
   const out = new Map<int, Ty>();
-  for (const entry of map) {
-    out.set(entry[0], entry[1]);
-  }
+  map.forEach((v, k) => { out.set(k, v); });
   return out;
 }
 
