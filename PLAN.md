@@ -51,7 +51,12 @@ examples/          サンプル（FizzBuzz 等、マイルストーン確認用�
 
 ---
 
-## Phase 0: 土台作り
+## Phase 0: 土台作り ✅ 完了（2026-12-26）
+
+完了実績: ワークスペース＋5クレートの骨格、inkwell（LLVM 18.1、動的リンク優先）で
+生成したバイナリが "Hello from ErisScript (LLVM experiment)" を表示（`scripts/smoke_llvm.sh` で再現可能）、
+ランタイム staticlib のビルド、テストランナー（ケース 0 件で動作）を確認。
+GitHub: https://github.com/sofia-gros/erisscript
 
 **目的**: 空のプロジェクトが「ビルドできて、テストが回る」状態にする。
 
