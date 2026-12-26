@@ -1,0 +1,45 @@
+// ErisScript example — text statistics: word frequencies, the Phase 5
+// milestone program (heap strings, arrays, reference counting).
+//
+// Counts how often each word occurs in a text using two parallel
+// arrays (words and counts), then prints a small report. Words are
+// compared case-insensitively; punctuation is not stripped (the text
+// below avoids it on purpose).
+
+function wordFrequencies(text: string): void {
+  const words: string[] = [];
+  const counts: int[] = [];
+  const tokens = text.toLowerCase().split(" ");
+  for (const token of tokens) {
+    if (token.length === 0) {
+      continue;
+    }
+    const at = words.indexOf(token);
+    if (at >= 0) {
+      counts[at] = counts[at] + 1;
+    } else {
+      words.push(token);
+      counts.push(1);
+    }
+  }
+  console.log("distinct words:", words.length);
+  for (let i = 0; i < words.length; i++) {
+    console.log(words[i] + ":", counts[i]);
+  }
+  // The most frequent word (first one wins ties).
+  let best = 0;
+  for (let i = 1; i < words.length; i++) {
+    if (counts[i] > counts[best]) {
+      best = i;
+    }
+  }
+  console.log("most frequent:", words[best], "(" + counts[best] + ")");
+}
+
+const text =
+  "the quick brown fox jumps over the lazy dog " +
+  "the dog barks and the fox runs " +
+  "the end";
+console.log("words total:", text.split(" ").length);
+console.log("characters:", text.length);
+wordFrequencies(text);

@@ -1,0 +1,27 @@
+// Memory stress check for Phase 5 (reference counting).
+// Creates and discards strings and arrays in a tight loop. With the
+// Phase 4 behaviour (heap strings leaked, no array support at all)
+// this would grow the heap by roughly 200k * (several strings + one
+// array) — tens of megabytes. With reference counting the peak RSS
+// must stay flat. Run with /usr/bin/time -v and compare "Maximum
+// resident set size" against a trivial program.
+// This file is not a tests/cases entry (the runner diffs stdout);
+// it is exercised manually as acceptance evidence.
+let checksum = 0;
+for (let i = 0; i < 200000; i++) {
+  const s = "iteration-" + i + "-abcdefghij";
+  const parts = s.split("-");
+  const joined = parts.join("+");
+  checksum += joined.length;
+  const xs: string[] = [s, joined, "x", "y"];
+  xs.push(s.toUpperCase());
+  checksum += xs.length;
+  if (i % 50000 === 0) {
+    const big: int[] = [];
+    for (let j = 0; j < 1000; j++) {
+      big.push(j);
+    }
+    checksum += big.length;
+  }
+}
+console.log(checksum);

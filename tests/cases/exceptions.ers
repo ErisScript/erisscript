@@ -1,0 +1,33 @@
+function boom(): void {
+  throw new Error("kaboom");
+}
+try {
+  boom();
+  console.log("not reached");
+} catch (e) {
+  console.log("caught:", e.message);
+} finally {
+  console.log("finally 1");
+}
+try {
+  console.log("normal path");
+} finally {
+  console.log("finally 2");
+}
+try {
+  try {
+    throw "inner string";
+  } catch (e) {
+    console.log("inner caught:", e.message);
+    throw new Error("rethrown");
+  }
+} catch (e) {
+  console.log("outer caught:", e.message);
+}
+try {
+  const xs: int[] = [1];
+  console.log(xs[5]);
+} catch (e) {
+  console.log("bounds caught:", e.message);
+}
+console.log("end");

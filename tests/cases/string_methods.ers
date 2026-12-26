@@ -1,0 +1,14 @@
+const s = "Hello, World";
+console.log(s.length);
+console.log(s.charAt(0), s.charAt(7), s.at(-1), s.at(99));
+console.log(s.includes("World"), s.startsWith("He"), s.endsWith("ld"));
+console.log(s.indexOf("o"), s.indexOf("z"));
+console.log(s.slice(7), s.slice(0, 5), s.slice(-5));
+console.log(s.toLowerCase(), s.toUpperCase());
+console.log("  pad  ".trim() + "|");
+console.log(s.replace("World", "Eris"));
+const parts = "a,b,,c".split(",");
+console.log(parts.length, parts);
+console.log(parts.join("+"));
+for (const c of "aé b") { console.log(c); }
+console.log("abc"[1]);

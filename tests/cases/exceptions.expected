@@ -1,0 +1,8 @@
+caught: kaboom
+finally 1
+normal path
+finally 2
+inner caught: inner string
+outer caught: rethrown
+bounds caught: index out of bounds
+end
