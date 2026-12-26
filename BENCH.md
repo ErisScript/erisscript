@@ -12,6 +12,13 @@ Measured 2026-12-26, after the Phase 10.5 fix round (struct arrays, call
 path, array fast paths, string append, binary size). This is the scheduled
 re-collection replacing the post-Phase-10 numbers; the previous run's files
 are kept as `RESULTS.prev.md` / `results.prev.json`.
+
+**Strings refresh (post-join-fix):** after this re-collection, `Array.join`
+was fixed (one-allocation two-pass build) and the **strings numbers only**
+were re-measured the same day, with the same harness and method, against
+compiler HEAD `b1e5a7a`. The strings row in the execution table, the
+strings binary size, §4 and the summary below carry the refreshed numbers;
+every other row is unchanged from the re-collection.
 All outputs were verified **identical across languages** for every benchmark
 before any number was accepted.
 
@@ -20,7 +27,7 @@ before any number was accepted.
 | Item | Value |
 |---|---|
 | Machine | AMD EPYC 9D25 VM, 4 vCPUs visible, effective throughput ≈ 1.5 cores (all benchmarks here are single-threaded, so this does not skew results) |
-| ErisScript | compiler at Phase 10.5 HEAD (commit `e1282d4`), programs built with `eris build --release` (LLVM 18 backend, -O3, overflow checks off), linked against the **release** runtime |
+| ErisScript | compiler at Phase 10.5 HEAD (commit `e1282d4`; strings refresh at `b1e5a7a`, which adds the `Array.join` fix and a tuple-stringification fix on top), programs built with `eris build --release` (LLVM 18 backend, -O3, overflow checks off), linked against the **release** runtime |
 | eris compiler binary | **release build** of the compiler itself (`cargo build --release`) — changed from the previous run, whose compiler was a debug build; this is the owner's condition for this re-collection |
 | Rust | rustc 1.100.1, `-O` |
 | C | gcc 13.3.0, `-O2` |
@@ -38,7 +45,7 @@ via `/proc` VmHWM polling. Benchmark sources: `bench/` in this repository.
 | fib(38) recursive | **0.552** | 36.76 | 0.190 | 0.089 | 0.640 | 6.59 |
 | sieve 10⁷ | **0.195** | 2.577 | 0.031 | 0.033 | 0.156 | 2.77 |
 | intloop 10⁸ | **0.813** | 0.813 | 0.811 | 0.745 | 3.38 | 20.26 |
-| strings (50k concat + split/join) | **18.28** | 20.13 | 0.006 | 0.004 | 0.101 | 8.50 |
+| strings (50k concat + split/join) | **0.019** | 20.13 | 0.004 | 0.004 | 0.106 | 8.81 |
 | structs (10M value updates) | **0.0086** | 0.0093 | 0.0121 | 0.0101 | 0.120 | 1.71 |
 | structs_stream (100k array × 100 passes) | **0.0329** | — (bug) | 0.0114 | 0.0097 | 0.209 | 1.92 |
 | hello startup (per run) | **0.0014** | 0.0019 | 0.0013 | 0.0011 | 0.090 | 0.028 |
@@ -74,7 +81,7 @@ being 65 MB against the release archive's 27.6 MB. Type checking alone
 | fib | 352,024 | — | 4,493,072 | 15,992 |
 | sieve | 442,256 | — | 4,492,872 | 16,096 |
 | intloop | 350,856 | — | 4,493,072 | 15,968 |
-| strings | 434,008 | — | 4,495,264 | 16,232 |
+| strings | 435,024 | — | 4,495,264 | 16,232 |
 | structs | 375,840 | — | 4,519,064 | 16,024 |
 | structs_stream | 464,568 | — | 4,518,680 | 16,064 |
 
@@ -134,28 +141,30 @@ identical speed, exactly as the previous run. Node is 4.2× slower,
 Python 25×. The -O3 LLVM pipeline continues to deliver for compute on
 local variables.
 
-### 4. strings — concatenation is fixed; `join` is now the whole problem.
-The headline barely moved (20.13 → 18.28 s) but the attribution inverted.
-Probes, rebuilt for this run:
+### 4. strings — concat fixed in the re-collection; `join` fixed in the refresh.
+**Post-join-fix refresh (strings only):** ErisScript **0.019 s**, down
+from 18.28 s in the re-collection (and 20.13 s in the post-Phase-10 run)
+— a ~970× improvement on the re-collection figure. Probes, rebuilt and
+re-run for this refresh:
 
 - concat-only (the benchmark's first loop, `s = s + piece` × 50k):
-  **0.003 s, down from ~12.9 s**. The in-place growth for self-append on
-  a uniquely-owned string eliminated the quadratic copying.
-- split-only (concat + `s.split("e")` → 50,001 parts): 0.016 s total, so
-  split itself is ~0.013 s. Not a problem.
-- join (concat + split + `parts.join("e")`): **18.38 s** — i.e. `join`
-  alone accounts for essentially the entire benchmark time.
+  **0.003 s** (unchanged; the re-collection already had it down from
+  ~12.9 s via in-place growth for self-append on a uniquely-owned
+  string).
+- split-only (concat + `s.split("e")` → 50,001 parts): 0.015 s total, so
+  split itself is ~0.012 s.
+- join (concat + split + `parts.join("e")`): **0.016 s total**, so
+  `join` itself is now ~0.001 s — down from ~18.4 s. The fix builds the
+  result in one allocation with a two-pass runtime helper instead of
+  concatenating incrementally, removing the quadratic copying
+  (~20 GB of copies) the re-collection attributed to it.
 
-So the one slow operation left here is `Array.join` rebuilding an
-800k string from 50,001 parts: it evidently concatenates incrementally
-without the owning-append path, re-inheriting the quadratic copying the
-concat fix removed (~20 GB of copies). Against peers the benchmark total
-is ~3,300× Rust (0.006 s), ~180× Node (0.101 s), and 2.2× slower than
-Python (8.50 s) — all of that is the join figure. A join that sizes the
-result once (or appends into a uniquely-owned buffer) should bring this
-benchmark in line with the concat probe; until then, string *building by
-join* remains the language's slowest common operation, while string
-append itself is fixed.
+Against peers the refreshed total is ~4.3× Rust (0.004 s) and ~4.5× C
+(0.004 s), 5.6× faster than Node (0.106 s) and ~470× faster than Python
+(8.81 s). What remains of the 0.019 s is mostly `split` (~0.012 s):
+string building by append and by join are both fixed now, and the
+residual gap to Rust/C is ordinary per-operation overhead, not a
+quadratic term.
 
 ### 5. structs — value types still fastest locally; struct arrays now work.
 Locals form (10 Vec3 values × 1M passes = 10M updates, identical op count
@@ -186,7 +195,9 @@ hello-world cost — 24.4 MB on disk — is now 0.35 MB in release builds
 - **Fixed by the Phase 10.5 round, by the numbers**: function calls
   (fib 67× faster; ~290 → ~4.4 ns/call implied; now ahead of Node),
   bulk array construction (sieve build 1.72 → 0.060 s; sieve total 13×),
-  string append (concat probe ~12.9 → 0.003 s), struct arrays
+  string append (concat probe ~12.9 → 0.003 s), `Array.join`
+  (post-re-collection fix; strings total 18.28 → 0.019 s in the refresh,
+  join itself ~18.4 s → ~0.001 s), struct arrays
   (corruption fixed; streaming form runs, 0.0329 s), binary size
   (24.4 MB → 0.35 MB release hello), runtime memory baseline
   (sieve RSS 19.5 → 11.6 MiB, equal to Rust), compile time with the
@@ -195,14 +206,14 @@ hello-world cost — 24.4 MB on disk — is now 0.35 MB in release builds
 - **At parity or better**: register arithmetic (intloop = Rust),
   value-type math (structs, fastest of the natives), startup time,
   memory footprint, release binary size (smaller than Rust's).
-- **Still behind, with named causes**: `Array.join` on many parts
-  (strings total 18.28 s ≈ join alone; ~3,300× Rust — the one remaining
-  red flag), sieve marking loops (bounds-checked element access vs
-  memset/raw pointers; 6× behind Rust/C in absolute small numbers),
-  fib's residual call gap (2.9× Rust), struct-array streaming
-  (checked indexing vs raw slices; 2.9× Rust).
+- **Still behind, with named causes**: sieve marking loops
+  (bounds-checked element access vs memset/raw pointers; 6× behind
+  Rust/C in absolute small numbers), fib's residual call gap
+  (2.9× Rust), struct-array streaming (checked indexing vs raw slices;
+  2.9× Rust), strings' residual (0.019 s vs Rust/C 0.004 s, now mostly
+  `split`'s per-part work — a constant-factor gap, not a quadratic one).
 
-Priority order implied by the numbers: (1) fix `join` to build its result
-in one allocation or an owning buffer (strings), (2) cheaper indexed
-access / a bulk-fill path for arrays (sieve, structs_stream), (3) the
-residual per-call overhead (fib).
+Priority order implied by the numbers: (1) cheaper indexed
+access / a bulk-fill path for arrays (sieve, structs_stream), (2) the
+residual per-call overhead (fib), (3) per-part string overhead in
+`split` (strings).
