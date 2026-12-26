@@ -1,2 +1,8 @@
 target/
 *.o
+
+# Internal documents — kept local only, not published
+SPEC.md
+PLAN.md
+VISION.md
+EXAMPLE-DISCORD.md

@@ -6,8 +6,6 @@
 
 書き方は JavaScript そのまま、実行は AOT コンパイルされた機械語。VM も JIT も JS エンジンも挟まない、静的型付けのネイティブ言語。
 
-[言語仕様](SPEC.md) · [開発計画](PLAN.md) · [展望](VISION.md) · [コード例](EXAMPLE-DISCORD.md)
-
 </div>
 
 ```ts
@@ -46,7 +44,7 @@ flowchart LR
 
 ## 開発状況
 
-設計は確定済み（[SPEC.md](SPEC.md) v0.4）。実装は [PLAN.md](PLAN.md) のフェーズで進めています。
+設計は確定済み。実装はフェーズ制で進めています。
 
 | フェーズ | 内容 | 状態 |
 | --- | --- | --- |
@@ -71,7 +69,7 @@ flowchart LR
 ```
 compiler/    初代コンパイラ（Rust、クレート: lexer / parser / checker / codegen / cli）
 runtime/     ランタイムライブラリ（生成バイナリへ静的リンク）
-std/         標準ライブラリ（SPEC §8）
+std/         標準ライブラリ
 tests/       言語テスト（.ers と期待出力のペア）
 examples/    サンプル
 scripts/     開発用スクリプト（スモークテスト等）
@@ -88,9 +86,4 @@ Phase 0 のスモークテスト（LLVM で生成したバイナリが文字を�
 ./scripts/smoke_llvm.sh
 ```
 
-## ドキュメント
-
-- [SPEC.md](SPEC.md) — 言語仕様（決定済み v0.4）
-- [PLAN.md](PLAN.md) — 開発手順とフェーズ、完了条件、マイルストーン
-- [VISION.md](VISION.md) — 展望（Electron 代替、React 風 UI、wgpu 描画）
-- [EXAMPLE-DISCORD.md](EXAMPLE-DISCORD.md) — Discord 風アプリのコード例
+言語仕様のドキュメントは、整い次第ここで公開します。
