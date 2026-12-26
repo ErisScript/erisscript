@@ -1,0 +1,4 @@
+unknown_name.check.ers:1:13: error [E3002]: unknown name `missing`
+console.log(missing);
+            ^^^^^^^
+help: declare `missing` before use, or check the spelling

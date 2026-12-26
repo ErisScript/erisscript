@@ -1,0 +1,4 @@
+uncaught exception: kaboom
+at inner (uncaught_throw.run.ers:2)
+at outer (uncaught_throw.run.ers:5)
+at main (uncaught_throw.run.ers:7)

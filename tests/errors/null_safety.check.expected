@@ -1,0 +1,4 @@
+null_safety.check.ers:2:10: error [E3006]: this value has type `string?` and may be null; use `?.` or narrow it with a null check first
+  return s.length;
+         ^^^^^^^^
+help: guard it first, e.g. `if (x !== null) { ... }`, or use `x?.member`

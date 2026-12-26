@@ -1,0 +1,3 @@
+type_mismatch_ja.check-ja.ers:1:16: error [E3001]: initializer for `x`: 期待した型は `int64`、実際の型は `string` です
+const x: int = "hello";
+               ^^^^^^^

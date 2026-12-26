@@ -1,7 +1,9 @@
 //! `eris` CLI (PLAN.md Phase 4): build / run / check for ErisScript.
 //!
-//! - `eris check <file.ers>` — lex, parse and type-check only; errors are
-//!   printed as `file:line:col: message` and the exit code is non-zero.
+//! - `eris check <file.ers>` — lex, parse and type-check only; errors
+//!   are rendered richly (SPEC §7.5: code, source line, caret, help)
+//!   and the exit code is non-zero. `--lang <code>` / `ERIS_LANG`
+//!   selects the diagnostic language (default `en`).
 //! - `eris build <file.ers> [-o <out>]` — full pipeline to a native
 //!   binary (LLVM object + the runtime staticlib, linked with `cc`).
 //! - `eris run <file.ers>` — build into a temporary file, execute it and
@@ -16,21 +18,116 @@
 //! If a runtime crate directory is found (via 3 or 4) but the library is
 //! missing, the CLI builds it once with `cargo build` and retries.
 
+use eris_lexer::diag;
 use eris_lexer::Span;
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::sync::{Mutex, OnceLock};
 
 fn usage() {
     eprintln!("eris — ErisScript compiler");
     eprintln!("usage:");
-    eprintln!("  eris check <file.ers>");
-    eprintln!("  eris build <file.ers> [-o <output>]");
-    eprintln!("  eris run <file.ers>");
+    eprintln!("  eris check <file.ers> [--lang <code>]");
+    eprintln!("  eris build <file.ers> [-o <output>] [--lang <code>]");
+    eprintln!("  eris run <file.ers> [--lang <code>]");
+    eprintln!("diagnostic language: --lang <code> or the ERIS_LANG env var (default: en)");
 }
 
-fn report(path: &Path, span: Span, message: &str) {
-    eprintln!("{}:{}:{}: error: {}", path.display(), span.line, span.col, message);
+// ---------------------------------------------------------------------
+// Diagnostics (SPEC §7.5)
+//
+// Errors from every phase carry a stable code + catalog arguments.
+// The CLI renders them richly (source line + caret + help) in the
+// language selected by --lang / ERIS_LANG (default English; unknown
+// languages fall back to English). Because the module linker merges
+// files into one program whose spans carry no file identity, the
+// source registry below keeps every loaded file's text: a span is
+// rendered against a file only when it unambiguously belongs to it
+// (offset in bounds and line/col consistent). Otherwise the one-line
+// format is used rather than risking a wrong snippet.
+// ---------------------------------------------------------------------
+
+static LANG: OnceLock<String> = OnceLock::new();
+static SOURCES: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+fn set_lang(raw: Option<String>) {
+    let raw = raw.or_else(|| env::var("ERIS_LANG").ok()).unwrap_or_else(|| "en".to_string());
+    let _ = LANG.set(diag::normalize_lang(&raw));
+}
+
+fn lang() -> &'static str {
+    LANG.get().map(|s| s.as_str()).unwrap_or("en")
+}
+
+fn register_source(display: &str, source: &str) {
+    let mut sources = SOURCES.lock().unwrap();
+    if !sources.iter().any(|(d, _)| d == display) {
+        sources.push((display.to_string(), source.to_string()));
+    }
+}
+
+/// A diagnostic as the phases report it (any error struct's fields).
+struct DiagView<'a> {
+    code: &'static str,
+    args: &'a [(String, String)],
+    message: &'a str,
+    help: Option<&'a str>,
+    note: Option<&'a str>,
+}
+
+fn localized(view: &DiagView) -> (String, Option<String>) {
+    let message = diag::message_for(view.code, view.args, lang())
+        .unwrap_or_else(|| view.message.to_string());
+    let help = diag::help_for(view.code, view.args, lang())
+        .map(|h| h.to_string())
+        .or_else(|| view.help.map(|h| h.to_string()));
+    (message, help)
+}
+
+/// Render with a known file + source (parse errors during loading).
+fn report_with_source(display: &str, source: &str, span: Span, view: &DiagView) {
+    let (message, help) = localized(view);
+    eprint!(
+        "{}",
+        diag::render_rich(display, source, span, view.code, &message, help.as_deref(), view.note)
+    );
+}
+
+/// Render with an ambiguous file: pick the registered source the span
+/// unambiguously belongs to, else fall back to the one-line format
+/// against `hint`.
+fn report(hint: &Path, span: Span, view: &DiagView) {
+    let (message, help) = localized(view);
+    let candidates: Vec<(String, String)> = {
+        let sources = SOURCES.lock().unwrap();
+        sources
+            .iter()
+            .filter(|(_, source)| diag::span_matches_source(source, span))
+            .cloned()
+            .collect()
+    };
+    if candidates.len() == 1 {
+        let (display, source) = &candidates[0];
+        eprint!(
+            "{}",
+            diag::render_rich(display, source, span, view.code, &message, help.as_deref(), view.note)
+        );
+    } else {
+        eprint!(
+            "{}",
+            diag::render_oneline(&hint.display().to_string(), span, view.code, &message, help.as_deref())
+        );
+    }
+}
+
+/// One-line report for an uncoded message (kept for simple CLI errors).
+fn report_message(path: &Path, span: Span, message: &str) {
+    report(
+        path,
+        span,
+        &DiagView { code: "E4000", args: &[], message, help: None, note: None },
+    );
 }
 
 struct Frontend {
@@ -45,7 +142,13 @@ fn frontend(path: &Path) -> Option<Frontend> {
     let output = eris_checker::check_with_output(&program);
     if !output.errors.is_empty() {
         for error in &output.errors {
-            report(path, error.span, &error.message);
+            report(path, error.span, &DiagView {
+                code: error.code,
+                args: &error.args,
+                message: &error.message,
+                help: error.help.as_deref(),
+                note: error.note.as_deref(),
+            });
         }
         return None;
     }
@@ -104,7 +207,10 @@ impl Loader {
         let canon = match std::fs::canonicalize(path) {
             Ok(c) => c,
             Err(e) => {
-                eprintln!("{}: error: cannot read file: {e}", display.display());
+                let args = vec![("detail".to_string(), e.to_string())];
+                let message = diag::message_for("E4104", &args, lang())
+                    .unwrap_or_else(|| format!("cannot read file: {e}"));
+                eprintln!("{}: error [E4104]: {}", display.display(), message);
                 return None;
             }
         };
@@ -117,7 +223,10 @@ impl Loader {
                     .map(|&i| self.modules[i].display.display().to_string())
                     .collect();
                 chain.push(display.display().to_string());
-                eprintln!("error: circular import detected: {}", chain.join(" -> "));
+                let args = vec![("chain".to_string(), chain.join(" -> "))];
+                let message = diag::message_for("E4102", &args, lang())
+                    .unwrap_or_else(|| format!("circular import detected: {}", chain.join(" -> ")));
+                eprintln!("error [E4102]: {message}");
                 return None;
             }
             return Some(idx);
@@ -125,15 +234,30 @@ impl Loader {
         let source = match std::fs::read_to_string(path) {
             Ok(s) => s,
             Err(e) => {
-                eprintln!("{}: error: cannot read file: {e}", display.display());
+                let args = vec![("detail".to_string(), e.to_string())];
+                let message = diag::message_for("E4104", &args, lang())
+                    .unwrap_or_else(|| format!("cannot read file: {e}"));
+                eprintln!("{}: error [E4104]: {}", display.display(), message);
                 return None;
             }
         };
+        register_source(&display.display().to_string(), &source);
         let program = match eris_parser::parse(&source) {
             Ok(p) => p,
             Err(errors) => {
                 for error in &errors {
-                    report(display, error.span, &error.message);
+                    report_with_source(
+                        &display.display().to_string(),
+                        &source,
+                        error.span,
+                        &DiagView {
+                            code: error.code,
+                            args: &error.args,
+                            message: &error.message,
+                            help: error.help.as_deref(),
+                            note: error.note.as_deref(),
+                        },
+                    );
                 }
                 return None;
             }
@@ -154,14 +278,18 @@ impl Loader {
         let mut deps: Vec<(usize, Import)> = Vec::new();
         for import in &imports {
             if !import.source.starts_with('.') {
-                report(
-                    display,
-                    import.span,
-                    &format!(
-                        "external modules are not available yet (Phase 7): `{}`",
-                        import.source
-                    ),
+                let args = vec![("source".to_string(), import.source.clone())];
+                let message = format!(
+                    "external modules are not available yet (Phase 7): `{}`",
+                    import.source
                 );
+                report(display, import.span, &DiagView {
+                    code: "E4103",
+                    args: &args,
+                    message: &message,
+                    help: None,
+                    note: None,
+                });
                 return None;
             }
             let base = display.parent().unwrap_or_else(|| Path::new("."));
@@ -173,15 +301,22 @@ impl Loader {
                 }
             }
             if !candidate.exists() {
-                report(
-                    display,
-                    import.span,
-                    &format!(
-                        "cannot find module `{}` imported from `{}`",
-                        import.source,
-                        display.display()
-                    ),
+                let args = vec![
+                    ("source".to_string(), import.source.clone()),
+                    ("from".to_string(), display.display().to_string()),
+                ];
+                let message = format!(
+                    "cannot find module `{}` imported from `{}`",
+                    import.source,
+                    display.display()
                 );
+                report(display, import.span, &DiagView {
+                    code: "E4101",
+                    args: &args,
+                    message: &message,
+                    help: None,
+                    note: None,
+                });
                 return None;
             }
             let dep = self.load(&candidate, &candidate)?;
@@ -865,14 +1000,15 @@ fn link_modules(entry: &Path) -> Option<Program> {
                         map.insert(local.clone(), final_name.clone());
                     }
                     None => {
-                        report(
+                        let message = format!(
+                            "`{}` does not export `{}`",
+                            loader.modules[dep].display.display(),
+                            imported
+                        );
+                        report_message(
                             &loader.modules[idx].display.clone(),
                             import.span,
-                            &format!(
-                                "`{}` does not export `{}`",
-                                loader.modules[dep].display.display(),
-                                imported
-                            ),
+                            &message,
                         );
                         return None;
                     }
@@ -890,10 +1026,12 @@ fn link_modules(entry: &Path) -> Option<Program> {
                     format!("{prefix}{local}")
                 }
             } else {
-                report(
+                let message =
+                    format!("`{local}` is exported but is not declared in this module");
+                report_message(
                     &loader.modules[idx].display.clone(),
                     loader.modules[idx].program.span,
-                    &format!("`{local}` is exported but is not declared in this module"),
+                    &message,
                 );
                 return None;
             };
@@ -983,12 +1121,18 @@ fn build_to(path: &Path, out: &Path) -> bool {
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "eris_out".to_string());
     let obj = env::temp_dir().join(format!("eris-{}-{stem}.o", std::process::id()));
-    let module_name = stem.clone();
+    let module_name = path.display().to_string();
     if let Err(errors) =
         eris_codegen::compile_to_object(&front.program, &front.output, &module_name, &obj)
     {
         for error in &errors {
-            report(path, error.span, &error.message);
+            report(path, error.span, &DiagView {
+                code: error.code,
+                args: &error.args,
+                message: &error.message,
+                help: error.help.as_deref(),
+                note: error.note.as_deref(),
+            });
         }
         return false;
     }
@@ -1024,7 +1168,21 @@ fn build_to(path: &Path, out: &Path) -> bool {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
+    // Extract the global `--lang <code>` / `--lang=<code>` option
+    // wherever it appears; the rest keeps the positional layout.
+    let mut lang_arg: Option<String> = None;
+    let mut args: Vec<String> = Vec::new();
+    let mut raw = env::args().skip(1).peekable();
+    while let Some(arg) = raw.next() {
+        if arg == "--lang" {
+            lang_arg = raw.next();
+        } else if let Some(value) = arg.strip_prefix("--lang=") {
+            lang_arg = Some(value.to_string());
+        } else {
+            args.push(arg);
+        }
+    }
+    set_lang(lang_arg);
     if args.len() < 2 {
         usage();
         return ExitCode::FAILURE;

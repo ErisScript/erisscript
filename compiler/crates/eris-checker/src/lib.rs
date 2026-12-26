@@ -85,6 +85,31 @@ use std::fmt;
 pub struct TypeError {
     pub message: String,
     pub span: Span,
+    /// Stable diagnostic code (SPEC §7.5), e.g. "E3001".
+    pub code: &'static str,
+    /// Named arguments for the catalog template of `code`.
+    pub args: Vec<(String, String)>,
+    pub help: Option<String>,
+    pub note: Option<String>,
+}
+
+impl TypeError {
+    pub fn new(message: impl Into<String>, span: Span) -> Self {
+        TypeError {
+            message: message.into(),
+            span,
+            code: "E3000",
+            args: Vec::new(),
+            help: None,
+            note: None,
+        }
+    }
+
+    pub fn coded(code: &'static str, args: Vec<(String, String)>, span: Span) -> Self {
+        let message = eris_lexer::diag::message_for(code, &args, "en")
+            .unwrap_or_else(|| code.to_string());
+        TypeError { message, span, code, args, help: None, note: None }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -579,7 +604,16 @@ impl Checker {
 
     fn error(&mut self, span: Span, message: impl Into<String>) {
         if self.quiet == 0 {
-            self.errors.push(TypeError { message: message.into(), span });
+            self.errors.push(TypeError::new(message, span));
+        }
+    }
+
+    /// Push an error whose text comes from the diagnostic catalog
+    /// (SPEC §7.5): `code` + named `args` render the English message
+    /// here and any other language at report time.
+    fn error_coded(&mut self, span: Span, code: &'static str, args: Vec<(String, String)>) {
+        if self.quiet == 0 {
+            self.errors.push(TypeError::coded(code, args, span));
         }
     }
 
@@ -1355,7 +1389,10 @@ impl Checker {
     fn shape_fields(&mut self, ty: &Type) -> Option<Vec<(String, Type)>> {
         match ty {
             Type::Object(fields) => Some(fields.clone()),
-            Type::Error => Some(vec![("message".to_string(), Type::String)]),
+            Type::Error => Some(vec![
+                ("message".to_string(), Type::String),
+                ("stack".to_string(), Type::String),
+            ]),
             Type::Named(name, args) => {
                 if let Some(info) = self.class_info(name) {
                     let map = Self::type_arg_map(&info.type_params, args);
@@ -1908,20 +1945,29 @@ impl Checker {
 
     fn require_assignable(&mut self, source: &Type, target: &Type, span: Span, context: &str) {
         if !self.is_assignable(source, target) {
-            self.error(
+            let context =
+                if context.is_empty() { String::new() } else { format!("{context}: ") };
+            self.error_coded(
                 span,
-                format!("{context}: expected `{target}`, found `{source}`"),
+                "E3001",
+                vec![
+                    ("context".to_string(), context),
+                    ("expected".to_string(), target.to_string()),
+                    ("found".to_string(), source.to_string()),
+                ],
             );
         }
     }
 
     fn require_bool(&mut self, ty: &Type, span: Span, context: &str) {
         if *ty != Type::Bool && *ty != Type::Never {
-            self.error(
+            self.error_coded(
                 span,
-                format!(
-                    "{context} must be `bool`, found `{ty}`; ErisScript has no truthy/falsy values"
-                ),
+                "E3003",
+                vec![
+                    ("context".to_string(), context.to_string()),
+                    ("found".to_string(), ty.to_string()),
+                ],
             );
         }
     }
@@ -3999,10 +4045,7 @@ impl Checker {
 
     fn check_identifier(&mut self, ident: &Ident) -> Type {
         if ident.name == "undefined" {
-            self.error(
-                ident.span,
-                "`undefined` does not exist in ErisScript; use `null` (and a `T?` type) instead",
-            );
+            self.error_coded(ident.span, "E3012", Vec::new());
             return Type::Never;
         }
         match self.lookup(&ident.name).cloned() {
@@ -4019,7 +4062,7 @@ impl Checker {
                     .unwrap_or(symbol.ty)
             }
             None => {
-                self.error(ident.span, format!("unknown name `{}`", ident.name));
+                self.error_coded(ident.span, "E3002", vec![("name".to_string(), ident.name.clone())]);
                 Type::Never
             }
         }
@@ -4236,12 +4279,10 @@ impl Checker {
                         self.join_types(&inner, &right_ty)
                     }
                     other => {
-                        self.error(
+                        self.error_coded(
                             span,
-                            format!(
-                                "`??` requires a nullable (`T?`) left operand, found `{other}`; \
-                                 the value can never be null, so the fallback is dead code"
-                            ),
+                            "E3008",
+                            vec![("found".to_string(), other.to_string())],
                         );
                         self.check_expr(right);
                         left_ty.clone()
@@ -4659,12 +4700,10 @@ impl Checker {
                     Type::Nullable(inner) => (**inner).clone(),
                     Type::Never => Type::Never,
                     other => {
-                        self.error(
+                        self.error_coded(
                             span,
-                            format!(
-                                "`??=` requires a nullable (`T?`) target, found `{other}`; \
-                                 the value can never be null"
-                            ),
+                            "E3009",
+                            vec![("found".to_string(), other.to_string())],
                         );
                         other.clone()
                     }
@@ -4766,11 +4805,12 @@ impl Checker {
                     Some(symbol) => symbol,
                     None => {
                         if ident.name == "undefined" {
-                            self.error(ident.span, "`undefined` does not exist in ErisScript");
+                            self.error_coded(ident.span, "E3012", Vec::new());
                         } else {
-                            self.error(
+                            self.error_coded(
                                 ident.span,
-                                format!("unknown name `{}`", ident.name),
+                                "E3002",
+                                vec![("name".to_string(), ident.name.clone())],
                             );
                         }
                         return None;
@@ -4778,9 +4818,10 @@ impl Checker {
                 };
                 match symbol.kind {
                     SymbolKind::Variable { mutable: false } => {
-                        self.error(
+                        self.error_coded(
                             ident.span,
-                            format!("cannot assign to `const {}`", ident.name),
+                            "E3010",
+                            vec![("name".to_string(), ident.name.clone())],
                         );
                         return None;
                     }
@@ -4814,6 +4855,17 @@ impl Checker {
                 }
                 let ty = self.check_expr(expr);
                 if let MemberProperty::Identifier(name) = property {
+                    // `stack` on the builtin `Error` is captured by the
+                    // runtime at throw time and is read-only.
+                    if name.name == "stack"
+                        && matches!(
+                            self.expr_types.get(&object.span.start),
+                            Some(Type::Error)
+                        )
+                    {
+                        self.error_coded(expr.span, "E3017", Vec::new());
+                        return None;
+                    }
                     // `length` / `size` are read-only on the builtin
                     // containers and strings — but a user type may
                     // declare a field with one of those names, and
@@ -4821,9 +4873,10 @@ impl Checker {
                     if (name.name == "length" || name.name == "size")
                         && !self.receiver_declares_field(object, &name.name)
                     {
-                        self.error(
+                        self.error_coded(
                             expr.span,
-                            format!("`{}` is read-only and cannot be assigned", name.name),
+                            "E3011",
+                            vec![("name".to_string(), name.name.clone())],
                         );
                         return None;
                     }
@@ -4868,22 +4921,18 @@ impl Checker {
             if optional || expr_has_optional_chain(node) {
                 return ((**inner).clone(), true);
             }
-            self.error(
+            self.error_coded(
                 span,
-                format!(
-                    "this value has type `{ty}` and may be null; use `?.` or narrow it \
-                     with a null check first"
-                ),
+                "E3006",
+                vec![("found".to_string(), ty.to_string())],
             );
             return ((**inner).clone(), false);
         }
         if optional {
-            self.error(
+            self.error_coded(
                 span,
-                format!(
-                    "optional chaining (`?.`) requires a nullable (`T?`) value, found `{ty}`; \
-                     the value can never be null"
-                ),
+                "E3007",
+                vec![("found".to_string(), ty.to_string())],
             );
         }
         (ty.clone(), false)
@@ -5072,12 +5121,15 @@ impl Checker {
             Type::Object(fields) => match fields.iter().find(|(n, _)| n == name) {
                 Some((_, field_ty)) => field_ty.clone(),
                 None => {
-                    self.error(span, format!("type `{ty}` has no field `{name}`"));
+                    self.error_coded(span, "E3015", vec![
+                        ("ty".to_string(), ty.to_string()),
+                        ("name".to_string(), name.to_string()),
+                    ]);
                     Type::Never
                 }
             },
             Type::Error => {
-                if name == "message" {
+                if name == "message" || name == "stack" {
                     Type::String
                 } else {
                     self.error(span, format!("`Error` has no field `{name}`"));
@@ -5117,7 +5169,10 @@ impl Checker {
     }
 
     fn unknown_member(&mut self, ty: &Type, name: &str, span: Span) -> Type {
-        self.error(span, format!("type `{ty}` has no member `{name}`"));
+        self.error_coded(span, "E3016", vec![
+            ("ty".to_string(), ty.to_string()),
+            ("name".to_string(), name.to_string()),
+        ]);
         Type::Never
     }
 
@@ -5540,13 +5595,10 @@ impl Checker {
                         }
                     }
                     if optional {
-                        self.error(
+                        self.error_coded(
                             span,
-                            format!(
-                                "optional call (`?.()`) requires a nullable function, \
-                                 found `{}`",
-                                sig.as_type()
-                            ),
+                            "E3013",
+                            vec![("found".to_string(), sig.as_type().to_string())],
                         );
                     }
                     self.validate_arguments(&sig, arguments, span);
@@ -5638,23 +5690,20 @@ impl Checker {
                 if optional || expr_has_optional_chain(callee) {
                     ((**inner).clone(), true)
                 } else {
-                    self.error(
+                    self.error_coded(
                         span,
-                        format!(
-                            "this function has type `{callee_ty}` and may be null; \
-                             use `?.()` or narrow it first"
-                        ),
+                        "E3014",
+                        vec![("found".to_string(), callee_ty.to_string())],
                     );
                     ((**inner).clone(), false)
                 }
             }
             _ => {
                 if optional && callee_ty != Type::Never {
-                    self.error(
+                    self.error_coded(
                         span,
-                        format!(
-                            "optional call (`?.()`) requires a nullable function, found `{callee_ty}`"
-                        ),
+                        "E3013",
+                        vec![("found".to_string(), callee_ty.to_string())],
                     );
                 }
                 (callee_ty.clone(), false)
@@ -5856,18 +5905,23 @@ impl Checker {
             .iter()
             .any(|arg| matches!(arg, CallArgument::Spread(_)));
         if !has_spread && plain_count < required {
-            self.error(
+            self.error_coded(
                 span,
-                format!("too few arguments: expected at least {required}, found {plain_count}"),
+                "E3004",
+                vec![
+                    ("expected".to_string(), required.to_string()),
+                    ("found".to_string(), plain_count.to_string()),
+                ],
             );
         }
         if !has_spread && rest_index.is_none() && plain_count > concrete.params.len() {
-            self.error(
+            self.error_coded(
                 span,
-                format!(
-                    "too many arguments: expected at most {}, found {plain_count}",
-                    concrete.params.len()
-                ),
+                "E3005",
+                vec![
+                    ("expected".to_string(), concrete.params.len().to_string()),
+                    ("found".to_string(), plain_count.to_string()),
+                ],
             );
         }
         for (index, (argument, arg_ty)) in arguments.iter().zip(arg_tys.iter()).enumerate() {
@@ -5965,20 +6019,23 @@ impl Checker {
             .iter()
             .any(|arg| matches!(arg, CallArgument::Spread(_)));
         if !has_spread && plain_count < required {
-            self.error(
+            self.error_coded(
                 span,
-                format!(
-                    "too few arguments: expected at least {required}, found {plain_count}"
-                ),
+                "E3004",
+                vec![
+                    ("expected".to_string(), required.to_string()),
+                    ("found".to_string(), plain_count.to_string()),
+                ],
             );
         }
         if !has_spread && rest_index.is_none() && plain_count > sig.params.len() {
-            self.error(
+            self.error_coded(
                 span,
-                format!(
-                    "too many arguments: expected at most {}, found {plain_count}",
-                    sig.params.len()
-                ),
+                "E3005",
+                vec![
+                    ("expected".to_string(), sig.params.len().to_string()),
+                    ("found".to_string(), plain_count.to_string()),
+                ],
             );
         }
         for (index, argument) in arguments.iter().enumerate() {

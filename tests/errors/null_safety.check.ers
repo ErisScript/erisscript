@@ -1,0 +1,4 @@
+function len(s: string?): int {
+  return s.length;
+}
+console.log(len("abc"));

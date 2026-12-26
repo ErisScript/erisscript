@@ -1,0 +1,7 @@
+function inner(): void {
+  throw new Error("kaboom");
+}
+function outer(): void {
+  inner();
+}
+outer();

@@ -1,0 +1,3 @@
+type_mismatch.check.ers:1:16: error [E3001]: initializer for `x`: expected `int64`, found `string`
+const x: int = "hello";
+               ^^^^^^^

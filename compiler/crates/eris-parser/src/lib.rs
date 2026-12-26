@@ -29,6 +29,41 @@ use eris_lexer::{tokenize, Span, Token, TokenKind};
 pub struct ParseError {
     pub message: String,
     pub span: Span,
+    /// Stable diagnostic code (SPEC §7.5), e.g. "E2001".
+    pub code: &'static str,
+    /// Named arguments for the catalog template of `code`.
+    pub args: Vec<(String, String)>,
+    pub help: Option<String>,
+    pub note: Option<String>,
+}
+
+impl ParseError {
+    pub fn new(message: impl Into<String>, span: Span) -> Self {
+        ParseError {
+            message: message.into(),
+            span,
+            code: "E2000",
+            args: Vec::new(),
+            help: None,
+            note: None,
+        }
+    }
+
+    pub fn coded(code: &'static str, args: Vec<(String, String)>, span: Span) -> Self {
+        let message = eris_lexer::diag::message_for(code, &args, "en")
+            .unwrap_or_else(|| code.to_string());
+        ParseError { message, span, code, args, help: None, note: None }
+    }
+}
+
+/// Catalog codes for the parser's static `error_here` messages.
+fn code_for_message(message: &str) -> &'static str {
+    match message {
+        "expected an identifier" => "E2004",
+        "expected `;` or a newline between statements" => "E2005",
+        "expected an expression" => "E2006",
+        _ => "E2000",
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -587,7 +622,14 @@ pub fn parse(source: &str) -> Result<Program, Vec<ParseError>> {
     if !lex_errors.is_empty() {
         return Err(lex_errors
             .into_iter()
-            .map(|error| ParseError { message: error.message, span: error.span })
+            .map(|error| ParseError {
+                message: error.message,
+                span: error.span,
+                code: error.code,
+                args: error.args,
+                help: error.help,
+                note: error.note,
+            })
             .collect());
     }
 
@@ -635,10 +677,7 @@ impl Parser {
                 let (body, span) = self.parse_block_statements()?;
                 Ok(Stmt { kind: StmtKind::Block(body), span })
             }
-            TokenKind::Var => Err(ParseError {
-                message: "`var` is not supported in ErisScript; use `let` or `const`".to_string(),
-                span: start,
-            }),
+            TokenKind::Var => Err(ParseError::coded("E2003", Vec::new(), start)),
             TokenKind::Let | TokenKind::Const => {
                 let declaration = self.parse_variable_declaration()?;
                 let span = declaration.span;
@@ -691,6 +730,7 @@ impl Parser {
                     {
                         if matches!(object.kind, ExprKind::This) {
                             return Err(ParseError {
+                                code: "E2000", args: Vec::new(), help: None, note: None,
                                 message: format!(
                                     "a field cannot be declared at the assignment site: \
                                      declare `{}` in the class body (with its type \
@@ -874,6 +914,7 @@ impl Parser {
         let member_name = self.parse_member_ident()?;
         if self.at(&TokenKind::Lt) {
             return Err(ParseError {
+                code: "E2000", args: Vec::new(), help: None, note: None,
                 message: "generic methods are not supported in Phase 6; make the enclosing class generic instead".to_string(),
                 span: self.current_span(),
             });
@@ -1008,6 +1049,7 @@ impl Parser {
         } else {
             if self.eat(&TokenKind::Star) {
                 return Err(ParseError {
+                    code: "E2000", args: Vec::new(), help: None, note: None,
                     message: "namespace imports (`import * as ns`) are not supported; import named bindings".to_string(),
                     span: self.current_span(),
                 });
@@ -1216,6 +1258,7 @@ impl Parser {
 
         if matches!(self.current_kind(), TokenKind::Var) {
             return Err(ParseError {
+                code: "E2000", args: Vec::new(), help: None, note: None,
                 message: "`var` is not supported in ErisScript; use `let` or `const`".to_string(),
                 span: self.current_span(),
             });
@@ -1387,10 +1430,11 @@ impl Parser {
         match self.bump().kind {
             TokenKind::Let => Ok(VariableKind::Let),
             TokenKind::Const => Ok(VariableKind::Const),
-            TokenKind::Var => Err(ParseError {
-                message: "`var` is not supported in ErisScript; use `let` or `const`".to_string(),
-                span: self.previous_span().unwrap_or(self.current_span()),
-            }),
+            TokenKind::Var => Err(ParseError::coded(
+                "E2003",
+                Vec::new(),
+                self.previous_span().unwrap_or(self.current_span()),
+            )),
             _ => Err(self.error_here("expected `let` or `const`")),
         }
     }
@@ -1411,6 +1455,7 @@ impl Parser {
 
         if self.at(&TokenKind::Star) {
             return Err(ParseError {
+                code: "E2000", args: Vec::new(), help: None, note: None,
                 message: "generator functions are not part of the ErisScript v0.1 parser subset yet"
                     .to_string(),
                 span: self.current_span(),
@@ -1428,6 +1473,7 @@ impl Parser {
         let type_params = if self.at(&TokenKind::Lt) {
             if !is_declaration {
                 return Err(ParseError {
+                    code: "E2000", args: Vec::new(), help: None, note: None,
                     message: "generic function expressions are not supported; declare a named generic function".to_string(),
                     span: self.current_span(),
                 });
@@ -1590,18 +1636,10 @@ impl Parser {
         let mut left = self.parse_unary()?;
         loop {
             if matches!(self.current_kind(), TokenKind::EqEq) {
-                return Err(ParseError {
-                    message: "`==` is not supported in ErisScript; use `===` for equality"
-                        .to_string(),
-                    span: self.current_span(),
-                });
+                return Err(ParseError::coded("E2001", Vec::new(), self.current_span()));
             }
             if matches!(self.current_kind(), TokenKind::NotEq) {
-                return Err(ParseError {
-                    message: "`!=` is not supported in ErisScript; use `!==` for inequality"
-                        .to_string(),
-                    span: self.current_span(),
-                });
+                return Err(ParseError::coded("E2002", Vec::new(), self.current_span()));
             }
             // A shift token immediately followed by `=` is the two-token
             // spelling of a compound assignment (`<<=`, `>>=`, `>>>=`), not
@@ -2070,6 +2108,7 @@ impl Parser {
             }
             TokenKind::TemplateHead(_) => self.parse_template_literal(),
             TokenKind::Class => Err(ParseError {
+                code: "E2000", args: Vec::new(), help: None, note: None,
                 message: "class expressions are not supported; declare a named class".to_string(),
                 span: start,
             }),
@@ -2078,6 +2117,7 @@ impl Parser {
                 Ok(self.expr(ExprKind::Super, start))
             }
             _ => Err(ParseError {
+                code: "E2000", args: Vec::new(), help: None, note: None,
                 message: format!("expected an expression, found {}", describe_kind(self.current_kind())),
                 span: start,
             }),
@@ -2108,6 +2148,7 @@ impl Parser {
                 }
                 _ => {
                     return Err(ParseError {
+                        code: "E2000", args: Vec::new(), help: None, note: None,
                         message: "unterminated template literal".to_string(),
                         span: chunk.span,
                     })
@@ -2125,6 +2166,7 @@ impl Parser {
         loop {
             if self.at(&TokenKind::Comma) {
                 return Err(ParseError {
+                    code: "E2000", args: Vec::new(), help: None, note: None,
                     message: "array holes are not supported in ErisScript; use a `T?` element type for absent values".to_string(),
                     span: self.current_span(),
                 });
@@ -2174,6 +2216,7 @@ impl Parser {
                 } else if let Some(ident) = shorthand {
                     if self.at(&TokenKind::Assign) {
                         return Err(ParseError {
+                            code: "E2000", args: Vec::new(), help: None, note: None,
                             message: "object shorthand defaults are only available with destructuring, which lands in Phase 6".to_string(),
                             span: self.current_span(),
                         });
@@ -2487,6 +2530,7 @@ impl Parser {
                 })
             }
             _ => Err(ParseError {
+                code: "E2000", args: Vec::new(), help: None, note: None,
                 message: format!("expected a type, found {}", describe_kind(self.current_kind())),
                 span: start,
             }),
@@ -2658,7 +2702,7 @@ impl Parser {
         let token = self.bump();
         match token.kind {
             TokenKind::Ident(name) => Ok(Ident { name, span: token.span }),
-            _ => Err(ParseError { message: "expected an identifier".to_string(), span: token.span }),
+            _ => Err(ParseError::coded("E2004", Vec::new(), token.span)),
         }
     }
 
@@ -2736,7 +2780,9 @@ impl Parser {
     }
 
     fn error_here(&self, message: &str) -> ParseError {
-        ParseError { message: message.to_string(), span: self.current_span() }
+        let mut error = ParseError::new(message, self.current_span());
+        error.code = code_for_message(message);
+        error
     }
 
     fn current(&self) -> &Token {
@@ -2793,6 +2839,7 @@ impl Parser {
             Ok(self.bump())
         } else {
             Err(ParseError {
+                code: "E2000", args: Vec::new(), help: None, note: None,
                 message: format!(
                     "expected {what}, found {}",
                     describe_kind(self.current_kind())

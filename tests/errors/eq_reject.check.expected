@@ -1,0 +1,4 @@
+eq_reject.check.ers:1:16: error [E2001]: `==` is not supported in ErisScript; use `===` for equality
+const same = 1 == 1;
+               ^^
+help: replace `==` with `===`

@@ -171,9 +171,11 @@ const ARR_EKIND: usize = 72;
 const ARR_DATA: usize = 80;
 const ARR_OBJ_SIZE: usize = 88;
 
-// Error payload.
+// Error payload: an owned message string and an owned stack-trace
+// string (captured at throw time; empty until then).
 const ERR_MSG: usize = 48;
-const ERR_OBJ_SIZE: usize = 56;
+const ERR_STACK: usize = 56;
+const ERR_OBJ_SIZE: usize = 64;
 
 // Element kinds stored in arrays (ARR_EKIND). A nullable element adds
 // NULLABLE_FLAG to the base kind; its slot is a present byte at offset 0
@@ -394,8 +396,10 @@ unsafe fn free_payload_and_object(obj: *mut u8, release_children: bool) {
         }
         TAG_ERROR => {
             let msg = unsafe { read_ptr(obj, ERR_MSG) };
+            let stack = unsafe { read_ptr(obj, ERR_STACK) };
             if release_children {
                 unsafe { eris_release(msg) };
+                unsafe { eris_release(stack) };
             }
             unsafe { std::alloc::dealloc(obj, layout(ERR_OBJ_SIZE)) };
         }
@@ -468,6 +472,10 @@ unsafe fn for_each_child(obj: *mut u8, mut f: impl FnMut(*mut u8)) {
             let msg = unsafe { read_ptr(obj, ERR_MSG) };
             if !msg.is_null() {
                 f(msg);
+            }
+            let stack = unsafe { read_ptr(obj, ERR_STACK) };
+            if !stack.is_null() {
+                f(stack);
             }
         }
         TAG_STRUCT => {
@@ -1089,12 +1097,120 @@ pub unsafe extern "C" fn eris_error_new(msg_ptr: *const u8, msg_len: usize) -> *
     let obj = unsafe { alloc_obj(ERR_OBJ_SIZE, TAG_ERROR) };
     let msg = unsafe { string_from_bytes(bytes_of(msg_ptr, msg_len)) };
     unsafe { write_ptr(obj, ERR_MSG, msg) };
+    let stack = unsafe { string_from_bytes(b"") };
+    unsafe { write_ptr(obj, ERR_STACK, stack) };
     obj
+}
+
+// ---------------------------------------------------------------------
+// Call-frame stack (SPEC §7.5 stack traces)
+//
+// Generated code calls `eris_frame_push` immediately before calling a
+// user function (recording the *callee* name and the call-site
+// file/line) and `eris_frame_pop` right after it returns. That is two
+// extra runtime calls per function call — the price of accurate
+// traces; no work happens on the non-call path. When a callee throws,
+// the longjmp skips the pops, so each exception handler records the
+// frame depth at `eris_exc_push` time and a throw truncates the stack
+// back to the catching handler's depth after capturing the trace.
+// ---------------------------------------------------------------------
+
+struct Frame {
+    func: String,
+    file: String,
+    line: u32,
+}
+
+thread_local! {
+    static FRAMES: RefCell<Vec<Frame>> = const { RefCell::new(Vec::new()) };
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn eris_frame_push(
+    func_ptr: *const u8,
+    func_len: usize,
+    file_ptr: *const u8,
+    file_len: usize,
+    line: u32,
+) {
+    let func = unsafe { str_of(func_ptr, func_len) }.to_string();
+    let file = unsafe { str_of(file_ptr, file_len) }.to_string();
+    FRAMES.with(|f| f.borrow_mut().push(Frame { func, file, line }));
+}
+
+#[no_mangle]
+pub extern "C" fn eris_frame_pop() {
+    FRAMES.with(|f| {
+        f.borrow_mut().pop();
+    });
+}
+
+fn frame_depth() -> usize {
+    FRAMES.with(|f| f.borrow().len())
+}
+
+fn truncate_frames(depth: usize) {
+    FRAMES.with(|f| f.borrow_mut().truncate(depth));
+}
+
+/// Build the JS-flavoured trace for a throw in function `func` at
+/// `file`:`line`, using the current frame stack. Frame entries hold
+/// (callee, caller's file, call line), so walking them from the top
+/// yields each caller with the location of its call into the next
+/// function; the outermost caller is the generated entry point, named
+/// `main`.
+fn capture_trace(func: &str, file: &str, line: u32) -> String {
+    let mut out = String::new();
+    if line != 0 {
+        out.push_str(&format!("at {func} ({file}:{line})"));
+    }
+    FRAMES.with(|f| {
+        let frames = f.borrow();
+        for i in (0..frames.len()).rev() {
+            let frame = &frames[i];
+            let caller = if i == 0 { "main" } else { frames[i - 1].func.as_str() };
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(&format!("at {caller} ({}:{})", frame.file, frame.line));
+        }
+    });
+    out
+}
+
+/// Capture the current trace into an Error object's `stack` field
+/// and return it (for uncaught reporting of any exception kind).
+unsafe fn attach_trace(obj: *mut u8, func: &str, file: &str, line: u32) -> String {
+    let trace = capture_trace(func, file, line);
+    if !obj.is_null() && unsafe { read_u64(obj, OFF_TAG) } == TAG_ERROR {
+        let stack_obj = unsafe { string_from_bytes(trace.as_bytes()) };
+        let old = unsafe { read_ptr(obj, ERR_STACK) };
+        unsafe { write_ptr(obj, ERR_STACK, stack_obj) };
+        unsafe { eris_release(old) };
+    }
+    trace
+}
+
+/// Exposed for generated code that builds an Error before throwing it
+/// through a generic path, and for runtime tests.
+#[no_mangle]
+pub unsafe extern "C" fn eris_error_attach_stack(
+    obj: *mut u8,
+    func_ptr: *const u8,
+    func_len: usize,
+    file_ptr: *const u8,
+    file_len: usize,
+    line: u32,
+) {
+    let func = unsafe { str_of(func_ptr, func_len) }.to_string();
+    let file = unsafe { str_of(file_ptr, file_len) }.to_string();
+    unsafe { attach_trace(obj, &func, &file, line) };
 }
 
 struct Handler {
     buf: *mut u8,
     exc_slot: *mut *mut u8,
+    frame_depth: usize,
 }
 
 thread_local! {
@@ -1107,14 +1223,18 @@ extern "C" {
 
 #[no_mangle]
 pub unsafe extern "C" fn eris_exc_push(buf: *mut u8, exc_slot: *mut *mut u8) {
-    HANDLERS.with(|h| h.borrow_mut().push(Handler { buf, exc_slot }));
+    let frame_depth = frame_depth();
+    HANDLERS.with(|h| h.borrow_mut().push(Handler { buf, exc_slot, frame_depth }));
 }
 
 #[no_mangle]
 pub extern "C" fn eris_exc_pop() {
-    HANDLERS.with(|h| {
-        h.borrow_mut().pop();
-    });
+    let handler = HANDLERS.with(|h| h.borrow_mut().pop());
+    if let Some(handler) = handler {
+        // Defensive: keep the frame stack balanced even if a pop was
+        // skipped by an inner longjmp that this handler did not catch.
+        truncate_frames(handler.frame_depth);
+    }
 }
 
 /// The message bytes of an exception object (an Error object, or —
@@ -1141,11 +1261,13 @@ unsafe fn exception_message(obj: *const u8) -> String {
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn eris_throw(obj: *mut u8) -> ! {
+/// Deliver `obj` to the innermost handler (restoring that handler's
+/// frame depth) or report it as uncaught with `trace`.
+unsafe fn deliver_throw(obj: *mut u8, trace: &str) -> ! {
     let handler = HANDLERS.with(|h| h.borrow_mut().pop());
     match handler {
         Some(handler) => {
+            truncate_frames(handler.frame_depth);
             unsafe { *handler.exc_slot = obj };
             unsafe { longjmp(handler.buf, 1) }
         }
@@ -1154,10 +1276,53 @@ pub unsafe extern "C" fn eris_throw(obj: *mut u8) -> ! {
             let stderr = std::io::stderr();
             let mut lock = stderr.lock();
             let _ = writeln!(lock, "uncaught exception: {message}");
+            if !trace.is_empty() {
+                let _ = writeln!(lock, "{trace}");
+            }
             let _ = lock.flush();
             std::process::exit(1);
         }
     }
+}
+
+/// Capture a fresh trace for `obj`, then deliver it.
+unsafe fn throw_with_trace(obj: *mut u8, func: &str, file: &str, line: u32) -> ! {
+    let trace = unsafe { attach_trace(obj, func, file, line) };
+    unsafe { deliver_throw(obj, &trace) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn eris_throw(obj: *mut u8) -> ! {
+    // No new site information (e.g. a finally-only rethrow): keep the
+    // trace captured when the exception was first thrown.
+    let trace = if !obj.is_null() && unsafe { read_u64(obj, OFF_TAG) } == TAG_ERROR {
+        let stack = unsafe { read_ptr(obj, ERR_STACK) };
+        if stack.is_null() {
+            String::new()
+        } else {
+            let (p, l) = unsafe { string_bytes(stack) };
+            unsafe { str_of(p, l) }.to_string()
+        }
+    } else {
+        String::new()
+    };
+    unsafe { deliver_throw(obj, &trace) }
+}
+
+/// Throw with the throw site's function name and source location
+/// (SPEC §7.5): the trace's first line points at the `throw` itself.
+#[no_mangle]
+pub unsafe extern "C" fn eris_throw_at(
+    obj: *mut u8,
+    func_ptr: *const u8,
+    func_len: usize,
+    file_ptr: *const u8,
+    file_len: usize,
+    line: u32,
+) -> ! {
+    let func = unsafe { str_of(func_ptr, func_len) }.to_string();
+    let file = unsafe { str_of(file_ptr, file_len) }.to_string();
+    unsafe { throw_with_trace(obj, &func, &file, line) }
 }
 
 /// Create an `Error` from a message and throw it. Used by generated
@@ -1166,6 +1331,23 @@ pub unsafe extern "C" fn eris_throw(obj: *mut u8) -> ! {
 pub unsafe extern "C" fn eris_throw_error(msg_ptr: *const u8, msg_len: usize) -> ! {
     let obj = unsafe { eris_error_new(msg_ptr, msg_len) };
     unsafe { eris_throw(obj) }
+}
+
+/// `eris_throw_error` with the failure site's function and location.
+#[no_mangle]
+pub unsafe extern "C" fn eris_throw_error_at(
+    msg_ptr: *const u8,
+    msg_len: usize,
+    func_ptr: *const u8,
+    func_len: usize,
+    file_ptr: *const u8,
+    file_len: usize,
+    line: u32,
+) -> ! {
+    let obj = unsafe { eris_error_new(msg_ptr, msg_len) };
+    let func = unsafe { str_of(func_ptr, func_len) }.to_string();
+    let file = unsafe { str_of(file_ptr, file_len) }.to_string();
+    unsafe { throw_with_trace(obj, &func, &file, line) }
 }
 
 // =====================================================================
@@ -1379,9 +1561,33 @@ fn panic_exit(message: &str) -> ! {
     std::process::exit(1);
 }
 
+/// Panic with a source location (SPEC §7.5):
+/// `panic: <message> at <file>:<line>:<col>`.
+fn panic_exit_at(message: &str, file: &str, line: u32, col: u32) -> ! {
+    if file.is_empty() {
+        panic_exit(message);
+    }
+    let stderr = std::io::stderr();
+    let mut lock = stderr.lock();
+    let _ = writeln!(lock, "panic: {message} at {file}:{line}:{col}");
+    let _ = lock.flush();
+    std::process::exit(1);
+}
+
 #[no_mangle]
 pub extern "C" fn eris_panic_overflow() -> ! {
     panic_exit("integer overflow");
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn eris_panic_overflow_at(
+    file_ptr: *const u8,
+    file_len: usize,
+    line: u32,
+    col: u32,
+) -> ! {
+    let file = unsafe { str_of(file_ptr, file_len) }.to_string();
+    panic_exit_at("integer overflow", &file, line, col);
 }
 
 #[no_mangle]
@@ -1390,10 +1596,36 @@ pub extern "C" fn eris_panic_div_zero() -> ! {
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn eris_panic_div_zero_at(
+    file_ptr: *const u8,
+    file_len: usize,
+    line: u32,
+    col: u32,
+) -> ! {
+    let file = unsafe { str_of(file_ptr, file_len) }.to_string();
+    panic_exit_at("division by zero", &file, line, col);
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn eris_panic(ptr: *const u8, len: usize) -> ! {
     let bytes = unsafe { bytes_of(ptr, len) };
     let message = String::from_utf8_lossy(bytes).into_owned();
     panic_exit(&message);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn eris_panic_at(
+    ptr: *const u8,
+    len: usize,
+    file_ptr: *const u8,
+    file_len: usize,
+    line: u32,
+    col: u32,
+) -> ! {
+    let bytes = unsafe { bytes_of(ptr, len) };
+    let message = String::from_utf8_lossy(bytes).into_owned();
+    let file = unsafe { str_of(file_ptr, file_len) }.to_string();
+    panic_exit_at(&message, &file, line, col);
 }
 
 // =====================================================================
@@ -2113,9 +2345,31 @@ mod tests {
         unsafe {
             let base = live();
             let e = eris_error_new(b"boom".as_ptr(), 4);
-            assert_eq!(live(), base + 2); // error + its message string
+            assert_eq!(live(), base + 3); // error + message + (empty) stack strings
             eris_release(e);
             assert_eq!(live(), base);
+        }
+    }
+
+    #[test]
+    fn error_stack_trace_is_captured() {
+        unsafe {
+            // main calls `outer` at main.ers:3; `outer` calls `inner`
+            // at lib.ers:7; `inner` throws at lib.ers:12.
+            eris_frame_push(b"outer".as_ptr(), 5, b"main.ers".as_ptr(), 8, 3);
+            eris_frame_push(b"inner".as_ptr(), 5, b"lib.ers".as_ptr(), 7, 7);
+            let e = eris_error_new(b"boom".as_ptr(), 4);
+            eris_error_attach_stack(e, b"inner".as_ptr(), 5, b"lib.ers".as_ptr(), 7, 12);
+            let stack = read_ptr(e, ERR_STACK);
+            let (p, l) = string_bytes(stack);
+            let text = str_of(p, l);
+            assert_eq!(
+                text,
+                "at inner (lib.ers:12)\nat outer (lib.ers:7)\nat main (main.ers:3)"
+            );
+            eris_release(e);
+            eris_frame_pop();
+            eris_frame_pop();
         }
     }
 }

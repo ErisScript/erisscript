@@ -136,10 +136,41 @@ pub struct Token {
     pub newline_before: bool,
 }
 
+pub mod diag;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct LexError {
     pub message: String,
     pub span: Span,
+    /// Stable diagnostic code (SPEC §7.5), e.g. "E1001".
+    pub code: &'static str,
+    /// Named arguments for the catalog template of `code`.
+    pub args: Vec<(String, String)>,
+    pub help: Option<String>,
+    pub note: Option<String>,
+}
+
+impl LexError {
+    pub fn new(message: impl Into<String>, span: Span) -> Self {
+        LexError {
+            message: message.into(),
+            span,
+            code: "E1000",
+            args: Vec::new(),
+            help: None,
+            note: None,
+        }
+    }
+
+    pub fn coded(
+        code: &'static str,
+        args: Vec<(String, String)>,
+        span: Span,
+    ) -> Self {
+        let message = diag::message_for(code, &args, "en")
+            .unwrap_or_else(|| code.to_string());
+        LexError { message, span, code, args, help: None, note: None }
+    }
 }
 
 struct Lexer<'a> {
@@ -177,9 +208,16 @@ impl<'a> Lexer<'a> {
         Span { start, end: self.pos, line, col }
     }
 
-    fn error(&mut self, message: &str, start: usize, line: u32, col: u32) {
+    fn error_coded(
+        &mut self,
+        code: &'static str,
+        args: Vec<(String, String)>,
+        start: usize,
+        line: u32,
+        col: u32,
+    ) {
         let span = self.span_from(start, line, col);
-        self.errors.push(LexError { message: message.to_string(), span });
+        self.errors.push(LexError::coded(code, args, span));
     }
 
     fn peek(&self) -> Option<u8> {
@@ -252,7 +290,7 @@ impl<'a> Lexer<'a> {
                             self.bump();
                         }
                         if !closed {
-                            self.error("unterminated block comment", s, l, c);
+                            self.error_coded("E1003", Vec::new(), s, l, c);
                         }
                     }
                     _ => break,
@@ -354,11 +392,11 @@ impl<'a> Lexer<'a> {
         loop {
             match self.peek() {
                 None => {
-                    self.error("unterminated string literal", start, line, col);
+                    self.error_coded("E1001", Vec::new(), start, line, col);
                     break;
                 }
                 Some(b'\n') => {
-                    self.error("unterminated string literal", start, line, col);
+                    self.error_coded("E1001", Vec::new(), start, line, col);
                     break;
                 }
                 Some(b) if b == quote => {
@@ -396,7 +434,7 @@ impl<'a> Lexer<'a> {
                 let hex: String = (0..2).filter_map(|_| self.bump().map(|b| b as char)).collect();
                 match u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
                     Some(ch) => out.push(ch),
-                    None => self.error("invalid \\x escape", start, line, col),
+                    None => self.error_coded("E1004", Vec::new(), start, line, col),
                 }
             }
             Some(b'u') => {
@@ -413,14 +451,14 @@ impl<'a> Lexer<'a> {
                     self.bump(); // }
                     match u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
                         Some(ch) => out.push(ch),
-                        None => self.error("invalid \\u{...} escape", start, line, col),
+                        None => self.error_coded("E1006", Vec::new(), start, line, col),
                     }
                 } else {
                     let hex: String =
                         (0..4).filter_map(|_| self.bump().map(|b| b as char)).collect();
                     match u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
                         Some(ch) => out.push(ch),
-                        None => self.error("invalid \\u escape", start, line, col),
+                        None => self.error_coded("E1005", Vec::new(), start, line, col),
                     }
                 }
             }
@@ -428,7 +466,7 @@ impl<'a> Lexer<'a> {
                 // Unknown escape: keep the character, as JS does for most.
                 out.push(other as char);
             }
-            None => self.error("unterminated escape sequence", start, line, col),
+            None => self.error_coded("E1007", Vec::new(), start, line, col),
         }
     }
 
@@ -443,7 +481,7 @@ impl<'a> Lexer<'a> {
         loop {
             match self.peek() {
                 None => {
-                    self.error("unterminated template literal", start, line, col);
+                    self.error_coded("E1002", Vec::new(), start, line, col);
                     self.emit(TokenKind::TemplateTail(out), start, line, col, nb);
                     return;
                 }
@@ -618,7 +656,7 @@ impl<'a> Lexer<'a> {
             }
         }
         let ch = self.current_char();
-        self.error(&format!("unexpected character `{ch}`"), start, line, col);
+        self.error_coded("E1008", vec![("char".to_string(), ch.to_string())], start, line, col);
         for _ in 0..ch.len_utf8() {
             self.bump();
         }

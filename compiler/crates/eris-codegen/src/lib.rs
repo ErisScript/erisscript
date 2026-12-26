@@ -71,6 +71,10 @@
 //! - exceptions: `throw` / `try` / `catch` / `finally` via
 //!   setjmp/longjmp with the runtime's handler stack (see the runtime
 //!   crate docs for the design and its v1 limitation: locals in frames
+//! - diagnostics (SPEC §7.5): calls to user functions are wrapped
+//!   in `eris_frame_push`/`eris_frame_pop` so runtime exceptions
+//!   carry a stack trace; panics and runtime throws pass the source
+//!   location to the runtime (`*_at` entry points).
 //!   an exception unwinds past without landing are not released).
 //!
 //! (The Phase 6 additions above supersede this list's original
@@ -110,23 +114,53 @@ use std::path::Path;
 pub struct CodegenError {
     pub message: String,
     pub span: Span,
+    /// Stable diagnostic code (SPEC §7.5), e.g. "E4001".
+    pub code: &'static str,
+    /// Named arguments for the catalog template of `code`.
+    pub args: Vec<(String, String)>,
+    pub help: Option<String>,
+    pub note: Option<String>,
+}
+
+impl CodegenError {
+    pub fn new(message: impl Into<String>, span: Span) -> Self {
+        CodegenError {
+            message: message.into(),
+            span,
+            code: "E4000",
+            args: Vec::new(),
+            help: None,
+            note: None,
+        }
+    }
+
+    pub fn coded(code: &'static str, args: Vec<(String, String)>, span: Span) -> Self {
+        let message = eris_lexer::diag::message_for(code, &args, "en")
+            .unwrap_or_else(|| code.to_string());
+        CodegenError { message, span, code, args, help: None, note: None }
+    }
 }
 
 type GResult<T> = Result<T, CodegenError>;
 
 fn err<T>(span: Span, message: impl Into<String>) -> GResult<T> {
-    Err(CodegenError { message: message.into(), span })
+    Err(CodegenError::new(message, span))
 }
 
 fn unsupported<T>(span: Span, what: &str) -> GResult<T> {
-    err(span, format!("{what} is not supported in codegen yet"))
+    Err(CodegenError::coded(
+        "E4001",
+        vec![("what".to_string(), what.to_string())],
+        span,
+    ))
 }
 
 fn be<T>(result: Result<T, inkwell::builder::BuilderError>, span: Span) -> GResult<T> {
-    result.map_err(|e| CodegenError {
-        message: format!("LLVM builder error: {e}"),
+    result.map_err(|e| CodegenError::coded(
+        "E4002",
+        vec![("detail".to_string(), e.to_string())],
         span,
-    })
+    ))
 }
 
 // Heap object field offsets (must match the runtime crate).
@@ -137,6 +171,7 @@ const ARR_ESIZE_OFF: u64 = 64;
 const ARR_EKIND_OFF: u64 = 72;
 const ARR_DATA_OFF: u64 = 80;
 const ERR_MSG_OFF: u64 = 48;
+const ERR_STACK_OFF: u64 = 56;
 // Phase 6 heap layouts (must match the runtime crate).
 const STRUCT_DESC_OFF: u64 = 48;
 const STRUCT_FIELDS_OFF: u64 = 56;
@@ -198,6 +233,8 @@ pub fn compile_to_object(
         temps: Vec::new(),
         temp_marks: Vec::new(),
         current_fn: None,
+        current_fn_name: "main".to_string(),
+        source_name: module_name.to_string(),
         ret_ty: Type::Void,
         ret_out: None,
         str_counter: 0,
@@ -235,18 +272,18 @@ pub fn compile_to_object(
     gen.generate(program).map_err(|e| vec![e])?;
 
     if let Err(message) = module.verify() {
-        return Err(vec![CodegenError {
+        return Err(vec![CodegenError { code: "E4000", args: Vec::new(), help: None, note: None,
             message: format!("LLVM module verification failed: {}", message.to_string()),
             span: program.span,
         }]);
     }
 
     Target::initialize_native(&InitializationConfig::default()).map_err(|e| {
-        vec![CodegenError { message: format!("LLVM target init failed: {e}"), span: program.span }]
+        vec![CodegenError { code: "E4000", args: Vec::new(), help: None, note: None, message: format!("LLVM target init failed: {e}"), span: program.span }]
     })?;
     let triple = TargetMachine::get_default_triple();
     let target = Target::from_triple(&triple).map_err(|e| {
-        vec![CodegenError { message: format!("LLVM target lookup failed: {e}"), span: program.span }]
+        vec![CodegenError { code: "E4000", args: Vec::new(), help: None, note: None, message: format!("LLVM target lookup failed: {e}"), span: program.span }]
     })?;
     let machine = target
         .create_target_machine(
@@ -258,10 +295,10 @@ pub fn compile_to_object(
             CodeModel::Default,
         )
         .ok_or_else(|| {
-            vec![CodegenError { message: "LLVM target machine creation failed".into(), span: program.span }]
+            vec![CodegenError { code: "E4000", args: Vec::new(), help: None, note: None, message: "LLVM target machine creation failed".into(), span: program.span }]
         })?;
     machine.write_to_file(&module, FileType::Object, out).map_err(|e| {
-        vec![CodegenError { message: format!("writing object file failed: {e}"), span: program.span }]
+        vec![CodegenError { code: "E4000", args: Vec::new(), help: None, note: None, message: format!("writing object file failed: {e}"), span: program.span }]
     })?;
     Ok(())
 }
@@ -712,6 +749,8 @@ impl<'ctx> Scope<'ctx> {
 #[derive(Debug, Clone)]
 struct FnInfo<'ctx, 'ast> {
     llvm: FunctionValue<'ctx>,
+    /// Source-level name, used in stack traces (SPEC §7.5).
+    name: String,
     param_names: Vec<String>,
     param_tys: Vec<Type>,
     param_defaults: Vec<Option<&'ast Expr>>,
@@ -769,6 +808,10 @@ struct Gen<'ctx, 'ast> {
     temps: Vec<TempEntry<'ctx>>,
     temp_marks: Vec<usize>,
     current_fn: Option<FunctionValue<'ctx>>,
+    /// Source name of the function being generated (stack traces).
+    current_fn_name: String,
+    /// Source file name used in panic / trace locations.
+    source_name: String,
     ret_ty: Type,
     /// Out-parameter pointers for multi-leaf return values.
     ret_out: Option<Vec<PointerValue<'ctx>>>,
@@ -1145,9 +1188,48 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         Ok(call.try_as_basic_value().basic())
     }
 
+    /// (file ptr, file len, line, col) argument group for the
+    /// location-aware runtime entry points (SPEC §7.5).
+    fn location_args(
+        &mut self,
+        span: Span,
+    ) -> Vec<BasicMetadataValueEnum<'ctx>> {
+        let (ptr, len) = self.string_literal_bytes(&self.source_name.clone());
+        let i32t = self.context.i32_type();
+        vec![
+            ptr.into(),
+            len.into(),
+            i32t.const_int(span.line as u64, false).into(),
+            i32t.const_int(span.col as u64, false).into(),
+        ]
+    }
+
+    /// (func ptr, func len, file ptr, file len, line) argument group
+    /// for the trace-aware throw entry points (SPEC §7.5).
+    fn trace_args(&mut self, span: Span) -> Vec<BasicMetadataValueEnum<'ctx>> {
+        let (fptr, flen) = self.string_literal_bytes(&self.current_fn_name.clone());
+        let (ptr, len) = self.string_literal_bytes(&self.source_name.clone());
+        let i32t = self.context.i32_type();
+        vec![
+            fptr.into(),
+            flen.into(),
+            ptr.into(),
+            len.into(),
+            i32t.const_int(span.line as u64, false).into(),
+        ]
+    }
+
     fn call_panic(&mut self, name: &str, span: Span) -> GResult<()> {
-        let f = self.runtime_fn(name, None, &[]);
-        be(self.builder.build_call(f, &[], ""), span)?;
+        // `name` is the plain panic entry ("eris_panic_overflow" /
+        // "eris_panic_div_zero"); the `_at` variant takes the source
+        // location so the panic message can name it (SPEC §7.5).
+        let at_name = format!("{name}_at");
+        let pt = self.ptr_type().into();
+        let i64t: BasicTypeEnum<'ctx> = self.context.i64_type().into();
+        let i32t: BasicTypeEnum<'ctx> = self.context.i32_type().into();
+        let f = self.runtime_fn(&at_name, None, &[pt, i64t, i32t, i32t]);
+        let args = self.location_args(span);
+        be(self.builder.build_call(f, &args, ""), span)?;
         be(self.builder.build_unreachable(), span)?;
         Ok(())
     }
@@ -1156,8 +1238,11 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         let (ptr, len) = self.string_literal_bytes(message);
         let pt = self.ptr_type().into();
         let i64t: BasicTypeEnum<'ctx> = self.context.i64_type().into();
-        let f = self.runtime_fn("eris_panic", None, &[pt, i64t]);
-        be(self.builder.build_call(f, &[ptr.into(), len.into()], ""), span)?;
+        let i32t: BasicTypeEnum<'ctx> = self.context.i32_type().into();
+        let f = self.runtime_fn("eris_panic_at", None, &[pt, i64t, pt, i64t, i32t, i32t]);
+        let mut args: Vec<BasicMetadataValueEnum<'ctx>> = vec![ptr.into(), len.into()];
+        args.extend(self.location_args(span));
+        be(self.builder.build_call(f, &args, ""), span)?;
         be(self.builder.build_unreachable(), span)?;
         Ok(())
     }
@@ -1167,9 +1252,44 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         let (ptr, len) = self.string_literal_bytes(message);
         let pt = self.ptr_type().into();
         let i64t: BasicTypeEnum<'ctx> = self.context.i64_type().into();
-        let f = self.runtime_fn("eris_throw_error", None, &[pt, i64t]);
-        be(self.builder.build_call(f, &[ptr.into(), len.into()], ""), span)?;
+        let i32t: BasicTypeEnum<'ctx> = self.context.i32_type().into();
+        let f = self.runtime_fn(
+            "eris_throw_error_at",
+            None,
+            &[pt, i64t, pt, i64t, pt, i64t, i32t],
+        );
+        let mut args: Vec<BasicMetadataValueEnum<'ctx>> = vec![ptr.into(), len.into()];
+        args.extend(self.trace_args(span));
+        be(self.builder.build_call(f, &args, ""), span)?;
         be(self.builder.build_unreachable(), span)?;
+        Ok(())
+    }
+
+    /// Push a call-frame entry (callee name + this call site) onto the
+    /// runtime frame stack; pair with `frame_pop` after the call.
+    fn frame_push(&mut self, callee: &str, span: Span) -> GResult<()> {
+        let name = if callee.is_empty() { "<function>" } else { callee };
+        let (nptr, nlen) = self.string_literal_bytes(name);
+        let (fptr, flen) = self.string_literal_bytes(&self.source_name.clone());
+        let pt = self.ptr_type().into();
+        let i64t: BasicTypeEnum<'ctx> = self.context.i64_type().into();
+        let i32t: BasicTypeEnum<'ctx> = self.context.i32_type().into();
+        let line = self.context.i32_type().const_int(span.line as u64, false);
+        let f = self.runtime_fn("eris_frame_push", None, &[pt, i64t, pt, i64t, i32t]);
+        be(
+            self.builder.build_call(
+                f,
+                &[nptr.into(), nlen.into(), fptr.into(), flen.into(), line.into()],
+                "",
+            ),
+            span,
+        )?;
+        Ok(())
+    }
+
+    fn frame_pop(&mut self, span: Span) -> GResult<()> {
+        let f = self.runtime_fn("eris_frame_pop", None, &[]);
+        be(self.builder.build_call(f, &[], ""), span)?;
         Ok(())
     }
 
@@ -1413,7 +1533,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
     fn leaf_slots(&self, ty: &Type, name: &str, span: Span) -> GResult<Vec<PointerValue<'ctx>>> {
         let leaves = self
             .leaf_types(ty)
-            .ok_or_else(|| CodegenError {
+            .ok_or_else(|| CodegenError { code: "E4000", args: Vec::new(), help: None, note: None,
                 message: format!("type `{ty}` is not supported in codegen yet"),
                 span,
             })?;
@@ -1540,7 +1660,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         span: Span,
         global: Option<&str>,
     ) -> GResult<VarInfo<'ctx>> {
-        let leaves = self.leaf_types(ty).ok_or_else(|| CodegenError {
+        let leaves = self.leaf_types(ty).ok_or_else(|| CodegenError { code: "E4000", args: Vec::new(), help: None, note: None,
             message: format!("type `{ty}` is not supported in codegen yet"),
             span,
         })?;
@@ -1571,7 +1691,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         leaves
             .get(index)
             .copied()
-            .ok_or_else(|| CodegenError {
+            .ok_or_else(|| CodegenError { code: "E4000", args: Vec::new(), help: None, note: None,
                 message: "internal: bad zero value".into(),
                 span: Span { start: 0, end: 0, line: 0, col: 0 },
             })
@@ -2380,6 +2500,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         let ty = self.llvm_fn_type(&param_tys, &ret);
         let info = FnInfo {
             llvm: self.module.add_function(&llvm_name, ty, None),
+            name: name.name.clone(),
             param_names,
             param_tys,
             param_defaults,
@@ -2422,6 +2543,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
     fn gen_closure_body(&mut self, job: ClosureJob<'ctx, 'ast>) -> GResult<()> {
         let info = FnInfo {
             llvm: job.llvm,
+            name: "<anonymous>".to_string(),
             param_names: job
                 .function
                 .params
@@ -2463,6 +2585,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
     ) -> GResult<()> {
         let saved_block = self.builder.get_insert_block();
         let saved_fn = self.current_fn;
+        let saved_fn_name = self.current_fn_name.clone();
         let saved_ret = std::mem::replace(&mut self.ret_ty, info.ret.clone());
         let saved_out = self.ret_out.take();
         let saved_vars = std::mem::take(&mut self.var_scopes);
@@ -2478,6 +2601,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
 
         let func = info.llvm;
         self.current_fn = Some(func);
+        self.current_fn_name = info.name.clone();
         let entry = self.context.append_basic_block(func, "entry");
         self.builder.position_at_end(entry);
         self.var_scopes.push(Scope::default());
@@ -2558,6 +2682,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         self.current_class = saved_class;
         self.boxed_vars = saved_boxed;
         self.current_fn = saved_fn;
+        self.current_fn_name = saved_fn_name.clone();
         if let Some(block) = saved_block {
             self.builder.position_at_end(block);
         }
@@ -3776,8 +3901,12 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
             break;
         }
         let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
-        let f = self.runtime_fn("eris_throw", None, &[pt]);
-        be(self.builder.build_call(f, &[obj.into()], ""), span)?;
+        let i64t: BasicTypeEnum<'ctx> = self.context.i64_type().into();
+        let i32t: BasicTypeEnum<'ctx> = self.context.i32_type().into();
+        let f = self.runtime_fn("eris_throw_at", None, &[pt, pt, i64t, pt, i64t, i32t]);
+        let mut args: Vec<BasicMetadataValueEnum<'ctx>> = vec![obj.into()];
+        args.extend(self.trace_args(span));
+        be(self.builder.build_call(f, &args, ""), span)?;
         be(self.builder.build_unreachable(), span)?;
         Ok(())
     }
@@ -3831,7 +3960,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         let landed = call
             .try_as_basic_value()
             .basic()
-            .ok_or_else(|| CodegenError { message: "setjmp returned no value".into(), span })?
+            .ok_or_else(|| CodegenError { code: "E4000", args: Vec::new(), help: None, note: None, message: "setjmp returned no value".into(), span })?
             .into_int_value();
         let is_body = be(
             self.builder.build_int_compare(
@@ -4624,7 +4753,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                     .fields
                     .iter()
                     .find(|f| f.name == name)
-                    .ok_or_else(|| CodegenError {
+                    .ok_or_else(|| CodegenError { code: "E4000", args: Vec::new(), help: None, note: None,
                         message: format!("type `{}` has no field `{name}`", value.ty),
                         span,
                     })?;
@@ -4637,7 +4766,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                     .fields
                     .iter()
                     .find(|f| f.name == name)
-                    .ok_or_else(|| CodegenError {
+                    .ok_or_else(|| CodegenError { code: "E4000", args: Vec::new(), help: None, note: None,
                         message: format!("class `{class}` has no field `{name}`"),
                         span,
                     })?;
@@ -5518,6 +5647,7 @@ fn member_result_type(obj_ty: &Type, property: &MemberProperty) -> Option<Type> 
                 (t, "length") if is_stringy(t) => Some(Type::Int64),
                 (Type::Array(_), "length") => Some(Type::Int64),
                 (Type::Error, "message") => Some(Type::String),
+                (Type::Error, "stack") => Some(Type::String),
                 _ => None,
             }
         }
@@ -5624,6 +5754,13 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                     let msg = self.load_ptr_at(err, ERR_MSG_OFF, span)?;
                     self.call_retain(msg, span)?;
                     let v = TVal::plain(Type::String, Val::Heap(msg));
+                    Ok(self.reg_temp(v))
+                }
+                (Type::Error, "stack") => {
+                    let err = self.expect_heap(&obj, span)?;
+                    let stack = self.load_ptr_at(err, ERR_STACK_OFF, span)?;
+                    self.call_retain(stack, span)?;
+                    let v = TVal::plain(Type::String, Val::Heap(stack));
                     Ok(self.reg_temp(v))
                 }
                 (Type::Map(..), "size") | (Type::Set(_), "size") => {
@@ -5917,6 +6054,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                     Some(entry) => {
                         let ptr = self.expect_heap(&obj, span)?;
                         self.gen_vtable_call(
+                            method,
                             ptr,
                             entry.slot,
                             &entry.param_tys,
@@ -5986,7 +6124,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         let args = self.gen_args(arguments)?;
         let (ptr, len) = self.str_bytes(&obj, span)?;
         let arg_bytes = |me: &mut Self, i: usize| -> GResult<(PointerValue<'ctx>, IntValue<'ctx>)> {
-            let a = args.get(i).ok_or_else(|| CodegenError {
+            let a = args.get(i).ok_or_else(|| CodegenError { code: "E4000", args: Vec::new(), help: None, note: None,
                 message: format!("missing argument for `.{method}`"),
                 span,
             })?;
@@ -6133,7 +6271,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
     }
 
     fn arg_int(&mut self, args: &[TVal<'ctx>], i: usize, method: &str, span: Span) -> GResult<IntValue<'ctx>> {
-        let a = args.get(i).ok_or_else(|| CodegenError {
+        let a = args.get(i).ok_or_else(|| CodegenError { code: "E4000", args: Vec::new(), help: None, note: None,
             message: format!("missing argument for `.{method}`"),
             span,
         })?;
@@ -6202,7 +6340,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         match method {
             "push" => {
                 let args = self.gen_args(arguments)?;
-                let value = args.into_iter().next().ok_or_else(|| CodegenError {
+                let value = args.into_iter().next().ok_or_else(|| CodegenError { code: "E4000", args: Vec::new(), help: None, note: None,
                     message: "missing argument for `.push`".into(),
                     span,
                 })?;
@@ -6341,7 +6479,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
     ) -> GResult<TVal<'ctx>> {
         let span = expr.span;
         let args = self.gen_args(arguments)?;
-        let needle = args.into_iter().next().ok_or_else(|| CodegenError {
+        let needle = args.into_iter().next().ok_or_else(|| CodegenError { code: "E4000", args: Vec::new(), help: None, note: None,
             message: format!("missing argument for `.{method}`"),
             span,
         })?;
@@ -6782,11 +6920,13 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                     arguments.unwrap_or(empty),
                     span,
                 )?;
+                self.frame_push(&format!("new {class_name}"), span)?;
                 let call = be(self.builder.build_call(new_fn, &args, "new"), span)?;
+                self.frame_pop(span)?;
                 let obj = call
                     .try_as_basic_value()
                     .basic()
-                    .ok_or_else(|| CodegenError {
+                    .ok_or_else(|| CodegenError { code: "E4000", args: Vec::new(), help: None, note: None,
                         message: "internal: constructor returned no value".to_string(),
                         span,
                     })?
@@ -6848,13 +6988,13 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         }
         let name = format!("llvm.{op}.with.overflow");
         let intrinsic = Intrinsic::find(&name)
-            .ok_or_else(|| CodegenError { message: format!("intrinsic {name} not found"), span })?;
+            .ok_or_else(|| CodegenError { code: "E4000", args: Vec::new(), help: None, note: None, message: format!("intrinsic {name} not found"), span })?;
         let int_ty = self.int_type(ty);
         let decl = intrinsic
             .get_declaration(self.module, &[int_ty.into()])
-            .ok_or_else(|| CodegenError { message: format!("intrinsic {name} declaration failed"), span })?;
+            .ok_or_else(|| CodegenError { code: "E4000", args: Vec::new(), help: None, note: None, message: format!("intrinsic {name} declaration failed"), span })?;
         let call = be(self.builder.build_call(decl, &[lhs.into(), rhs.into()], "ovf.call"), span)?;
-        let agg = call.try_as_basic_value().basic().ok_or_else(|| CodegenError {
+        let agg = call.try_as_basic_value().basic().ok_or_else(|| CodegenError { code: "E4000", args: Vec::new(), help: None, note: None,
             message: "overflow intrinsic returned no value".into(),
             span,
         })?;
@@ -6978,7 +7118,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                     l.ty.clone()
                 } else {
                     promote_numeric(&l.ty, &r.ty)
-                        .ok_or_else(|| CodegenError {
+                        .ok_or_else(|| CodegenError { code: "E4000", args: Vec::new(), help: None, note: None,
                             message: format!("cannot combine `{}` and `{}` arithmetically", l.ty, r.ty),
                             span,
                         })?
@@ -6996,7 +7136,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                     };
                     return Ok(TVal::plain(Type::Bool, Val::Scalar(v.into())));
                 }
-                let result_ty = promote_numeric(&l.ty, &r.ty).ok_or_else(|| CodegenError {
+                let result_ty = promote_numeric(&l.ty, &r.ty).ok_or_else(|| CodegenError { code: "E4000", args: Vec::new(), help: None, note: None,
                     message: format!("cannot combine `{}` and `{}` bitwise", l.ty, r.ty),
                     span,
                 })?;
@@ -8201,7 +8341,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                     );
                     self.static_fns.insert(
                         skey,
-                        FnInfo { llvm, param_names, param_tys, param_defaults, ret, rest },
+                        FnInfo { llvm, name: mname.clone(), param_names, param_tys, param_defaults, ret, rest },
                     );
                 }
                 ClassMember::Field { name: fname, ty, init, is_static: true, .. } => {
@@ -8281,6 +8421,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         );
         let info = FnInfo {
             llvm,
+            name: mname.clone(),
             param_names: entry.param_names.clone(),
             param_tys: entry.param_tys.clone(),
             param_defaults: entry.param_defaults.clone(),
@@ -8393,7 +8534,9 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         let init_fn = self.ctor_inits[&key];
         let saved_block = self.builder.get_insert_block();
         let saved_fn = self.current_fn;
+        let saved_fn_name = self.current_fn_name.clone();
         self.current_fn = Some(new_fn);
+        self.current_fn_name = format!("new {name}");
         let entry = self.context.append_basic_block(new_fn, "entry");
         self.builder.position_at_end(entry);
         let layout_key = LayoutKey::Class(name.to_string(), key.1.clone());
@@ -8409,6 +8552,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         be(self.builder.build_call(init_fn, &call_args, ""), span)?;
         be(self.builder.build_return(Some(&obj)), span)?;
         self.current_fn = saved_fn;
+        self.current_fn_name = saved_fn_name.clone();
         if let Some(block) = saved_block {
             self.builder.position_at_end(block);
         }
@@ -8432,6 +8576,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         // Save/restore generation state (like gen_body).
         let saved_block = self.builder.get_insert_block();
         let saved_fn = self.current_fn;
+        let saved_fn_name = self.current_fn_name.clone();
         let saved_ret = std::mem::replace(&mut self.ret_ty, Type::Void);
         let saved_out = self.ret_out.take();
         let saved_vars = std::mem::take(&mut self.var_scopes);
@@ -8455,6 +8600,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         let saved_boxed = std::mem::replace(&mut self.boxed_vars, boxed);
 
         self.current_fn = Some(init_fn);
+        self.current_fn_name = format!("new {name}");
         let entry = self.context.append_basic_block(init_fn, "entry");
         self.builder.position_at_end(entry);
         self.var_scopes.push(Scope::default());
@@ -8574,6 +8720,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         self.current_class = saved_class;
         self.boxed_vars = saved_boxed;
         self.current_fn = saved_fn;
+        self.current_fn_name = saved_fn_name.clone();
         if let Some(block) = saved_block {
             self.builder.position_at_end(block);
         }
@@ -8613,6 +8760,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
     /// dispatch). `obj` is the receiver value.
     fn gen_vtable_call(
         &mut self,
+        method: &str,
         obj: PointerValue<'ctx>,
         slot: usize,
         param_tys: &[Type],
@@ -8629,7 +8777,9 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         let out_slots = self.prepare_out_args(&mut args, ret, span)?;
         let leaves = self.gen_call_args(param_tys, param_defaults, rest, arguments, span)?;
         args.extend(leaves);
+        self.frame_push(method, span)?;
         let call = be(self.builder.build_indirect_call(fn_ty, fn_ptr, &args, "mcall"), span)?;
+        self.frame_pop(span)?;
         self.finish_call(call, out_slots, ret, span)
     }
 
@@ -8652,7 +8802,9 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
             span,
         )?;
         args.extend(leaves);
+        self.frame_push(&info.name.clone(), span)?;
         let call = be(self.builder.build_call(info.llvm, &args, "mcall"), span)?;
+        self.frame_pop(span)?;
         self.finish_call(call, out_slots, &info.ret, span)
     }
 
@@ -9751,7 +9903,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
             span,
         )?;
         for (i, (name, _ty)) in captures.iter().enumerate() {
-            let var = self.lookup_var(name).ok_or_else(|| CodegenError {
+            let var = self.lookup_var(name).ok_or_else(|| CodegenError { code: "E4000", args: Vec::new(), help: None, note: None,
                 message: format!("internal: captured variable `{name}` is not in scope"),
                 span,
             })?;
@@ -9791,7 +9943,9 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                 // Body: forward (outs..., args...) to the target.
                 let saved_block = self.builder.get_insert_block();
                 let saved_fn = self.current_fn;
+                let saved_fn_name = self.current_fn_name.clone();
                 self.current_fn = Some(w);
+                self.current_fn_name = "<function>".to_string();
                 let entry = self.context.append_basic_block(w, "entry");
                 self.builder.position_at_end(entry);
                 let raw: Vec<BasicValueEnum<'ctx>> = w.get_param_iter().collect();
@@ -9807,6 +9961,8 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                     }
                 }
                 self.current_fn = saved_fn;
+                self.current_fn_name = saved_fn_name.clone();
+        self.current_fn_name = saved_fn_name.clone();
                 if let Some(block) = saved_block {
                     self.builder.position_at_end(block);
                 }
@@ -9844,7 +10000,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                     .get(&(name.clone(), args_key(args)))
                     .and_then(|m| m.get(method))
                     .cloned()
-                    .ok_or_else(|| CodegenError {
+                    .ok_or_else(|| CodegenError { code: "E4000", args: Vec::new(), help: None, note: None,
                         message: format!("class `{name}` has no method `{method}`"),
                         span,
                     })?;
@@ -9874,7 +10030,9 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                 self.bound_wrappers.insert(wkey, w);
                 let saved_block = self.builder.get_insert_block();
                 let saved_fn = self.current_fn;
+                let saved_fn_name = self.current_fn_name.clone();
                 self.current_fn = Some(w);
+                self.current_fn_name = "<function>".to_string();
                 let entry_block = self.context.append_basic_block(w, "entry");
                 self.builder.position_at_end(entry_block);
                 let raw: Vec<BasicValueEnum<'ctx>> = w.get_param_iter().collect();
@@ -9905,6 +10063,8 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                     }
                 }
                 self.current_fn = saved_fn;
+                self.current_fn_name = saved_fn_name.clone();
+        self.current_fn_name = saved_fn_name.clone();
                 if let Some(block) = saved_block {
                     self.builder.position_at_end(block);
                 }
@@ -9945,7 +10105,9 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         let no_defaults: Vec<Option<&'ast Expr>> = vec![None; param_tys.len()];
         let leaves = self.gen_call_args(&param_tys, &no_defaults, None, arguments, span)?;
         args.extend(leaves);
+        self.frame_push("<anonymous>", span)?;
         let call = be(self.builder.build_indirect_call(fn_ty, fn_ptr, &args, "ccall"), span)?;
+        self.frame_pop(span)?;
         self.finish_call(call, out_slots, &ret, span)
     }
 
@@ -9966,7 +10128,9 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
             span,
         )?;
         args.extend(leaves);
+        self.frame_push(&info.name.clone(), span)?;
         let call = be(self.builder.build_call(info.llvm, &args, "call"), span)?;
+        self.frame_pop(span)?;
         self.finish_call(call, out_slots, &info.ret, span)
     }
 
@@ -9984,7 +10148,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         if let Some(info) = self.generic_fns.get(&key).cloned() {
             return self.gen_plain_call(&info, arguments, span);
         }
-        let f = *self.functions_by_span.get(&def_span).ok_or_else(|| CodegenError {
+        let f = *self.functions_by_span.get(&def_span).ok_or_else(|| CodegenError { code: "E4000", args: Vec::new(), help: None, note: None,
             message: "internal: generic function definition not found".to_string(),
             span,
         })?;
@@ -10003,7 +10167,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
             self.llvm_fn_type(&param_tys, &ret),
             None,
         );
-        let info = FnInfo { llvm, param_names, param_tys, param_defaults, ret, rest };
+        let info = FnInfo { llvm, name: fname, param_names, param_tys, param_defaults, ret, rest };
         self.generic_fns.insert(key, info.clone());
         let class_ctx = self.current_class.clone();
         self.gen_body(f, &info, BodyPrefix::None, subst, class_ctx)?;
@@ -10242,7 +10406,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
 
     /// Generate an identifier expression by name (shorthand fields).
     fn gen_expr_shorthand(&mut self, name: &str, span: Span) -> GResult<TVal<'ctx>> {
-        let var = self.lookup_var(name).ok_or_else(|| CodegenError {
+        let var = self.lookup_var(name).ok_or_else(|| CodegenError { code: "E4000", args: Vec::new(), help: None, note: None,
             message: format!("unknown identifier `{name}`"),
             span,
         })?;
@@ -10743,7 +10907,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
             .cloned()
             .unwrap_or_default();
         for method in &iface_layout.methods {
-            let entry = methods.get(&method.name).cloned().ok_or_else(|| CodegenError {
+            let entry = methods.get(&method.name).cloned().ok_or_else(|| CodegenError { code: "E4000", args: Vec::new(), help: None, note: None,
                 message: format!("class `{class}` has no method `{}`", method.name),
                 span,
             })?;
@@ -10825,7 +10989,9 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                 );
                 let saved_block = self.builder.get_insert_block();
                 let saved_fn = self.current_fn;
+                let saved_fn_name = self.current_fn_name.clone();
                 self.current_fn = Some(builder_fn);
+                self.current_fn_name = "<vtable>".to_string();
                 let entry_block = self.context.append_basic_block(builder_fn, "entry");
                 self.builder.position_at_end(entry_block);
                 let size = (entries.len() as u64 * 8).max(8);
@@ -10848,6 +11014,8 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                 be(self.builder.build_store(slot, table), span)?;
                 be(self.builder.build_return(Some(&table)), span)?;
                 self.current_fn = saved_fn;
+                self.current_fn_name = saved_fn_name.clone();
+        self.current_fn_name = saved_fn_name.clone();
                 if let Some(block) = saved_block {
                     self.builder.position_at_end(block);
                 }
@@ -10935,13 +11103,15 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
             .iter()
             .find(|f| f.name == field_name)
             .cloned()
-            .ok_or_else(|| CodegenError {
+            .ok_or_else(|| CodegenError { code: "E4000", args: Vec::new(), help: None, note: None,
                 message: format!("type `{source_ty}` has no field `{field_name}`"),
                 span,
             })?;
         let saved_block = self.builder.get_insert_block();
         let saved_fn = self.current_fn;
+        let saved_fn_name = self.current_fn_name.clone();
         self.current_fn = Some(w);
+        self.current_fn_name = "<accessor>".to_string();
         let entry_block = self.context.append_basic_block(w, "entry");
         self.builder.position_at_end(entry_block);
         let raw: Vec<BasicValueEnum<'ctx>> = w.get_param_iter().collect();
@@ -10964,6 +11134,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
             }
         }
         self.current_fn = saved_fn;
+        self.current_fn_name = saved_fn_name.clone();
         if let Some(block) = saved_block {
             self.builder.position_at_end(block);
         }
@@ -11102,12 +11273,12 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
             .get(&(pname.clone(), args_key(&pargs)))
             .and_then(|m| m.get(method))
             .cloned()
-            .ok_or_else(|| CodegenError {
+            .ok_or_else(|| CodegenError { code: "E4000", args: Vec::new(), help: None, note: None,
                 message: format!("parent class `{pname}` has no method `{method}`"),
                 span,
             })?;
         let info = self.ensure_method_decl(&entry)?;
-        let this_var = self.lookup_var("this").ok_or_else(|| CodegenError {
+        let this_var = self.lookup_var("this").ok_or_else(|| CodegenError { code: "E4000", args: Vec::new(), help: None, note: None,
             message: "`this` is not available here".to_string(),
             span,
         })?;
@@ -11189,7 +11360,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         span: Span,
     ) -> GResult<Type> {
         self.type_field_ty(&value.ty, name, span)?
-            .ok_or_else(|| CodegenError {
+            .ok_or_else(|| CodegenError { code: "E4000", args: Vec::new(), help: None, note: None,
                 message: format!("type `{}` has no field `{name}`", value.ty),
                 span,
             })
@@ -11214,7 +11385,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                     .iter()
                     .find(|f| f.name == name)
                     .cloned()
-                    .ok_or_else(|| CodegenError {
+                    .ok_or_else(|| CodegenError { code: "E4000", args: Vec::new(), help: None, note: None,
                         message: format!("type `{}` has no field `{name}`", value.ty),
                         span,
                     })?;
@@ -11228,7 +11399,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                     .iter()
                     .find(|f| f.name == name)
                     .cloned()
-                    .ok_or_else(|| CodegenError {
+                    .ok_or_else(|| CodegenError { code: "E4000", args: Vec::new(), help: None, note: None,
                         message: format!("class `{class}` has no field `{name}`"),
                         span,
                     })?;

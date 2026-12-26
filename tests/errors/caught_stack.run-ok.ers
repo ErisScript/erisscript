@@ -1,0 +1,8 @@
+function inner(): void {
+  throw new Error("caught me");
+}
+try {
+  inner();
+} catch (e) {
+  console.error(e.stack);
+}
