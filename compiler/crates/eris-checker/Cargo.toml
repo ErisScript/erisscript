@@ -5,3 +5,5 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+eris-lexer = { path = "../eris-lexer" }
+eris-parser = { path = "../eris-parser" }

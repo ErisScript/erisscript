@@ -21,6 +21,10 @@ dependencies = [
 [[package]]
 name = "eris-checker"
 version = "0.1.0"
+dependencies = [
+ "eris-lexer",
+ "eris-parser",
+]
 
 [[package]]
 name = "eris-cli"
