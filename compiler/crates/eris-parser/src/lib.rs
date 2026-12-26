@@ -1,1 +1,1 @@
-// eris-parser — placeholder. Implementation starts in its PLAN.md phase.
+// eris-parser — placeholder. Implementation in PLAN.md Phase 2.

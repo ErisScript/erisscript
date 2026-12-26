@@ -1,1 +1,1 @@
-// eris-checker — placeholder. Implementation starts in its PLAN.md phase.
+// eris-checker — placeholder. Implementation in PLAN.md Phase 3.
