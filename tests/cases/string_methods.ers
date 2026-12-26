@@ -7,6 +7,7 @@ console.log(s.slice(7), s.slice(0, 5), s.slice(-5));
 console.log(s.toLowerCase(), s.toUpperCase());
 console.log("  pad  ".trim() + "|");
 console.log(s.replace("World", "Eris"));
+console.log("a-b-a".replaceAll("a", "o"), "aaa".replaceAll("a", "bb"), "abc".replaceAll("", "-"));
 const parts = "a,b,,c".split(",");
 console.log(parts.length, parts);
 console.log(parts.join("+"));

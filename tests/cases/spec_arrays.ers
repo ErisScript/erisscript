@@ -12,3 +12,7 @@ console.log(names.at(9) ?? "?");
 const pair: [string, int64] = ["hp", 100];
 const [name, value] = pair;
 console.log(name, value);
+const first = names[0];
+console.log(first);
+const doubled = nums.map(x => x * 2);
+console.log(doubled);

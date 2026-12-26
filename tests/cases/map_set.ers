@@ -17,3 +17,7 @@ tags.add("x");
 tags.add("y");
 console.log(tags.size);
 for (const t of tags) { console.log(t); }
+scores.forEach((v, k) => console.log("each", k, v));
+let tagCount = 0;
+tags.forEach(t => { tagCount += t.length; });
+console.log(tagCount);

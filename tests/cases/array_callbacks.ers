@@ -1,0 +1,62 @@
+// Higher-order array methods: map / filter / forEach / reduce /
+// find / findIndex / some / every / sort, with callback parameter
+// types inferred from the element type (one- and two-parameter
+// callbacks both work) and closures capturing mutable state.
+const nums = [1, 2, 3, 4, 5];
+console.log(nums.map(x => x * 2));
+console.log(nums.map((x, i) => x + i));
+console.log(nums.filter(x => x % 2 === 1));
+console.log(nums.reduce((acc, x) => acc + x, 0));
+console.log(nums.reduce((acc, x) => acc + x));
+console.log(nums.find(x => x > 3) ?? -1);
+console.log(nums.find(x => x > 9) ?? -1);
+console.log(nums.findIndex(x => x > 3));
+console.log(nums.findIndex(x => x > 9));
+console.log(nums.some(x => x > 4), nums.every(x => x > 0), nums.every(x => x > 1));
+
+// Chained calls: map's result feeds filter.
+console.log(nums.map(x => x * 3).filter(x => x > 6));
+
+// Callbacks over strings, and a reduce whose accumulator type
+// differs from the element type (int[] -> string).
+const words = ["a", "bb", "ccc"];
+console.log(words.map(w => w.length));
+console.log(words.filter(w => w.length > 1));
+console.log([1, 2, 3].reduce((acc, x) => acc + "-" + x.toString(), "n"));
+
+// Closures capturing a mutable counter, from map and forEach.
+let calls = 0;
+console.log([10, 20, 30].map(x => { calls += 1; return x + calls; }));
+console.log(calls);
+let total = 0;
+nums.forEach(x => { total += x; });
+console.log(total);
+
+// A named function and a function variable as callbacks, and a
+// callback created inside another function capturing its local.
+function triple(x: int): int { return x * 3; }
+console.log([1, 2].map(triple));
+const plus100 = (x: int): int => x + 100;
+console.log([1].map(plus100));
+function addBase(xs: int[]): int[] {
+  const base = 5;
+  return xs.map(x => x + base);
+}
+console.log(addBase([1, 2]));
+
+// sort: numeric, lexicographic, float, and the comparator form.
+console.log([3, 1, 2].sort());
+console.log(["pear", "fig", "apple"].sort());
+console.log([1.5, 0.5, 2.5].sort());
+console.log([3, 1, 2].sort((a, b) => b - a));
+console.log(["pear", "fig", "apple"].sort((a, b) => a.length - b.length));
+
+// sort returns (and mutates) the same array.
+const unsorted = [2, 3, 1];
+const sorted = unsorted.sort();
+console.log(sorted, unsorted);
+
+// Empty and single-element arrays.
+const empty: int[] = [];
+console.log(empty.map(x => x * 2), empty.filter(x => x > 0), empty.reduce((a, b) => a + b, 7));
+console.log([42].map(x => x + 1), [42].sort());

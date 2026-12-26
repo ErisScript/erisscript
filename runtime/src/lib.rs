@@ -865,6 +865,25 @@ pub unsafe extern "C" fn eris_str_replace(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn eris_str_replace_all(
+    ptr: *const u8,
+    len: usize,
+    search_ptr: *const u8,
+    search_len: usize,
+    repl_ptr: *const u8,
+    repl_len: usize,
+) -> *mut u8 {
+    let s = unsafe { str_of(ptr, len) };
+    let search = unsafe { str_of(search_ptr, search_len) };
+    let repl = unsafe { str_of(repl_ptr, repl_len) };
+    // JS `replaceAll` with a string pattern replaces every
+    // occurrence; an empty search string inserts the replacement
+    // around every character (Rust's `str::replace` does the same).
+    let out = s.replace(search, repl);
+    unsafe { string_from_str(&out) }
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn eris_str_trim(ptr: *const u8, len: usize) -> *mut u8 {
     let s = unsafe { str_of(ptr, len) };
     unsafe { string_from_str(s.trim()) }

@@ -31,6 +31,18 @@
 //! - spread in array literals and call arguments (a spread may cover
 //!   fixed parameters of a rest function), rest parameters, switch.
 //!
+//! Higher-order methods (post-Phase 6): `Array` `map` / `filter` /
+//! `forEach` / `find` / `findIndex` / `some` / `every` / `reduce` /
+//! `sort` (natural order, or a comparator callback), `Map` / `Set`
+//! `forEach`, and `String.replaceAll` (runtime `eris_str_replace_all`).
+//! The loops snapshot the source length (JS semantics) and invoke the
+//! callback through `call_callback`, which follows the parameter
+//! borrow convention: the callee retains its parameters, so a passed
+//! temporary is consumed and released once the call returns, while a
+//! borrowed value (an array element) is left untouched. Loop index
+//! slots are entry-block allocas — an alloca in the loop body would
+//! consume stack on every iteration of an enclosing loop.
+//!
 //! Branch-result discipline: values produced inside a branch are
 //! merged through result slots with `store_branch_result` /
 //! `load_result_slots_owned` (retain for the slots, release the
@@ -1014,6 +1026,17 @@ struct ClosureJob<'ctx, 'ast> {
     /// The enclosing method's class context (for `super`), when the
     /// closure captures `this`.
     class_ctx: Option<(String, Vec<Type>)>,
+}
+
+/// The blocks and slots of an index loop over an array, used by the
+/// higher-order array methods (`map`, `filter`, ...). The length is
+/// snapshotted before the loop starts (JS semantics: elements added
+/// by a callback are not visited).
+struct IndexLoop<'ctx> {
+    idx_slot: PointerValue<'ctx>,
+    cond_bb: BasicBlock<'ctx>,
+    incr_bb: BasicBlock<'ctx>,
+    end_bb: BasicBlock<'ctx>,
 }
 
 impl<'ctx, 'ast> Gen<'ctx, 'ast> {
@@ -4244,7 +4267,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         // Iteration state lives in a slot created here (executed once,
         // before the loop) rather than the entry block, so nested loops
         // never share it.
-        let idx_slot = be(self.builder.build_alloca(i64t, "foreach.idx"), span)?;
+        let idx_slot = self.entry_alloca(i64t.into(), "foreach.idx", span)?;
         be(self.builder.build_store(idx_slot, i64t.const_zero()), span)?;
         let cond_bb = self.append_block("foreach.cond");
         let body_bb = self.append_block("foreach.body");
@@ -4295,7 +4318,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
     ) -> GResult<()> {
         let i64t = self.context.i64_type();
         let (pushed, var, pattern) = self.for_each_target(head, &Type::Int64, span)?;
-        let idx_slot = be(self.builder.build_alloca(i64t, "forin.idx"), span)?;
+        let idx_slot = self.entry_alloca(i64t.into(), "forin.idx", span)?;
         be(self.builder.build_store(idx_slot, i64t.const_zero()), span)?;
         let cond_bb = self.append_block("forin.cond");
         let body_bb = self.append_block("forin.body");
@@ -4345,7 +4368,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
     ) -> GResult<()> {
         let i64t = self.context.i64_type();
         let (pushed, var, pattern) = self.for_each_target(head, &Type::Char32, span)?;
-        let pos_slot = be(self.builder.build_alloca(i64t, "foreach.pos"), span)?;
+        let pos_slot = self.entry_alloca(i64t.into(), "foreach.pos", span)?;
         be(self.builder.build_store(pos_slot, i64t.const_zero()), span)?;
         let cp_slot = self.entry_alloca(self.context.i32_type().into(), "foreach.cp", span)?;
         let next_slot = self.entry_alloca(i64t.into(), "foreach.next", span)?;
@@ -4713,7 +4736,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
             .unwrap()
             .into_pointer_value();
         let buf = self.entry_alloca_bytes(size.max(1) as u32, "rest.buf", span)?;
-        let idx_slot = be(self.builder.build_alloca(i64ty, "rest.i"), span)?;
+        let idx_slot = self.entry_alloca(i64ty.into(), "rest.i", span)?;
         be(self.builder.build_store(idx_slot, i64ty.const_int(from as u64, true)), span)?;
         let cond_bb = self.append_block("rest.cond");
         let body_bb = self.append_block("rest.body");
@@ -5597,7 +5620,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                         // Element-wise copy with conversion.
                         let len = self.load_u64_at(src_arr, ARR_LEN_OFF, span)?;
                         let i64ty = self.context.i64_type();
-                        let idx_slot = be(self.builder.build_alloca(i64ty, "litspread.i"), span)?;
+                        let idx_slot = self.entry_alloca(i64ty.into(), "litspread.i", span)?;
                         be(self.builder.build_store(idx_slot, i64ty.const_zero()), span)?;
                         let cond_bb = self.append_block("litspread.cond");
                         let body_bb = self.append_block("litspread.body");
@@ -6230,12 +6253,13 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                     .into_pointer_value();
                 TVal::plain(Type::Array(Box::new(Type::String)), Val::Heap(arr))
             }
-            "replace" => {
+            "replace" | "replaceAll" => {
                 let (fp, fl) = arg_bytes(self, 0)?;
                 let (tp, tl) = arg_bytes(self, 1)?;
+                let name = if method == "replace" { "eris_str_replace" } else { "eris_str_replace_all" };
                 let obj = self
                     .call_runtime(
-                        "eris_str_replace",
+                        name,
                         Some(pt),
                         &[pt, i64t, pt, i64t, pt, i64t],
                         &[ptr.into(), len.into(), fp.into(), fl.into(), tp.into(), tl.into()],
@@ -6458,6 +6482,10 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                 Ok(self.reg_temp(v))
             }
             "indexOf" | "includes" => self.array_search(&obj, &elem, method, arguments, expr),
+            "map" | "filter" | "forEach" | "find" | "findIndex" | "some" | "every"
+            | "reduce" | "sort" => {
+                self.array_callback_method(obj, &elem, method, arguments, expr)
+            }
             "join" => self.array_join(&obj, &elem, arguments, expr),
             "toString" => {
                 // JS renders arrays comma-joined inside brackets in our
@@ -6467,6 +6495,417 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
             }
             _ => unsupported(span, &format!("array method `.{method}`")),
         }
+    }
+
+    /// The higher-order array methods: index loops that invoke the
+    /// callback value once per element. The callback receives each
+    /// element borrowed (callee-side sinks retain what they keep, as
+    /// for any call); elements a method itself keeps (filter's
+    /// output, find's result, reduce's seed) are loaded with a fresh
+    /// reference instead.
+    fn array_callback_method(
+        &mut self,
+        obj: TVal<'ctx>,
+        elem: &Type,
+        method: &str,
+        arguments: &'ast [CallArgument],
+        expr: &'ast Expr,
+    ) -> GResult<TVal<'ctx>> {
+        let span = expr.span;
+        let elem = elem.clone();
+        let arr = self.expect_heap(&obj, span)?;
+        let arg_expr = |i: usize| -> GResult<&'ast Expr> {
+            match arguments.get(i) {
+                Some(CallArgument::Expression(e)) => Ok(e),
+                _ => err(span, format!("missing argument for `.{method}`")),
+            }
+        };
+        let i64ty = self.context.i64_type();
+        match method {
+            "map" => {
+                let cb_expr = arg_expr(0)?;
+                let cb = self.gen_expr(cb_expr)?;
+                let Type::Function(_, cb_ret) = cb.ty.clone() else {
+                    return err(span, "internal: `map` callback is not a function".to_string());
+                };
+                let cb_ret = (*cb_ret).clone();
+                let result = self.new_array(&cb_ret, span)?;
+                let len = self.load_u64_at(arr, ARR_LEN_OFF, span)?;
+                let lp = self.begin_index_loop(len, 0, "map", None, span)?;
+                let idx = self.loop_index(&lp, span)?;
+                let elem_ptr = self.array_elem_ptr(arr, idx, &elem, span)?;
+                let elem_val = self.load_element(&elem, elem_ptr, false, span)?;
+                let idx_val = TVal::plain(Type::Int64, Val::Scalar(idx.into()));
+                let mapped = self.call_callback(cb, cb_expr, &[elem_val, idx_val], span)?;
+                self.array_push_value(result, &cb_ret, &mapped, span)?;
+                self.index_loop_step(&lp, span)?;
+                let v = TVal::plain(Type::Array(Box::new(cb_ret)), Val::Heap(result));
+                Ok(self.reg_temp(v))
+            }
+            "filter" => {
+                let cb_expr = arg_expr(0)?;
+                let cb = self.gen_expr(cb_expr)?;
+                let result = self.new_array(&elem, span)?;
+                let len = self.load_u64_at(arr, ARR_LEN_OFF, span)?;
+                let lp = self.begin_index_loop(len, 0, "filter", None, span)?;
+                let idx = self.loop_index(&lp, span)?;
+                let elem_ptr = self.array_elem_ptr(arr, idx, &elem, span)?;
+                let elem_val = self.load_element(&elem, elem_ptr, true, span)?;
+                let idx_val = TVal::plain(Type::Int64, Val::Scalar(idx.into()));
+                let pred = self.call_callback(cb, cb_expr, &[elem_val.clone(), idx_val], span)?;
+                let keep = self.expect_scalar(&pred, span)?.into_int_value();
+                let push_bb = self.append_block("filter.keep");
+                let skip_bb = self.append_block("filter.skip");
+                be(self.builder.build_conditional_branch(keep, push_bb, skip_bb), span)?;
+                self.builder.position_at_end(push_bb);
+                // The push takes over the loaded reference.
+                self.array_push_value(result, &elem, &elem_val, span)?;
+                be(self.builder.build_unconditional_branch(lp.incr_bb), span)?;
+                self.builder.position_at_end(skip_bb);
+                self.release_val(&elem_val, span)?;
+                self.index_loop_step(&lp, span)?;
+                let v = TVal::plain(Type::Array(Box::new(elem)), Val::Heap(result));
+                Ok(self.reg_temp(v))
+            }
+            "forEach" => {
+                let cb_expr = arg_expr(0)?;
+                let cb = self.gen_expr(cb_expr)?;
+                let len = self.load_u64_at(arr, ARR_LEN_OFF, span)?;
+                let lp = self.begin_index_loop(len, 0, "forEach", None, span)?;
+                let idx = self.loop_index(&lp, span)?;
+                let elem_ptr = self.array_elem_ptr(arr, idx, &elem, span)?;
+                let elem_val = self.load_element(&elem, elem_ptr, false, span)?;
+                let idx_val = TVal::plain(Type::Int64, Val::Scalar(idx.into()));
+                let result = self.call_callback(cb, cb_expr, &[elem_val, idx_val], span)?;
+                // The return value is discarded: release it now if
+                // it is a heap temporary (releasing it at the
+                // enclosing frame's end would reference a value
+                // defined inside the loop body).
+                if result.temp.is_some() {
+                    self.release_val(&result, span)?;
+                    self.consume_temp(&result);
+                }
+                self.index_loop_step(&lp, span)?;
+                Ok(TVal::plain(Type::Void, Val::None))
+            }
+            "find" => {
+                let cb_expr = arg_expr(0)?;
+                let cb = self.gen_expr(cb_expr)?;
+                let result_ty = Type::Nullable(Box::new(elem.clone()));
+                let slots = self.leaf_slots(&result_ty, "find", span)?;
+                let none_bb = self.append_block("find.none");
+                let len = self.load_u64_at(arr, ARR_LEN_OFF, span)?;
+                let lp = self.begin_index_loop(len, 0, "find", Some(none_bb), span)?;
+                let mark = self.temps.len();
+                let idx = self.loop_index(&lp, span)?;
+                let elem_ptr = self.array_elem_ptr(arr, idx, &elem, span)?;
+                let elem_val = self.load_element(&elem, elem_ptr, true, span)?;
+                let idx_val = TVal::plain(Type::Int64, Val::Scalar(idx.into()));
+                let pred = self.call_callback(cb, cb_expr, &[elem_val.clone(), idx_val], span)?;
+                let hit = self.expect_scalar(&pred, span)?.into_int_value();
+                let hit_bb = self.append_block("find.hit");
+                let miss_bb = self.append_block("find.miss");
+                be(self.builder.build_conditional_branch(hit, hit_bb, miss_bb), span)?;
+                self.builder.position_at_end(hit_bb);
+                let wrapped = self.wrap_nullable(elem_val.clone(), &result_ty);
+                self.store_branch_result(&slots, &result_ty, wrapped, mark, span)?;
+                // The slots retained their own reference; drop the
+                // reference this load created.
+                self.release_val(&elem_val, span)?;
+                be(self.builder.build_unconditional_branch(lp.end_bb), span)?;
+                self.builder.position_at_end(miss_bb);
+                self.release_val(&elem_val, span)?;
+                self.index_loop_step(&lp, span)?;
+                self.builder.position_at_end(none_bb);
+                let absent = self.zero_val(&result_ty);
+                self.store_leaves(&slots, &absent.val, span)?;
+                be(self.builder.build_unconditional_branch(lp.end_bb), span)?;
+                self.builder.position_at_end(lp.end_bb);
+                self.load_result_slots_owned(&slots, &result_ty, span)
+            }
+            "findIndex" | "some" | "every" => {
+                let cb_expr = arg_expr(0)?;
+                let cb = self.gen_expr(cb_expr)?;
+                // `findIndex` records the matching index (-1 when
+                // none); `some` starts false and stops at the first
+                // match; `every` starts true and stops at the first
+                // non-match.
+                let (slot_ty, init): (BasicTypeEnum<'ctx>, u64) = match method {
+                    "findIndex" => (i64ty.into(), u64::MAX),
+                    "some" => (self.context.bool_type().into(), 0),
+                    _ => (self.context.bool_type().into(), 1),
+                };
+                let out_slot = self.entry_alloca(slot_ty.into(), "cb.out", span)?;
+                let init_val = match slot_ty {
+                    BasicTypeEnum::IntType(t) => t.const_int(init, false),
+                    _ => self.context.bool_type().const_int(init, false),
+                };
+                be(self.builder.build_store(out_slot, init_val), span)?;
+                let len = self.load_u64_at(arr, ARR_LEN_OFF, span)?;
+                let lp = self.begin_index_loop(len, 0, method, None, span)?;
+                let idx = self.loop_index(&lp, span)?;
+                let elem_ptr = self.array_elem_ptr(arr, idx, &elem, span)?;
+                let elem_val = self.load_element(&elem, elem_ptr, false, span)?;
+                let idx_val = TVal::plain(Type::Int64, Val::Scalar(idx.into()));
+                let pred = self.call_callback(cb, cb_expr, &[elem_val, idx_val], span)?;
+                let pred = self.expect_scalar(&pred, span)?.into_int_value();
+                let stop = match method {
+                    "every" => be(
+                        self.builder.build_not(pred, "every.stop"),
+                        span,
+                    )?,
+                    _ => pred,
+                };
+                let stop_bb = self.append_block("cb.stop");
+                let go_bb = self.append_block("cb.go");
+                be(self.builder.build_conditional_branch(stop, stop_bb, go_bb), span)?;
+                self.builder.position_at_end(stop_bb);
+                let recorded: BasicValueEnum<'ctx> = match method {
+                    "findIndex" => idx.into(),
+                    "some" => self.context.bool_type().const_int(1, false).into(),
+                    _ => self.context.bool_type().const_int(0, false).into(),
+                };
+                be(self.builder.build_store(out_slot, recorded), span)?;
+                be(self.builder.build_unconditional_branch(lp.end_bb), span)?;
+                self.builder.position_at_end(go_bb);
+                self.index_loop_step(&lp, span)?;
+                let found = be(self.builder.build_load(slot_ty, out_slot, "cb.found"), span)?;
+                match method {
+                    "findIndex" => Ok(TVal::plain(Type::Int64, Val::Scalar(found))),
+                    _ => Ok(TVal::plain(Type::Bool, Val::Scalar(found))),
+                }
+            }
+            "reduce" => {
+                let cb_expr = arg_expr(0)?;
+                let cb = self.gen_expr(cb_expr)?;
+                let len = self.load_u64_at(arr, ARR_LEN_OFF, span)?;
+                // The accumulator lives in a variable slot so the
+                // store/load helpers handle its ownership.
+                let (acc_var, start) = if arguments.len() > 1 {
+                    let init = self.gen_expr(arg_expr(1)?)?;
+                    let acc_ty = init.ty.clone();
+                    let var = self.make_var_slots(&acc_ty, "reduce.acc", span, None)?;
+                    let zero = self.zero_val(&acc_ty);
+                    self.store_raw(&var, &zero, span)?;
+                    self.store_var(&var, init, span)?;
+                    (var, 0)
+                } else {
+                    // No initial value: element 0 is the seed, and
+                    // an empty array is a runtime error (as in JS).
+                    let var = self.make_var_slots(&elem, "reduce.acc", span, None)?;
+                    let zero = self.zero_val(&elem);
+                    self.store_raw(&var, &zero, span)?;
+                    let empty = be(
+                        self.builder.build_int_compare(
+                            IntPredicate::EQ,
+                            len,
+                            i64ty.const_zero(),
+                            "reduce.empty",
+                        ),
+                        span,
+                    )?;
+                    let ok_bb = self.append_block("reduce.ok");
+                    let bad_bb = self.append_block("reduce.bad");
+                    be(self.builder.build_conditional_branch(empty, bad_bb, ok_bb), span)?;
+                    self.builder.position_at_end(bad_bb);
+                    self.call_throw_error(
+                        "reduce of an empty array with no initial value",
+                        span,
+                    )?;
+                    self.builder.position_at_end(ok_bb);
+                    let first_ptr = self.array_elem_ptr(arr, i64ty.const_zero(), &elem, span)?;
+                    let first = self.load_element(&elem, first_ptr, true, span)?;
+                    self.store_var(&var, first, span)?;
+                    (var, 1)
+                };
+                let lp = self.begin_index_loop(len, start, "reduce", None, span)?;
+                let acc = self.load_var(&acc_var, span)?;
+                let idx = self.loop_index(&lp, span)?;
+                let elem_ptr = self.array_elem_ptr(arr, idx, &elem, span)?;
+                let elem_val = self.load_element(&elem, elem_ptr, false, span)?;
+                let idx_val = TVal::plain(Type::Int64, Val::Scalar(idx.into()));
+                let next = self.call_callback(cb, cb_expr, &[acc, elem_val, idx_val], span)?;
+                self.store_var(&acc_var, next, span)?;
+                self.index_loop_step(&lp, span)?;
+                let result = self.load_var(&acc_var, span)?;
+                self.release_var(&acc_var, span)?;
+                Ok(result)
+            }
+            "sort" => self.array_sort(obj, &elem, arguments, span),
+            _ => unsupported(span, &format!("array method `.{method}`")),
+        }
+    }
+
+    /// Three-way comparison of two elements for `sort`: through the
+    /// comparator callback when one is given, otherwise by the
+    /// element type's natural order. Returns an i64 whose sign is
+    /// the ordering (negative = `a` first, positive = `b` first).
+    fn sort_compare(
+        &mut self,
+        comparator: Option<(&TVal<'ctx>, &'ast Expr)>,
+        elem: &Type,
+        a: &TVal<'ctx>,
+        b: &TVal<'ctx>,
+        span: Span,
+    ) -> GResult<IntValue<'ctx>> {
+        let i64ty = self.context.i64_type();
+        if let Some((cb, cb_expr)) = comparator {
+            let r = self.call_callback(cb.clone(), cb_expr, &[a.clone(), b.clone()], span)?;
+            let v = self.expect_scalar(&r, span)?.into_int_value();
+            return self.to_i64(v, &r.ty, span);
+        }
+        let order = |me: &mut Self, gt: IntValue<'ctx>, lt: IntValue<'ctx>| -> GResult<IntValue<'ctx>> {
+            let one = i64ty.const_int(1, false);
+            let neg = i64ty.const_int(u64::MAX, true);
+            let pos = be(
+                me.builder.build_select(gt, one, i64ty.const_zero(), "sort.pos"),
+                span,
+            )?
+            .into_int_value();
+            Ok(be(me.builder.build_select(lt, neg, pos, "sort.cmp"), span)?.into_int_value())
+        };
+        match elem {
+            t if is_stringy(t) => {
+                let c = self.str_compare(a, b, span)?;
+                Ok(be(self.builder.build_int_s_extend(c, i64ty, "sort.cmp"), span)?)
+            }
+            Type::Float32 | Type::Float64 => {
+                let x = self.expect_scalar(a, span)?.into_float_value();
+                let y = self.expect_scalar(b, span)?.into_float_value();
+                let gt = be(
+                    self.builder.build_float_compare(FloatPredicate::OGT, x, y, "sort.gt"),
+                    span,
+                )?;
+                let lt = be(
+                    self.builder.build_float_compare(FloatPredicate::OLT, x, y, "sort.lt"),
+                    span,
+                )?;
+                order(self, gt, lt)
+            }
+            _ => {
+                let x = self.expect_scalar(a, span)?.into_int_value();
+                let y = self.expect_scalar(b, span)?.into_int_value();
+                let x = self.to_i64(x, elem, span)?;
+                let y = self.to_i64(y, elem, span)?;
+                let gt = be(
+                    self.builder.build_int_compare(IntPredicate::SGT, x, y, "sort.gt"),
+                    span,
+                )?;
+                let lt = be(
+                    self.builder.build_int_compare(IntPredicate::SLT, x, y, "sort.lt"),
+                    span,
+                )?;
+                order(self, gt, lt)
+            }
+        }
+    }
+
+    /// `sort` / `sort(comparator)`: an in-place insertion sort over
+    /// the array's element buffer (the methods above snapshot the
+    /// length; here the length cannot change because the comparator
+    /// receives borrowed elements and the buffer is only moved
+    /// within itself). Returns the array itself, as in JS.
+    fn array_sort(
+        &mut self,
+        obj: TVal<'ctx>,
+        elem: &Type,
+        arguments: &'ast [CallArgument],
+        span: Span,
+    ) -> GResult<TVal<'ctx>> {
+        let elem = elem.clone();
+        let arr = self.expect_heap(&obj, span)?;
+        let comparator = if arguments.is_empty() {
+            None
+        } else {
+            let cb_expr = match arguments.first() {
+                Some(CallArgument::Expression(e)) => e,
+                _ => return err(span, "missing argument for `.sort`".to_string()),
+            };
+            let cb = self.gen_expr(cb_expr)?;
+            Some((cb, cb_expr))
+        };
+        let i64ty = self.context.i64_type();
+        let len = self.load_u64_at(arr, ARR_LEN_OFF, span)?;
+        let i_slot = self.entry_alloca(i64ty.into(), "sort.i", span)?;
+        be(self.builder.build_store(i_slot, i64ty.const_int(1, false)), span)?;
+        let j_slot = self.entry_alloca(i64ty.into(), "sort.j", span)?;
+        let outer_cond = self.append_block("sort.cond");
+        let outer_body = self.append_block("sort.body");
+        let inner_cond = self.append_block("sort.icond");
+        let inner_check = self.append_block("sort.icheck");
+        let inner_shift = self.append_block("sort.ishift");
+        let release_bb = self.append_block("sort.release");
+        let place_bb = self.append_block("sort.place");
+        let outer_incr = self.append_block("sort.incr");
+        let end_bb = self.append_block("sort.end");
+        be(self.builder.build_unconditional_branch(outer_cond), span)?;
+        self.builder.position_at_end(outer_cond);
+        let i = be(self.builder.build_load(i64ty, i_slot, "i"), span)?.into_int_value();
+        let has = be(
+            self.builder.build_int_compare(IntPredicate::SLT, i, len, "sort.has"),
+            span,
+        )?;
+        be(self.builder.build_conditional_branch(has, outer_body, end_bb), span)?;
+        self.builder.position_at_end(outer_body);
+        // `key` owns a fresh reference to element i; the shifts and
+        // the final placement move element references between slots
+        // (releasing the duplicate left behind in each slot).
+        let key_ptr = self.array_elem_ptr(arr, i, &elem, span)?;
+        let key = self.load_element(&elem, key_ptr, true, span)?;
+        let j0 = be(self.builder.build_int_sub(i, i64ty.const_int(1, false), "sort.j0"), span)?;
+        be(self.builder.build_store(j_slot, j0), span)?;
+        be(self.builder.build_unconditional_branch(inner_cond), span)?;
+        self.builder.position_at_end(inner_cond);
+        let j = be(self.builder.build_load(i64ty, j_slot, "j"), span)?.into_int_value();
+        let j_nonneg = be(
+            self.builder.build_int_compare(IntPredicate::SGE, j, i64ty.const_zero(), "sort.jnn"),
+            span,
+        )?;
+        be(self.builder.build_conditional_branch(j_nonneg, inner_check, place_bb), span)?;
+        self.builder.position_at_end(inner_check);
+        let elem_j_ptr = self.array_elem_ptr(arr, j, &elem, span)?;
+        let elem_j = self.load_element(&elem, elem_j_ptr, true, span)?;
+        let cmp = self.sort_compare(
+            comparator.as_ref().map(|(cb, e)| (cb, *e)),
+            &elem,
+            &elem_j,
+            &key,
+            span,
+        )?;
+        let greater = be(
+            self.builder.build_int_compare(IntPredicate::SGT, cmp, i64ty.const_zero(), "sort.gt"),
+            span,
+        )?;
+        be(self.builder.build_conditional_branch(greater, inner_shift, release_bb), span)?;
+        self.builder.position_at_end(release_bb);
+        self.release_val(&elem_j, span)?;
+        be(self.builder.build_unconditional_branch(place_bb), span)?;
+        self.builder.position_at_end(inner_shift);
+        let dest = be(
+            self.builder.build_int_add(j, i64ty.const_int(1, false), "sort.dest"),
+            span,
+        )?;
+        let dest_ptr = self.array_elem_ptr(arr, dest, &elem, span)?;
+        self.store_element(&elem, dest_ptr, &elem_j, true, span)?;
+        let j_prev = be(self.builder.build_int_sub(j, i64ty.const_int(1, false), "sort.jprev"), span)?;
+        be(self.builder.build_store(j_slot, j_prev), span)?;
+        be(self.builder.build_unconditional_branch(inner_cond), span)?;
+        self.builder.position_at_end(place_bb);
+        let j = be(self.builder.build_load(i64ty, j_slot, "j"), span)?.into_int_value();
+        let dest = be(
+            self.builder.build_int_add(j, i64ty.const_int(1, false), "sort.dest"),
+            span,
+        )?;
+        let dest_ptr = self.array_elem_ptr(arr, dest, &elem, span)?;
+        self.store_element(&elem, dest_ptr, &key, true, span)?;
+        be(self.builder.build_unconditional_branch(outer_incr), span)?;
+        self.builder.position_at_end(outer_incr);
+        let i = be(self.builder.build_load(i64ty, i_slot, "i"), span)?.into_int_value();
+        let next = be(self.builder.build_int_add(i, i64ty.const_int(1, false), "sort.next"), span)?;
+        be(self.builder.build_store(i_slot, next), span)?;
+        be(self.builder.build_unconditional_branch(outer_cond), span)?;
+        self.builder.position_at_end(end_bb);
+        Ok(obj)
     }
 
     fn array_search(
@@ -6486,9 +6925,9 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         let needle = self.convert(needle, elem, span)?;
         let arr = self.expect_heap(obj, span)?;
         let i64t = self.context.i64_type();
-        let idx_slot = be(self.builder.build_alloca(i64t, "search.idx"), span)?;
+        let idx_slot = self.entry_alloca(i64t.into(), "search.idx", span)?;
         be(self.builder.build_store(idx_slot, i64t.const_int(u64::MAX, true)), span)?;
-        let pos_slot = be(self.builder.build_alloca(i64t, "search.pos"), span)?;
+        let pos_slot = self.entry_alloca(i64t.into(), "search.pos", span)?;
         be(self.builder.build_store(pos_slot, i64t.const_zero()), span)?;
         let cond_bb = self.append_block("search.cond");
         let body_bb = self.append_block("search.body");
@@ -6566,7 +7005,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
     fn nullable_equal(&mut self, a: &TVal<'ctx>, b: &TVal<'ctx>, span: Span) -> GResult<IntValue<'ctx>> {
         let pa = self.nullable_present(a, span)?;
         let pb = self.nullable_present(b, span)?;
-        let slot = be(self.builder.build_alloca(self.context.bool_type(), "neq.out"), span)?;
+        let slot = self.entry_alloca(self.context.bool_type().into(), "neq.out", span)?;
         let both = be(self.builder.build_and(pa, pb, "neq.both"), span)?;
         let both_bb = self.append_block("neq.both");
         let else_bb = self.append_block("neq.else");
@@ -6622,10 +7061,10 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         let arr = self.expect_heap(obj, span)?;
         let i64t = self.context.i64_type();
         // Accumulator and index in slots (loops + calls in between).
-        let acc_slot = be(self.builder.build_alloca(self.ptr_type(), "join.acc"), span)?;
+        let acc_slot = self.entry_alloca(self.ptr_type().into(), "join.acc", span)?;
         let empty = self.string_literal("");
         be(self.builder.build_store(acc_slot, empty), span)?;
-        let pos_slot = be(self.builder.build_alloca(i64t, "join.pos"), span)?;
+        let pos_slot = self.entry_alloca(i64t.into(), "join.pos", span)?;
         be(self.builder.build_store(pos_slot, i64t.const_zero()), span)?;
         let cond_bb = self.append_block("join.cond");
         let body_bb = self.append_block("join.body");
@@ -6760,7 +7199,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                             let src_arr = self.expect_heap(&src_val, span)?;
                             let n = self.load_u64_at(src_arr, ARR_LEN_OFF, span)?;
                             let buf = self.entry_alloca_bytes(size.max(1) as u32, "newarr.buf", span)?;
-                            let i_slot = be(self.builder.build_alloca(i64ty, "newarr.i"), span)?;
+                            let i_slot = self.entry_alloca(i64ty.into(), "newarr.i", span)?;
                             be(self.builder.build_store(i_slot, i64ty.const_zero()), span)?;
                             let cond_bb = self.append_block("newarr.cond");
                             let body_bb = self.append_block("newarr.body");
@@ -6819,7 +7258,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                             };
                             let src_arr = self.expect_heap(&source, span)?;
                             let n = self.load_u64_at(src_arr, ARR_LEN_OFF, span)?;
-                            let idx_slot = be(self.builder.build_alloca(i64ty, "newmap.i"), span)?;
+                            let idx_slot = self.entry_alloca(i64ty.into(), "newmap.i", span)?;
                             be(self.builder.build_store(idx_slot, i64ty.const_zero()), span)?;
                             let cond_bb = self.append_block("newmap.cond");
                             let body_bb = self.append_block("newmap.body");
@@ -8130,7 +8569,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
             None => None,
         };
         let i64ty = self.context.i64_type();
-        let idx_slot = be(self.builder.build_alloca(i64ty, "print.i"), span)?;
+        let idx_slot = self.entry_alloca(i64ty.into(), "print.i", span)?;
         be(self.builder.build_store(idx_slot, i64ty.const_zero()), span)?;
         let cond_bb = self.append_block("print.cond");
         let body_bb = self.append_block("print.body");
@@ -8928,7 +9367,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                     // Element-wise copy with conversion.
                     let len = self.load_u64_at(source, ARR_LEN_OFF, span)?;
                     let i64ty = self.context.i64_type();
-                    let idx_slot = be(self.builder.build_alloca(i64ty, "spread.i"), span)?;
+                    let idx_slot = self.entry_alloca(i64ty.into(), "spread.i", span)?;
                     be(self.builder.build_store(idx_slot, i64ty.const_zero()), span)?;
                     let cond_bb = self.append_block("spread.cond");
                     let body_bb = self.append_block("spread.body");
@@ -9187,7 +9626,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         let buf = self.entry_alloca_bytes(size.max(1) as u32, "extend.buf", span)?;
         let len = self.load_u64_at(source, ARR_LEN_OFF, span)?;
         let i64ty = self.context.i64_type();
-        let idx_slot = be(self.builder.build_alloca(i64ty, "extend.i"), span)?;
+        let idx_slot = self.entry_alloca(i64ty.into(), "extend.i", span)?;
         be(self.builder.build_store(idx_slot, i64ty.const_zero()), span)?;
         let cond_bb = self.append_block("extend.cond");
         let body_bb = self.append_block("extend.body");
@@ -9877,7 +10316,22 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
             return unsupported(span, "async functions");
         }
         let captures = self.captures_for(f);
-        let (_names, param_tys, _defaults, _rest, ret) = self.fn_signature(f)?;
+        let (_names, param_tys, _defaults, _rest, ret) = match self.fn_signature(f) {
+            Ok(sig) => sig,
+            Err(e) => {
+                // A callback whose parameter types come from its
+                // context (an array higher-order method, an annotated
+                // variable, ...) has no annotations for `fn_signature`
+                // to read; the checker recorded the full function
+                // type for the expression, so use it.
+                match self.expr_ty(expr) {
+                    Type::Function(params, ret) => {
+                        (Vec::new(), params, Vec::new(), None, (*ret).clone())
+                    }
+                    _ => return Err(e),
+                }
+            }
+        };
         let fn_ty = self.llvm_closure_type(&param_tys, &ret);
         self.fn_counter += 1;
         let llvm = self.module.add_function(
@@ -10084,6 +10538,141 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         self.store_ptr_at(closure, 64, receiver, span)?;
         let value = TVal::plain(Type::Function(param_tys, Box::new(ret)), Val::Heap(closure));
         Ok(self.reg_temp(value))
+    }
+
+    /// Call a callback value for a higher-order builtin method with
+    /// already-generated argument values. Only the callback's
+    /// declared parameters are passed (the method supplies
+    /// value/index/...; a callback may declare fewer); extra declared
+    /// parameters are filled from the literal callback's defaults
+    /// (the checker has verified they all have them).
+    fn call_callback(
+        &mut self,
+        callee: TVal<'ctx>,
+        callback_expr: &'ast Expr,
+        values: &[TVal<'ctx>],
+        span: Span,
+    ) -> GResult<TVal<'ctx>> {
+        let Type::Function(param_tys, ret) = callee.ty.clone() else {
+            return err(span, format!("type `{}` is not callable", callee.ty));
+        };
+        let obj = self.expect_heap(&callee, span)?;
+        let fn_ptr = self.load_ptr_at(obj, STRUCT_FIELDS_OFF, span)?;
+        let fn_ty = self.llvm_closure_type(&param_tys, &ret);
+        let mut args: Vec<BasicMetadataValueEnum<'ctx>> = vec![obj.into()];
+        let out_slots = self.prepare_out_args(&mut args, &ret, span)?;
+        let mut passed: Vec<(TVal<'ctx>, bool)> = Vec::new();
+        for (i, pty) in param_tys.iter().enumerate() {
+            let value = match values.get(i) {
+                Some(v) => v.clone(),
+                None => {
+                    let default = match &callback_expr.kind {
+                        ExprKind::ArrowFunction { params, .. } => {
+                            params.get(i).and_then(|p| p.default.as_ref())
+                        }
+                        ExprKind::Function(f) => {
+                            f.params.get(i).and_then(|p| p.default.as_ref())
+                        }
+                        _ => None,
+                    };
+                    match default {
+                        Some(d) => self.gen_expr(d)?,
+                        None => {
+                            return err(
+                                span,
+                                "internal: callback called with too few arguments".to_string(),
+                            )
+                        }
+                    }
+                }
+            };
+            let value = self.convert(value, pty, span)?;
+            // Parameters are borrowed by the callee: `bind_value_var`
+            // retains each one for the callee's own variable and
+            // releases it at scope exit. A temporary passed here is
+            // therefore consumed (its frame-end release is suppressed)
+            // and released explicitly once the call returns; a
+            // borrowed value (an array element) needs nothing, since
+            // the callee's retain/release pair is self-balanced.
+            let had_temp = value.temp.is_some();
+            if had_temp {
+                self.consume_temp(&value);
+            }
+            for leaf in Self::flatten(&value.val) {
+                args.push(leaf.into());
+            }
+            passed.push((value, had_temp));
+        }
+        self.frame_push("<anonymous>", span)?;
+        let call = be(self.builder.build_indirect_call(fn_ty, fn_ptr, &args, "cbcall"), span)?;
+        self.frame_pop(span)?;
+        for (value, had_temp) in passed.iter().rev() {
+            if *had_temp {
+                self.release_val(value, span)?;
+            }
+        }
+        self.finish_call(call, out_slots, &ret, span)
+    }
+
+    /// Start an index loop over an array whose length was
+    /// snapshotted into `len`, counting from `start`. On entry the
+    /// builder is positioned at the loop body; a false condition
+    /// branches to `exit_bb` (or to the loop's end block when
+    /// `exit_bb` is `None`).
+    fn begin_index_loop(
+        &mut self,
+        len: IntValue<'ctx>,
+        start: u64,
+        name: &str,
+        exit_bb: Option<BasicBlock<'ctx>>,
+        span: Span,
+    ) -> GResult<IndexLoop<'ctx>> {
+        let i64ty = self.context.i64_type();
+        let idx_slot = self.entry_alloca(i64ty.into(), "cb.idx", span)?;
+        be(self.builder.build_store(idx_slot, i64ty.const_int(start, false)), span)?;
+        let len_slot = self.entry_alloca(i64ty.into(), "cb.len", span)?;
+        be(self.builder.build_store(len_slot, len), span)?;
+        let cond_bb = self.append_block(&format!("{name}.cond"));
+        let body_bb = self.append_block(&format!("{name}.body"));
+        let incr_bb = self.append_block(&format!("{name}.incr"));
+        let end_bb = self.append_block(&format!("{name}.end"));
+        be(self.builder.build_unconditional_branch(cond_bb), span)?;
+        self.builder.position_at_end(cond_bb);
+        let idx = be(self.builder.build_load(i64ty, idx_slot, "idx"), span)?.into_int_value();
+        let total = be(self.builder.build_load(i64ty, len_slot, "len"), span)?.into_int_value();
+        let has = be(
+            self.builder.build_int_compare(IntPredicate::SLT, idx, total, "has"),
+            span,
+        )?;
+        be(
+            self.builder.build_conditional_branch(has, body_bb, exit_bb.unwrap_or(end_bb)),
+            span,
+        )?;
+        self.builder.position_at_end(body_bb);
+        Ok(IndexLoop { idx_slot, cond_bb, incr_bb, end_bb })
+    }
+
+    /// Finish one iteration of an index loop: branch to the
+    /// increment block, bump the index, loop back to the condition,
+    /// and leave the builder positioned at the loop's end block.
+    fn index_loop_step(&mut self, lp: &IndexLoop<'ctx>, span: Span) -> GResult<()> {
+        if !self.terminated() {
+            be(self.builder.build_unconditional_branch(lp.incr_bb), span)?;
+        }
+        self.builder.position_at_end(lp.incr_bb);
+        let i64ty = self.context.i64_type();
+        let idx = be(self.builder.build_load(i64ty, lp.idx_slot, "idx"), span)?.into_int_value();
+        let next = be(self.builder.build_int_add(idx, i64ty.const_int(1, false), "next"), span)?;
+        be(self.builder.build_store(lp.idx_slot, next), span)?;
+        be(self.builder.build_unconditional_branch(lp.cond_bb), span)?;
+        self.builder.position_at_end(lp.end_bb);
+        Ok(())
+    }
+
+    /// The current index of an index loop (call inside the body).
+    fn loop_index(&mut self, lp: &IndexLoop<'ctx>, span: Span) -> GResult<IntValue<'ctx>> {
+        Ok(be(self.builder.build_load(self.context.i64_type(), lp.idx_slot, "idx"), span)?
+            .into_int_value())
     }
 
     /// Call a closure value (convention: environment first, then
@@ -11671,8 +12260,103 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                     .into_int_value();
                 bool_result(self, raw)
             }
+            (Type::Map(key_ty, val_ty), "forEach") => {
+                let (key_ty, val_ty) = ((**key_ty).clone(), (**val_ty).clone());
+                let cb_expr = arg(self, 0)?;
+                let cb = self.gen_expr(cb_expr)?;
+                self.map_for_each(ptr, &key_ty, Some(&val_ty), &cb, cb_expr, span)?;
+                Ok(TVal::plain(Type::Void, Val::None))
+            }
+            (Type::Set(elem_ty), "forEach") => {
+                let elem_ty = (**elem_ty).clone();
+                let cb_expr = arg(self, 0)?;
+                let cb = self.gen_expr(cb_expr)?;
+                self.map_for_each(ptr, &elem_ty, None, &cb, cb_expr, span)?;
+                Ok(TVal::plain(Type::Void, Val::None))
+            }
             _ => unsupported(span, &format!("method `.{method}` on this type")),
         }
+    }
+
+    /// `Map.forEach` / `Set.forEach`: an index loop over the
+    /// runtime's insertion-ordered entries (the same walk as
+    /// `for-of`), invoking the callback with (value, key) for maps
+    /// and (value, value) for sets, as in JS.
+    fn map_for_each(
+        &mut self,
+        map: PointerValue<'ctx>,
+        key_ty: &Type,
+        val_ty: Option<&Type>,
+        cb: &TVal<'ctx>,
+        cb_expr: &'ast Expr,
+        span: Span,
+    ) -> GResult<()> {
+        let i64ty = self.context.i64_type();
+        let idx_slot = self.entry_alloca(i64ty.into(), "foreach.idx", span)?;
+        be(self.builder.build_store(idx_slot, i64ty.const_zero()), span)?;
+        let (key_size, _) = elem_layout(key_ty).unwrap_or((8, EK_HEAP));
+        let key_buf = self.entry_alloca_bytes(key_size.max(1) as u32, "foreach.key", span)?;
+        let val_buf = match val_ty {
+            Some(v) => {
+                let (val_size, _) = elem_layout(v).unwrap_or((8, EK_HEAP));
+                Some(self.entry_alloca_bytes(val_size.max(1) as u32, "foreach.val", span)?)
+            }
+            None => None,
+        };
+        let cond_bb = self.append_block("foreach.cond");
+        let body_bb = self.append_block("foreach.body");
+        let incr_bb = self.append_block("foreach.incr");
+        let end_bb = self.append_block("foreach.end");
+        be(self.builder.build_unconditional_branch(cond_bb), span)?;
+        self.builder.position_at_end(cond_bb);
+        let idx = be(self.builder.build_load(i64ty, idx_slot, "idx"), span)?.into_int_value();
+        let len = self.load_u64_at(map, MAP_LEN_OFF, span)?;
+        let has = be(
+            self.builder.build_int_compare(IntPredicate::SLT, idx, len, "foreach.has"),
+            span,
+        )?;
+        be(self.builder.build_conditional_branch(has, body_bb, end_bb), span)?;
+        self.builder.position_at_end(body_bb);
+        let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
+        let i64t: BasicTypeEnum<'ctx> = self.context.i64_type().into();
+        let val_arg: BasicMetadataValueEnum<'ctx> = match val_buf {
+            Some(buf) => buf.into(),
+            None => self.ptr_type().const_null().into(),
+        };
+        self.call_runtime(
+            "eris_map_entry_at",
+            Some(self.context.i8_type().into()),
+            &[pt, i64t, pt, pt],
+            &[map.into(), idx.into(), key_buf.into(), val_arg],
+            span,
+        )?;
+        // `eris_map_entry_at` retains the key (and value); the loads
+        // below take over those references, and the callback receives
+        // them borrowed.
+        let key_value = self.load_element(key_ty, key_buf, false, span)?;
+        let result = match val_ty {
+            Some(v) => {
+                let val_value = self.load_element(v, val_buf.unwrap(), false, span)?;
+                self.call_callback(cb.clone(), cb_expr, &[val_value, key_value], span)?
+            }
+            None => {
+                self.call_callback(cb.clone(), cb_expr, &[key_value.clone(), key_value], span)?
+            }
+        };
+        if result.temp.is_some() {
+            self.release_val(&result, span)?;
+            self.consume_temp(&result);
+        }
+        if !self.terminated() {
+            be(self.builder.build_unconditional_branch(incr_bb), span)?;
+        }
+        self.builder.position_at_end(incr_bb);
+        let idx = be(self.builder.build_load(i64ty, idx_slot, "idx"), span)?.into_int_value();
+        let next = be(self.builder.build_int_add(idx, i64ty.const_int(1, false), "next"), span)?;
+        be(self.builder.build_store(idx_slot, next), span)?;
+        be(self.builder.build_unconditional_branch(cond_bb), span)?;
+        self.builder.position_at_end(end_bb);
+        Ok(())
     }
 
     /// for-of / for-in over a Map or Set: an index loop over the
@@ -11695,7 +12379,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         };
         let (pushed, var, pattern) = self.for_each_target(head, &item_ty, span)?;
         let i64ty = self.context.i64_type();
-        let idx_slot = be(self.builder.build_alloca(i64ty, "foreach.idx"), span)?;
+        let idx_slot = self.entry_alloca(i64ty.into(), "foreach.idx", span)?;
         be(self.builder.build_store(idx_slot, i64ty.const_zero()), span)?;
         let (key_size, _) = elem_layout(&key_ty).unwrap_or((8, EK_HEAP));
         let key_buf = self.entry_alloca_bytes(key_size.max(1) as u32, "foreach.key", span)?;

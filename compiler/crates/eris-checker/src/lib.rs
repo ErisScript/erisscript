@@ -60,15 +60,27 @@
 //! - spread call arguments make arity dynamic (no static too-few /
 //!   too-many errors when a spread is present).
 //!
+//! Higher-order methods (post-Phase 6):
+//! - `Array<T>`: `map`, `filter`, `forEach`, `find` (returns `T?`),
+//!   `findIndex`, `some`, `every`, `reduce` and `sort` (with and
+//!   without a comparator). Callback parameter types come from the
+//!   element type — never `any`; a callback may declare fewer
+//!   parameters than the method supplies (value, index, ...), and
+//!   extra declared parameters must have defaults. `reduce`'s
+//!   accumulator type is inferred from the initial value's type (or
+//!   is the element type for the no-initial form), and `map`'s
+//!   result element type is the callback's return type. Predicate
+//!   callbacks must return exactly `bool`;
+//! - `Map<K, V>.forEach` (value, key) and `Set<T>.forEach` (value,
+//!   value), following JS; `String.replaceAll`.
+//!
 //! Deferred:
 //! - definite-assignment merging across branches *for variables and
 //!   narrowing* (field definite assignment above is implemented),
 //!   async/`Promise` return wrapping (Phase 8), a separate array-view
-//!   type for `slice` (it returns `Array<T>` here), array callback
-//!   methods (`map`/`filter` — SPEC §3.3's `nums.map(...)` example is
-//!   not yet modelled), and narrowing of member paths such as
-//!   `this.currentChannel` (bind a local first, as in SPEC's own
-//!   examples).
+//!   type for `slice` (it returns `Array<T>` here), and narrowing of
+//!   member paths such as `this.currentChannel` (bind a local first,
+//!   as in SPEC's own examples).
 
 use eris_lexer::Span;
 use eris_parser::{
@@ -3130,6 +3142,23 @@ impl Checker {
             },
             _ => (None, None),
         };
+        self.check_function_ctx(
+            function,
+            expected_params.as_deref(),
+            expected_ret,
+            is_declaration,
+        )
+    }
+
+    /// `check_function` with the contextual parameter types and
+    /// return type supplied separately (see `check_arrow_ctx`).
+    fn check_function_ctx(
+        &mut self,
+        function: &Function,
+        expected_params: Option<&[Type]>,
+        expected_ret: Option<Type>,
+        is_declaration: bool,
+    ) -> Type {
         let type_params: Vec<String> =
             function.type_params.iter().map(|ident| ident.name.clone()).collect();
         if !type_params.is_empty() {
@@ -3140,7 +3169,7 @@ impl Checker {
         let expected_ret = annotated_ret.or(expected_ret);
 
         self.push_scope();
-        let sig = self.process_params(&function.params, expected_params.as_deref());
+        let sig = self.process_params(&function.params, expected_params);
         let provisional = FnSig {
             params: sig.params.clone(),
             ret: expected_ret.clone().unwrap_or(Type::Void),
@@ -3250,11 +3279,34 @@ impl Checker {
             },
             _ => (None, None),
         };
+        self.check_arrow_ctx(
+            params,
+            return_type,
+            body,
+            expected_params.as_deref(),
+            expected_ret,
+            span,
+        )
+    }
+
+    /// `check_arrow` with the contextual parameter types and return
+    /// type supplied separately. Higher-order builtin methods (for
+    /// example `Array.map`) know the parameter types they pass but
+    /// deliberately leave the return type to inference.
+    fn check_arrow_ctx(
+        &mut self,
+        params: &[Param],
+        return_type: Option<&TypeExpr>,
+        body: &ArrowBody,
+        expected_params: Option<&[Type]>,
+        expected_ret: Option<Type>,
+        span: Span,
+    ) -> Type {
         let annotated_ret = return_type.map(|ty| self.resolve_type(ty));
         let expected_ret = annotated_ret.or(expected_ret);
 
         self.push_scope();
-        let sig = self.process_params(params, expected_params.as_deref());
+        let sig = self.process_params(params, expected_params);
         self.function_stack.push(FunctionCtx {
             expected: expected_ret.clone(),
             inferred: None,
@@ -5307,7 +5359,7 @@ impl Checker {
                     vec![req(Type::String)],
                     Type::Array(Box::new(Type::String)),
                 )),
-                "replace" => Some(sig(
+                "replace" | "replaceAll" => Some(sig(
                     vec![req(Type::String), req(Type::String)],
                     Type::String,
                 )),
@@ -5370,6 +5422,22 @@ impl Checker {
             _ => None,
         }
     }
+}
+
+/// Element types `Array.sort()` can order without a comparator:
+/// numbers, booleans, characters and strings (the same types the
+/// `<`/`>` operators accept).
+fn is_comparable_type(ty: &Type) -> bool {
+    ty.is_numeric()
+        || matches!(
+            ty,
+            Type::Bool
+                | Type::BoolLit(_)
+                | Type::Char32
+                | Type::String
+                | Type::StringView
+                | Type::StrLit(_)
+        )
 }
 
 fn binary_operator_text(operator: BinaryOperator) -> &'static str {
@@ -5501,6 +5569,329 @@ fn math_member_type(name: &str) -> Type {
 // ======================================================================
 
 impl Checker {
+    /// Check a callback argument of a higher-order builtin method.
+    /// `provided` lists the types of the arguments the method passes
+    /// to the callback, in order. The callback may declare fewer
+    /// parameters than the method passes (the rest are simply not
+    /// bound, as in JS); it may declare more only when the extra
+    /// parameters are arrow/function-literal parameters with default
+    /// values (codegen fills those). Each declared parameter must
+    /// accept the value passed at its position. Returns the callback's
+    /// declared parameter types and its (inferred or annotated) return
+    /// type, or `None` when an error was already reported.
+    fn check_callback_arg(
+        &mut self,
+        expr: &Expr,
+        provided: &[Type],
+        method: &str,
+    ) -> Option<(Vec<Type>, Type)> {
+        let (param_tys, ret) = match &expr.kind {
+            ExprKind::ArrowFunction { params, return_type, body, .. } => {
+                let ty = self.check_arrow_ctx(
+                    params,
+                    return_type.as_ref(),
+                    body,
+                    Some(provided),
+                    None,
+                    expr.span,
+                );
+                self.expr_types.insert(expr.span.start, ty.clone());
+                let Type::Function(params, ret) = ty else { return None };
+                (params, (*ret).clone())
+            }
+            ExprKind::Function(function) => {
+                let ty = self.check_function_ctx(function, Some(provided), None, false);
+                self.expr_types.insert(expr.span.start, ty.clone());
+                let Type::Function(params, ret) = ty else { return None };
+                (params, (*ret).clone())
+            }
+            _ => {
+                let ty = self.check_expr(expr);
+                match FnSig::from_type(&ty) {
+                    Some(sig) => (
+                        sig.params.iter().map(|param| param.ty.clone()).collect(),
+                        sig.ret,
+                    ),
+                    None => {
+                        if ty != Type::Never {
+                            self.error(
+                                expr.span,
+                                format!(
+                                    "`.{method}` expects a callback function, found `{ty}`"
+                                ),
+                            );
+                        }
+                        return None;
+                    }
+                }
+            }
+        };
+        if param_tys.len() > provided.len() {
+            let extras_have_defaults = match &expr.kind {
+                ExprKind::ArrowFunction { params, .. } => params[provided.len()..]
+                    .iter()
+                    .all(|param| param.default.is_some()),
+                ExprKind::Function(function) => function.params[provided.len()..]
+                    .iter()
+                    .all(|param| param.default.is_some()),
+                _ => false,
+            };
+            if !extras_have_defaults {
+                self.error(
+                    expr.span,
+                    format!(
+                        "this callback declares {} parameter(s), but `.{method}` passes \
+                         only {}; remove the extra parameter(s) or give them default values",
+                        param_tys.len(),
+                        provided.len()
+                    ),
+                );
+                return None;
+            }
+        }
+        for (index, declared) in param_tys.iter().enumerate().take(provided.len()) {
+            if !self.arg_assignable(&provided[index], declared) {
+                self.error_coded(
+                    expr.span,
+                    "E3001",
+                    vec![
+                        ("context".to_string(), "callback parameter: ".to_string()),
+                        ("expected".to_string(), declared.to_string()),
+                        ("found".to_string(), provided[index].to_string()),
+                    ],
+                );
+            }
+        }
+        Some((param_tys, ret))
+    }
+
+    /// The plain (non-spread) argument expressions of a call to a
+    /// higher-order builtin method, with arity checked against the
+    /// allowed counts. Returns `None` when an error was reported.
+    fn builtin_call_args<'a>(
+        &mut self,
+        arguments: &'a [CallArgument],
+        method: &str,
+        counts: &[usize],
+        span: Span,
+    ) -> Option<Vec<&'a Expr>> {
+        let min = *counts.iter().min().unwrap_or(&0);
+        let max = *counts.iter().max().unwrap_or(&0);
+        if arguments.len() < min {
+            self.error_coded(
+                span,
+                "E3004",
+                vec![
+                    ("expected".to_string(), min.to_string()),
+                    ("found".to_string(), arguments.len().to_string()),
+                ],
+            );
+            return None;
+        }
+        if arguments.len() > max {
+            self.error_coded(
+                span,
+                "E3005",
+                vec![
+                    ("expected".to_string(), max.to_string()),
+                    ("found".to_string(), arguments.len().to_string()),
+                ],
+            );
+            return None;
+        }
+        let mut exprs = Vec::new();
+        for argument in arguments {
+            match argument {
+                CallArgument::Expression(expr) => exprs.push(expr),
+                CallArgument::Spread(expr) => {
+                    self.check_expr(expr);
+                    self.error(
+                        expr.span,
+                        format!("spread is not allowed as an argument to `.{method}`"),
+                    );
+                    return None;
+                }
+            }
+        }
+        Some(exprs)
+    }
+
+    /// Higher-order builtin methods whose signatures depend on the
+    /// callback's own type (`Array.map` and friends, `Map`/`Set`
+    /// `forEach`). These cannot be expressed as a fixed `FnSig` in
+    /// the builtin method table, so they are checked here. Returns
+    /// the call's result type, or `None` when `name` is not one of
+    /// these methods for this receiver.
+    fn check_higher_order_method(
+        &mut self,
+        receiver: &Type,
+        name: &str,
+        arguments: &[CallArgument],
+        span: Span,
+    ) -> Option<Type> {
+        let is_higher_order = match receiver {
+            Type::Array(_) => matches!(
+                name,
+                "map" | "filter" | "forEach" | "find" | "findIndex" | "some" | "every"
+                    | "reduce" | "sort"
+            ),
+            Type::Map(..) | Type::Set(_) => name == "forEach",
+            _ => false,
+        };
+        if !is_higher_order {
+            return None;
+        }
+        // The method exists; a `None` from the inner check means an
+        // error was already reported, so the call's type is `Never`
+        // (and the regular method table must not report the method
+        // as missing as well).
+        Some(
+            self.check_higher_order_method_inner(receiver, name, arguments, span)
+                .unwrap_or(Type::Never),
+        )
+    }
+
+    fn check_higher_order_method_inner(
+        &mut self,
+        receiver: &Type,
+        name: &str,
+        arguments: &[CallArgument],
+        span: Span,
+    ) -> Option<Type> {
+        match receiver {
+            Type::Array(elem) => {
+                let elem = (**elem).clone();
+                let by_value_index = [elem.clone(), Type::Int64];
+                match name {
+                    "map" => {
+                        let args = self.builtin_call_args(arguments, name, &[1], span)?;
+                        let (_, ret) = self.check_callback_arg(args[0], &by_value_index, name)?;
+                        if ret == Type::Void {
+                            self.error(
+                                args[0].span,
+                                "the `map` callback must return a value; \
+                                 use `forEach` to run a callback for its side effects",
+                            );
+                            return Some(Type::Never);
+                        }
+                        Some(Type::Array(Box::new(ret)))
+                    }
+                    "filter" => {
+                        let args = self.builtin_call_args(arguments, name, &[1], span)?;
+                        let (_, ret) = self.check_callback_arg(args[0], &by_value_index, name)?;
+                        self.require_bool(&ret, args[0].span, "`filter` callback return value");
+                        Some(Type::Array(Box::new(elem)))
+                    }
+                    "forEach" => {
+                        let args = self.builtin_call_args(arguments, name, &[1], span)?;
+                        self.check_callback_arg(args[0], &by_value_index, name)?;
+                        Some(Type::Void)
+                    }
+                    "find" => {
+                        let args = self.builtin_call_args(arguments, name, &[1], span)?;
+                        let (_, ret) = self.check_callback_arg(args[0], &by_value_index, name)?;
+                        self.require_bool(&ret, args[0].span, "`find` callback return value");
+                        Some(Type::nullable(elem))
+                    }
+                    "findIndex" => {
+                        let args = self.builtin_call_args(arguments, name, &[1], span)?;
+                        let (_, ret) = self.check_callback_arg(args[0], &by_value_index, name)?;
+                        self.require_bool(&ret, args[0].span, "`findIndex` callback return value");
+                        Some(Type::Int64)
+                    }
+                    "some" | "every" => {
+                        let args = self.builtin_call_args(arguments, name, &[1], span)?;
+                        let (_, ret) = self.check_callback_arg(args[0], &by_value_index, name)?;
+                        self.require_bool(&ret, args[0].span, &format!("`{name}` callback return value"));
+                        Some(Type::Bool)
+                    }
+                    "reduce" => {
+                        let args = self.builtin_call_args(arguments, name, &[1, 2], span)?;
+                        if args.len() == 2 {
+                            // The accumulator type U is the type of
+                            // the initial value; the callback is then
+                            // checked against (acc: U, value: T,
+                            // index: int) => U.
+                            let acc_ty = self.check_expr(args[1]);
+                            let provided = [acc_ty.clone(), elem, Type::Int64];
+                            let (_, ret) =
+                                self.check_callback_arg(args[0], &provided, name)?;
+                            self.require_assignable(
+                                &ret,
+                                &acc_ty,
+                                args[0].span,
+                                "`reduce` callback return value",
+                            );
+                            Some(acc_ty)
+                        } else {
+                            // No initial value: the first element is
+                            // the accumulator, so U = T.
+                            let provided = [elem.clone(), elem.clone(), Type::Int64];
+                            let (_, ret) =
+                                self.check_callback_arg(args[0], &provided, name)?;
+                            self.require_assignable(
+                                &ret,
+                                &elem,
+                                args[0].span,
+                                "`reduce` callback return value",
+                            );
+                            Some(elem)
+                        }
+                    }
+                    "sort" => {
+                        let args = self.builtin_call_args(arguments, name, &[0, 1], span)?;
+                        if args.is_empty() {
+                            if !is_comparable_type(&elem) {
+                                self.error(
+                                    span,
+                                    format!(
+                                        "`.sort` without a comparator needs comparable \
+                                         elements, found `{elem}`; pass a comparator \
+                                         `(a, b) => ...` returning an integer"
+                                    ),
+                                );
+                            }
+                        } else {
+                            let provided = [elem.clone(), elem.clone()];
+                            let (_, ret) =
+                                self.check_callback_arg(args[0], &provided, name)?;
+                            if !ret.is_integer() && ret != Type::Never {
+                                self.error_coded(
+                                    args[0].span,
+                                    "E3001",
+                                    vec![
+                                        (
+                                            "context".to_string(),
+                                            "`sort` comparator return value: ".to_string(),
+                                        ),
+                                        ("expected".to_string(), Type::Int64.to_string()),
+                                        ("found".to_string(), ret.to_string()),
+                                    ],
+                                );
+                            }
+                        }
+                        Some(Type::Array(Box::new(elem)))
+                    }
+                    _ => None,
+                }
+            }
+            Type::Map(key, value) if name == "forEach" => {
+                let provided = [(**value).clone(), (**key).clone()];
+                let args = self.builtin_call_args(arguments, name, &[1], span)?;
+                self.check_callback_arg(args[0], &provided, name)?;
+                Some(Type::Void)
+            }
+            Type::Set(elem) if name == "forEach" => {
+                // As in JS, the second argument repeats the value.
+                let provided = [(**elem).clone(), (**elem).clone()];
+                let args = self.builtin_call_args(arguments, name, &[1], span)?;
+                self.check_callback_arg(args[0], &provided, name)?;
+                Some(Type::Void)
+            }
+            _ => None,
+        }
+    }
+
     fn check_call(
         &mut self,
         callee: &Expr,
@@ -5668,6 +6059,11 @@ impl Checker {
                     self.check_argument_plain(argument);
                 }
                 return Type::Never;
+            }
+            if let Some(result) =
+                self.check_higher_order_method(&effective, &name.name, arguments, callee.span)
+            {
+                return if wrap { Type::nullable(result) } else { result };
             }
             if let Some(sig) = self.method_signature(&effective, &name.name) {
                 self.expr_types.insert(callee.span.start, sig.as_type());
@@ -7363,6 +7759,119 @@ mod tests {
         assert_err(
             "const o = { a: 1, a: 2 };",
             "duplicate object field `a`",
+        );
+    }
+
+    // ---------------- higher-order array methods ----------------
+
+    #[test]
+    fn map_callback_types_come_from_the_element_type() {
+        // SPEC §3.3's example line, verbatim.
+        assert_ok("const nums = [1, 2, 3]; const doubled = nums.map(x => x * 2);");
+        // One- and two-parameter callbacks both type-check.
+        assert_ok("const nums = [1, 2, 3]; const a = nums.map(x => x * 2); const b = nums.map((x, i) => x + i);");
+        // The callback's return type becomes the result element type.
+        assert_ok("const words = [\"a\", \"bb\"]; const lens: int[] = words.map(w => w.length);");
+        assert_err(
+            "const nums = [1, 2, 3]; const ss: string[] = nums.map(x => x * 2);",
+            "expected `Array<string>`, found `Array<int64>`",
+        );
+        // Annotated callback parameters must match the element type.
+        assert_err(
+            "const nums = [1, 2, 3]; nums.map((x: string) => x);",
+            "callback parameter: expected `string`, found `int64`",
+        );
+        // The argument must be a function.
+        assert_err(
+            "const nums = [1, 2, 3]; nums.map(42);",
+            "`.map` expects a callback function, found `int64`",
+        );
+        // A callback declaring more parameters than the method
+        // supplies (without defaults) is an error.
+        assert_err(
+            "const nums = [1, 2, 3]; nums.map((x, i, extra) => x);",
+            "this callback declares 3 parameter(s), but `.map` passes only 2",
+        );
+        assert_ok("const nums = [1, 2, 3]; const r = nums.map((x, i, extra = 5) => x + extra);");
+        // A void callback is a mistake for map (forEach exists).
+        assert_err(
+            "const nums = [1, 2, 3]; nums.map(x => { console.log(x); });",
+            "the `map` callback must return a value; use `forEach`",
+        );
+    }
+
+    #[test]
+    fn predicate_callbacks_must_return_bool() {
+        assert_ok("const nums = [1, 2, 3]; const big = nums.filter(x => x > 1);");
+        assert_err(
+            "const nums = [1, 2, 3]; nums.filter(x => x);",
+            "`filter` callback return value must be `bool`, found `int64`",
+        );
+        assert_err(
+            "const nums = [1, 2, 3]; nums.some(x => x);",
+            "`some` callback return value must be `bool`, found `int64`",
+        );
+        assert_ok("const nums = [1, 2, 3]; const f = nums.find(x => x > 1); const v: int = f ?? -1;");
+        // find's result is nullable.
+        assert_err(
+            "const nums = [1, 2, 3]; const v: int = nums.find(x => x > 1);",
+            "expected `int64`, found `int64?`",
+        );
+        assert_ok("const nums = [1, 2, 3]; const i: int = nums.findIndex(x => x > 1);");
+    }
+
+    #[test]
+    fn reduce_infers_the_accumulator_from_the_initial_value() {
+        assert_ok("const nums = [1, 2, 3]; const sum: int = nums.reduce((acc, x) => acc + x, 0);");
+        // A different accumulator type than the element type.
+        assert_ok("const nums = [1, 2, 3]; const s: string = nums.reduce((acc, x) => acc + x.toString(), \"\");");
+        // Without an initial value the accumulator is the element type.
+        assert_ok("const nums = [1, 2, 3]; const sum: int = nums.reduce((acc, x) => acc + x);");
+        assert_err(
+            "const nums = [1, 2, 3]; const s = nums.reduce((acc, x) => \"s\", 0);",
+            "`reduce` callback return value: expected `int64`, found `string`",
+        );
+        assert_err(
+            "const nums = [1, 2, 3]; const s: string = nums.reduce((acc, x) => acc + x, 0);",
+            "initializer for `s`: expected `string`, found `int64`",
+        );
+        assert_err(
+            "const nums = [1, 2, 3]; nums.reduce((acc: string, x) => acc, 0);",
+            "callback parameter: expected `string`, found `int64`",
+        );
+    }
+
+    #[test]
+    fn sort_and_for_each_typing() {
+        assert_ok("const nums = [3, 1, 2]; const s = nums.sort();");
+        assert_ok("const words = [\"b\", \"a\"]; const s = words.sort();");
+        assert_ok("const nums = [3, 1, 2]; const s = nums.sort((a, b) => b - a);");
+        assert_err(
+            "const nums = [3, 1, 2]; nums.sort((a, b) => \"x\");",
+            "`sort` comparator return value: expected `int64`, found `string`",
+        );
+        assert_ok("const nums = [1, 2, 3]; nums.forEach(x => { console.log(x); });");
+        // forEach returns void; its result cannot be used.
+        assert_err(
+            "const nums = [1, 2, 3]; const v: int = nums.forEach(x => { console.log(x); });",
+            "expected `int64`, found `void`",
+        );
+        // Chained calls keep flowing types.
+        assert_ok("const nums = [1, 2, 3]; const r: int[] = nums.map(x => x * 2).filter(x => x > 2);");
+    }
+
+    #[test]
+    fn map_set_for_each_and_replace_all_typing() {
+        assert_ok("const m = new Map<string, int>(); m.forEach((v, k) => console.log(k, v));");
+        assert_ok("const s = new Set<string>(); s.forEach(v => console.log(v));");
+        assert_err(
+            "const m = new Map<string, int>(); m.forEach((v: string, k) => console.log(v));",
+            "callback parameter: expected `string`, found `int64`",
+        );
+        assert_ok("const s: string = \"a-a\".replaceAll(\"a\", \"o\");");
+        assert_err(
+            "const s = \"a-a\".replaceAll(1, \"o\");",
+            "expected `string`, found `int64`",
         );
     }
 }
