@@ -1,0 +1,27 @@
+// Parallel compute with Promise.all: the same total work runs as
+// independent shards on the runtime's worker pool, and the partial
+// results combine in order. Compare examples/async_sequential.ers,
+// which does the identical work in one task.
+//
+// Run with: eris run examples/async_parallel.ers
+
+async function shardWork(seed: int): int {
+  let acc = seed;
+  for (let i = 0; i < 20000000; i++) {
+    acc = acc + (i % 7) * (acc % 13);
+    acc = acc % 1000000007;
+  }
+  return acc;
+}
+
+const tasks: Promise<int>[] = [];
+for (let s = 1; s <= 4; s++) {
+  tasks.push(shardWork(s));
+}
+const parts = await Promise.all(tasks);
+
+let total = 0;
+for (const part of parts) {
+  total = total + part;
+}
+console.log(total);

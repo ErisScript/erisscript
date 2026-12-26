@@ -1,0 +1,23 @@
+// Async methods and async closures, including awaits of promises
+// resolved inside the same task.
+class Accumulator {
+  total: int;
+  constructor(start: int) {
+    this.total = start;
+  }
+  async add(n: int): int {
+    const v = await Promise.resolve(n);
+    this.total = this.total + v;
+    return this.total;
+  }
+}
+
+const acc = new Accumulator(100);
+console.log(await acc.add(5));
+console.log(await acc.add(7));
+
+const twice = async (n: int): int => {
+  const v = await Promise.resolve(n);
+  return v * 2;
+};
+console.log(await twice(21));

@@ -1,0 +1,17 @@
+// Promise.all waits for every promise and reports results in
+// argument order; Promise.race settles with the first finisher.
+async function square(n: int): int {
+  return n * n;
+}
+
+const results = await Promise.all([square(1), square(2), square(3), square(4)]);
+console.log(results[0]);
+console.log(results[1]);
+console.log(results[2]);
+console.log(results[3]);
+console.log(results.length);
+
+// (The resolved promise is already settled when the race attaches,
+// so this winner is deterministic.)
+const first = await Promise.race([Promise.resolve(49), square(8)]);
+console.log(first);

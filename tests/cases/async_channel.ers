@@ -1,0 +1,26 @@
+// Channel ping-pong: a producer task sends values, the main task
+// receives them in order; after close + drain, receive resolves
+// with null.
+async function producer(ch: Channel<string>): void {
+  ch.send("alpha");
+  ch.send("beta");
+  ch.send("gamma");
+  ch.close();
+}
+
+const ch = new Channel<string>();
+const done = producer(ch);
+let v = await ch.receive();
+while (v !== null) {
+  console.log(v);
+  v = await ch.receive();
+}
+await done;
+console.log("drained");
+
+// A value queued before close is still delivered.
+const ch2 = new Channel<int>();
+ch2.send(7);
+ch2.close();
+console.log(await ch2.receive());
+console.log(await ch2.receive());

@@ -1,0 +1,18 @@
+// Async functions return promises; await unwraps them. A plain
+// value passed to await passes through unchanged.
+async function double(n: int): int {
+  return n * 2;
+}
+
+async function chain(n: int): int {
+  const a = await double(n);
+  const b = await double(a);
+  return b + 1;
+}
+
+const p = double(10);
+console.log(await p);
+console.log(await chain(5));
+console.log(await 42);
+const text = await Promise.resolve("ready");
+console.log(text);

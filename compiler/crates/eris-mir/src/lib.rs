@@ -43,6 +43,7 @@ use eris_parser::{
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
+pub mod async_lower;
 pub mod lower;
 pub mod types;
 
@@ -121,6 +122,9 @@ pub struct MirProgram {
     /// Top-level variables pre-created as globals (identifier
     /// patterns only), in declaration order.
     pub globals: Vec<MirGlobal>,
+    /// Phase 8: (class, field) static fields that more than one
+    /// task can touch; filled by the shared analysis.
+    pub shared_statics: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -128,6 +132,11 @@ pub struct MirGlobal {
     pub name: String,
     pub ty: Type,
     pub span: Span,
+    /// Phase 8: the global can be touched by more than one task
+    /// (it is referenced from an async body, or from a body an async
+    /// body can reach), so its compound updates are guarded and its
+    /// heap values are published (marked shared).
+    pub shared: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -270,6 +279,24 @@ pub struct MirBody {
     /// multi-leaf returns go through out-parameters). `Void` for
     /// small synthetic bodies, whose value type is `result_ty`.
     pub ret_ty: Type,
+    /// Phase 8: this body is an async function/method/closure (or
+    /// the async main body). Codegen generates a create + poll pair
+    /// instead of a plain function.
+    pub is_async: bool,
+    /// Phase 8 (async bodies): for each block, the landing block of
+    /// the innermost `try` handler active at the block (the block a
+    /// throw inside it must reach), or `None`. Recorded by the
+    /// lowering; the poll function pushes a segment handler per
+    /// block from this table.
+    pub block_landing: Vec<Option<BlockId>>,
+    /// Phase 8 (async bodies, filled by the async transform): the
+    /// locals that live across a suspension point and are stored in
+    /// the task frame, in frame-slot order.
+    pub frame_locals: Vec<LocalId>,
+    /// Phase 8 (async bodies, filled by the async transform):
+    /// resume block per state index; state 0 is the body's entry
+    /// block. The poll function's dispatcher switches on it.
+    pub async_states: Vec<BlockId>,
 }
 
 #[derive(Debug, Clone)]
@@ -316,6 +343,23 @@ pub enum MirStmtKind {
     /// `cp`, the next byte position into `next`, and whether a code
     /// point was read into `ok`.
     StrCharIterNext { src: LocalId, pos: LocalId, cp: LocalId, next: LocalId, ok: LocalId },
+    /// Phase 8: begin a guarded compound operation on the object in
+    /// the local (a no-op unless the object is shared). Pairs with a
+    /// following `Unguard`.
+    GuardObj(LocalId),
+    /// Phase 8: begin a guarded compound operation on a capture cell
+    /// (guarded unconditionally: a cell exists precisely because the
+    /// variable is shared between closures, and closures may run as
+    /// tasks). Pairs with a following `Unguard`.
+    GuardCell(LocalId),
+    /// Phase 8: begin a guarded compound operation on a shared
+    /// global. Pairs with a following `Unguard`.
+    GuardGlobal(String),
+    /// Phase 8: begin a guarded compound operation on a shared
+    /// static field. Pairs with a following `Unguard`.
+    GuardStatic { class: String, field: String },
+    /// Phase 8: end the innermost compound-operation guard.
+    Unguard,
 }
 
 #[derive(Debug, Clone)]
@@ -343,6 +387,13 @@ pub enum MirTermKind {
     /// exception lands here.
     Setjmp { normal: BlockId, landing: BlockId },
     Unreachable,
+    /// Phase 8 (async bodies only): suspend the task on `promise`.
+    /// When the promise settles, the task resumes at `next` under
+    /// dispatcher state `state`.
+    Suspend { promise: LocalId, next: BlockId, state: u32 },
+    /// Phase 8 (async bodies only): the poll function's entry —
+    /// branch to `async_states[state]` for the frame's stored state.
+    Dispatch,
 }
 
 // ======================================================================
@@ -541,6 +592,21 @@ pub enum MirOp {
     /// Declare a function inside the current block scope (function
     /// declarations are hoisted per block).
     DeclareFn { decl: usize },
+    /// Phase 8: `await promise`. In a non-async body this evaluates
+    /// synchronously (top-level code of a sync main, plain values);
+    /// in an async body the transform pass splits the block here:
+    /// everything before stays, this op becomes a `Suspend`
+    /// terminator, and the continuation block starts with
+    /// `AwaitResult`. The destination local has the awaited value's
+    /// type; the promise local has type `Promise<dst>`.
+    Await { promise: LocalId },
+    /// Phase 8 (async bodies, produced by the transform): read the
+    /// settled value out of the promise the preceding `Suspend`
+    /// waited on; rethrows the rejection reason.
+    AwaitResult { promise: LocalId },
+    /// Phase 8: `Promise.all` / `Promise.race` / `Promise.resolve`
+    /// over already-evaluated argument locals.
+    PromiseCall { method: String, args: Vec<LocalId> },
 }
 
 // ======================================================================
@@ -730,6 +796,11 @@ fn fmt_op(body: &MirBody, op: &MirOp) -> String {
         MirOp::GenFnBody { decl } => format!("gen_fn_body decl#{decl}"),
         MirOp::GenClassBodies { class } => format!("gen_class_bodies {class}"),
         MirOp::DeclareFn { decl } => format!("declare_fn decl#{decl}"),
+        MirOp::Await { promise } => format!("await {}", l(promise)),
+        MirOp::AwaitResult { promise } => format!("await_result {}", l(promise)),
+        MirOp::PromiseCall { method, args } => {
+            format!("promise.{method}({})", fmt_args(body, args))
+        }
     }
 }
 
@@ -770,6 +841,10 @@ fn fmt_term(body: &MirBody, term: &MirTerm) -> String {
             format!("setjmp -> bb{normal}, landing bb{landing}")
         }
         MirTermKind::Unreachable => "unreachable".to_string(),
+        MirTermKind::Suspend { promise, next, state } => {
+            format!("suspend {} -> bb{next} (state {state})", local_name(body, *promise))
+        }
+        MirTermKind::Dispatch => "dispatch".to_string(),
     }
 }
 
@@ -814,6 +889,17 @@ impl MirProgram {
                         MirStmtKind::Retain(id) => format!("retain {}", local_name(body, *id)),
                         MirStmtKind::Release(id) => format!("release {}", local_name(body, *id)),
                         MirStmtKind::HandlerPop => "handler_pop".to_string(),
+                        MirStmtKind::GuardObj(id) => {
+                            format!("guard_obj {}", local_name(body, *id))
+                        }
+                        MirStmtKind::GuardCell(id) => {
+                            format!("guard_cell {}", local_name(body, *id))
+                        }
+                        MirStmtKind::GuardGlobal(name) => format!("guard_global {name}"),
+                        MirStmtKind::GuardStatic { class, field } => {
+                            format!("guard_static {class}.{field}")
+                        }
+                        MirStmtKind::Unguard => "unguard".to_string(),
                         MirStmtKind::DeclareLocal(id) => {
                             format!("declare_local {}", local_name(body, *id))
                         }

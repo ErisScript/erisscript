@@ -218,6 +218,11 @@ const UNION_INLINE_OFF: u64 = 64;
 const CELL_CHILD_OFF: u64 = 48;
 const CELL_INLINE_OFF: u64 = 56;
 const MAP_LEN_OFF: u64 = 56;
+// Phase 8 task frame layout (must match the runtime crate).
+const FRAME_PROMISE_OFF: u64 = 8;
+const FRAME_STATE_OFF: u64 = 16;
+const FRAME_ENV_OFF: u64 = 24;
+const FRAME_LOCALS_OFF: u64 = 40;
 
 // Element kinds (must match the runtime crate).
 const EK_I8: u64 = 1;
@@ -372,6 +377,8 @@ pub fn compile_to_object(
         w_body: 0,
         w_in_splice: false,
         w_main_preamble: false,
+        w_poll: None,
+        resume_trampoline: None,
     };
     gen.generate().map_err(|e| vec![e])?;
 
@@ -980,6 +987,29 @@ struct Gen<'ctx, 'ast> {
     /// FnInfos (re)declared under the current body's substitution
     /// (functions nested inside generic bodies), shadowing `fn_infos`.
     w_fn_infos: HashMap<usize, FnInfo<'ctx>>,
+    /// Phase 8: state for the async poll function currently being
+    /// generated (`None` in ordinary bodies).
+    w_poll: Option<PollState<'ctx>>,
+    /// The program-wide promise-resume trampoline, once emitted.
+    resume_trampoline: Option<FunctionValue<'ctx>>,
+}
+
+/// Phase 8: the poll function's runtime state.
+#[derive(Clone)]
+struct PollState<'ctx> {
+    /// The task frame pointer (the poll function's only parameter).
+    frame: PointerValue<'ctx>,
+    /// i32 alloca: how many segment handlers this invocation has
+    /// pushed (0 or 1) on top of the root handler.
+    seg_count: PointerValue<'ctx>,
+    /// setjmp buffer + exception slot for segment handlers.
+    seg_buf: PointerValue<'ctx>,
+    seg_slot: PointerValue<'ctx>,
+    /// setjmp buffer + exception slot for the root handler.
+    root_buf: PointerValue<'ctx>,
+    root_slot: PointerValue<'ctx>,
+    /// The rejection epilogue block (root handler landing).
+    reject_bb: BasicBlock<'ctx>,
 }
 
 /// One MIR local's storage in the body being generated.
@@ -1838,10 +1868,12 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                 let new_ptr = self.expect_heap(&value, span)?;
                 let old_ptr = self.load_ptr_at(cell, CELL_CHILD_OFF, span)?;
                 self.store_ptr_at(cell, CELL_CHILD_OFF, new_ptr, span)?;
+                self.mark_stored_value(cell, &value, span)?;
                 return self.call_release(old_ptr, span);
             }
             let slot = self.cell_slot(cell, &var.ty, span)?;
             self.store_element(&var.ty, slot, &value, true, span)?;
+            self.mark_stored_value(cell, &value, span)?;
             return Ok(());
         }
         let old = self.load_leaves(&var.ty, &var.slots, span)?;
@@ -2263,7 +2295,15 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                 Ok(())
             }
             Type::Named(name, args) => {
-                if self.class_decls.contains_key(name) || self.interface_decls.contains_key(name) {
+                if name == "Promise" || name == "Channel" {
+                    // Phase 8 builtins: a promise/channel is a heap
+                    // pointer; the parameter type just needs to be
+                    // supported itself.
+                    for arg in args {
+                        self.check_supported_type(arg, span)?;
+                    }
+                    Ok(())
+                } else if self.class_decls.contains_key(name) || self.interface_decls.contains_key(name) {
                     for arg in args {
                         self.check_supported_type(arg, span)?;
                     }
@@ -2342,7 +2382,11 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                 ret: job.ret.clone(),
                 rest,
             };
-            self.gen_mir_body(job.body, &info, job.subst.clone(), job.class_ctx.clone())?;
+            if self.mir.bodies[job.body].is_async {
+                self.gen_async_body(job.body, &info, job.subst.clone(), job.class_ctx.clone())?;
+            } else {
+                self.gen_mir_body(job.body, &info, job.subst.clone(), job.class_ctx.clone())?;
+            }
         }
         Ok(())
     }
@@ -7097,12 +7141,12 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
             message: "internal: method without a body".to_string(),
             span,
         })?;
-        self.gen_mir_body(
-            body,
-            &info.info,
-            subst,
-            Some((entry.declaring.clone(), entry.declaring_args.clone())),
-        )?;
+        let class_ctx = Some((entry.declaring.clone(), entry.declaring_args.clone()));
+        if self.mir.bodies[body].is_async {
+            self.gen_async_body(body, &info.info, subst, class_ctx)?;
+        } else {
+            self.gen_mir_body(body, &info.info, subst, class_ctx)?;
+        }
         let _ = span;
         Ok(())
     }
@@ -7698,6 +7742,17 @@ fn mangle_type(ty: &Type) -> String {
         .collect()
 }
 
+/// FNV-1a hash, used to derive stable lock-area keys for shared
+/// globals and statics (Phase 8).
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in bytes {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
 fn align_up(value: u64, align: u64) -> u64 {
     if align <= 1 {
         value
@@ -7910,8 +7965,11 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         subst: &HashMap<String, Type>,
         span: Span,
     ) -> GResult<MethodEntry> {
-        let (param_names, param_tys, param_defaults, rest, ret) =
+        let (param_names, param_tys, param_defaults, rest, mut ret) =
             self.mir_fn_info(decl_idx, subst, span)?;
+        if self.mir.fn_decls[decl_idx].is_async {
+            ret = Type::Named("Promise".to_string(), vec![ret]);
+        }
         Ok(MethodEntry {
             slot: 0,
             declaring: decl.name.clone(),
@@ -8120,6 +8178,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         let value = self.convert(value, &field.ty, span)?;
         let ptr = self.gep_bytes(obj, field.offset, "field.ptr", span)?;
         self.store_element(&field.ty, ptr, &value, true, span)?;
+        self.mark_stored_value(obj, &value, span)?;
         self.consume_temp(&value);
         Ok(())
     }
@@ -8540,8 +8599,11 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
             .cloned()
             .zip(type_args.iter().cloned())
             .collect();
-        let (param_names, param_tys, param_defaults, rest, ret) =
+        let (param_names, param_tys, param_defaults, rest, mut ret) =
             self.mir_fn_info(decl_idx, &subst, span)?;
+        if decl.is_async {
+            ret = Type::Named("Promise".to_string(), vec![ret]);
+        }
         self.fn_counter += 1;
         let fname = decl.name.clone().unwrap_or_default();
         let llvm = self.module.add_function(
@@ -8556,7 +8618,11 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
             message: "internal: generic function definition not found".to_string(),
             span,
         })?;
-        self.gen_mir_body(body, &info, subst, class_ctx)?;
+        if self.mir.bodies[body].is_async {
+            self.gen_async_body(body, &info, subst, class_ctx)?;
+        } else {
+            self.gen_mir_body(body, &info, subst, class_ctx)?;
+        }
         self.drain_closures()?;
         self.gen_plain_call(&info, arguments, span)
     }
@@ -10048,15 +10114,17 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
     /// runtime symbol), mirroring the old `declare_function`.
     fn declare_decl(&mut self, decl_idx: usize) -> GResult<()> {
         let decl = &self.mir.fn_decls[decl_idx];
-        if decl.is_async {
-            return unsupported(decl.span, "async functions");
-        }
         let Some(name) = decl.name.clone() else {
             return Ok(()); // anonymous; only reachable as a value
         };
         let empty_subst: HashMap<String, Type> = HashMap::new();
-        let (param_names, param_tys, param_defaults, rest, ret) =
+        let (param_names, param_tys, param_defaults, rest, mut ret) =
             self.mir_fn_info(decl_idx, &empty_subst, decl.span)?;
+        if decl.is_async {
+            // The declared LLVM function is the task *create*
+            // function; callers receive the task's promise.
+            ret = Type::Named("Promise".to_string(), vec![ret]);
+        }
         if decl.is_native {
             // A native declaration (std-internal, see std/README.md)
             // binds directly to a runtime entry point: the LLVM
@@ -10163,6 +10231,103 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
             ret: Type::Int32,
             rest: None,
         };
+        if self.mir.bodies[self.mir.main].is_async {
+            // Phase 8: main itself runs as a task (the transform
+            // marks it async whenever the program uses async, so
+            // posted tasks are driven to completion). LLVM main
+            // creates the main task, drives the scheduler, and maps
+            // the outcome onto the process exit: rejection rethrows
+            // (uncaught → exit 1), deadlock exits 2.
+            let span = self.mir.span;
+            self.ensure_resume_trampoline(span)?;
+            let create_fn = self.module.add_function(
+                "__eris_main_task",
+                self.ptr_type().fn_type(&[], false),
+                None,
+            );
+            let create_info = FnInfo {
+                llvm: create_fn,
+                name: "main".to_string(),
+                param_names: Vec::new(),
+                param_tys: Vec::new(),
+                param_defaults: Vec::new(),
+                ret: Type::Named("Promise".to_string(), vec![Type::Void]),
+                rest: None,
+            };
+            self.gen_async_body(self.mir.main, &create_info, HashMap::new(), None)?;
+            let saved_block = self.builder.get_insert_block();
+            let saved_fn = std::mem::replace(&mut self.current_fn, Some(main_fn));
+            let entry = self.context.append_basic_block(main_fn, "entry");
+            self.builder.position_at_end(entry);
+            let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
+            let i32b: BasicTypeEnum<'ctx> = i32t.into();
+            let argc = main_fn.get_nth_param(0).unwrap();
+            let argv = main_fn.get_nth_param(1).unwrap();
+            self.call_runtime(
+                "eris_process_init_args",
+                None,
+                &[i32b, pt],
+                &[argc.into(), argv.into()],
+                span,
+            )?;
+            let promise = be(
+                self.builder.build_call(create_fn, &[], "main.task"),
+                span,
+            )?
+            .try_as_basic_value()
+            .basic()
+            .unwrap()
+            .into_pointer_value();
+            // Hold the promise across the drive (finishing the
+            // task releases the frame's own reference).
+            self.call_retain(promise, span)?;
+            let drive = self
+                .call_runtime("eris_sched_drive", Some(i32b), &[], &[], span)?
+                .unwrap()
+                .into_int_value();
+            let is_dead = be(
+                self.builder.build_int_compare(
+                    IntPredicate::EQ,
+                    drive,
+                    i32t.const_int(2, false),
+                    "main.dead?",
+                ),
+                span,
+            )?;
+            let dead_bb = self.context.append_basic_block(main_fn, "main.deadlock");
+            let check_bb = self.context.append_basic_block(main_fn, "main.check");
+            be(self.builder.build_conditional_branch(is_dead, dead_bb, check_bb), span)?;
+            self.builder.position_at_end(dead_bb);
+            be(self.builder.build_return(Some(&i32t.const_int(2, false))), span)?;
+            self.builder.position_at_end(check_bb);
+            let (status, s0, _) = self.poll_promise(promise, span)?;
+            let rej_bb = self.context.append_basic_block(main_fn, "main.rejected");
+            let ok_bb = self.context.append_basic_block(main_fn, "main.done");
+            be(
+                self.builder.build_switch(
+                    status,
+                    ok_bb,
+                    &[(i32t.const_int(2, false), rej_bb)],
+                ),
+                span,
+            )?;
+            self.builder.position_at_end(rej_bb);
+            let err_ptr = be(
+                self.builder.build_int_to_ptr(s0, self.ptr_type(), "main.err"),
+                span,
+            )?;
+            self.call_runtime("eris_throw", None, &[pt], &[err_ptr.into()], span)?;
+            be(self.builder.build_unreachable(), span)?;
+            self.builder.position_at_end(ok_bb);
+            self.call_release(promise, span)?;
+            be(self.builder.build_return(Some(&i32t.const_zero())), span)?;
+            self.current_fn = saved_fn;
+            if let Some(block) = saved_block {
+                self.builder.position_at_end(block);
+            }
+            self.drain_closures()?;
+            return Ok(());
+        }
         self.w_main_preamble = true;
         self.gen_mir_body(self.mir.main, &info, HashMap::new(), None)?;
         self.drain_closures()?;
@@ -10385,8 +10550,15 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         let saved_body = std::mem::replace(&mut self.w_body, body_id);
         let saved_splice = self.w_in_splice;
         self.w_in_splice = false;
+        // A synchronous body never polls: clear any enclosing poll
+        // state (bodies generated from inside a poll walk — e.g. a
+        // constructor reached by `new` in an async function — are
+        // plain functions with their own handler discipline).
+        let saved_poll = self.w_poll.take();
 
         let result = self.gen_mir_body_inner(body_id, info);
+
+        self.w_poll = saved_poll;
 
         self.w_locals = saved_locals;
         self.w_blocks = saved_blocks;
@@ -10513,6 +10685,983 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         self.walk_blocks(body_id)
     }
 
+    // ------------------------------------------------------------------
+    // Phase 8: async create/poll generation, payload marshaling
+    // ------------------------------------------------------------------
+
+    /// Whether a value of this type travels in a promise payload
+    /// directly (two u64 slots), as opposed to boxed in a struct.
+    fn payload_direct(&self, ty: &Type) -> bool {
+        if matches!(ty, Type::Void) {
+            return true;
+        }
+        if is_heap_type(ty) || matches!(ty, Type::Nullable(inner) if is_heap_type(inner)) {
+            return true;
+        }
+        let Some(leaves) = self.leaf_types(ty) else {
+            return false;
+        };
+        if leaves.len() > 2 {
+            return false;
+        }
+        let bytes: u64 = leaves
+            .iter()
+            .map(|leaf| match leaf {
+                BasicTypeEnum::IntType(t) => (t.get_bit_width() as u64).div_ceil(8),
+                BasicTypeEnum::FloatType(t) => {
+                    if t == &self.context.f32_type() { 4 } else { 8 }
+                }
+                BasicTypeEnum::PointerType(_) => 8,
+                _ => 8,
+            })
+            .sum();
+        bytes <= 16
+    }
+
+    /// The struct layout of a payload box for `ty`: a heap struct
+    /// with a single field holding the value in element layout.
+    fn payload_box_layout(&mut self, ty: &Type, span: Span) -> GResult<StructLayout<'ctx>> {
+        let key = LayoutKey::Object(format!("payload\u{1}{ty}"));
+        if let Some(layout) = self.layouts.get(&key) {
+            return Ok(layout.clone());
+        }
+        let layout = Self::compute_layout(
+            vec![("\u{1}v".to_string(), ty.clone())],
+            STRUCT_FIELDS_OFF,
+            0,
+            false,
+        );
+        self.layouts.insert(key.clone(), layout.clone());
+        let _ = span;
+        Ok(layout)
+    }
+
+    /// Allocate a payload box for `ty` and store `value` into it
+    /// (the value's references transfer to the box).
+    fn payload_box(&mut self, value: &TVal<'ctx>, span: Span) -> GResult<PointerValue<'ctx>> {
+        let layout = self.payload_box_layout(&value.ty, span)?;
+        let key = LayoutKey::Object(format!("payload\u{1}{}", value.ty));
+        let obj = self.struct_alloc(&key, span)?;
+        let field = layout.fields[0].clone();
+        let ptr = self.gep_bytes(obj, field.offset, "payload.field", span)?;
+        self.store_element(&field.ty, ptr, value, false, span)?;
+        Ok(obj)
+    }
+
+    /// Marshal a value into promise payload slots: (slot0, slot1,
+    /// mask) as i64 values plus a constant mask. The value's heap
+    /// references transfer to the payload (the caller retains first
+    /// when the value is borrowed and must stay alive).
+    fn marshal_payload(
+        &mut self,
+        value: &TVal<'ctx>,
+        span: Span,
+    ) -> GResult<(inkwell::values::IntValue<'ctx>, inkwell::values::IntValue<'ctx>, u64)> {
+        let i64t = self.context.i64_type();
+        let zero = i64t.const_zero();
+        let ty = value.ty.clone();
+        if matches!(ty, Type::Void) {
+            return Ok((zero, zero, 0));
+        }
+        if is_heap_type(&ty) || matches!(&ty, Type::Nullable(inner) if is_heap_type(inner)) {
+            let ptr = self.expect_heap(value, span)?;
+            let bits = be(self.builder.build_ptr_to_int(ptr, i64t, "payload.ptr"), span)?;
+            return Ok((bits, zero, 1));
+        }
+        if !self.payload_direct(&ty) {
+            let obj = self.payload_box(value, span)?;
+            let bits = be(self.builder.build_ptr_to_int(obj, i64t, "payload.box"), span)?;
+            return Ok((bits, zero, 1));
+        }
+        // Direct scalar payload: pack the leaves into two i64 slots.
+        let leaves = Self::flatten(&value.val);
+        let leaf_tys = self.leaf_types(&ty).unwrap_or_default();
+        let mut slots = [zero, zero];
+        let mut cursor = 0usize;
+        for (leaf, leaf_ty) in leaves.iter().zip(leaf_tys.iter()) {
+            match leaf_ty {
+                BasicTypeEnum::IntType(t) if t.get_bit_width() == 128 => {
+                    let v = leaf.into_int_value();
+                    let lo = be(self.builder.build_int_truncate(v, i64t, "payload.lo"), span)?;
+                    let shifted = be(
+                        self.builder.build_right_shift(
+                            v,
+                            t.const_int(64, false),
+                            false,
+                            "payload.shr",
+                        ),
+                        span,
+                    )?;
+                    let hi = be(self.builder.build_int_truncate(shifted, i64t, "payload.hi"), span)?;
+                    slots[cursor] = lo;
+                    slots[cursor + 1] = hi;
+                    cursor += 2;
+                }
+                BasicTypeEnum::IntType(t) => {
+                    let v = leaf.into_int_value();
+                    let bits = if t.get_bit_width() < 64 {
+                        be(self.builder.build_int_z_extend(v, i64t, "payload.zext"), span)?
+                    } else {
+                        v
+                    };
+                    slots[cursor] = bits;
+                    cursor += 1;
+                }
+                BasicTypeEnum::FloatType(t) => {
+                    let v = leaf.into_float_value();
+                    let bits = if *t == self.context.f32_type() {
+                        let as_int = be(
+                            self.builder.build_bit_cast(
+                                v,
+                                self.context.i32_type(),
+                                "payload.f32",
+                            ),
+                            span,
+                        )?
+                        .into_int_value();
+                        be(self.builder.build_int_z_extend(as_int, i64t, "payload.zext"), span)?
+                    } else {
+                        be(self.builder.build_bit_cast(v, i64t, "payload.f64"), span)?
+                            .into_int_value()
+                    };
+                    slots[cursor] = bits;
+                    cursor += 1;
+                }
+                BasicTypeEnum::PointerType(_) => {
+                    let p = leaf.into_pointer_value();
+                    let bits = be(self.builder.build_ptr_to_int(p, i64t, "payload.view"), span)?;
+                    slots[cursor] = bits;
+                    cursor += 1;
+                }
+                _ => {
+                    return err(span, format!("internal: cannot marshal a `{ty}` payload"));
+                }
+            }
+        }
+        Ok((slots[0], slots[1], 0))
+    }
+
+    /// Extract a value of type `ty` from promise payload slots. Heap
+    /// values are retained (the payload keeps its own references).
+    fn unmarshal_payload(
+        &mut self,
+        ty: &Type,
+        s0: inkwell::values::IntValue<'ctx>,
+        s1: inkwell::values::IntValue<'ctx>,
+        span: Span,
+    ) -> GResult<TVal<'ctx>> {
+        let i64t = self.context.i64_type();
+        if matches!(ty, Type::Void) {
+            return Ok(TVal::plain(Type::Void, Val::None));
+        }
+        if is_heap_type(ty) || matches!(ty, Type::Nullable(inner) if is_heap_type(inner)) {
+            let ptr = be(self.builder.build_int_to_ptr(s0, self.ptr_type(), "payload.ptr"), span)?;
+            self.call_retain(ptr, span)?;
+            return Ok(TVal::plain(ty.clone(), Val::Heap(ptr)));
+        }
+        if !self.payload_direct(ty) {
+            let layout = self.payload_box_layout(ty, span)?;
+            let obj = be(self.builder.build_int_to_ptr(s0, self.ptr_type(), "payload.box"), span)?;
+            let field = layout.fields[0].clone();
+            let ptr = self.gep_bytes(obj, field.offset, "payload.field", span)?;
+            let value = self.load_element(ty, ptr, true, span)?;
+            self.call_release(obj, span)?;
+            return Ok(value);
+        }
+        let slots = [s0, s1];
+        let leaf_tys = self.leaf_types(ty).unwrap_or_default();
+        let mut leaves: Vec<BasicValueEnum<'ctx>> = Vec::new();
+        let mut cursor = 0usize;
+        for leaf_ty in &leaf_tys {
+            match leaf_ty {
+                BasicTypeEnum::IntType(t) if t.get_bit_width() == 128 => {
+                    let lo = slots[cursor];
+                    let hi = slots[cursor + 1];
+                    cursor += 2;
+                    let lo128 = be(self.builder.build_int_z_extend(lo, *t, "payload.lo128"), span)?;
+                    let hi128 = be(self.builder.build_int_z_extend(hi, *t, "payload.hi128"), span)?;
+                    let shifted = be(
+                        self.builder.build_left_shift(hi128, t.const_int(64, false), "payload.shl"),
+                        span,
+                    )?;
+                    let v = be(self.builder.build_or(lo128, shifted, "payload.i128"), span)?;
+                    leaves.push(v.into());
+                }
+                BasicTypeEnum::IntType(t) => {
+                    let bits = slots[cursor];
+                    cursor += 1;
+                    let v = if t.get_bit_width() < 64 {
+                        be(self.builder.build_int_truncate(bits, *t, "payload.trunc"), span)?
+                    } else {
+                        bits
+                    };
+                    leaves.push(v.into());
+                }
+                BasicTypeEnum::FloatType(t) => {
+                    let bits = slots[cursor];
+                    cursor += 1;
+                    let v = if *t == self.context.f32_type() {
+                        let as32 = be(
+                            self.builder.build_int_truncate(bits, self.context.i32_type(), "payload.f32t"),
+                            span,
+                        )?;
+                        be(self.builder.build_bit_cast(as32, *t, "payload.f32"), span)?
+                    } else {
+                        be(self.builder.build_bit_cast(bits, *t, "payload.f64"), span)?
+                    };
+                    leaves.push(v);
+                }
+                BasicTypeEnum::PointerType(_) => {
+                    let bits = slots[cursor];
+                    cursor += 1;
+                    let p = be(self.builder.build_int_to_ptr(bits, self.ptr_type(), "payload.view"), span)?;
+                    leaves.push(p.into());
+                }
+                _ => {
+                    return err(span, format!("internal: cannot unmarshal a `{ty}` payload"));
+                }
+            }
+        }
+        let _ = i64t;
+        let val = self.unflatten(ty, &leaves);
+        Ok(TVal::plain(ty.clone(), val))
+    }
+
+    /// Poll a promise into (status, slot0, slot1): status 0 pending,
+    /// 1 fulfilled, 2 rejected.
+    fn poll_promise(
+        &mut self,
+        promise: PointerValue<'ctx>,
+        span: Span,
+    ) -> GResult<(
+        inkwell::values::IntValue<'ctx>,
+        inkwell::values::IntValue<'ctx>,
+        inkwell::values::IntValue<'ctx>,
+    )> {
+        let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
+        let i32t: BasicTypeEnum<'ctx> = self.context.i32_type().into();
+        let out = self.entry_alloca_bytes(24, "poll.out", span)?;
+        let status = self
+            .call_runtime(
+                "eris_promise_poll",
+                Some(i32t),
+                &[pt, pt],
+                &[promise.into(), out.into()],
+                span,
+            )?
+            .unwrap()
+            .into_int_value();
+        let i64t = self.context.i64_type();
+        let s0 = be(self.builder.build_load(i64t, out, "poll.s0"), span)?.into_int_value();
+        let s1p = self.gep_bytes(out, 8, "poll.s1p", span)?;
+        let s1 = be(self.builder.build_load(i64t, s1p, "poll.s1"), span)?.into_int_value();
+        Ok((status, s0, s1))
+    }
+
+    /// Await extraction shared by the sync `Await` op and the poll
+    /// `AwaitResult` op: branch on the promise's state — fulfilled
+    /// extracts the payload, rejected rethrows the error, pending
+    /// drives the scheduler once and retries (a still-pending
+    /// promise here is an internal error: suspension points poll
+    /// before yielding).
+    fn gen_await_extract(
+        &mut self,
+        promise: PointerValue<'ctx>,
+        dst_ty: &Type,
+        span: Span,
+    ) -> GResult<TVal<'ctx>> {
+        let i32t = self.context.i32_type();
+        // Result leaf slots, filled by the fulfilled branches.
+        let leaf_tys = self.leaf_types(dst_ty).unwrap_or_default();
+        let mut slots: Vec<PointerValue<'ctx>> = Vec::new();
+        for (i, leaf_ty) in leaf_tys.iter().enumerate() {
+            slots.push(self.entry_alloca(*leaf_ty, &format!("await.slot{i}"), span)?);
+        }
+        let (status, s0, s1) = self.poll_promise(promise, span)?;
+        let ok_bb = self.append_block("await.ok");
+        let rej_bb = self.append_block("await.rej");
+        let pend_bb = self.append_block("await.pend");
+        let join_bb = self.append_block("await.join");
+        be(
+            self.builder.build_switch(
+                status,
+                pend_bb,
+                &[
+                    (i32t.const_int(1, false), ok_bb),
+                    (i32t.const_int(2, false), rej_bb),
+                ],
+            ),
+            span,
+        )?;
+        // Fulfilled: extract into the slots.
+        self.builder.position_at_end(ok_bb);
+        let value = self.unmarshal_payload(dst_ty, s0, s1, span)?;
+        for (slot, leaf) in slots.iter().zip(Self::flatten(&value.val).iter()) {
+            be(self.builder.build_store(*slot, *leaf), span)?;
+        }
+        be(self.builder.build_unconditional_branch(join_bb), span)?;
+        // Rejected: rethrow the error (retained for the throw; the
+        // payload keeps its own reference).
+        self.builder.position_at_end(rej_bb);
+        let err_ptr = be(self.builder.build_int_to_ptr(s0, self.ptr_type(), "await.err"), span)?;
+        self.call_retain(err_ptr, span)?;
+        let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
+        self.call_runtime("eris_throw", None, &[pt], &[err_ptr.into()], span)?;
+        be(self.builder.build_unreachable(), span)?;
+        // Pending: drive once, then re-poll.
+        self.builder.position_at_end(pend_bb);
+        let i32b: BasicTypeEnum<'ctx> = i32t.into();
+        self.call_runtime("eris_sched_drive", Some(i32b), &[], &[], span)?;
+        let (status2, s0b, s1b) = self.poll_promise(promise, span)?;
+        let ok2_bb = self.append_block("await.ok2");
+        let rej2_bb = self.append_block("await.rej2");
+        let fail_bb = self.append_block("await.fail");
+        be(
+            self.builder.build_switch(
+                status2,
+                fail_bb,
+                &[
+                    (i32t.const_int(1, false), ok2_bb),
+                    (i32t.const_int(2, false), rej2_bb),
+                ],
+            ),
+            span,
+        )?;
+        self.builder.position_at_end(ok2_bb);
+        let value = self.unmarshal_payload(dst_ty, s0b, s1b, span)?;
+        for (slot, leaf) in slots.iter().zip(Self::flatten(&value.val).iter()) {
+            be(self.builder.build_store(*slot, *leaf), span)?;
+        }
+        be(self.builder.build_unconditional_branch(join_bb), span)?;
+        self.builder.position_at_end(rej2_bb);
+        let err_ptr = be(self.builder.build_int_to_ptr(s0b, self.ptr_type(), "await.err"), span)?;
+        self.call_retain(err_ptr, span)?;
+        self.call_runtime("eris_throw", None, &[pt], &[err_ptr.into()], span)?;
+        be(self.builder.build_unreachable(), span)?;
+        self.builder.position_at_end(fail_bb);
+        self.call_throw_error("awaited promise did not settle", span)?;
+        // Join: load the leaves back.
+        self.builder.position_at_end(join_bb);
+        let mut leaves: Vec<BasicValueEnum<'ctx>> = Vec::new();
+        for (slot, leaf_ty) in slots.iter().zip(leaf_tys.iter()) {
+            leaves.push(be(self.builder.build_load(*leaf_ty, *slot, "await.v"), span)?);
+        }
+        let val = self.unflatten(dst_ty, &leaves);
+        Ok(self.reg_temp(TVal::plain(dst_ty.clone(), val)))
+    }
+
+    /// Deep-mark a value's object graph as task-shared when the
+    /// value itself is a heap object (compound heap values are
+    /// single pointers, so this covers every heap case).
+    fn mark_value_shared(&mut self, value: &TVal<'ctx>, span: Span) -> GResult<()> {
+        if is_heap_type(&value.ty)
+            || matches!(&value.ty, Type::Nullable(inner) if is_heap_type(inner))
+        {
+            let ptr = self.expect_heap(value, span)?;
+            let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
+            self.call_runtime("eris_mark_shared", None, &[pt], &[ptr.into()], span)?;
+        }
+        Ok(())
+    }
+
+    /// Publish a stored value into a (possibly shared) container:
+    /// the runtime deep-marks the value iff the container is shared.
+    /// The shared-flag test is inlined (heap header flags word at
+    /// offset 40, `FLAG_SHARED` = 2 in the runtime) so an unshared
+    /// store costs only a load and a branch — no call.
+    fn mark_stored_value(
+        &mut self,
+        container: PointerValue<'ctx>,
+        value: &TVal<'ctx>,
+        span: Span,
+    ) -> GResult<()> {
+        if is_heap_type(&value.ty)
+            || matches!(&value.ty, Type::Nullable(inner) if is_heap_type(inner))
+        {
+            let ptr = self.expect_heap(value, span)?;
+            let i64t = self.context.i64_type();
+            let flags_ptr = self.gep_bytes(container, 40, "hdr.flags", span)?;
+            let flags = be(self.builder.build_load(i64t, flags_ptr, "flags"), span)?
+                .into_int_value();
+            let shared_bits = be(
+                self.builder.build_and(flags, i64t.const_int(2, false), "flags.shared"),
+                span,
+            )?;
+            let is_shared = be(
+                self.builder.build_int_compare(
+                    IntPredicate::NE,
+                    shared_bits,
+                    i64t.const_zero(),
+                    "is.shared",
+                ),
+                span,
+            )?;
+            let mark_bb = self.append_block("store.mark");
+            let join_bb = self.append_block("store.join");
+            be(self.builder.build_conditional_branch(is_shared, mark_bb, join_bb), span)?;
+            self.builder.position_at_end(mark_bb);
+            let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
+            self.call_runtime(
+                "eris_mark_shared_child",
+                None,
+                &[pt, pt],
+                &[container.into(), ptr.into()],
+                span,
+            )?;
+            be(self.builder.build_unconditional_branch(join_bb), span)?;
+            self.builder.position_at_end(join_bb);
+        }
+        Ok(())
+    }
+
+    /// The program-wide resume trampoline: re-posts a suspended
+    /// task frame when its promise settles, then drops the waiter's
+    /// frame reference.
+    fn ensure_resume_trampoline(&mut self, span: Span) -> GResult<FunctionValue<'ctx>> {
+        if let Some(f) = self.resume_trampoline {
+            return Ok(f);
+        }
+        let pt = self.ptr_type();
+        let ty = self.context.void_type().fn_type(&[pt.into()], false);
+        let f = self.module.add_function("__eris_resume", ty, None);
+        self.resume_trampoline = Some(f);
+        let saved_block = self.builder.get_insert_block();
+        let saved_fn = std::mem::replace(&mut self.current_fn, Some(f));
+        let entry = self.context.append_basic_block(f, "entry");
+        self.builder.position_at_end(entry);
+        let frame = f.get_nth_param(0).unwrap().into_pointer_value();
+        let ptt: BasicTypeEnum<'ctx> = pt.into();
+        self.call_runtime("eris_task_post", None, &[ptt], &[frame.into()], span)?;
+        self.call_runtime("eris_task_frame_release", None, &[ptt], &[frame.into()], span)?;
+        be(self.builder.build_return(None), span)?;
+        self.current_fn = saved_fn;
+        if let Some(block) = saved_block {
+            self.builder.position_at_end(block);
+        }
+        Ok(f)
+    }
+
+    /// The frame layout of an async body: (local, byte offset) per
+    /// frame local, plus the total frame size. `this` (slot kind)
+    /// reads the env slot instead of a locals slot.
+    fn frame_layout(&mut self, body_id: BodyId) -> (Vec<(LocalId, u64)>, u64) {
+        let body = &self.mir.bodies[body_id];
+        let mut out = Vec::new();
+        let mut units: u64 = 0;
+        for id in &body.frame_locals {
+            let local = &body.locals[*id];
+            if Some(*id) == body.this_local && local.kind == LocalKind::Slot {
+                out.push((*id, FRAME_ENV_OFF));
+                continue;
+            }
+            let offset = FRAME_LOCALS_OFF + 16 * units;
+            let n = if local.kind == LocalKind::Cell {
+                1
+            } else {
+                let ty = self.subst_type(&local.ty);
+                self.leaf_types(&ty).map(|l| l.len() as u64).unwrap_or(1)
+            };
+            units += n;
+            out.push((*id, offset));
+        }
+        (out, FRAME_LOCALS_OFF + 16 * units)
+    }
+
+    /// Generate the create + poll function pair for an async body.
+    /// `info` describes the create function (its LLVM function is
+    /// the one callers call; its return type is `Promise<T>`).
+    fn gen_async_body(
+        &mut self,
+        body_id: BodyId,
+        info: &FnInfo<'ctx>,
+        subst: HashMap<String, Type>,
+        class_ctx: Option<(String, Vec<Type>)>,
+    ) -> GResult<()> {
+        // The poll function: `void (frame)`.
+        let pt = self.ptr_type();
+        let poll_ty = self.context.void_type().fn_type(&[pt.into()], false);
+        self.fn_counter += 1;
+        let poll_fn = self.module.add_function(
+            &format!("{}_poll_{}", info.name.replace(' ', "_"), self.fn_counter),
+            poll_ty,
+            None,
+        );
+        let saved_subst = std::mem::replace(&mut self.type_subst, subst.clone());
+        let created = self.gen_create_body(body_id, info, poll_fn);
+        self.type_subst = saved_subst;
+        created?;
+        self.gen_poll_body(body_id, poll_fn, info, subst, class_ctx)
+    }
+
+    /// The create function body: allocate the task frame, publish
+    /// and store the environment + arguments, post the task, and
+    /// return its promise.
+    fn gen_create_body(
+        &mut self,
+        body_id: BodyId,
+        info: &FnInfo<'ctx>,
+        poll_fn: FunctionValue<'ctx>,
+    ) -> GResult<()> {
+        let saved_block = self.builder.get_insert_block();
+        let saved_fn = std::mem::replace(&mut self.current_fn, Some(info.llvm));
+        let saved_name = std::mem::replace(&mut self.current_fn_name, info.name.clone());
+        let saved_body = std::mem::replace(&mut self.w_body, body_id);
+        let span = self.mir.bodies[body_id].span;
+        let result = (|| {
+            let func = info.llvm;
+            let entry = self.context.append_basic_block(func, "entry");
+            self.builder.position_at_end(entry);
+            let (layout, frame_size) = self.frame_layout(body_id);
+            let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
+            let i64t: BasicTypeEnum<'ctx> = self.context.i64_type().into();
+            let frame = self
+                .call_runtime(
+                    "eris_task_frame_new",
+                    Some(pt),
+                    &[pt, i64t],
+                    &[
+                        poll_fn.as_global_value().as_pointer_value().into(),
+                        self.context.i64_type().const_int(frame_size, false).into(),
+                    ],
+                    span,
+                )?
+                .unwrap()
+                .into_pointer_value();
+            let raw_params: Vec<BasicValueEnum<'ctx>> = func.get_param_iter().collect();
+            let mut idx = 0usize;
+            let (prefix, capture_count, param_count, this_local) = {
+                let body = &self.mir.bodies[body_id];
+                (
+                    body.prefix.clone(),
+                    body.capture_count,
+                    body.param_count,
+                    body.this_local,
+                )
+            };
+            // Environment: the receiver (methods) or the closure
+            // environment. Published and retained for the frame.
+            match &prefix {
+                eris_mir::BodyPrefix::This | eris_mir::BodyPrefix::Env => {
+                    let env = raw_params[idx].into_pointer_value();
+                    idx += 1;
+                    self.call_runtime("eris_mark_shared", None, &[pt], &[env.into()], span)?;
+                    self.call_retain(env, span)?;
+                    self.store_ptr_at(frame, FRAME_ENV_OFF, env, span)?;
+                    let _ = capture_count;
+                    let _ = this_local;
+                }
+                eris_mir::BodyPrefix::None => {}
+            }
+            // Parameters: publish + retain each heap leaf, then
+            // store the leaves into the frame slots.
+            let first_param = match &prefix {
+                eris_mir::BodyPrefix::Env => capture_count,
+                eris_mir::BodyPrefix::This => 1,
+                eris_mir::BodyPrefix::None => 0,
+            };
+            let offsets: HashMap<LocalId, u64> = layout.iter().copied().collect();
+            for p in 0..param_count {
+                let local = first_param + p;
+                let pty = self.local_ty(local);
+                let leaves = self.leaf_types(&pty).unwrap_or_default();
+                let value = self.unflatten(&pty, &raw_params[idx..idx + leaves.len()]);
+                idx += leaves.len();
+                let value = TVal::plain(pty.clone(), value);
+                // Publish + retain heap leaves for the frame.
+                if is_heap_type(&pty)
+                    || matches!(&pty, Type::Nullable(inner) if is_heap_type(inner))
+                {
+                    let ptr = self.expect_heap(&value, span)?;
+                    self.call_runtime("eris_mark_shared", None, &[pt], &[ptr.into()], span)?;
+                    self.call_retain(ptr, span)?;
+                }
+                let base = offsets[&local];
+                let flat = Self::flatten(&value.val);
+                for (j, leaf) in flat.iter().enumerate() {
+                    let slot = self.gep_bytes(frame, base + 16 * j as u64, "frame.param", span)?;
+                    be(self.builder.build_store(slot, *leaf), span)?;
+                }
+            }
+            let promise = self
+                .call_runtime(
+                    "eris_task_frame_promise",
+                    Some(pt),
+                    &[pt],
+                    &[frame.into()],
+                    span,
+                )?
+                .unwrap()
+                .into_pointer_value();
+            // The caller owns a reference to the promise (the frame
+            // keeps its own, released when the task finishes).
+            self.call_retain(promise, span)?;
+            self.call_runtime("eris_task_post", None, &[pt], &[frame.into()], span)?;
+            be(self.builder.build_return(Some(&promise)), span)?;
+            Ok(())
+        })();
+        self.current_fn = saved_fn;
+        self.current_fn_name = saved_name;
+        self.w_body = saved_body;
+        if let Some(block) = saved_block {
+            self.builder.position_at_end(block);
+        }
+        result
+    }
+
+    /// Generate a poll function body (the async state machine),
+    /// mirroring `gen_mir_body`'s state discipline.
+    fn gen_poll_body(
+        &mut self,
+        body_id: BodyId,
+        poll_fn: FunctionValue<'ctx>,
+        info: &FnInfo<'ctx>,
+        subst: HashMap<String, Type>,
+        class_ctx: Option<(String, Vec<Type>)>,
+    ) -> GResult<()> {
+        let saved_block = self.builder.get_insert_block();
+        let saved_fn = self.current_fn;
+        let saved_fn_name = self.current_fn_name.clone();
+        let body_ret = {
+            let raw = &self.mir.bodies[body_id].ret_ty;
+            subst_type_map(raw, &subst)
+        };
+        let saved_ret = std::mem::replace(&mut self.ret_ty, body_ret);
+        let saved_out = self.ret_out.take();
+        let saved_temps = std::mem::take(&mut self.temps);
+        let saved_subst = std::mem::replace(&mut self.type_subst, subst);
+        let saved_class = std::mem::replace(&mut self.current_class, class_ctx);
+        let saved_locals = std::mem::take(&mut self.w_locals);
+        let saved_blocks = std::mem::take(&mut self.w_blocks);
+        let saved_exc = std::mem::take(&mut self.w_exc);
+        let saved_ltemps = std::mem::take(&mut self.w_local_temps);
+        let saved_ldecl = std::mem::take(&mut self.w_local_decl);
+        let saved_finfos = std::mem::take(&mut self.w_fn_infos);
+        let saved_this = self.w_this.take();
+        let saved_body = std::mem::replace(&mut self.w_body, body_id);
+        let saved_splice = self.w_in_splice;
+        self.w_in_splice = false;
+        let saved_poll = self.w_poll.take();
+        let saved_preamble = self.w_main_preamble;
+        self.w_main_preamble = false;
+
+        let poll_info = FnInfo {
+            llvm: poll_fn,
+            name: info.name.clone(),
+            param_names: Vec::new(),
+            param_tys: Vec::new(),
+            param_defaults: Vec::new(),
+            ret: Type::Void,
+            rest: None,
+        };
+        let result = self.gen_poll_body_inner(body_id, &poll_info);
+
+        self.w_poll = saved_poll;
+        self.w_locals = saved_locals;
+        self.w_blocks = saved_blocks;
+        self.w_exc = saved_exc;
+        self.w_local_temps = saved_ltemps;
+        self.w_local_decl = saved_ldecl;
+        self.w_fn_infos = saved_finfos;
+        self.w_this = saved_this;
+        self.w_body = saved_body;
+        self.w_in_splice = saved_splice;
+        self.w_main_preamble = saved_preamble;
+        self.temps = saved_temps;
+        self.ret_ty = saved_ret;
+        self.ret_out = saved_out;
+        self.type_subst = saved_subst;
+        self.current_class = saved_class;
+        self.current_fn = saved_fn;
+        self.current_fn_name = saved_fn_name;
+        if let Some(block) = saved_block {
+            self.builder.position_at_end(block);
+        }
+        result
+    }
+
+    fn gen_poll_body_inner(
+        &mut self,
+        body_id: BodyId,
+        info: &FnInfo<'ctx>,
+    ) -> GResult<()> {
+        let func = info.llvm;
+        self.current_fn = Some(func);
+        self.current_fn_name = info.name.clone();
+        let body = &self.mir.bodies[body_id];
+        let span = body.span;
+        let n_locals = body.locals.len();
+        let prefix = body.prefix.clone();
+        let capture_count = body.capture_count;
+        let param_count = body.param_count;
+        let this_local = body.this_local;
+        let async_states = body.async_states.clone();
+        self.w_locals = (0..n_locals).map(|_| None).collect();
+        // The entry block is the dispatcher; MIR blocks follow.
+        let entry = self.context.append_basic_block(func, "entry");
+        self.w_blocks = (0..body.blocks.len())
+            .map(|_| self.context.append_basic_block(func, "bb"))
+            .collect();
+        let reject_bb = self.context.append_basic_block(func, "poll.reject");
+        let dead_bb = self.context.append_basic_block(func, "poll.dead");
+        self.builder.position_at_end(entry);
+        let frame = func.get_nth_param(0).unwrap().into_pointer_value();
+        let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
+        // Handler state (entry allocas).
+        let i32t = self.context.i32_type();
+        let seg_count = self.entry_alloca(i32t.into(), "poll.segcount", span)?;
+        be(self.builder.build_store(seg_count, i32t.const_zero()), span)?;
+        let seg_buf = self.entry_alloca_bytes(256, "poll.segbuf", span)?;
+        let seg_slot = self.entry_alloca(pt, "poll.segslot", span)?;
+        be(self.builder.build_store(seg_slot, self.ptr_type().const_null()), span)?;
+        let root_buf = self.entry_alloca_bytes(256, "poll.rootbuf", span)?;
+        let root_slot = self.entry_alloca(pt, "poll.rootslot", span)?;
+        be(self.builder.build_store(root_slot, self.ptr_type().const_null()), span)?;
+        self.w_poll = Some(PollState {
+            frame,
+            seg_count,
+            seg_buf,
+            seg_slot,
+            root_buf,
+            root_slot,
+            reject_bb,
+        });
+        // Segment `CatchValue` reads go through the segment slot.
+        for (b, landing) in body.block_landing.iter().enumerate() {
+            let _ = b;
+            if let Some(landing) = landing {
+                self.w_exc.insert(*landing, seg_slot);
+            }
+        }
+        // Install the frame locals' storage.
+        let (layout, _) = self.frame_layout(body_id);
+        for (local, offset) in &layout {
+            let local = *local;
+            let offset = *offset;
+            let ty = self.local_ty(local);
+            let kind = self.mir.bodies[body_id].locals[local].kind;
+            match kind {
+                LocalKind::Cell => {
+                    let slot = self.gep_bytes(frame, offset, "frame.cell", span)?;
+                    self.w_locals[local] = Some(LocalInfo::Cell { ty, ptr_slot: slot });
+                }
+                LocalKind::Slot => {
+                    let leaves = self.leaf_types(&ty).unwrap_or_default();
+                    let mut slots = Vec::new();
+                    for j in 0..leaves.len() {
+                        slots.push(self.gep_bytes(
+                            frame,
+                            offset + 16 * j as u64,
+                            "frame.slot",
+                            span,
+                        )?);
+                    }
+                    self.w_locals[local] = Some(LocalInfo::Slot(VarInfo::slotted(ty, slots)));
+                }
+            }
+        }
+        // Root handler + dispatch.
+        self.call_runtime(
+            "eris_exc_push",
+            None,
+            &[pt, pt],
+            &[root_buf.into(), root_slot.into()],
+            span,
+        )?;
+        let setjmp = self.setjmp_fn();
+        let result = be(self.builder.build_call(setjmp, &[root_buf.into()], "setjmp"), span)?
+            .try_as_basic_value()
+            .basic()
+            .unwrap()
+            .into_int_value();
+        let is_normal = be(
+            self.builder.build_int_compare(
+                IntPredicate::EQ,
+                result,
+                i32t.const_zero(),
+                "poll.normal",
+            ),
+            span,
+        )?;
+        let dispatch_bb = self.context.append_basic_block(func, "poll.dispatch");
+        be(self.builder.build_conditional_branch(is_normal, dispatch_bb, reject_bb), span)?;
+        self.builder.position_at_end(dispatch_bb);
+        let state_ptr = self.gep_bytes(frame, FRAME_STATE_OFF, "frame.state", span)?;
+        let state = be(self.builder.build_load(i32t, state_ptr, "state"), span)?.into_int_value();
+        let mut cases: Vec<(inkwell::values::IntValue<'ctx>, BasicBlock<'ctx>)> = Vec::new();
+        for (i, block) in async_states.iter().enumerate() {
+            cases.push((i32t.const_int(i as u64, false), self.w_blocks[*block]));
+        }
+        be(self.builder.build_switch(state, dead_bb, &cases), span)?;
+        self.builder.position_at_end(dead_bb);
+        be(self.builder.build_unreachable(), span)?;
+        // The rejection epilogue.
+        self.builder.position_at_end(reject_bb);
+        let err = be(self.builder.build_load(self.ptr_type(), root_slot, "poll.err"), span)?
+            .into_pointer_value();
+        let promise = self.load_ptr_at(frame, FRAME_PROMISE_OFF, span)?;
+        self.call_runtime(
+            "eris_promise_reject",
+            None,
+            &[pt, pt],
+            &[promise.into(), err.into()],
+            span,
+        )?;
+        if matches!(prefix, eris_mir::BodyPrefix::Env) {
+            let env = self.load_ptr_at(frame, FRAME_ENV_OFF, span)?;
+            self.call_release(env, span)?;
+        }
+        self.call_runtime("eris_task_finish", None, &[pt], &[frame.into()], span)?;
+        self.call_runtime("eris_task_frame_release", None, &[pt], &[frame.into()], span)?;
+        be(self.builder.build_return(None), span)?;
+
+        // ---- state-0 bindings (in the first MIR block) ----
+        self.builder.position_at_end(self.w_blocks[0]);
+        match &prefix {
+            eris_mir::BodyPrefix::Env => {
+                let env = self.load_ptr_at(frame, FRAME_ENV_OFF, span)?;
+                for i in 0..capture_count {
+                    let cell = self.load_ptr_at(env, 64 + (i as u64) * 8, span)?;
+                    self.ensure_local(i, span)?;
+                    if let Some(LocalInfo::Cell { ptr_slot, .. }) = self.w_locals[i] {
+                        be(self.builder.build_store(ptr_slot, cell), span)?;
+                    }
+                }
+            }
+            eris_mir::BodyPrefix::This => {
+                self.w_this = this_local;
+                // A boxed `this` (captured by a closure) gets its
+                // cell created once, here, from the env slot.
+                if let Some(this_id) = this_local {
+                    let kind = self.mir.bodies[body_id].locals[this_id].kind;
+                    if kind == LocalKind::Cell {
+                        let this_ty = self.local_ty(this_id);
+                        let this_ptr = self.load_ptr_at(frame, FRAME_ENV_OFF, span)?;
+                        let value = TVal::plain(this_ty.clone(), Val::Heap(this_ptr));
+                        let cell = self.new_cell(&this_ty, &value, span)?;
+                        if let Some(LocalInfo::Cell { ptr_slot, .. }) = self.w_locals[this_id] {
+                            be(self.builder.build_store(ptr_slot, cell), span)?;
+                        }
+                    }
+                }
+            }
+            eris_mir::BodyPrefix::None => {}
+        }
+        // Boxed parameters get their cells created once, here: the
+        // frame holds the parameter value; the cell takes ownership
+        // of it, and the cell pointer replaces it in the frame slot.
+        let first_param = match &prefix {
+            eris_mir::BodyPrefix::Env => capture_count,
+            eris_mir::BodyPrefix::This => 1,
+            eris_mir::BodyPrefix::None => 0,
+        };
+        let offsets: HashMap<LocalId, u64> = layout.iter().copied().collect();
+        for p in 0..param_count {
+            let local = first_param + p;
+            let kind = self.mir.bodies[body_id].locals[local].kind;
+            if kind != LocalKind::Cell {
+                continue;
+            }
+            let pty = self.local_ty(local);
+            let base = offsets[&local];
+            let leaves = self.leaf_types(&pty).unwrap_or_default();
+            let mut slots = Vec::new();
+            for j in 0..leaves.len() {
+                slots.push(self.gep_bytes(frame, base + 16 * j as u64, "frame.param", span)?);
+            }
+            let var = VarInfo::slotted(pty.clone(), slots);
+            let val = self.load_leaves(&pty, &var.slots, span)?;
+            let value = TVal::plain(pty.clone(), val);
+            let cell = self.new_cell(&pty, &value, span)?;
+            let cell_slot = self.gep_bytes(frame, base, "frame.cell", span)?;
+            be(self.builder.build_store(cell_slot, cell), span)?;
+        }
+
+        self.walk_blocks(body_id)
+    }
+
+    /// The per-segment handler prologue emitted at the start of
+    /// every MIR block of a poll function: drop the previous
+    /// segment's handler, then install this block's (from
+    /// `block_landing`) so a throw lands in the right catch block.
+    fn poll_segment_prologue(&mut self, block_idx: usize, span: Span) -> GResult<()> {
+        let poll = self.w_poll.clone().unwrap();
+        let i32t = self.context.i32_type();
+        let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
+        let cnt = be(self.builder.build_load(i32t, poll.seg_count, "seg.cnt"), span)?
+            .into_int_value();
+        let has = be(
+            self.builder.build_int_compare(IntPredicate::NE, cnt, i32t.const_zero(), "seg.has"),
+            span,
+        )?;
+        let pop_bb = self.append_block("seg.pop");
+        let join_bb = self.append_block("seg.join");
+        be(self.builder.build_conditional_branch(has, pop_bb, join_bb), span)?;
+        self.builder.position_at_end(pop_bb);
+        self.call_runtime("eris_exc_pop", None, &[], &[], span)?;
+        be(self.builder.build_store(poll.seg_count, i32t.const_zero()), span)?;
+        be(self.builder.build_unconditional_branch(join_bb), span)?;
+        self.builder.position_at_end(join_bb);
+        let landing = self.mir.bodies[self.w_body].block_landing.get(block_idx).copied().flatten();
+        if let Some(landing) = landing {
+            self.call_runtime(
+                "eris_exc_push",
+                None,
+                &[pt, pt],
+                &[poll.seg_buf.into(), poll.seg_slot.into()],
+                span,
+            )?;
+            be(self.builder.build_store(poll.seg_count, i32t.const_int(1, false)), span)?;
+            let setjmp = self.setjmp_fn();
+            let result = be(self.builder.build_call(setjmp, &[poll.seg_buf.into()], "setjmp"), span)?
+                .try_as_basic_value()
+                .basic()
+                .unwrap()
+                .into_int_value();
+            let is_normal = be(
+                self.builder.build_int_compare(
+                    IntPredicate::EQ,
+                    result,
+                    i32t.const_zero(),
+                    "seg.normal",
+                ),
+                span,
+            )?;
+            let cont_bb = self.append_block("seg.cont");
+            let land_bb = self.append_block("seg.land");
+            be(self.builder.build_conditional_branch(is_normal, cont_bb, land_bb), span)?;
+            self.builder.position_at_end(land_bb);
+            // The runtime consumed the segment handler on delivery.
+            be(self.builder.build_store(poll.seg_count, i32t.const_zero()), span)?;
+            let target = self.w_blocks[landing];
+            be(self.builder.build_unconditional_branch(target), span)?;
+            self.builder.position_at_end(cont_bb);
+        }
+        Ok(())
+    }
+
+    /// Pop this invocation's segment handler (if any) and the root
+    /// handler: used by the suspend and resolve exits of a poll
+    /// function.
+    fn poll_unwind_handlers(&mut self, span: Span) -> GResult<()> {
+        let poll = self.w_poll.clone().unwrap();
+        let i32t = self.context.i32_type();
+        let cnt = be(self.builder.build_load(i32t, poll.seg_count, "seg.cnt"), span)?
+            .into_int_value();
+        let has = be(
+            self.builder.build_int_compare(IntPredicate::NE, cnt, i32t.const_zero(), "seg.has"),
+            span,
+        )?;
+        let pop_bb = self.append_block("seg.pop");
+        let join_bb = self.append_block("seg.join");
+        be(self.builder.build_conditional_branch(has, pop_bb, join_bb), span)?;
+        self.builder.position_at_end(pop_bb);
+        self.call_runtime("eris_exc_pop", None, &[], &[], span)?;
+        be(self.builder.build_unconditional_branch(join_bb), span)?;
+        self.builder.position_at_end(join_bb);
+        self.call_runtime("eris_exc_pop", None, &[], &[], span)?;
+        Ok(())
+    }
+
     /// Bind a borrowed parameter/receiver value to a local: the
     /// value is retained so the local owns a reference (released by
     /// the body's explicit scope-exit releases), or moved into a
@@ -10551,6 +11700,10 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                 break;
             }
             self.builder.position_at_end(self.w_blocks[b]);
+            if self.w_poll.is_some() && !self.w_in_splice {
+                let span = self.mir.bodies[body_id].blocks[b].term.span;
+                self.poll_segment_prologue(b, span)?;
+            }
             let stmts = self.mir.bodies[body_id].blocks[b].stmts.clone();
             for stmt in &stmts {
                 if self.terminated() {
@@ -10788,7 +11941,58 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                 }
             }
             MirStmtKind::HandlerPop => {
-                self.call_runtime("eris_exc_pop", None, &[], &[], span)?;
+                // Inside a poll function the segment prologue owns
+                // handler pushes/pops (a `Setjmp` terminator became a
+                // plain goto), so the explicit pops are no-ops there
+                // — except inside splices, which keep real handlers.
+                if self.w_poll.is_none() || self.w_in_splice {
+                    self.call_runtime("eris_exc_pop", None, &[], &[], span)?;
+                }
+            }
+            MirStmtKind::GuardObj(local) => {
+                let value = self.val_of(*local, span)?;
+                let ptr = self.expect_heap(&value, span)?;
+                let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
+                self.call_runtime("eris_op_lock", None, &[pt], &[ptr.into()], span)?;
+            }
+            MirStmtKind::GuardCell(local) => {
+                let var = self.local_var(*local, span)?;
+                if let Some(cell) = var.cell {
+                    let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
+                    self.call_runtime("eris_op_lock", None, &[pt], &[cell.into()], span)?;
+                }
+            }
+            MirStmtKind::GuardGlobal(name) => {
+                let shared = self
+                    .mir
+                    .globals
+                    .iter()
+                    .find(|g| &g.name == name)
+                    .map(|g| g.shared)
+                    .unwrap_or(false);
+                if shared {
+                    let key = self.context.i64_type().const_int(fnv1a(name.as_bytes()), false);
+                    let i64t: BasicTypeEnum<'ctx> = self.context.i64_type().into();
+                    self.call_runtime("eris_area_lock", None, &[i64t], &[key.into()], span)?;
+                }
+            }
+            MirStmtKind::GuardStatic { class, field } => {
+                let marked = self
+                    .mir
+                    .shared_statics
+                    .iter()
+                    .any(|(c, f)| c == class && f == field);
+                if marked {
+                    let key = self
+                        .context
+                        .i64_type()
+                        .const_int(fnv1a(format!("{class}.{field}").as_bytes()), false);
+                    let i64t: BasicTypeEnum<'ctx> = self.context.i64_type().into();
+                    self.call_runtime("eris_area_lock", None, &[i64t], &[key.into()], span)?;
+                }
+            }
+            MirStmtKind::Unguard => {
+                self.call_runtime("eris_op_unlock", None, &[], &[], span)?;
             }
             MirStmtKind::DeclareLocal(local) => {
                 let local = *local;
@@ -10926,6 +12130,57 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                     self.builder.position_at_end(cont);
                     return Ok(());
                 }
+                if self.w_poll.is_some() {
+                    // Async completion: resolve the task's promise
+                    // with the (transferred) result, release the
+                    // closure environment, and finish the frame.
+                    let poll = self.w_poll.clone().unwrap();
+                    let frame = poll.frame;
+                    let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
+                    let i64t: BasicTypeEnum<'ctx> = self.context.i64_type().into();
+                    let z = self.context.i64_type().const_zero();
+                    let promise = self.load_ptr_at(frame, FRAME_PROMISE_OFF, span)?;
+                    if let Some(v) = &value {
+                        let v = v.clone();
+                        self.consume_temp(&v);
+                        self.mark_value_shared(&v, span)?;
+                        let (s0, s1, mask) = self.marshal_payload(&v, span)?;
+                        let mask_v = self.context.i64_type().const_int(mask, false);
+                        self.call_runtime(
+                            "eris_promise_resolve",
+                            None,
+                            &[pt, i64t, i64t, i64t],
+                            &[promise.into(), s0.into(), s1.into(), mask_v.into()],
+                            span,
+                        )?;
+                    } else {
+                        self.call_runtime(
+                            "eris_promise_resolve",
+                            None,
+                            &[pt, i64t, i64t, i64t],
+                            &[promise.into(), z.into(), z.into(), z.into()],
+                            span,
+                        )?;
+                    }
+                    if matches!(
+                        self.mir.bodies[self.w_body].prefix,
+                        eris_mir::BodyPrefix::Env
+                    ) {
+                        let env = self.load_ptr_at(frame, FRAME_ENV_OFF, span)?;
+                        self.call_release(env, span)?;
+                    }
+                    self.poll_unwind_handlers(span)?;
+                    self.call_runtime("eris_task_finish", None, &[pt], &[frame.into()], span)?;
+                    self.call_runtime(
+                        "eris_task_frame_release",
+                        None,
+                        &[pt],
+                        &[frame.into()],
+                        span,
+                    )?;
+                    be(self.builder.build_return(None), span)?;
+                    return Ok(());
+                }
                 let ret_ty = self.ret_ty.clone();
                 if ret_ty == Type::Void {
                     if let Some(v) = &value {
@@ -11038,6 +12293,57 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                 let l = self.w_blocks[*landing];
                 be(self.builder.build_conditional_branch(is_normal, n, l), span)?;
             }
+            MirTermKind::Suspend { promise, next, state } => {
+                let Some(poll) = self.w_poll.clone() else {
+                    return err(span, "internal: suspend outside a poll body");
+                };
+                let frame = poll.frame;
+                let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
+                let promise_val = self.val_of(*promise, span)?;
+                let promise_ptr = self.expect_heap(&promise_val, span)?;
+                let (status, _, _) = self.poll_promise(promise_ptr, span)?;
+                let i32t = self.context.i32_type();
+                let settled = be(
+                    self.builder.build_int_compare(
+                        IntPredicate::NE,
+                        status,
+                        i32t.const_zero(),
+                        "susp.settled?",
+                    ),
+                    span,
+                )?;
+                let settled_bb = self.append_block("susp.settled");
+                let pending_bb = self.append_block("susp.pending");
+                be(self.builder.build_conditional_branch(settled, settled_bb, pending_bb), span)?;
+                self.builder.position_at_end(settled_bb);
+                let target = self.w_blocks[*next];
+                be(self.builder.build_unconditional_branch(target), span)?;
+                self.builder.position_at_end(pending_bb);
+                let state_ptr = self.gep_bytes(frame, FRAME_STATE_OFF, "frame.state", span)?;
+                be(
+                    self.builder
+                        .build_store(state_ptr, i32t.const_int(*state as u64, false)),
+                    span,
+                )?;
+                self.call_runtime("eris_task_frame_retain", None, &[pt], &[frame.into()], span)?;
+                let trampoline = self.ensure_resume_trampoline(span)?;
+                self.call_runtime(
+                    "eris_promise_on_settle",
+                    None,
+                    &[pt, pt, pt],
+                    &[
+                        promise_ptr.into(),
+                        trampoline.as_global_value().as_pointer_value().into(),
+                        frame.into(),
+                    ],
+                    span,
+                )?;
+                self.poll_unwind_handlers(span)?;
+                be(self.builder.build_return(None), span)?;
+            }
+            MirTermKind::Dispatch => {
+                return err(span, "internal: Dispatch terminator reached code generation");
+            }
             MirTermKind::Unreachable => {
                 be(self.builder.build_unreachable(), span)?;
             }
@@ -11145,9 +12451,19 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                     UpdateOperator::Decrement => -1i64,
                 };
                 let var = self.local_var(*local, span)?;
+                // A boxed (captured) variable may be task-shared:
+                // the read-modify-write runs under the cell's op
+                // lock (a no-op unless the cell is shared).
+                let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
+                if let Some(cell) = var.cell {
+                    self.call_runtime("eris_op_lock", None, &[pt], &[cell.into()], span)?;
+                }
                 let old = self.load_var(&var, span)?;
                 let new = self.bumped(&old, delta, span)?;
                 self.store_var(&var, new.clone(), span)?;
+                if var.cell.is_some() {
+                    self.call_runtime("eris_op_unlock", None, &[], &[], span)?;
+                }
                 Ok(if *prefix { new } else { old })
             }
             MirOp::UpdateProp { obj, prop, op, prefix } => {
@@ -11156,7 +12472,18 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                     UpdateOperator::Decrement => -1i64,
                 };
                 let obj = self.val_of(*obj, span)?;
-                match prop {
+                // The object may be task-shared: the whole
+                // read-modify-write runs under its op lock (a no-op
+                // unless the object is shared).
+                let obj_ptr = if is_heap_type(&obj.ty) {
+                    let ptr = self.expect_heap(&obj, span)?;
+                    let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
+                    self.call_runtime("eris_op_lock", None, &[pt], &[ptr.into()], span)?;
+                    Some(ptr)
+                } else {
+                    None
+                };
+                let result = match prop {
                     MirProp::Computed(index) => {
                         let Type::Array(elem) = obj.ty.clone() else {
                             return unsupported(span, "`++`/`--` on this target");
@@ -11182,7 +12509,11 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                             unsupported(span, "`++`/`--` on this target")
                         }
                     }
+                };
+                if obj_ptr.is_some() {
+                    self.call_runtime("eris_op_unlock", None, &[], &[], span)?;
                 }
+                result
             }
             MirOp::ArrayLiteral { elems, tuple } => {
                 self.gen_array_literal(elems, tuple.clone(), &dst_ty, span)
@@ -11400,6 +12731,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                 let elem_ptr = self.array_elem_ptr(arr_ptr, idx, &elem_ty, span)?;
                 let value = self.val_of(*value, span)?;
                 self.store_element(&elem_ty, elem_ptr, &value, *release_old, span)?;
+                self.mark_stored_value(arr_ptr, &value, span)?;
                 Ok(TVal::plain(Type::Void, Val::None))
             }
             MirOp::BoundsCheck { arr, index } => {
@@ -11500,6 +12832,100 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
             MirOp::Splice { body } => {
                 let bindings: Vec<Option<TVal<'ctx>>> = Vec::new();
                 self.gen_spliced_body(*body, &bindings, span)
+            }
+            MirOp::Await { promise } => {
+                let pv = self.val_of(*promise, span)?;
+                let ptr = self.expect_heap(&pv, span)?;
+                self.gen_await_extract(ptr, dst_ty, span)
+            }
+            MirOp::AwaitResult { promise } => {
+                let pv = self.val_of(*promise, span)?;
+                let ptr = self.expect_heap(&pv, span)?;
+                self.gen_await_extract(ptr, dst_ty, span)
+            }
+            MirOp::PromiseCall { method, args } => {
+                let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
+                let i64t: BasicTypeEnum<'ctx> = self.context.i64_type().into();
+                match method.as_str() {
+                    "resolve" => {
+                        let value = self.val_of(args[0], span)?;
+                        let promise = self
+                            .call_runtime("eris_promise_new", Some(pt), &[], &[], span)?
+                            .unwrap()
+                            .into_pointer_value();
+                        if !matches!(value.ty, Type::Void) {
+                            self.consume_temp(&value);
+                            self.retain_val(&value, span)?;
+                            self.mark_value_shared(&value, span)?;
+                            let (s0, s1, mask) = self.marshal_payload(&value, span)?;
+                            let mask_v = self.context.i64_type().const_int(mask, false);
+                            self.call_runtime(
+                                "eris_promise_resolve",
+                                None,
+                                &[pt, i64t, i64t, i64t],
+                                &[promise.into(), s0.into(), s1.into(), mask_v.into()],
+                                span,
+                            )?;
+                        } else {
+                            let z = self.context.i64_type().const_zero();
+                            self.call_runtime(
+                                "eris_promise_resolve",
+                                None,
+                                &[pt, i64t, i64t, i64t],
+                                &[promise.into(), z.into(), z.into(), z.into()],
+                                span,
+                            )?;
+                        }
+                        Ok(self.reg_temp(TVal::plain(dst_ty.clone(), Val::Heap(promise))))
+                    }
+                    "all" | "race" => {
+                        let race = method == "race";
+                        let arr_val = self.val_of(args[0], span)?;
+                        let arr = self.expect_heap(&arr_val, span)?;
+                        // The element type T: dst is Promise<Array<T>>
+                        // for all, Promise<T> for race.
+                        let elem = match dst_ty {
+                            Type::Named(name, targs) if name == "Promise" => {
+                                match targs.first() {
+                                    Some(Type::Array(elem)) if !race => (**elem).clone(),
+                                    Some(t) => t.clone(),
+                                    None => Type::Void,
+                                }
+                            }
+                            _ => Type::Void,
+                        };
+                        if !race && !self.payload_direct(&elem) {
+                            return unsupported(
+                                span,
+                                &format!(
+                                    "Promise.all over `{elem}` results (payload too large); \
+                                     await the promises individually"
+                                ),
+                            );
+                        }
+                        let (esize, ekind) = elem_layout(&elem).unwrap_or((8, EK_HEAP));
+                        let result = self
+                            .call_runtime(
+                                "eris_promise_all",
+                                Some(pt),
+                                &[pt, i64t, i64t, self.context.i8_type().into()],
+                                &[
+                                    arr.into(),
+                                    self.context.i64_type().const_int(esize, false).into(),
+                                    self.context.i64_type().const_int(ekind as u64, false).into(),
+                                    self.context
+                                        .i8_type()
+                                        .const_int(u64::from(race), false)
+                                        .into(),
+                                ],
+                                span,
+                            )?
+                            .unwrap()
+                            .into_pointer_value();
+                        Ok(self.reg_temp(TVal::plain(dst_ty.clone(), Val::Heap(result))))
+                    }
+                    _ => unsupported(span, &format!("Promise.{method}")),
+                }
             }
             MirOp::PanicMsg(message) => {
                 self.call_panic_msg(message, span)?;
@@ -11723,6 +13149,12 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                 return self.gen_call_member(unwrapped, prop, args, false, dst_ty, span);
             }
         }
+        if let Type::Named(cname, targs) = &obj.ty {
+            if cname == "Channel" {
+                let targs = targs.clone();
+                return self.gen_channel_call(&obj, &name, &targs, args, dst_ty, span);
+            }
+        }
         let result = self.dispatch_method(obj, &name, args, span, dst_ty)?;
         // Method arguments are borrowed by the dispatch (the bodies
         // retain what they keep); the caller's argument temporaries
@@ -11742,6 +13174,57 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
             }
         }
         Ok(result)
+    }
+
+    /// `Channel<T>` methods (Phase 8): values travel as `T?`
+    /// payloads; receive returns a promise that resolves with the
+    /// value, or with null once the channel is closed and drained.
+    fn gen_channel_call(
+        &mut self,
+        obj: &TVal<'ctx>,
+        name: &str,
+        targs: &[Type],
+        args: &[MirCallArg],
+        dst_ty: &Type,
+        span: Span,
+    ) -> GResult<TVal<'ctx>> {
+        let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
+        let i64t: BasicTypeEnum<'ctx> = self.context.i64_type().into();
+        let chan = self.expect_heap(obj, span)?;
+        match name {
+            "send" => {
+                let elem = targs.first().cloned().unwrap_or(Type::Void);
+                let nullable = Type::Nullable(Box::new(elem));
+                let MirCallArg::Value(id) = args[0] else {
+                    return err(span, "internal: channel send without a value");
+                };
+                let value = self.val_of(id, span)?;
+                self.consume_temp(&value);
+                let value = self.convert(value, &nullable, span)?;
+                let (s0, s1, mask) = self.marshal_payload(&value, span)?;
+                let mask_v = self.context.i64_type().const_int(mask, false);
+                self.call_runtime(
+                    "eris_channel_send",
+                    None,
+                    &[pt, i64t, i64t, i64t],
+                    &[chan.into(), s0.into(), s1.into(), mask_v.into()],
+                    span,
+                )?;
+                Ok(TVal::plain(Type::Void, Val::None))
+            }
+            "receive" => {
+                let promise = self
+                    .call_runtime("eris_channel_receive", Some(pt), &[pt], &[chan.into()], span)?
+                    .unwrap()
+                    .into_pointer_value();
+                Ok(self.reg_temp(TVal::plain(dst_ty.clone(), Val::Heap(promise))))
+            }
+            "close" => {
+                self.call_runtime("eris_channel_close", None, &[pt], &[chan.into()], span)?;
+                Ok(TVal::plain(Type::Void, Val::None))
+            }
+            _ => unsupported(span, &format!("Channel method `{name}`")),
+        }
     }
 
     /// The old `gen_array_literal` over MIR element locals.
@@ -12047,16 +13530,24 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         if !decl.type_params.is_empty() {
             return unsupported(span, "generic function values");
         }
-        if decl.is_async {
-            return unsupported(span, "async functions");
-        }
+        let is_async = decl.is_async;
         let subst = self.type_subst.clone();
         let (param_tys, ret) = match self.mir_fn_info(decl_idx, &subst, span) {
-            Ok((_, tys, _, _, ret)) => (tys, ret),
+            Ok((_, tys, _, _, ret)) => {
+                // The closure function is the create function for an
+                // async closure: it returns the task's promise.
+                let ret = if is_async {
+                    Type::Named("Promise".to_string(), vec![ret])
+                } else {
+                    ret
+                };
+                (tys, ret)
+            }
             Err(e) => {
                 // A callback whose parameter types come from its
                 // context: the destination local's type is the full
-                // function type the checker recorded.
+                // function type the checker recorded (already the
+                // caller-visible return, a Promise for async).
                 match dst_ty {
                     Type::Function(params, ret) => (params.clone(), (**ret).clone()),
                     _ => return Err(e),
@@ -12170,6 +13661,14 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         span: Span,
     ) -> GResult<TVal<'ctx>> {
         match kind {
+            "Channel" => {
+                let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
+                let obj = self
+                    .call_runtime("eris_channel_new", Some(pt), &[], &[], span)?
+                    .unwrap()
+                    .into_pointer_value();
+                Ok(self.reg_temp(TVal::plain(dst_ty.clone(), Val::Heap(obj))))
+            }
             "Error" => {
                 let values = self.mir_args(args, span)?;
                 let (ptr, len) = match values.into_iter().next() {
@@ -12612,8 +14111,11 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         };
         if !self.type_subst.is_empty() {
             let subst = self.type_subst.clone();
-            let (param_names, param_tys, param_defaults, rest, ret) =
+            let (param_names, param_tys, param_defaults, rest, mut ret) =
                 self.mir_fn_info(decl, &subst, span)?;
+            if self.mir.fn_decls[decl].is_async {
+                ret = Type::Named("Promise".to_string(), vec![ret]);
+            }
             self.fn_counter += 1;
             let fname = self.mir.fn_decls[decl].name.clone().unwrap_or_default();
             let llvm = self.module.add_function(
@@ -12624,6 +14126,9 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
             let info = FnInfo { llvm, name: fname, param_names, param_tys, param_defaults, ret, rest };
             self.w_fn_infos.insert(decl, info.clone());
             let class_ctx = self.current_class.clone();
+            if self.mir.bodies[body].is_async {
+                return self.gen_async_body(body, &info, subst, class_ctx);
+            }
             return self.gen_mir_body(body, &info, subst, class_ctx);
         }
         let info = self.fn_infos.get(&decl).cloned().ok_or_else(|| CodegenError { code: "E4000", args: Vec::new(), help: None, note: None,
@@ -12631,6 +14136,9 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
             span,
         })?;
         let class_ctx = self.current_class.clone();
+        if self.mir.bodies[body].is_async {
+            return self.gen_async_body(body, &info, HashMap::new(), class_ctx);
+        }
         self.gen_mir_body(body, &info, HashMap::new(), class_ctx)
     }
 
@@ -12729,12 +14237,34 @@ try {
 
     #[test]
     fn unsupported_construct_is_a_clean_error() {
-        let program = eris_parser::parse("async function f(): int { return 1; }\nconst p = f();").expect("parse");
+        // The `void` operator remains unsupported: the failure must
+        // surface as a clean diagnostic from one of the front-end
+        // stages, not a panic.
+        let program = eris_parser::parse("const x = void 0;").expect("parse");
         let output = eris_checker::check_with_output(&program);
-        assert!(output.errors.is_empty());
-        // Rejected at the MIR stage already (async is Phase 8).
-        let errors = eris_mir::lower_program(&program, &output)
-            .expect_err("async functions must be rejected");
-        assert!(errors[0].message.contains("not supported"), "{}", errors[0].message);
+        if output.errors.is_empty() {
+            let errors = eris_mir::lower_program(&program, &output)
+                .expect_err("`void` must be rejected");
+            assert!(errors[0].message.contains("not supported"), "{}", errors[0].message);
+        }
+    }
+
+    #[test]
+    fn async_functions_compile() {
+        // Phase 8: async functions, top-level await, Promise.all and
+        // channels all lower through the MIR transform to an object.
+        let source = r#"
+async function work(n: int): int {
+  return n * 2;
+}
+const ch = new Channel<int>();
+ch.send(21);
+const fromChannel = await ch.receive();
+const results = await Promise.all([work(1), work(2)]);
+console.log(fromChannel, results[0] + results[1]);
+"#;
+        let out = compile(source, "phase8").expect("codegen");
+        assert!(out.exists());
+        std::fs::remove_file(out).ok();
     }
 }

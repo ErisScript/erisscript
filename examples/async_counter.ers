@@ -1,0 +1,23 @@
+// Shared counter (SPEC 7.2 race protection): `counter` is captured
+// by eight tasks running in parallel, so the compiler marks it
+// shared and every `counter++` executes indivisibly. The total is
+// exact on every run — no locks or atomics in the source.
+//
+// Run with: eris run examples/async_counter.ers
+
+async function main(): void {
+  let counter = 0;
+  const inc = async (): void => {
+    for (let i = 0; i < 10000; i++) {
+      counter++;
+    }
+  };
+  const tasks: Promise<void>[] = [];
+  for (let t = 0; t < 8; t++) {
+    tasks.push(inc());
+  }
+  await Promise.all(tasks);
+  console.log(counter);
+}
+
+await main();

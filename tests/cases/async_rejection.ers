@@ -1,0 +1,24 @@
+// An error thrown inside a task rejects its promise; awaiting it
+// rethrows in the awaiter, through as many layers as it crosses.
+async function fail(): int {
+  throw new Error("kaboom");
+}
+
+async function middle(): int {
+  return await fail();
+}
+
+try {
+  await middle();
+  console.log("not reached");
+} catch (e) {
+  console.log("caught: " + e.message);
+}
+
+try {
+  await Promise.all([Promise.resolve(1), fail()]);
+  console.log("not reached");
+} catch (e) {
+  console.log("all caught: " + e.message);
+}
+console.log("done");

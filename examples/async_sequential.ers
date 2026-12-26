@@ -1,0 +1,19 @@
+// The sequential counterpart of async_parallel.ers: the identical
+// work, done by one task in order, for wall-time comparison.
+//
+// Run with: eris run examples/async_sequential.ers
+
+async function shardWork(seed: int): int {
+  let acc = seed;
+  for (let i = 0; i < 20000000; i++) {
+    acc = acc + (i % 7) * (acc % 13);
+    acc = acc % 1000000007;
+  }
+  return acc;
+}
+
+let total = 0;
+for (let s = 1; s <= 4; s++) {
+  total = total + (await shardWork(s));
+}
+console.log(total);

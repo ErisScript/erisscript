@@ -475,7 +475,11 @@ pub fn check_supported_type(
             Ok(())
         }
         Type::Named(name, args) => {
-            if classes.contains_key(name) || interfaces.contains_key(name) {
+            if classes.contains_key(name)
+                || interfaces.contains_key(name)
+                || name == "Promise"
+                || name == "Channel"
+            {
                 for arg in args {
                     check_supported_type(arg, span, classes, interfaces)?;
                 }

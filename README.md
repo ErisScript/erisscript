@@ -153,7 +153,7 @@ eris check --lang ja hello.ers  # エラーを日本語で表示
 | Phase 6 | 言語機能の拡充 | ✅ 完了 |
 | Phase 7 | std 核 | ✅ 完了（M2） |
 | Phase 7.5 | MIR 導入（Phase 8 の前に追加） | ✅ 完了 |
-| Phase 8 | async ランタイム（本当の並列） | |
+| Phase 8 | async ランタイム（本当の並列） | ✅ 完了（M3） |
 | Phase 9 | C 互換（ヘッダ直接 import） | |
 | Phase 10 | 最適化と配布 | |
 | Phase 11 | セルフホスト（コンパイラを ErisScript で書き直す） | |

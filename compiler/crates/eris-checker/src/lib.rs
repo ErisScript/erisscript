@@ -435,6 +435,9 @@ struct FnSig {
     ret: Type,
     /// Generic type parameter names (empty for ordinary functions).
     type_params: Vec<String>,
+    /// Phase 8: an async function's `ret` is the *unwrapped* value
+    /// type; callers see `Promise<ret>` (see `call_ret`).
+    is_async: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -461,6 +464,7 @@ impl FnSig {
                     .collect(),
                 ret: (**ret).clone(),
                 type_params: Vec::new(),
+                is_async: false,
             }),
             _ => None,
         }
@@ -469,8 +473,18 @@ impl FnSig {
     fn as_type(&self) -> Type {
         Type::Function(
             self.params.iter().map(|param| param.ty.clone()).collect(),
-            Box::new(self.ret.clone()),
+            Box::new(self.call_ret()),
         )
+    }
+
+    /// The type a caller receives: async functions wrap their return
+    /// value in a `Promise`.
+    fn call_ret(&self) -> Type {
+        if self.is_async {
+            Type::Named("Promise".to_string(), vec![self.ret.clone()])
+        } else {
+            self.ret.clone()
+        }
     }
 }
 
@@ -577,6 +591,10 @@ struct Checker {
     narrowed: HashMap<u32, Type>,
     next_id: u32,
     function_stack: Vec<FunctionCtx>,
+    /// Phase 8: whether each enclosing function (innermost last) is
+    /// async; `await` binds to the innermost entry, and the module
+    /// top level (empty stack) counts as an async context.
+    async_stack: Vec<bool>,
     decl_contexts: Vec<DeclContext>,
     loop_depth: usize,
     break_depth: usize,
@@ -615,6 +633,7 @@ impl Checker {
             narrowed: HashMap::new(),
             next_id: 1,
             function_stack: Vec::new(),
+            async_stack: Vec::new(),
             decl_contexts: Vec::new(),
             loop_depth: 0,
             break_depth: 0,
@@ -686,6 +705,7 @@ impl Checker {
         self.insert_builtin("console", Type::Named("::console".to_string(), Vec::new()));
         self.insert_builtin("Math", Type::Named("::math".to_string(), Vec::new()));
         self.insert_builtin("JSON", Type::Named("::json".to_string(), Vec::new()));
+        self.insert_builtin("Promise", Type::Named("::promise".to_string(), Vec::new()));
         self.insert_builtin(
             "parseInt",
             Type::Function(
@@ -875,6 +895,22 @@ impl Checker {
                 let args = self.resolve_args(name, args, 1, span);
                 Type::Set(Box::new(args.into_iter().next().unwrap_or(Type::Never)))
             }
+            "Promise" => {
+                let args = self.resolve_args(name, args, 1, span);
+                Type::Named(
+                    "Promise".to_string(),
+                    vec![args.into_iter().next().unwrap_or(Type::Never)],
+                )
+            }
+            "Channel" if !self.class_decls.contains_key("Channel")
+                && !self.interface_decls.contains_key("Channel") =>
+            {
+                let args = self.resolve_args(name, args, 1, span);
+                Type::Named(
+                    "Channel".to_string(),
+                    vec![args.into_iter().next().unwrap_or(Type::Never)],
+                )
+            }
             "Error" => {
                 if !args.is_empty() {
                     self.error(span, "`Error` does not take type arguments");
@@ -1052,6 +1088,7 @@ impl Checker {
                 .collect(),
             ret: Self::subst_type(&sig.ret, map),
             type_params: sig.type_params.clone(),
+            is_async: sig.is_async,
         }
     }
 
@@ -1184,6 +1221,7 @@ impl Checker {
             params,
             ret,
             type_params: function.type_params.iter().map(|i| i.name.clone()).collect(),
+            is_async: function.is_async,
         }
     }
 
@@ -1328,6 +1366,7 @@ impl Checker {
             params: Vec::new(),
             ret: Type::Void,
             type_params: Vec::new(),
+            is_async: false,
         });
         ClassInfo {
             type_params,
@@ -1406,7 +1445,7 @@ impl Checker {
                     };
                     methods.insert(
                         name.name.clone(),
-                        FnSig { params: infos, ret, type_params: Vec::new() },
+                        FnSig { params: infos, ret, type_params: Vec::new(), is_async: false },
                     );
                 }
             }
@@ -2104,7 +2143,7 @@ impl Checker {
             self.pop_type_vars();
         }
         self.quiet -= 1;
-        FnSig { params, ret, type_params }
+        FnSig { params, ret, type_params, is_async: function.is_async }
     }
 
     fn literal_type(&self, literal: &Literal) -> Type {
@@ -2934,12 +2973,26 @@ impl Checker {
                     let final_ty = self.check_function(function, None, false);
                     self.pending_this = None;
                     // Record the final (possibly inferred) return
-                    // type in the class info for later callers.
+                    // type in the class info for later callers. The
+                    // checked function type is caller-visible, so an
+                    // async method's return arrives wrapped in
+                    // `Promise<T>`; the stored signature keeps the
+                    // unwrapped `T` (`call_ret` wraps at call sites).
                     if let Type::Function(_, ret) = final_ty {
+                        let ret = if function.is_async {
+                            match &*ret {
+                                Type::Named(n, a) if n == "Promise" && a.len() == 1 => {
+                                    a[0].clone()
+                                }
+                                other => other.clone(),
+                            }
+                        } else {
+                            (*ret).clone()
+                        };
                         if let Some(mut stored) = self.classes.get(&class_name).cloned() {
                             let method_name = function.name.as_ref().unwrap().name.clone();
                             if let Some((_, _, sig)) = stored.methods.get_mut(&method_name) {
-                                sig.ret = (*ret).clone();
+                                sig.ret = ret;
                             }
                             self.classes.insert(class_name.clone(), stored);
                         }
@@ -3279,6 +3332,20 @@ impl Checker {
         let annotated_ret =
             function.return_type.as_ref().map(|ty| self.resolve_type(ty));
         let expected_ret = annotated_ret.or(expected_ret);
+        // For an async function the contextual return type is the
+        // Promise a caller receives; the body returns the unwrapped
+        // value, so unwrap a Promise<...> expectation.
+        let expected_ret = match (function.is_async, expected_ret) {
+            (true, Some(Type::Named(name, mut args))) if name == "Promise" && args.len() == 1 => {
+                Some(args.remove(0))
+            }
+            (_, other) => other,
+        };
+        if function.is_async
+            && function.name.as_ref().map(|n| n.name.as_str()) == Some("constructor")
+        {
+            self.error(function.span, "constructors cannot be `async`");
+        }
 
         self.push_scope();
         let sig = self.process_params(&function.params, expected_params);
@@ -3286,6 +3353,7 @@ impl Checker {
             params: sig.params.clone(),
             ret: expected_ret.clone().unwrap_or(Type::Void),
             type_params: type_params.clone(),
+            is_async: function.is_async,
         };
         if is_declaration {
             if let Some(name) = &function.name {
@@ -3335,7 +3403,9 @@ impl Checker {
             saw_value: false,
             saw_bare: false,
         });
+        self.async_stack.push(function.is_async);
         self.check_statements(&function.body);
+        self.async_stack.pop();
         let ctx = self.function_stack.pop().unwrap();
         if this_pushed {
             self.this_stack.pop();
@@ -3363,6 +3433,7 @@ impl Checker {
             params: sig.params.clone(),
             ret: final_ret,
             type_params: type_params.clone(),
+            is_async: function.is_async,
         };
         let final_type = final_sig.as_type();
         if is_declaration {
@@ -3380,8 +3451,9 @@ impl Checker {
         body: &ArrowBody,
         expected: Option<&Type>,
         span: Span,
+        is_async: bool,
     ) -> Type {
-        let (expected_params, expected_ret) = match expected {
+        let (expected_params, mut expected_ret) = match expected {
             Some(Type::Function(params, ret)) => (Some(params.clone()), Some((**ret).clone())),
             Some(Type::Nullable(inner)) => match &**inner {
                 Type::Function(params, ret) => {
@@ -3391,6 +3463,15 @@ impl Checker {
             },
             _ => (None, None),
         };
+        // An async arrow's contextual return type is the Promise the
+        // caller receives; the body returns the unwrapped value.
+        if is_async {
+            if let Some(Type::Named(name, args)) = &expected_ret {
+                if name == "Promise" && args.len() == 1 {
+                    expected_ret = Some(args[0].clone());
+                }
+            }
+        }
         self.check_arrow_ctx(
             params,
             return_type,
@@ -3398,6 +3479,7 @@ impl Checker {
             expected_params.as_deref(),
             expected_ret,
             span,
+            is_async,
         )
     }
 
@@ -3413,6 +3495,7 @@ impl Checker {
         expected_params: Option<&[Type]>,
         expected_ret: Option<Type>,
         span: Span,
+        is_async: bool,
     ) -> Type {
         let annotated_ret = return_type.map(|ty| self.resolve_type(ty));
         let expected_ret = annotated_ret.or(expected_ret);
@@ -3425,6 +3508,7 @@ impl Checker {
             saw_value: false,
             saw_bare: false,
         });
+        self.async_stack.push(is_async);
         let (body_returns, body_span) = match body {
             ArrowBody::Expression(expr) => {
                 let actual = match &expected_ret {
@@ -3449,6 +3533,7 @@ impl Checker {
                 (block_definitely_returns(statements), span)
             }
         };
+        self.async_stack.pop();
         let ctx = self.function_stack.pop().unwrap();
         self.pop_scope();
 
@@ -3464,7 +3549,7 @@ impl Checker {
             }
             None => inferred_return(&ctx, body_returns),
         };
-        FnSig { params: sig.params, ret: final_ret, type_params: Vec::new() }.as_type()
+        FnSig { params: sig.params, ret: final_ret, type_params: Vec::new(), is_async }.as_type()
     }
 
     /// Processes parameters inside a freshly pushed function scope: resolves
@@ -3533,7 +3618,7 @@ impl Checker {
                 rest: param.rest,
             });
         }
-        FnSig { params: infos, ret: Type::Void, type_params: Vec::new() }
+        FnSig { params: infos, ret: Type::Void, type_params: Vec::new(), is_async: false }
     }
 
     // ------------------------------------------------------------------
@@ -4110,8 +4195,8 @@ impl Checker {
             ExprKind::Function(function) => {
                 self.check_function(function, expected, false)
             }
-            ExprKind::ArrowFunction { params, return_type, body, .. } => {
-                self.check_arrow(params, return_type.as_ref(), body, expected, expr.span)
+            ExprKind::ArrowFunction { params, return_type, body, is_async } => {
+                self.check_arrow(params, return_type.as_ref(), body, expected, expr.span, *is_async)
             }
             ExprKind::Template { expressions, .. } => {
                 for part in expressions {
@@ -4264,7 +4349,18 @@ impl Checker {
                 );
                 Type::Bool
             }
-            UnaryOperator::Await => match arg {
+            UnaryOperator::Await => {
+                match self.async_stack.last() {
+                    Some(false) => {
+                        self.error(
+                            span,
+                            "`await` is only allowed inside an `async` function \
+                             or at the top level of a module",
+                        );
+                    }
+                    _ => {}
+                }
+                match arg {
                 Type::Named(name, args) if name == "Promise" && args.len() == 1 => {
                     args[0].clone()
                 }
@@ -4275,7 +4371,8 @@ impl Checker {
                     _ => arg.clone(),
                 },
                 _ => arg.clone(),
-            },
+                }
+            }
         }
     }
 
@@ -5452,10 +5549,28 @@ impl Checker {
                 .collect(),
             ret,
             type_params: Vec::new(),
+            is_async: false,
         };
         let req = |ty: Type| (ty, false, false);
         let opt = |ty: Type| (ty, true, false);
         match ty {
+            // Phase 8: channels. `receive` returns a promise for the
+            // next value (`T?` — null once closed and drained).
+            Type::Named(named, args) if named == "Channel" && args.len() == 1 => {
+                let elem = args[0].clone();
+                match name {
+                    "send" => Some(sig(vec![req(elem)], Type::Void)),
+                    "receive" => Some(sig(
+                        Vec::new(),
+                        Type::Named(
+                            "Promise".to_string(),
+                            vec![Type::nullable(elem)],
+                        ),
+                    )),
+                    "close" => Some(sig(Vec::new(), Type::Void)),
+                    _ => None,
+                }
+            }
             Type::String | Type::StringView | Type::StrLit(_) => match name {
                 "charAt" => Some(sig(vec![req(Type::Int64)], Type::String)),
                 "at" => Some(sig(
@@ -5701,7 +5816,7 @@ impl Checker {
         method: &str,
     ) -> Option<(Vec<Type>, Type)> {
         let (param_tys, ret) = match &expr.kind {
-            ExprKind::ArrowFunction { params, return_type, body, .. } => {
+            ExprKind::ArrowFunction { params, return_type, body, is_async } => {
                 let ty = self.check_arrow_ctx(
                     params,
                     return_type.as_ref(),
@@ -5709,6 +5824,7 @@ impl Checker {
                     Some(provided),
                     None,
                     expr.span,
+                    *is_async,
                 );
                 self.expr_types.insert(expr.span.start, ty.clone());
                 let Type::Function(params, ret) = ty else { return None };
@@ -6029,6 +6145,9 @@ impl Checker {
                 if object_ident.name == "JSON" && self.is_builtin_named("JSON", "::json") {
                     return self.check_json_call(&name.name, type_args, arguments, span);
                 }
+                if object_ident.name == "Promise" && self.is_builtin_named("Promise", "::promise") {
+                    return self.check_promise_call(&name.name, arguments, span);
+                }
             }
         }
         // `Error("message")` builds the builtin Error value.
@@ -6108,7 +6227,7 @@ impl Checker {
                         );
                     }
                     self.validate_arguments(&sig, arguments, span);
-                    return sig.ret.clone();
+                    return sig.call_ret();
                 }
             }
         }
@@ -6141,7 +6260,7 @@ impl Checker {
                         Some(sig) => {
                             self.expr_types.insert(callee.span.start, sig.as_type());
                             self.validate_arguments(&sig, arguments, span);
-                            return sig.ret.clone();
+                            return sig.call_ret();
                         }
                         None => {
                             self.error(
@@ -6183,12 +6302,12 @@ impl Checker {
             if let Some(sig) = self.method_signature(&effective, &name.name) {
                 self.expr_types.insert(callee.span.start, sig.as_type());
                 self.validate_arguments(&sig, arguments, span);
-                return if wrap { Type::nullable(sig.ret.clone()) } else { sig.ret.clone() };
+                return if wrap { Type::nullable(sig.call_ret()) } else { sig.call_ret() };
             }
             if let Some(sig) = self.named_method(&effective, &name.name) {
                 self.expr_types.insert(callee.span.start, sig.as_type());
                 self.validate_arguments(&sig, arguments, span);
-                return if wrap { Type::nullable(sig.ret.clone()) } else { sig.ret.clone() };
+                return if wrap { Type::nullable(sig.call_ret()) } else { sig.call_ret() };
             }
             let member_ty = self.member_field_type(&effective, &name.name, callee.span);
             self.expr_types.insert(callee.span.start, member_ty.clone());
@@ -6289,7 +6408,7 @@ impl Checker {
                 match self.named_method(&parent_ty, name) {
                     Some(sig) => {
                         self.validate_arguments(&sig, arguments, span);
-                        sig.ret.clone()
+                        sig.call_ret()
                     }
                     None => {
                         self.error(
@@ -6457,7 +6576,7 @@ impl Checker {
         if let Some(decl_span) = decl_span {
             self.generic_calls.insert(span.start, (decl_span, ordered));
         }
-        concrete.ret.clone()
+        concrete.call_ret()
     }
 
     fn call_function_type(
@@ -6658,6 +6777,93 @@ impl Checker {
         Type::Float64
     }
 
+    /// Phase 8: `Promise.all` / `Promise.race` / `Promise.resolve`.
+    /// Elements of the input array may be promises or plain values
+    /// (plain values count as already resolved).
+    fn check_promise_call(
+        &mut self,
+        method: &str,
+        arguments: &[CallArgument],
+        span: Span,
+    ) -> Type {
+        let promise_of = |inner: Type| Type::Named("Promise".to_string(), vec![inner]);
+        let single_arg = |this: &mut Self| -> Option<Type> {
+            if arguments.len() != 1 {
+                this.error(
+                    span,
+                    format!("`Promise.{method}` takes exactly one argument"),
+                );
+            }
+            match arguments.first() {
+                Some(CallArgument::Expression(expr)) => Some(this.check_expr(expr)),
+                Some(CallArgument::Spread(expr)) => {
+                    this.check_expr(expr);
+                    this.error(expr.span, "spread is not allowed here");
+                    None
+                }
+                None => None,
+            }
+        };
+        match method {
+            "all" | "race" => {
+                let Some(arg_ty) = single_arg(self) else {
+                    return Type::Never;
+                };
+                let elem = match &arg_ty {
+                    Type::Array(elem) => (**elem).clone(),
+                    Type::Never => return Type::Never,
+                    other => {
+                        self.error(
+                            span,
+                            format!(
+                                "`Promise.{method}` expects an array of promises, found `{other}`"
+                            ),
+                        );
+                        return Type::Never;
+                    }
+                };
+                let value = match &elem {
+                    Type::Named(name, args) if name == "Promise" && args.len() == 1 => {
+                        args[0].clone()
+                    }
+                    Type::Never => return Type::Never,
+                    other => {
+                        self.error(
+                            span,
+                            format!(
+                                "`Promise.{method}` expects an array of promises, found \
+                                 an array of `{other}` (wrap values with `Promise.resolve`)"
+                            ),
+                        );
+                        return Type::Never;
+                    }
+                };
+                if method == "all" {
+                    promise_of(Type::Array(Box::new(value)))
+                } else {
+                    promise_of(value)
+                }
+            }
+            "resolve" => {
+                let Some(arg_ty) = single_arg(self) else {
+                    return Type::Never;
+                };
+                match &arg_ty {
+                    Type::Named(name, _) if name == "Promise" => arg_ty.clone(),
+                    Type::Never => Type::Never,
+                    other => promise_of(other.clone()),
+                }
+            }
+            _ => {
+                self.error(span, format!("`Promise` has no method `{method}`"));
+                for argument in arguments {
+                    self.check_argument_plain(argument);
+                }
+                Type::Never
+            }
+        }
+    }
+
     fn check_json_call(
         &mut self,
         method: &str,
@@ -6733,6 +6939,29 @@ impl Checker {
         let args: &[CallArgument] = arguments.unwrap_or(&[]);
         if let ExprKind::Identifier(ident) = &callee.kind {
             match ident.name.as_str() {
+                "Channel" if !self.class_decls.contains_key("Channel")
+                    && !self.interface_decls.contains_key("Channel") =>
+                {
+                    let resolved: Vec<Type> =
+                        type_args.iter().map(|arg| self.resolve_type(arg)).collect();
+                    if resolved.len() != 1 {
+                        self.error(
+                            span,
+                            "`new Channel` requires one type argument, for example \
+                             `new Channel<int>()`",
+                        );
+                    }
+                    if !args.is_empty() {
+                        self.error(span, "`new Channel<T>()` takes no arguments");
+                        for argument in args {
+                            self.check_argument_plain(argument);
+                        }
+                    }
+                    let elem = resolved.into_iter().next().unwrap_or(Type::Never);
+                    let ty = Type::Named("Channel".to_string(), vec![elem]);
+                    self.expr_types.insert(callee.span.start, ty.clone());
+                    return ty;
+                }
                 "Map" | "Set" | "Array" => {
                     let resolved: Vec<Type> =
                         type_args.iter().map(|arg| self.resolve_type(arg)).collect();

@@ -77,11 +77,46 @@
 //! `eris_print_set_stream` (0 = stdout, 1 = stderr); the code generator
 //! sets it at the start of every `console.*` call. This is a deliberate
 //! v0.1 simplification to keep the print surface small.
+//!
+//! # Phase 8: tasks, promises, channels, sharing
+//!
+//! `async` functions run as tasks on a work-stealing-style scheduler
+//! (a shared queue plus a condition variable; idle workers block, they
+//! never spin). An async function value is executed by two generated
+//! functions: a *create* function that packs the arguments into a task
+//! frame and enqueues a *poll* function; the poll function is a state
+//! machine that runs until it returns, throws, or suspends on an
+//! unsettled promise, and is re-enqueued when that promise settles.
+//!
+//! Sharing follows SPEC §7.2: a heap object becomes *shared* (header
+//! flags bit 1) the moment it is published to another task — passed
+//! as an async argument/capture, resolved into a promise, sent on a
+//! channel, or stored into an already-shared container. Marking is
+//! deep (the whole reachable graph) and happens before publication,
+//! while the publishing thread still has sole access, which maintains
+//! the invariant *everything reachable from a shared object is
+//! shared*. Shared objects use atomic refcount operations; compound
+//! read-modify-write operations on shared objects/cells/globals run
+//! under a striped reentrant lock (`eris_op_lock`), so one source
+//! operation is indivisible. Multi-variable consistency is explicitly
+//! NOT guaranteed. Objects that never cross a task keep the plain
+//! non-atomic fast path everywhere.
+//!
+//! Known v1 limitations of the Phase 8 machinery: the cycle collector
+//! only runs while the program is single-threaded (it is disabled
+//! once the scheduler starts, so cycles created purely inside tasks
+//! are reclaimed at process exit, not during the run); abandoning a
+//! promise (dropping every reference while its task is suspended)
+//! abandons the task — the scheduler reports a deadlock at exit if
+//! such a task can never run again.
 #![allow(improper_ctypes_definitions, improper_ctypes)]
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::io::Write;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::thread::ThreadId;
 
 static STREAM: AtomicU8 = AtomicU8::new(0);
 
@@ -114,6 +149,15 @@ const TAG_IFACE: u64 = 7; // interface box: (data ptr, vtable ptr)
 const TAG_UNION: u64 = 8; // discriminated-union box
 const TAG_CELL: u64 = 9; // closure capture cell
 const TAG_JSON: u64 = 10; // JSON DOM node (Phase 7)
+const TAG_PROMISE: u64 = 11; // Promise object (Phase 8)
+const TAG_CHANNEL: u64 = 12; // Channel object (Phase 8)
+
+/// Header flags (offset 40). Bit 0 is the cycle collector's
+/// reachability mark (rewritten by every collection pass); bit 1 is
+/// the Phase 8 *shared* flag: once set, the object may be touched by
+/// several tasks and its refcount operations are atomic.
+const FLAG_REACHED: u64 = 1;
+const FLAG_SHARED: u64 = 2;
 
 // JSON DOM node payload: kind at 48, payload at 56, source byte
 // offset at 64. Kinds: 0 null, 1 bool, 2 int, 3 float, 4 string,
@@ -269,43 +313,115 @@ fn layout(size: usize) -> std::alloc::Layout {
 // Registry of live heap objects (for the cycle collector)
 // ---------------------------------------------------------------------
 
-thread_local! {
-    static REG_HEAD: RefCell<*mut u8> = const { RefCell::new(std::ptr::null_mut()) };
-    static REG_COUNT: RefCell<u64> = const { RefCell::new(0) };
+/// The registry is global (Phase 8): with tasks running on several
+/// threads, an object allocated on one thread can be freed on
+/// another, so the list is guarded by a mutex instead of living in a
+/// thread local. The lock is only ever held for the splice itself.
+struct Registry {
+    head: *mut u8,
+    count: u64,
 }
 
-unsafe fn registry_insert(obj: *mut u8) {
-    REG_HEAD.with(|head| {
-        let mut head = head.borrow_mut();
-        unsafe { write_ptr(obj, OFF_NEXT, *head) };
-        unsafe { write_ptr(obj, OFF_PREV, std::ptr::null_mut()) };
-        if !head.is_null() {
-            unsafe { write_ptr(*head, OFF_PREV, obj) };
-        }
-        *head = obj;
-    });
-    REG_COUNT.with(|c| *c.borrow_mut() += 1);
+unsafe impl Send for Registry {}
+
+static REGISTRY: Mutex<Registry> = Mutex::new(Registry { head: std::ptr::null_mut(), count: 0 });
+
+/// The registry used before the scheduler starts. Until then the
+/// program is single-threaded by construction (only the scheduler
+/// spawns threads), so this list needs no lock — allocation and
+/// release stay at their pre-Phase-8 cost for programs that never
+/// go parallel. When the scheduler starts, `sched_ensure` splices
+/// this list into `REGISTRY` and every later operation locks.
+struct SyncCell<T>(std::cell::UnsafeCell<T>);
+unsafe impl<T> Sync for SyncCell<T> {}
+static ST_REGISTRY: SyncCell<Registry> =
+    SyncCell(std::cell::UnsafeCell::new(Registry { head: std::ptr::null_mut(), count: 0 }));
+
+fn multithreaded() -> bool {
+    MULTITHREADED.load(Ordering::Relaxed)
 }
 
-unsafe fn registry_remove(obj: *mut u8) {
+unsafe fn registry_insert_into(reg: &mut Registry, obj: *mut u8) {
+    unsafe { write_ptr(obj, OFF_NEXT, reg.head) };
+    unsafe { write_ptr(obj, OFF_PREV, std::ptr::null_mut()) };
+    if !reg.head.is_null() {
+        unsafe { write_ptr(reg.head, OFF_PREV, obj) };
+    }
+    reg.head = obj;
+    reg.count += 1;
+}
+
+unsafe fn registry_remove_from(reg: &mut Registry, obj: *mut u8) {
     let next = unsafe { read_ptr(obj, OFF_NEXT) };
     let prev = unsafe { read_ptr(obj, OFF_PREV) };
     if !prev.is_null() {
         unsafe { write_ptr(prev, OFF_NEXT, next) };
     } else {
-        REG_HEAD.with(|head| *head.borrow_mut() = next);
+        reg.head = next;
     }
     if !next.is_null() {
         unsafe { write_ptr(next, OFF_PREV, prev) };
     }
-    REG_COUNT.with(|c| *c.borrow_mut() -= 1);
+    reg.count -= 1;
 }
 
-/// Number of live (registered) heap objects on this thread. Exposed for
-/// tests and diagnostics.
+unsafe fn registry_insert(obj: *mut u8) {
+    if multithreaded() {
+        let mut reg = REGISTRY.lock().unwrap();
+        unsafe { registry_insert_into(&mut reg, obj) };
+    } else {
+        let reg = unsafe { &mut *ST_REGISTRY.0.get() };
+        unsafe { registry_insert_into(reg, obj) };
+    }
+}
+
+unsafe fn registry_remove(obj: *mut u8) {
+    if multithreaded() {
+        let mut reg = REGISTRY.lock().unwrap();
+        unsafe { registry_remove_from(&mut reg, obj) };
+    } else {
+        let reg = unsafe { &mut *ST_REGISTRY.0.get() };
+        unsafe { registry_remove_from(reg, obj) };
+    }
+}
+
+/// Move the single-threaded registry into the locked one. Called
+/// by `sched_ensure` before the first worker spawns (the program is
+/// still single-threaded at that moment).
+fn registry_go_multithreaded() {
+    let st = unsafe { &mut *ST_REGISTRY.0.get() };
+    if st.head.is_null() {
+        return;
+    }
+    let mut reg = REGISTRY.lock().unwrap();
+    // Splice: the ST list goes in front of the (empty) MT list.
+    let mut tail = st.head;
+    loop {
+        let next = unsafe { read_ptr(tail, OFF_NEXT) };
+        if next.is_null() {
+            break;
+        }
+        tail = next;
+    }
+    unsafe { write_ptr(tail, OFF_NEXT, reg.head) };
+    if !reg.head.is_null() {
+        unsafe { write_ptr(reg.head, OFF_PREV, tail) };
+    }
+    reg.head = st.head;
+    reg.count += st.count;
+    st.head = std::ptr::null_mut();
+    st.count = 0;
+}
+
+/// Number of live (registered) heap objects. Exposed for tests and
+/// diagnostics.
 #[no_mangle]
 pub extern "C" fn eris_debug_live_objects() -> u64 {
-    REG_COUNT.with(|c| *c.borrow())
+    if multithreaded() {
+        REGISTRY.lock().unwrap().count
+    } else {
+        unsafe { (*ST_REGISTRY.0.get()).count }
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -327,12 +443,90 @@ unsafe fn alloc_obj(total: usize, tag: u64) -> *mut u8 {
     // Periodic cycle collection (the new object is a root: rc = 1 with
     // no heap-internal references yet, and its payload is zeroed, so
     // traversing it is safe — `for_each_child` treats a struct whose
-    // descriptor has not been stored yet as childless).
+    // descriptor has not been stored yet as childless). Collection
+    // only runs while the program is single-threaded: once the task
+    // scheduler has started, other threads may be mutating the heap
+    // and a trial-deletion pass would not be sound (Phase 8 v1
+    // limitation, see the crate docs).
     let n = ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
-    if n % 4096 == 4095 {
+    if n % 4096 == 4095 && !MULTITHREADED.load(Ordering::Relaxed) {
         unsafe { collect_cycles_inner() };
     }
     p
+}
+
+/// Set once the task scheduler starts: the program is multithreaded
+/// from then on.
+static MULTITHREADED: AtomicBool = AtomicBool::new(false);
+
+/// Whether `obj` has been published to other tasks (header flags
+/// bit 1). Read atomically: the flag word is also written by the
+/// cycle collector's mark bit in single-threaded runs.
+unsafe fn is_shared(obj: *const u8) -> bool {
+    if obj.is_null() {
+        return false;
+    }
+    let flags = unsafe { &*AtomicU64::from_ptr(obj.add(OFF_FLAGS) as *mut u64) };
+    flags.load(Ordering::Acquire) & FLAG_SHARED != 0
+}
+
+/// Atomically set the shared flag; returns true when this call is
+/// the one that flipped it.
+unsafe fn flip_shared(obj: *mut u8) -> bool {
+    let flags = unsafe { &*AtomicU64::from_ptr(obj.add(OFF_FLAGS) as *mut u64) };
+    let mut cur = flags.load(Ordering::Relaxed);
+    loop {
+        if cur & FLAG_SHARED != 0 {
+            return false;
+        }
+        match flags.compare_exchange_weak(cur, cur | FLAG_SHARED, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(next) => cur = next,
+        }
+    }
+}
+
+/// Publish `obj` (and everything reachable from it) to other tasks:
+/// mark the whole graph shared so every later refcount operation on
+/// it is atomic. Called by generated code at publication points
+/// (async arguments and captures, promise results, channel sends)
+/// and by the runtime when a value is stored into an already-shared
+/// container. Sound because at every publication point the
+/// publishing thread is still the only one that can reach the graph
+/// (or the graph is already shared, in which case the traversal
+/// stops at the already-marked frontier).
+#[no_mangle]
+pub unsafe extern "C" fn eris_mark_shared(obj: *mut u8) {
+    if obj.is_null() {
+        return;
+    }
+    let mut stack: Vec<*mut u8> = vec![obj];
+    while let Some(o) = stack.pop() {
+        if o.is_null() || unsafe { read_u64(o, OFF_RC) } == IMMORTAL {
+            continue;
+        }
+        if !unsafe { flip_shared(o) } {
+            continue; // already shared: its subgraph is marked too
+        }
+        unsafe {
+            for_each_child(o, |child| {
+                if !child.is_null() {
+                    stack.push(child);
+                }
+            })
+        };
+    }
+}
+
+/// `eris_mark_shared(value)` when `container` is shared; a no-op
+/// otherwise. Generated code calls this on stores into fields,
+/// elements and cells so the *reachable-from-shared is shared*
+/// invariant survives mutation of shared containers.
+#[no_mangle]
+pub unsafe extern "C" fn eris_mark_shared_child(container: *mut u8, value: *mut u8) {
+    if !value.is_null() && unsafe { is_shared(container) } {
+        unsafe { eris_mark_shared(value) };
+    }
 }
 
 #[no_mangle]
@@ -342,6 +536,13 @@ pub unsafe extern "C" fn eris_retain(obj: *mut u8) {
     }
     let rc = unsafe { read_u64(obj, OFF_RC) };
     if rc == IMMORTAL {
+        return;
+    }
+    // The shared check only matters once other threads exist: a
+    // single-threaded program takes the exact pre-Phase-8 path.
+    if multithreaded() && unsafe { is_shared(obj) } {
+        let word = unsafe { &*AtomicU64::from_ptr(obj.add(OFF_RC) as *mut u64) };
+        word.fetch_add(1, Ordering::AcqRel);
         return;
     }
     unsafe { write_u64(obj, OFF_RC, rc + 1) };
@@ -356,10 +557,177 @@ pub unsafe extern "C" fn eris_release(obj: *mut u8) {
     if rc == IMMORTAL {
         return;
     }
+    if multithreaded() && unsafe { is_shared(obj) } {
+        let word = unsafe { &*AtomicU64::from_ptr(obj.add(OFF_RC) as *mut u64) };
+        let prev = word.fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 {
+            unsafe { free_object(obj) };
+        }
+        return;
+    }
     let rc = rc - 1;
     unsafe { write_u64(obj, OFF_RC, rc) };
     if rc == 0 {
         unsafe { free_object(obj) };
+    }
+}
+
+/// ------------------------------------------------------------------
+/// Compound-operation guards (SPEC §7.2)
+///
+/// A compound read-modify-write on a *shared* variable or object
+/// (`counter++`, `list.push(x)`, a field assignment) must execute
+/// indivisibly. Generated code wraps such operations in
+/// `eris_op_lock` / `eris_op_unlock` pairs (MIR `Guard*` ops); the
+/// runtime keeps 128 striped reentrant mutexes and a per-thread
+/// guard stack. Locking an object that is not shared records a
+/// no-op stack entry, so unshared code pays one flag load. Guards
+/// nest (an operation's value expression may itself contain a
+/// guarded operation) and are reentrant per thread. The exception
+/// machinery records the guard depth at every `eris_exc_push` and
+/// truncates back to it when a throw unwinds past an `Unguard`, so
+/// a throw inside a guarded region can never leak a held lock.
+/// ------------------------------------------------------------------
+
+struct ReentrantMutex {
+    inner: Mutex<(Option<ThreadId>, usize)>,
+    cond: Condvar,
+}
+
+impl ReentrantMutex {
+    const fn new() -> Self {
+        ReentrantMutex { inner: Mutex::new((None, 0)), cond: Condvar::new() }
+    }
+
+    fn lock(&self) {
+        let me = std::thread::current().id();
+        let mut state = self.inner.lock().unwrap();
+        loop {
+            match state.0 {
+                None => {
+                    state.0 = Some(me);
+                    state.1 = 1;
+                    return;
+                }
+                Some(owner) if owner == me => {
+                    state.1 += 1;
+                    return;
+                }
+                _ => {
+                    state = self.cond.wait(state).unwrap();
+                }
+            }
+        }
+    }
+
+    /// True when the calling thread currently holds this mutex.
+    fn held_by_me(&self) -> bool {
+        let me = std::thread::current().id();
+        self.inner.lock().unwrap().0 == Some(me)
+    }
+
+    fn unlock(&self) {
+        let mut state = self.inner.lock().unwrap();
+        state.1 -= 1;
+        if state.1 == 0 {
+            state.0 = None;
+            self.cond.notify_all();
+        }
+    }
+}
+
+const GUARD_STRIPES: usize = 128;
+
+static GUARDS: [ReentrantMutex; GUARD_STRIPES] =
+    [const { ReentrantMutex::new() }; GUARD_STRIPES];
+
+thread_local! {
+    /// (stripe, actually locked) per open guard, innermost last.
+    static GUARD_STACK: RefCell<Vec<(usize, bool)>> = const { RefCell::new(Vec::new()) };
+}
+
+fn guard_stripe_for(ptr: *const u8) -> usize {
+    ((ptr as usize) >> 4) % GUARD_STRIPES
+}
+
+fn guard_lock(stripe: usize, shared: bool) {
+    if !shared {
+        GUARD_STACK.with(|s| s.borrow_mut().push((stripe, false)));
+        return;
+    }
+    if GUARDS[stripe].held_by_me() {
+        // Reentrant (nested guard on an object in the same stripe):
+        // the outer guard's acquisition already covers this region.
+        GUARD_STACK.with(|s| s.borrow_mut().push((stripe, false)));
+        return;
+    }
+    GUARDS[stripe].lock();
+    GUARD_STACK.with(|s| s.borrow_mut().push((stripe, true)));
+}
+
+fn guard_unlock_top() {
+    let entry = GUARD_STACK.with(|s| s.borrow_mut().pop());
+    if let Some((stripe, true)) = entry {
+        GUARDS[stripe].unlock();
+    }
+}
+
+fn guard_depth() -> usize {
+    GUARD_STACK.with(|s| s.borrow().len())
+}
+
+fn truncate_guards(depth: usize) {
+    while guard_depth() > depth {
+        guard_unlock_top();
+    }
+}
+
+/// Begin a compound operation on `obj` (a heap object or a capture
+/// cell). Locks the object's stripe when the object is shared;
+/// records a no-op entry otherwise. Pairs with `eris_op_unlock`.
+#[no_mangle]
+pub unsafe extern "C" fn eris_op_lock(obj: *mut u8) {
+    if obj.is_null() {
+        GUARD_STACK.with(|s| s.borrow_mut().push((0, false)));
+        return;
+    }
+    let shared = unsafe { is_shared(obj) };
+    guard_lock(guard_stripe_for(obj), shared);
+}
+
+/// Begin a compound operation on a named area (a top-level global
+/// or a static field, identified by a codegen-assigned key). Areas
+/// are only emitted for variables the compiler proved can be shared,
+/// so they always lock. Pairs with `eris_op_unlock`.
+#[no_mangle]
+pub extern "C" fn eris_area_lock(key: u64) {
+    guard_lock((key as usize) % GUARD_STRIPES, true);
+}
+
+/// End the innermost compound-operation guard.
+#[no_mangle]
+pub extern "C" fn eris_op_unlock() {
+    guard_unlock_top();
+}
+
+/// Lock `obj`'s stripe when it is shared (internal use by the
+/// container operations below); always records a guard-stack entry
+/// so the pairing unlock is uniform.
+unsafe fn container_lock(obj: *mut u8) {
+    let shared = unsafe { is_shared(obj) };
+    guard_lock(guard_stripe_for(obj), shared);
+}
+
+/// Mark the heap child referenced by an element buffer (the layout
+/// `release_element` uses) shared. Called with the container's lock
+/// held when a value is stored into a shared container.
+unsafe fn mark_element_shared(kind: u64, elem: *const u8) {
+    if kind & EK_NULLABLE != 0 {
+        if unsafe { *elem } != 0 && kind_is_heap(kind) {
+            unsafe { eris_mark_shared(read_ptr(elem, 8)) };
+        }
+    } else if kind_is_heap(kind) {
+        unsafe { eris_mark_shared(read_ptr(elem, 0)) };
     }
 }
 
@@ -473,6 +841,12 @@ unsafe fn free_payload_and_object(obj: *mut u8, release_children: bool) {
             }
             unsafe { std::alloc::dealloc(obj, layout(JSON_OBJ_SIZE)) };
         }
+        TAG_PROMISE => {
+            unsafe { promise_free(obj, release_children) };
+        }
+        TAG_CHANNEL => {
+            unsafe { channel_free(obj, release_children) };
+        }
         _ => {}
     }
 }
@@ -572,18 +946,30 @@ pub extern "C" fn eris_collect_cycles() {
 unsafe fn collect_cycles_inner() {
     // Snapshot the registry.
     let mut objs: Vec<*mut u8> = Vec::new();
-    let mut cur = REG_HEAD.with(|h| *h.borrow());
-    while !cur.is_null() {
-        objs.push(cur);
-        cur = unsafe { read_ptr(cur, OFF_NEXT) };
+    {
+        let mut collect_from = |head: *mut u8| {
+            let mut cur = head;
+            while !cur.is_null() {
+                objs.push(cur);
+                cur = unsafe { read_ptr(cur, OFF_NEXT) };
+            }
+        };
+        if multithreaded() {
+            let reg = REGISTRY.lock().unwrap();
+            collect_from(reg.head);
+        } else {
+            collect_from(unsafe { (*ST_REGISTRY.0.get()).head });
+        }
     }
     if objs.is_empty() {
         return;
     }
     // External count = refcount - references from other heap objects.
+    // The flags word's bit 0 is this pass's mark; bit 1 (shared) is
+    // preserved throughout.
     for &o in &objs {
         unsafe { write_u64(o, OFF_SCRATCH, read_u64(o, OFF_RC)) };
-        unsafe { write_u64(o, OFF_FLAGS, 0) };
+        unsafe { write_u64(o, OFF_FLAGS, read_u64(o, OFF_FLAGS) & FLAG_SHARED) };
     }
     for &o in &objs {
         unsafe {
@@ -599,7 +985,7 @@ unsafe fn collect_cycles_inner() {
     let mut stack: Vec<*mut u8> = Vec::new();
     for &o in &objs {
         if unsafe { read_u64(o, OFF_SCRATCH) } > 0 {
-            unsafe { write_u64(o, OFF_FLAGS, 1) };
+            unsafe { write_u64(o, OFF_FLAGS, read_u64(o, OFF_FLAGS) | FLAG_REACHED) };
             stack.push(o);
         }
     }
@@ -608,9 +994,9 @@ unsafe fn collect_cycles_inner() {
             for_each_child(o, |child| {
                 if !child.is_null()
                     && read_u64(child, OFF_RC) != IMMORTAL
-                    && read_u64(child, OFF_FLAGS) == 0
+                    && read_u64(child, OFF_FLAGS) & FLAG_REACHED == 0
                 {
-                    write_u64(child, OFF_FLAGS, 1);
+                    write_u64(child, OFF_FLAGS, read_u64(child, OFF_FLAGS) | FLAG_REACHED);
                     stack.push(child);
                 }
             })
@@ -621,7 +1007,7 @@ unsafe fn collect_cycles_inner() {
     let garbage: Vec<*mut u8> = objs
         .iter()
         .copied()
-        .filter(|&o| unsafe { read_u64(o, OFF_FLAGS) } == 0)
+        .filter(|&o| unsafe { read_u64(o, OFF_FLAGS) & FLAG_REACHED == 0 })
         .collect();
     if garbage.is_empty() {
         return;
@@ -1057,6 +1443,11 @@ unsafe fn array_grow(arr: *mut u8) {
 /// separately for the array, nor release it).
 #[no_mangle]
 pub unsafe extern "C" fn eris_array_push(arr: *mut u8, src: *const u8) {
+    unsafe { container_lock(arr) };
+    if unsafe { is_shared(arr) } {
+        let ekind = unsafe { read_u64(arr, ARR_EKIND) };
+        unsafe { mark_element_shared(ekind, src) };
+    }
     let len = unsafe { read_u64(arr, ARR_LEN) } as usize;
     let cap = unsafe { read_u64(arr, ARR_CAP) } as usize;
     if len == cap {
@@ -1066,6 +1457,7 @@ pub unsafe extern "C" fn eris_array_push(arr: *mut u8, src: *const u8) {
     let data = unsafe { read_ptr(arr, ARR_DATA) };
     unsafe { std::ptr::copy_nonoverlapping(src, data.add(len * esize), esize) };
     unsafe { write_u64(arr, ARR_LEN, (len + 1) as u64) };
+    guard_unlock_top();
 }
 
 /// Push an already-allocated heap object pointer as an element
@@ -1080,6 +1472,13 @@ unsafe fn array_push_ptr(arr: *mut u8, obj: *mut u8) {
 /// caller.
 #[no_mangle]
 pub unsafe extern "C" fn eris_array_pop(arr: *mut u8, out: *mut u8) -> u8 {
+    unsafe { container_lock(arr) };
+    let result = eris_array_pop_inner(arr, out);
+    guard_unlock_top();
+    result
+}
+
+unsafe fn eris_array_pop_inner(arr: *mut u8, out: *mut u8) -> u8 {
     let len = unsafe { read_u64(arr, ARR_LEN) } as usize;
     if len == 0 {
         return 0;
@@ -1113,6 +1512,19 @@ fn arr_slice_range(len: i64, start: Option<i64>, end: Option<i64>) -> (usize, us
 /// elements are retained for the new array.
 #[no_mangle]
 pub unsafe extern "C" fn eris_array_slice(
+    arr: *mut u8,
+    start: i64,
+    has_start: u8,
+    end: i64,
+    has_end: u8,
+) -> *mut u8 {
+    unsafe { container_lock(arr) };
+    let out = eris_array_slice_inner(arr, start, has_start, end, has_end);
+    guard_unlock_top();
+    out
+}
+
+unsafe fn eris_array_slice_inner(
     arr: *mut u8,
     start: i64,
     has_start: u8,
@@ -1270,6 +1682,7 @@ struct Handler {
     buf: *mut u8,
     exc_slot: *mut *mut u8,
     frame_depth: usize,
+    guard_depth: usize,
 }
 
 thread_local! {
@@ -1283,7 +1696,10 @@ extern "C" {
 #[no_mangle]
 pub unsafe extern "C" fn eris_exc_push(buf: *mut u8, exc_slot: *mut *mut u8) {
     let frame_depth = frame_depth();
-    HANDLERS.with(|h| h.borrow_mut().push(Handler { buf, exc_slot, frame_depth }));
+    let guard_depth = guard_depth();
+    HANDLERS.with(|h| {
+        h.borrow_mut().push(Handler { buf, exc_slot, frame_depth, guard_depth })
+    });
 }
 
 #[no_mangle]
@@ -1293,6 +1709,7 @@ pub extern "C" fn eris_exc_pop() {
         // Defensive: keep the frame stack balanced even if a pop was
         // skipped by an inner longjmp that this handler did not catch.
         truncate_frames(handler.frame_depth);
+        truncate_guards(handler.guard_depth);
     }
 }
 
@@ -1327,6 +1744,10 @@ unsafe fn deliver_throw(obj: *mut u8, trace: &str) -> ! {
     match handler {
         Some(handler) => {
             truncate_frames(handler.frame_depth);
+            // A throw may unwind past compound-operation guards whose
+            // `Unguard` never runs: release them back to the depth
+            // the catching handler recorded.
+            truncate_guards(handler.guard_depth);
             unsafe { *handler.exc_slot = obj };
             unsafe { longjmp(handler.buf, 1) }
         }
@@ -1978,6 +2399,14 @@ unsafe fn map_put(obj: *mut u8, key: *const u8, value: *const u8) -> bool {
     let key_size = unsafe { read_u64(obj, MAP_KEY_SIZE) } as usize;
     let val_kind = unsafe { read_u64(obj, MAP_VAL_KIND) };
     let val_size = unsafe { read_u64(obj, MAP_VAL_SIZE) } as usize;
+    // The caller holds the container lock. Storing into a shared map
+    // publishes the key/value graphs (see `eris_mark_shared`).
+    if unsafe { is_shared(obj) } {
+        unsafe { mark_element_shared(key_kind, key) };
+        if val_size > 0 {
+            unsafe { mark_element_shared(val_kind, value) };
+        }
+    }
     let existing = unsafe { map_find(obj, key) };
     if existing >= 0 {
         let entry_ptr = unsafe { map_entry_ptr(obj, existing as usize) };
@@ -2030,17 +2459,25 @@ unsafe fn map_put(obj: *mut u8, key: *const u8, value: *const u8) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn eris_map_set(obj: *mut u8, key: *const u8, value: *const u8) {
+    unsafe { container_lock(obj) };
     unsafe { map_put(obj, key, value) };
+    guard_unlock_top();
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn eris_set_add(obj: *mut u8, key: *const u8) -> u8 {
-    unsafe { map_put(obj, key, key) as u8 }
+    unsafe { container_lock(obj) };
+    let added = unsafe { map_put(obj, key, key) as u8 };
+    guard_unlock_top();
+    added
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn eris_map_has(obj: *const u8, key: *const u8) -> u8 {
-    (unsafe { map_find(obj, key) } >= 0) as u8
+    unsafe { container_lock(obj as *mut u8) };
+    let found = (unsafe { map_find(obj, key) } >= 0) as u8;
+    guard_unlock_top();
+    found
 }
 
 /// Copy the value for `key` into `out` (value_size bytes). A heap value
@@ -2048,6 +2485,13 @@ pub unsafe extern "C" fn eris_map_has(obj: *const u8, key: *const u8) -> u8 {
 /// present.
 #[no_mangle]
 pub unsafe extern "C" fn eris_map_get(obj: *const u8, key: *const u8, out: *mut u8) -> u8 {
+    unsafe { container_lock(obj as *mut u8) };
+    let result = eris_map_get_inner(obj, key, out);
+    guard_unlock_top();
+    result
+}
+
+unsafe fn eris_map_get_inner(obj: *const u8, key: *const u8, out: *mut u8) -> u8 {
     let found = unsafe { map_find(obj, key) };
     if found < 0 {
         return 0;
@@ -2065,6 +2509,13 @@ pub unsafe extern "C" fn eris_map_get(obj: *const u8, key: *const u8, out: *mut 
 
 #[no_mangle]
 pub unsafe extern "C" fn eris_map_delete(obj: *mut u8, key: *const u8) -> u8 {
+    unsafe { container_lock(obj) };
+    let result = eris_map_delete_inner(obj, key);
+    guard_unlock_top();
+    result
+}
+
+unsafe fn eris_map_delete_inner(obj: *mut u8, key: *const u8) -> u8 {
     let found = unsafe { map_find(obj, key) };
     if found < 0 {
         return 0;
@@ -2083,6 +2534,7 @@ pub unsafe extern "C" fn eris_map_delete(obj: *mut u8, key: *const u8) -> u8 {
 
 #[no_mangle]
 pub unsafe extern "C" fn eris_map_clear(obj: *mut u8) {
+    unsafe { container_lock(obj) };
     let cap = unsafe { read_u64(obj, MAP_CAP) } as usize;
     let key_kind = unsafe { read_u64(obj, MAP_KEY_KIND) };
     let val_kind = unsafe { read_u64(obj, MAP_VAL_KIND) };
@@ -2098,6 +2550,7 @@ pub unsafe extern "C" fn eris_map_clear(obj: *mut u8) {
     }
     unsafe { write_u64(obj, MAP_LEN, 0) };
     unsafe { map_reindex(obj) };
+    guard_unlock_top();
 }
 
 /// Copy the key (and value, for maps) of the `n`-th live entry in
@@ -2105,6 +2558,18 @@ pub unsafe extern "C" fn eris_map_clear(obj: *mut u8) {
 /// Returns 1 while `n` is in range.
 #[no_mangle]
 pub unsafe extern "C" fn eris_map_entry_at(
+    obj: *const u8,
+    n: u64,
+    key_out: *mut u8,
+    val_out: *mut u8,
+) -> u8 {
+    unsafe { container_lock(obj as *mut u8) };
+    let result = eris_map_entry_at_inner(obj, n, key_out, val_out);
+    guard_unlock_top();
+    result
+}
+
+unsafe fn eris_map_entry_at_inner(
     obj: *const u8,
     n: u64,
     key_out: *mut u8,
@@ -3737,6 +4202,719 @@ pub unsafe extern "C" fn eris_std_regex_split(pattern: *const u8, text: *const u
 }
 
 // =====================================================================
+// Phase 8: scheduler, task frames, promises, channels
+// =====================================================================
+//
+// A *task* is one invocation of an async function (or the module
+// top level). Generated code provides two functions per async body:
+// a create function (packs arguments into a frame, posts it) and a
+// poll function `fn(frame)` — the state machine. The frame layout
+// (offsets shared with the code generator):
+//
+//   0: poll function pointer
+//   8: the task's promise object
+//  16: state (u32) — which block the dispatcher resumes at
+//  20: frame refcount (u32, atomic; shares the u64 at offset 16)
+//  24: environment pointer (closure object / `this` / null)
+//  32: total frame size in bytes (u64)
+//  40: frame locals, 16 bytes per value leaf
+//
+// The scheduler is a shared queue plus a condition variable. Worker
+// threads (one per available core) and the main thread (inside
+// `eris_sched_drive`) pop and run tasks; idle threads block on the
+// condition variable — nothing busy-spins. A task is *live* from
+// frame creation until its poll function completes it
+// (`eris_task_finish`); `eris_sched_drive` returns when the queue is
+// empty, nothing is running, and no task is live. If tasks remain
+// live but nothing can run, they are suspended on promises/channels
+// that will never settle: drive reports a deadlock and returns 2.
+
+/// A scheduler callback: a poll function, the resume trampoline, or
+/// a promise-combinator step.
+type TaskCb = unsafe extern "C" fn(*mut u8);
+
+const FRAME_POLL: usize = 0;
+const FRAME_PROMISE: usize = 8;
+const FRAME_STATE: usize = 16;
+const FRAME_ENV: usize = 24;
+const FRAME_SIZE_OFF: usize = 32;
+pub const FRAME_LOCALS: usize = 40;
+
+struct SchedState {
+    queue: VecDeque<(TaskCb, *mut u8)>,
+    running: usize,
+    live: usize,
+    started: bool,
+}
+
+// The queue holds raw task contexts by design (the scheduler moves
+// frames between threads under the state mutex).
+unsafe impl Send for SchedState {}
+
+static SCHED: OnceLock<(Mutex<SchedState>, Condvar)> = OnceLock::new();
+
+
+
+fn sched() -> &'static (Mutex<SchedState>, Condvar) {
+    SCHED.get_or_init(|| {
+        (
+            Mutex::new(SchedState {
+                queue: VecDeque::new(),
+                running: 0,
+                live: 0,
+                started: false,
+            }),
+            Condvar::new(),
+        )
+    })
+}
+
+/// Start the worker threads on first use. From here on the program
+/// is multithreaded (the cycle collector's periodic pass stops).
+fn sched_ensure() {
+    let (mu, _) = sched();
+    let mut state = mu.lock().unwrap();
+    if state.started {
+        return;
+    }
+    state.started = true;
+    MULTITHREADED.store(true, Ordering::Relaxed);
+    registry_go_multithreaded();
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    for _ in 0..workers {
+        std::thread::spawn(worker_loop);
+    }
+}
+
+fn worker_loop() {
+    let (mu, cond) = sched();
+    loop {
+        let (cb, ctx) = {
+            let mut state = mu.lock().unwrap();
+            loop {
+                if let Some(task) = state.queue.pop_front() {
+                    state.running += 1;
+                    break task;
+                }
+                state = cond.wait(state).unwrap();
+            }
+        };
+        unsafe { cb(ctx) };
+        let mut state = mu.lock().unwrap();
+        state.running -= 1;
+        drop(state);
+        cond.notify_all();
+    }
+}
+
+/// Enqueue a callback. Used for task posting and for promise
+/// continuations (a settled promise posts its waiters here).
+#[no_mangle]
+pub extern "C" fn eris_sched_post(cb: TaskCb, ctx: *mut u8) {
+    sched_ensure();
+    let (mu, cond) = sched();
+    {
+        let mut state = mu.lock().unwrap();
+        state.queue.push_back((cb, ctx));
+    }
+    cond.notify_all();
+}
+
+/// Drive the scheduler from the main thread until every task has
+/// completed. Returns 0 on success, 2 when the remaining live tasks
+/// can never run again (deadlock).
+#[no_mangle]
+pub extern "C" fn eris_sched_drive() -> i32 {
+    sched_ensure();
+    let (mu, cond) = sched();
+    let mut state = mu.lock().unwrap();
+    loop {
+        if let Some((cb, ctx)) = state.queue.pop_front() {
+            state.running += 1;
+            drop(state);
+            unsafe { cb(ctx) };
+            state = mu.lock().unwrap();
+            state.running -= 1;
+            cond.notify_all();
+            continue;
+        }
+        if state.running == 0 {
+            if state.live == 0 {
+                return 0;
+            }
+            eprintln!(
+                "eris: deadlock: {} task(s) suspended on promises/channels that will never settle",
+                state.live
+            );
+            return 2;
+        }
+        state = cond.wait(state).unwrap();
+    }
+}
+
+// ---------------------------------------------------------------------
+// Task frames
+// ---------------------------------------------------------------------
+
+/// Allocate a zeroed task frame of `size` bytes for poll function
+/// `poll`, create its promise, and count the task live. The frame
+/// owns one reference to the promise; the caller (the generated
+/// create function) retains the promise again for its return value.
+#[no_mangle]
+pub unsafe extern "C" fn eris_task_frame_new(poll: TaskCb, size: u64) -> *mut u8 {
+    sched_ensure();
+    let size = (size as usize).max(FRAME_LOCALS);
+    let frame = unsafe { std::alloc::alloc(layout(size)) };
+    if frame.is_null() {
+        std::process::abort();
+    }
+    unsafe { std::ptr::write_bytes(frame, 0, size) };
+    unsafe { write_ptr(frame, FRAME_POLL, poll as *mut u8) };
+    let promise = unsafe { eris_promise_new() };
+    unsafe { write_ptr(frame, FRAME_PROMISE, promise) };
+    // The u64 at offset 16 packs state (low half) and the frame
+    // refcount (high half): state 0, refcount 1.
+    unsafe { write_u64(frame, FRAME_STATE, 1 << 32) };
+    unsafe { write_u64(frame, FRAME_SIZE_OFF, size as u64) };
+    let (mu, _) = sched();
+    mu.lock().unwrap().live += 1;
+    frame
+}
+
+/// The promise belonging to a task frame (borrowed).
+#[no_mangle]
+pub unsafe extern "C" fn eris_task_frame_promise(frame: *mut u8) -> *mut u8 {
+    unsafe { read_ptr(frame, FRAME_PROMISE) }
+}
+
+unsafe fn frame_retain(frame: *mut u8) {
+    let word = unsafe { &*AtomicU64::from_ptr(frame.add(FRAME_STATE) as *mut u64) };
+    // The refcount shares its u64 with the state field; only the
+    // high half (the refcount) is touched.
+    word.fetch_add(1 << 32, Ordering::AcqRel);
+}
+
+unsafe fn frame_release(frame: *mut u8) {
+    let word = unsafe { &*AtomicU64::from_ptr(frame.add(FRAME_STATE) as *mut u64) };
+    let prev = word.fetch_sub(1 << 32, Ordering::AcqRel);
+    if prev >> 32 == 1 {
+        // The task has completed (its poll epilogue released the
+        // frame's contents) or was abandoned: free the raw storage.
+        let size = unsafe { read_u64(frame, FRAME_SIZE_OFF) } as usize;
+        unsafe { std::alloc::dealloc(frame, layout(size.max(FRAME_LOCALS))) };
+    }
+}
+
+/// Post a task frame for (re-)execution: the queue takes a frame
+/// reference, released after the poll invocation returns.
+#[no_mangle]
+pub unsafe extern "C" fn eris_task_post(frame: *mut u8) {
+    unsafe { frame_retain(frame) };
+    eris_sched_post(task_trampoline, frame);
+}
+
+/// Take a frame reference (used for the promise-waiter registration
+/// at a suspension point: the waiter holds the frame alive until
+/// the promise settles and the resume trampoline runs).
+#[no_mangle]
+pub unsafe extern "C" fn eris_task_frame_retain(frame: *mut u8) {
+    unsafe { frame_retain(frame) };
+}
+
+/// Drop a frame reference; the frame storage is freed when the
+/// last reference goes away.
+#[no_mangle]
+pub unsafe extern "C" fn eris_task_frame_release(frame: *mut u8) {
+    unsafe { frame_release(frame) };
+}
+
+unsafe extern "C" fn task_trampoline(frame: *mut u8) {
+    let poll = unsafe { read_ptr(frame, FRAME_POLL) };
+    let poll: TaskCb = unsafe { std::mem::transmute(poll) };
+    unsafe { poll(frame) };
+    unsafe { frame_release(frame) };
+}
+
+/// Mark a task complete (called by the poll epilogue after the
+/// promise was resolved/rejected): release the frame's promise
+/// reference and un-count the task.
+#[no_mangle]
+pub unsafe extern "C" fn eris_task_finish(frame: *mut u8) {
+    let promise = unsafe { read_ptr(frame, FRAME_PROMISE) };
+    unsafe { eris_release(promise) };
+    let (mu, cond) = sched();
+    {
+        let mut state = mu.lock().unwrap();
+        state.live -= 1;
+    }
+    cond.notify_all();
+}
+
+// ---------------------------------------------------------------------
+// Promises
+// ---------------------------------------------------------------------
+//
+// A promise is a heap object (tag 11) whose payload lives in a
+// Rust-side box: state (pending/fulfilled/rejected), two u64 value
+// slots, and a release mask (bit i set = slot i holds a heap
+// reference the promise owns). The code generator marshals values
+// to/from the slots by the static type: scalars are stored as their
+// bits, heap values as pointers, wider shapes are boxed by the
+// generator into a struct object whose pointer occupies slot 0.
+
+const PROMISE_INNER: usize = 48;
+const PROMISE_OBJ_SIZE: usize = 56;
+
+const PROMISE_PENDING: u8 = 0;
+const PROMISE_FULFILLED: u8 = 1;
+const PROMISE_REJECTED: u8 = 2;
+
+struct PromiseInner {
+    state: u8,
+    payload: [u64; 2],
+    mask: u64,
+    waiters: Vec<(TaskCb, *mut u8)>,
+}
+
+struct PromiseBox {
+    mu: Mutex<PromiseInner>,
+}
+
+unsafe fn promise_box(obj: *mut u8) -> *mut PromiseBox {
+    unsafe { read_ptr(obj, PROMISE_INNER) as *mut PromiseBox }
+}
+
+/// Create a pending promise (one owned reference).
+#[no_mangle]
+pub unsafe extern "C" fn eris_promise_new() -> *mut u8 {
+    let obj = unsafe { alloc_obj(PROMISE_OBJ_SIZE, TAG_PROMISE) };
+    let inner = Box::new(PromiseBox {
+        mu: Mutex::new(PromiseInner {
+            state: PROMISE_PENDING,
+            payload: [0, 0],
+            mask: 0,
+            waiters: Vec::new(),
+        }),
+    });
+    unsafe { write_ptr(obj, PROMISE_INNER, Box::into_raw(inner) as *mut u8) };
+    // Promises routinely cross threads from birth (a task's promise
+    // is read by its awaiter): mark shared immediately.
+    unsafe { eris_mark_shared(obj) };
+    obj
+}
+
+/// Settle a promise. On fulfillment/rejection the payload references
+/// transfer to the promise. Settling twice is ignored (the incoming
+/// payload references are released defensively).
+unsafe fn promise_settle(obj: *mut u8, state: u8, s0: u64, s1: u64, mask: u64) {
+    let waiters = {
+        let boxed = unsafe { &*promise_box(obj) };
+        let mut inner = boxed.mu.lock().unwrap();
+        if inner.state != PROMISE_PENDING {
+            drop(inner);
+            unsafe { release_payload_slots([s0, s1], mask) };
+            return;
+        }
+        inner.state = state;
+        inner.payload = [s0, s1];
+        inner.mask = mask;
+        std::mem::take(&mut inner.waiters)
+    };
+    for (cb, ctx) in waiters {
+        eris_sched_post(cb, ctx);
+    }
+}
+
+unsafe fn release_payload_slots(payload: [u64; 2], mask: u64) {
+    for i in 0..2 {
+        if mask >> i & 1 != 0 {
+            let ptr = payload[i] as *mut u8;
+            if !ptr.is_null() {
+                unsafe { eris_release(ptr) };
+            }
+        }
+    }
+}
+
+/// Resolve a promise with a value (payload slots + release mask,
+/// marshaled by the code generator).
+#[no_mangle]
+pub unsafe extern "C" fn eris_promise_resolve(obj: *mut u8, s0: u64, s1: u64, mask: u64) {
+    unsafe { promise_settle(obj, PROMISE_FULFILLED, s0, s1, mask) };
+}
+
+/// Reject a promise with an Error object (ownership transfers).
+#[no_mangle]
+pub unsafe extern "C" fn eris_promise_reject(obj: *mut u8, err: *mut u8) {
+    unsafe { promise_settle(obj, PROMISE_REJECTED, err as u64, 0, 1) };
+}
+
+/// Read a promise's state (0 pending, 1 fulfilled, 2 rejected) and
+/// copy its payload to `out` (three u64s: slot 0, slot 1, release
+/// mask). The payload references stay owned by the promise; the
+/// caller retains what it keeps.
+#[no_mangle]
+pub unsafe extern "C" fn eris_promise_poll(obj: *mut u8, out: *mut u64) -> u32 {
+    let boxed = unsafe { &*promise_box(obj) };
+    let inner = boxed.mu.lock().unwrap();
+    unsafe {
+        *out = inner.payload[0];
+        *out.add(1) = inner.payload[1];
+        *out.add(2) = inner.mask;
+    }
+    inner.state as u32
+}
+
+/// Register `cb(ctx)` to run (on the scheduler) when the promise
+/// settles; posts immediately when it already has. For task frames
+/// the caller passes the resume trampoline and retains the frame
+/// reference the queue will release after the run.
+#[no_mangle]
+pub unsafe extern "C" fn eris_promise_on_settle(obj: *mut u8, cb: TaskCb, ctx: *mut u8) {
+    let post_now = {
+        let boxed = unsafe { &*promise_box(obj) };
+        let mut inner = boxed.mu.lock().unwrap();
+        if inner.state == PROMISE_PENDING {
+            inner.waiters.push((cb, ctx));
+            false
+        } else {
+            true
+        }
+    };
+    if post_now {
+        eris_sched_post(cb, ctx);
+    }
+}
+
+unsafe fn promise_free(obj: *mut u8, release_children: bool) {
+    let boxed = unsafe { Box::from_raw(promise_box(obj)) };
+    let inner = boxed.mu.lock().unwrap();
+    if release_children && inner.state != PROMISE_PENDING {
+        unsafe { release_payload_slots(inner.payload, inner.mask) };
+    }
+    // Any waiters still registered are abandoned with the promise:
+    // their contexts (task frames / combinator states) leak by
+    // design (see the crate docs); the Vec itself is dropped.
+    drop(inner);
+    drop(boxed);
+    unsafe { std::alloc::dealloc(obj, layout(PROMISE_OBJ_SIZE)) };
+}
+
+// ---------------------------------------------------------------------
+// Promise combinators (Promise.all / Promise.race)
+// ---------------------------------------------------------------------
+
+struct AllState {
+    mu: Mutex<AllData>,
+    rc: AtomicUsize,
+}
+
+struct AllData {
+    remaining: usize,
+    done: bool,
+    results: *mut u8,
+    out: *mut u8,
+    race: bool,
+}
+
+struct AllWaiter {
+    state: *mut AllState,
+    promise: *mut u8,
+    index: usize,
+}
+
+/// `Promise.all` (race = 0) / `Promise.race` (race = 1) over an
+/// array of promises. For `all`, the result is an array of the
+/// inputs' payloads in order (elements described by esize/ekind);
+/// for `race`, the result is the first settled input's payload.
+#[no_mangle]
+pub unsafe extern "C" fn eris_promise_all(
+    arr: *mut u8,
+    esize: u64,
+    ekind: u64,
+    race: u8,
+) -> *mut u8 {
+    let out = unsafe { eris_promise_new() };
+    let len = unsafe { read_u64(arr, ARR_LEN) } as usize;
+    let results = unsafe { eris_array_new(esize, ekind) };
+    if len == 0 {
+        unsafe { eris_promise_resolve(out, results as u64, 0, 1) };
+        return out;
+    }
+    // Pre-size the results array so steps can store by index.
+    let zeros = vec![0u8; esize as usize];
+    for _ in 0..len {
+        unsafe { eris_array_push(results, zeros.as_ptr()) };
+    }
+    unsafe { eris_retain(out) };
+    let state = Box::into_raw(Box::new(AllState {
+        mu: Mutex::new(AllData {
+            remaining: len,
+            done: false,
+            results,
+            out,
+            race: race != 0,
+        }),
+        rc: AtomicUsize::new(len),
+    }));
+    let data = unsafe { read_ptr(arr, ARR_DATA) };
+    for i in 0..len {
+        let promise = unsafe { read_ptr(data, i * 8) };
+        let waiter = Box::into_raw(Box::new(AllWaiter { state, promise, index: i }));
+        unsafe { eris_promise_on_settle(promise, all_step, waiter as *mut u8) };
+    }
+    out
+}
+
+unsafe extern "C" fn all_step(ctx: *mut u8) {
+    let waiter = unsafe { Box::from_raw(ctx as *mut AllWaiter) };
+    let state = unsafe { &*waiter.state };
+    let mut slots = [0u64; 3];
+    let status = unsafe { eris_promise_poll(waiter.promise, slots.as_mut_ptr()) };
+    {
+        let mut data = state.mu.lock().unwrap();
+        if !data.done {
+            if data.race {
+                data.done = true;
+                if status == PROMISE_REJECTED as u32 {
+                    let err = slots[0] as *mut u8;
+                    unsafe { eris_retain(err) };
+                    unsafe { eris_promise_reject(data.out, err) };
+                } else {
+                    // The winner's payload is forwarded verbatim
+                    // (slots + mask, boxed or not — the race
+                    // promise's type is the inputs' type).
+                    for i in 0..2 {
+                        if slots[2] >> i & 1 != 0 {
+                            let ptr = slots[i] as *mut u8;
+                            if !ptr.is_null() {
+                                unsafe { eris_retain(ptr) };
+                            }
+                        }
+                    }
+                    unsafe { eris_promise_resolve(data.out, slots[0], slots[1], slots[2]) };
+                }
+            } else if status == PROMISE_REJECTED as u32 {
+                data.done = true;
+                let err = slots[0] as *mut u8;
+                unsafe { eris_retain(err) };
+                unsafe { eris_promise_reject(data.out, err) };
+            } else {
+                // Store the payload into results[index], converting
+                // from the payload layout (slots) to the array
+                // element layout. The code generator only routes
+                // direct (unboxed, <= 2 slot) payloads here.
+                let results = data.results;
+                let esize = unsafe { read_u64(results, ARR_ESIZE) } as usize;
+                let ekind = unsafe { read_u64(results, ARR_EKIND) };
+                let buf = unsafe { read_ptr(results, ARR_DATA) };
+                let elem = unsafe { buf.add(waiter.index * esize) };
+                if ekind & EK_NULLABLE != 0 {
+                    if kind_is_heap(ekind) {
+                        // Nullable heap payload: one slot, the
+                        // pointer (null = absent).
+                        let ptr = slots[0] as *mut u8;
+                        unsafe { *elem = (!ptr.is_null()) as u8 };
+                        if !ptr.is_null() {
+                            unsafe { eris_retain(ptr) };
+                            unsafe { write_ptr(elem, 8, ptr) };
+                        }
+                    } else {
+                        // Nullable scalar payload: flag slot, then
+                        // the value slot.
+                        unsafe { *elem = slots[0] as u8 };
+                        if slots[0] != 0 {
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(
+                                    slots.as_ptr().add(1) as *const u8,
+                                    elem.add(8),
+                                    (esize - 8).min(8),
+                                )
+                            };
+                        }
+                    }
+                } else if kind_is_heap(ekind) {
+                    let ptr = slots[0] as *mut u8;
+                    unsafe { eris_retain(ptr) };
+                    unsafe { write_ptr(elem, 0, ptr) };
+                } else {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            slots.as_ptr() as *const u8,
+                            elem,
+                            esize.min(16),
+                        )
+                    };
+                }
+                data.remaining -= 1;
+                if data.remaining == 0 {
+                    data.done = true;
+                    let results = data.results;
+                    data.results = std::ptr::null_mut();
+                    unsafe { eris_promise_resolve(data.out, results as u64, 0, 1) };
+                }
+            }
+        }
+    }
+    if state.rc.fetch_sub(1, Ordering::AcqRel) == 1 {
+        let state = unsafe { Box::from_raw(waiter.state) };
+        let data = state.mu.lock().unwrap();
+        if !data.results.is_null() {
+            unsafe { eris_release(data.results) };
+        }
+        unsafe { eris_release(data.out) };
+        drop(data);
+        drop(state);
+    }
+}
+
+// ---------------------------------------------------------------------
+// Channels (std:channel)
+// ---------------------------------------------------------------------
+//
+// A channel is a heap object (tag 12) with a Rust-side box: a value
+// queue, a queue of waiting receiver promises, and a closed flag.
+// Values travel as promise-style payloads (two slots + release
+// mask), already wrapped by the sender's code generator into the
+// `T?` shape `receive()` promises: a present value or — once the
+// channel is closed and drained — all-zero slots (null).
+
+const CHAN_INNER: usize = 48;
+const CHAN_OBJ_SIZE: usize = 56;
+
+struct ChanInner {
+    queue: VecDeque<([u64; 2], u64)>,
+    waiters: VecDeque<*mut u8>,
+    closed: bool,
+}
+
+struct ChanBox {
+    mu: Mutex<ChanInner>,
+}
+
+unsafe fn chan_box(obj: *mut u8) -> *mut ChanBox {
+    unsafe { read_ptr(obj, CHAN_INNER) as *mut ChanBox }
+}
+
+/// Create a channel (one owned reference). Element values cross as
+/// opaque payloads, so no element layout is needed here.
+#[no_mangle]
+pub unsafe extern "C" fn eris_channel_new() -> *mut u8 {
+    let obj = unsafe { alloc_obj(CHAN_OBJ_SIZE, TAG_CHANNEL) };
+    let inner = Box::new(ChanBox {
+        mu: Mutex::new(ChanInner {
+            queue: VecDeque::new(),
+            waiters: VecDeque::new(),
+            closed: false,
+        }),
+    });
+    unsafe { write_ptr(obj, CHAN_INNER, Box::into_raw(inner) as *mut u8) };
+    obj
+}
+
+/// Send a value (payload slots + mask; ownership of the payload
+/// references transfers to the channel/receiver). The value's graph
+/// is published (marked shared) first. Sending on a closed channel
+/// throws a catchable Error.
+#[no_mangle]
+pub unsafe extern "C" fn eris_channel_send(obj: *mut u8, s0: u64, s1: u64, mask: u64) {
+    for i in 0..2 {
+        if mask >> i & 1 != 0 {
+            let ptr = [s0, s1][i] as *mut u8;
+            if !ptr.is_null() {
+                unsafe { eris_mark_shared(ptr) };
+            }
+        }
+    }
+    let receiver = {
+        let boxed = unsafe { &*chan_box(obj) };
+        let mut inner = boxed.mu.lock().unwrap();
+        if inner.closed {
+            drop(inner);
+            unsafe { release_payload_slots([s0, s1], mask) };
+            unsafe { eris_throw_error(b"send on closed channel".as_ptr(), 22) };
+        }
+        match inner.waiters.pop_front() {
+            Some(promise) => Some(promise),
+            None => {
+                inner.queue.push_back(([s0, s1], mask));
+                None
+            }
+        }
+    };
+    if let Some(promise) = receiver {
+        unsafe { eris_promise_resolve(promise, s0, s1, mask) };
+        // The channel held a reference for the waiting promise.
+        unsafe { eris_release(promise) };
+    }
+}
+
+/// Receive: returns a promise for the next value (`T?`). Resolves
+/// immediately when a value is queued, with null when the channel is
+/// closed and drained, and otherwise when a sender arrives.
+#[no_mangle]
+pub unsafe extern "C" fn eris_channel_receive(obj: *mut u8) -> *mut u8 {
+    let promise = unsafe { eris_promise_new() };
+    let boxed = unsafe { &*chan_box(obj) };
+    let mut inner = boxed.mu.lock().unwrap();
+    if let Some((payload, mask)) = inner.queue.pop_front() {
+        drop(inner);
+        unsafe { eris_promise_resolve(promise, payload[0], payload[1], mask) };
+    } else if inner.closed {
+        drop(inner);
+        unsafe { eris_promise_resolve(promise, 0, 0, 0) };
+    } else {
+        // The channel keeps the promise alive until a send/close.
+        unsafe { eris_retain(promise) };
+        inner.waiters.push_back(promise);
+    }
+    promise
+}
+
+/// Close the channel: queued values still drain to receivers;
+/// waiting receivers resolve with null, as do all later receives.
+#[no_mangle]
+pub unsafe extern "C" fn eris_channel_close(obj: *mut u8) {
+    let waiting: Vec<*mut u8> = {
+        let boxed = unsafe { &*chan_box(obj) };
+        let mut inner = boxed.mu.lock().unwrap();
+        if inner.closed {
+            return;
+        }
+        inner.closed = true;
+        inner.waiters.drain(..).collect()
+    };
+    for promise in waiting {
+        unsafe { eris_promise_resolve(promise, 0, 0, 0) };
+        unsafe { eris_release(promise) };
+    }
+}
+
+unsafe fn channel_free(obj: *mut u8, release_children: bool) {
+    let boxed = unsafe { Box::from_raw(chan_box(obj)) };
+    let mut inner = boxed.mu.lock().unwrap();
+    let mut waiting: Vec<*mut u8> = Vec::new();
+    if release_children {
+        for (payload, mask) in inner.queue.drain(..) {
+            unsafe { release_payload_slots(payload, mask) };
+        }
+        // Settle any waiting receivers with null so their tasks can
+        // finish (or report the deadlock) instead of hanging on a
+        // dead channel.
+        waiting = inner.waiters.drain(..).collect();
+    }
+    drop(inner);
+    for promise in waiting {
+        unsafe { eris_promise_resolve(promise, 0, 0, 0) };
+        unsafe { eris_release(promise) };
+    }
+    drop(boxed);
+    unsafe { std::alloc::dealloc(obj, layout(CHAN_OBJ_SIZE)) };
+}
+
+// =====================================================================
 // Tests
 // =====================================================================
 
@@ -3748,8 +4926,17 @@ mod tests {
         eris_debug_live_objects()
     }
 
+    // The object registry is process-global (Phase 8), so tests
+    // that count live objects or trigger collection must not run
+    // concurrently.
+    static SERIAL: Mutex<()> = Mutex::new(());
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn string_rc_lifecycle() {
+        let _serial = serial();
         unsafe {
             let base = live();
             let s = eris_str_new(b"hello".as_ptr(), 5);
@@ -3764,6 +4951,7 @@ mod tests {
 
     #[test]
     fn array_of_strings_frees_elements() {
+        let _serial = serial();
         unsafe {
             let base = live();
             let arr = eris_array_new(8, EK_STRING);
@@ -3779,6 +4967,7 @@ mod tests {
 
     #[test]
     fn cycle_is_collected() {
+        let _serial = serial();
         unsafe {
             let base = live();
             // Two arrays referencing each other: a -> b, b -> a.
@@ -3800,6 +4989,7 @@ mod tests {
 
     #[test]
     fn rooted_cycle_survives_collection() {
+        let _serial = serial();
         unsafe {
             let base = live();
             let a = eris_array_new(8, EK_ARRAY);
@@ -3820,6 +5010,7 @@ mod tests {
 
     #[test]
     fn struct_releases_children_via_descriptor() {
+        let _serial = serial();
         unsafe {
             let base = live();
             // Descriptor: total 72, class 0, one child at offset 56.
@@ -3835,6 +5026,7 @@ mod tests {
 
     #[test]
     fn periodic_collection_during_struct_allocation() {
+        let _serial = serial();
         // Regression: the periodic collector runs inside `alloc_obj`,
         // before `eris_struct_new` stores the descriptor, and used to
         // dereference the null descriptor of the just-allocated
@@ -3867,6 +5059,7 @@ mod tests {
 
     #[test]
     fn map_string_keys_lifecycle() {
+        let _serial = serial();
         unsafe {
             let base = live();
             let map = eris_map_new(EK_STRING, 8, EK_I64, 8);
@@ -3893,6 +5086,7 @@ mod tests {
 
     #[test]
     fn map_iteration_is_insertion_ordered() {
+        let _serial = serial();
         unsafe {
             let map = eris_map_new(EK_I64, 8, EK_STRING, 8);
             for (k, v) in [(3i64, "c"), (1, "a"), (2, "b")] {
@@ -3930,6 +5124,7 @@ mod tests {
 
     #[test]
     fn class_cycle_through_structs_is_collected() {
+        let _serial = serial();
         unsafe {
             let base = live();
             // Two structs referencing each other through offset 56.
@@ -3950,6 +5145,7 @@ mod tests {
 
     #[test]
     fn error_object_releases_message() {
+        let _serial = serial();
         unsafe {
             let base = live();
             let e = eris_error_new(b"boom".as_ptr(), 4);
@@ -3961,6 +5157,7 @@ mod tests {
 
     #[test]
     fn error_stack_trace_is_captured() {
+        let _serial = serial();
         unsafe {
             // main calls `outer` at main.ers:3; `outer` calls `inner`
             // at lib.ers:7; `inner` throws at lib.ers:12.
@@ -3978,6 +5175,206 @@ mod tests {
             eris_release(e);
             eris_frame_pop();
             eris_frame_pop();
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // Phase 8 tests
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn promise_resolve_and_poll() {
+        let _serial = serial();
+        unsafe {
+            let base = live();
+            let p = eris_promise_new();
+            let mut out = [0u64; 3];
+            assert_eq!(eris_promise_poll(p, out.as_mut_ptr()), 0);
+            eris_promise_resolve(p, 42, 0, 0);
+            assert_eq!(eris_promise_poll(p, out.as_mut_ptr()), 1);
+            assert_eq!(out[0], 42);
+            // A second settle is ignored.
+            eris_promise_resolve(p, 7, 0, 0);
+            assert_eq!(eris_promise_poll(p, out.as_mut_ptr()), 1);
+            assert_eq!(out[0], 42);
+            eris_release(p);
+            assert_eq!(live(), base);
+        }
+    }
+
+    #[test]
+    fn promise_rejection_carries_the_error() {
+        let _serial = serial();
+        unsafe {
+            let base = live();
+            let p = eris_promise_new();
+            let e = eris_error_new(b"nope".as_ptr(), 4);
+            eris_promise_reject(p, e);
+            let mut out = [0u64; 3];
+            assert_eq!(eris_promise_poll(p, out.as_mut_ptr()), 2);
+            assert_eq!(out[0], e as u64);
+            assert_eq!(out[2], 1);
+            eris_release(p); // releases the error through the payload
+            assert_eq!(live(), base);
+        }
+    }
+
+    #[test]
+    fn channel_send_receive_close() {
+        let _serial = serial();
+        unsafe {
+            let base = live();
+            let ch = eris_channel_new();
+            // Queued send resolves the next receive immediately.
+            eris_channel_send(ch, 11, 0, 0);
+            let p1 = eris_channel_receive(ch);
+            let mut out = [0u64; 3];
+            assert_eq!(eris_promise_poll(p1, out.as_mut_ptr()), 1);
+            assert_eq!(out[0], 11);
+            eris_release(p1);
+            // A pending receive resolves on send.
+            let p2 = eris_channel_receive(ch);
+            assert_eq!(eris_promise_poll(p2, out.as_mut_ptr()), 0);
+            eris_channel_send(ch, 22, 0, 0);
+            assert_eq!(eris_promise_poll(p2, out.as_mut_ptr()), 1);
+            assert_eq!(out[0], 22);
+            eris_release(p2);
+            // Close: a pending receive resolves with null slots.
+            let p3 = eris_channel_receive(ch);
+            eris_channel_close(ch);
+            assert_eq!(eris_promise_poll(p3, out.as_mut_ptr()), 1);
+            assert_eq!(out[0], 0);
+            eris_release(p3);
+            // Later receives resolve with null too.
+            let p4 = eris_channel_receive(ch);
+            assert_eq!(eris_promise_poll(p4, out.as_mut_ptr()), 1);
+            eris_release(p4);
+            eris_release(ch);
+            assert_eq!(live(), base);
+        }
+    }
+
+    #[test]
+    fn shared_object_refcount_is_atomic() {
+        let _serial = serial();
+        unsafe {
+            let base = live();
+            let s = eris_str_new(b"shared".as_ptr(), 6);
+            assert!(!is_shared(s));
+            eris_mark_shared(s);
+            assert!(is_shared(s));
+            // Hammer the refcount from many threads; with plain
+            // increments the count would drift and the object would
+            // be freed early or leak.
+            let mut handles = Vec::new();
+            for _ in 0..8 {
+                let addr = s as usize;
+                handles.push(std::thread::spawn(move || {
+                    let p = addr as *mut u8;
+                    for _ in 0..20_000 {
+                        eris_retain(p);
+                        eris_release(p);
+                    }
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+            assert_eq!(read_u64(s, OFF_RC), 1);
+            eris_release(s);
+            assert_eq!(live(), base);
+        }
+    }
+
+    static mut GUARDED_PLAIN: i64 = 0;
+
+    #[test]
+    fn op_lock_serializes_compound_updates() {
+        let _serial = serial();
+        unsafe {
+            let key = eris_str_new(b"lock-key".as_ptr(), 8);
+            eris_mark_shared(key);
+            std::ptr::write_volatile(std::ptr::addr_of_mut!(GUARDED_PLAIN), 0);
+            let mut handles = Vec::new();
+            for _ in 0..4 {
+                let addr = key as usize;
+                handles.push(std::thread::spawn(move || {
+                    let p = addr as *mut u8;
+                    for _ in 0..25_000 {
+                        eris_op_lock(p);
+                        // A deliberately non-atomic read-modify-write
+                        // on plain memory: only the guard makes the
+                        // total exact.
+                        let v = std::ptr::read_volatile(std::ptr::addr_of!(GUARDED_PLAIN));
+                        std::ptr::write_volatile(
+                            std::ptr::addr_of_mut!(GUARDED_PLAIN),
+                            v + 1,
+                        );
+                        eris_op_unlock();
+                    }
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+            assert_eq!(std::ptr::read_volatile(std::ptr::addr_of!(GUARDED_PLAIN)), 100_000);
+            eris_release(key);
+        }
+    }
+
+    unsafe extern "C" fn test_poll_resolve(frame: *mut u8) {
+        let promise = eris_task_frame_promise(frame);
+        eris_promise_resolve(promise, 42, 0, 0);
+        eris_task_finish(frame);
+    }
+
+    static POSTED_COUNT: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    unsafe extern "C" fn test_count_cb(_ctx: *mut u8) {
+        POSTED_COUNT.fetch_add(1, Ordering::SeqCst);
+    }
+
+    unsafe extern "C" fn test_poll_never(frame: *mut u8) {
+        // Simulates a task that suspends forever: it neither
+        // resolves nor finishes, so the live count never drops.
+        let _ = frame;
+    }
+
+    // Kept last among the scheduler tests: it starts the worker
+    // pool (which disables periodic cycle collection process-wide)
+    // and its final deadlock check leaves a permanently-live task.
+    #[test]
+    fn scheduler_runs_tasks_and_detects_deadlock() {
+        let _serial = serial();
+        unsafe {
+            // Posted callbacks run under drive.
+            POSTED_COUNT.store(0, Ordering::SeqCst);
+            for _ in 0..16 {
+                eris_sched_post(test_count_cb, std::ptr::null_mut());
+            }
+            assert_eq!(eris_sched_drive(), 0);
+            assert_eq!(POSTED_COUNT.load(Ordering::SeqCst), 16);
+
+            // A task frame runs its poll function and resolves its
+            // promise with the expected value.
+            let frame = eris_task_frame_new(test_poll_resolve, FRAME_LOCALS as u64);
+            let promise = eris_task_frame_promise(frame);
+            eris_retain(promise);
+            eris_task_post(frame);
+            frame_release(frame); // the creation reference
+            assert_eq!(eris_sched_drive(), 0);
+            let mut out = [0u64; 3];
+            assert_eq!(eris_promise_poll(promise, out.as_mut_ptr()), 1);
+            assert_eq!(out[0], 42);
+            eris_release(promise);
+
+            // A task that never finishes: drive reports deadlock (2)
+            // instead of hanging.
+            let stuck = eris_task_frame_new(test_poll_never, FRAME_LOCALS as u64);
+            eris_task_post(stuck);
+            frame_release(stuck);
+            assert_eq!(eris_sched_drive(), 2);
         }
     }
 }

@@ -1,0 +1,19 @@
+// Race protection (SPEC 7.2): a variable captured by tasks that
+// run in parallel is guarded automatically — compound updates are
+// indivisible, so 8 tasks x 500 increments land exactly.
+async function main(): void {
+  let counter = 0;
+  const inc = async (): void => {
+    for (let i = 0; i < 500; i++) {
+      counter++;
+    }
+  };
+  const tasks: Promise<void>[] = [];
+  for (let t = 0; t < 8; t++) {
+    tasks.push(inc());
+  }
+  await Promise.all(tasks);
+  console.log(counter);
+}
+
+await main();
