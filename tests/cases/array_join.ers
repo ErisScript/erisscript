@@ -1,7 +1,8 @@
 // Array.prototype.join: the string fast path (plain and nullable
 // string elements) and the general element loop (all other types).
-// Null elements render as the text `null` — the language's nullable
-// stringification — not as empty strings.
+// Null elements render as the empty string (JavaScript join
+// semantics) — unlike the general string conversion, which renders
+// a null value as the text `null`.
 
 // String arrays: default, custom, empty and over-long separators.
 const ss: string[] = ["a", "bb", "ccc"];
@@ -67,7 +68,7 @@ for (let i = 0; i < 100; i++) {
     nexpected += "v";
   } else {
     nparts.push(null);
-    nexpected += "null";
+    // A null element contributes the empty string to the join.
   }
 }
 const njoined = nparts.join(",");

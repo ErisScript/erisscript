@@ -4937,6 +4937,23 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         let text = self.to_string_val(current, span)?;
         let text_borrow = text.clone();
         let (tp, tl) = self.str_bytes(&text, span)?;
+        // Join is the one place where a null element renders as the
+        // empty string (JS semantics); the general string conversion
+        // used above renders it as the text "null". Borrow the empty
+        // string's bytes for an absent element instead — the
+        // converted text is released below exactly as before.
+        let (tp, tl) = if matches!(elem, Type::Nullable(_)) {
+            let present = self.nullable_present(&current_borrow, span)?;
+            let empty = TVal::plain(Type::String, Val::Heap(self.string_literal("")));
+            let (ep, el) = self.str_bytes(&empty, span)?;
+            let p = be(self.builder.build_select(present, tp, ep, "join.null.p"), span)?
+                .into_pointer_value();
+            let l = be(self.builder.build_select(present, tl, el, "join.null.l"), span)?
+                .into_int_value();
+            (p, l)
+        } else {
+            (tp, tl)
+        };
         self.str_append_acc(acc_slot, tp, tl, span)?;
         // The element's text was only borrowed for the append.
         // Release it now (per iteration, not at statement end): for a

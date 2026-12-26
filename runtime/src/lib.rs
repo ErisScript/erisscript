@@ -1712,13 +1712,13 @@ fn arr_slice_range(len: i64, start: Option<i64>, end: Option<i64>) -> (usize, us
 /// shape for strings — re-concatenating the whole accumulator once
 /// per element — copied O(elements × result) bytes.
 ///
-/// Element rendering matches code generation's `to_string_val` for
-/// these element types: a present string contributes its bytes; an
-/// absent (null) element contributes the text `null`, the same
-/// rendering the general path gives nullable values. The array is
-/// only read, never mutated; the container lock is taken like the
-/// other whole-array operations so a shared array cannot change
-/// under the read.
+/// Element rendering: a present string contributes its bytes; an
+/// absent (null) element contributes the empty string — JavaScript
+/// `join` semantics, deliberately unlike the general string
+/// conversion (code generation's `to_string_val`), which renders a
+/// null value as the text `null`. The array is only read, never
+/// mutated; the container lock is taken like the other whole-array
+/// operations so a shared array cannot change under the read.
 #[no_mangle]
 pub unsafe extern "C" fn eris_array_join(
     arr: *mut u8,
@@ -1745,12 +1745,12 @@ unsafe fn eris_array_join_inner(
     // (byte pointer, byte length) of element `i`'s rendering. For a
     // nullable array the slot is the 16-byte (present byte, pointer)
     // pair the element layout defines; an absent element renders as
-    // the literal text `null`.
+    // the empty string (JS join semantics).
     let elem_bytes = |i: usize| -> (*const u8, usize) {
         let slot = unsafe { data.add(i * esize) };
         if nullable {
             if unsafe { *slot } == 0 {
-                return (b"null".as_ptr(), 4);
+                return (b"".as_ptr(), 0);
             }
             let obj = unsafe { read_ptr(slot, 8) };
             return unsafe { string_bytes(obj) };
@@ -5878,7 +5878,7 @@ mod tests {
     }
 
     #[test]
-    fn array_join_nullable_elements_render_null() {
+    fn array_join_nullable_elements_render_empty() {
         let _serial = serial();
         unsafe {
             let base = live();
@@ -5901,7 +5901,7 @@ mod tests {
             set_slot(&mut slot, 1, string_from_str("z"));
             eris_array_push(arr, slot.as_ptr());
             let out = eris_array_join(arr, b"-".as_ptr(), 1);
-            assert_eq!(str_contents(out), b"x-null-z".to_vec());
+            assert_eq!(str_contents(out), b"x--z".to_vec());
             eris_release(out);
             eris_release(arr);
             assert_eq!(live(), base);
