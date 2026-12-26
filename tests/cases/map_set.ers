@@ -21,3 +21,29 @@ scores.forEach((v, k) => console.log("each", k, v));
 let tagCount = 0;
 tags.forEach(t => { tagCount += t.length; });
 console.log(tagCount);
+// Construction from an iterable argument: entry tuples for Map
+// (inline literal and via a variable), values for Set, and a copy
+// through `new Array`. Results stay queryable and updatable.
+const built = new Map<string, int>([["x", 10], ["y", 20]]);
+console.log(built.get("x") ?? -1);
+console.log(built.size);
+built.set("x", 11);
+console.log(built.get("x") ?? -1);
+const entryList: [string, int][] = [["p", 7], ["q", 8]];
+const fromVar = new Map<string, int>(entryList);
+console.log(fromVar.get("q") ?? -1);
+console.log(fromVar.size);
+const dupes = new Map<string, int>([["k", 1], ["k", 2]]);
+console.log(dupes.size);
+console.log(dupes.get("k") ?? -1);
+const wordSet = new Set<string>(["red", "blue", "red"]);
+console.log(wordSet.size);
+console.log(wordSet.has("blue"));
+console.log(wordSet.has("green"));
+wordSet.add("green");
+console.log(wordSet.size);
+const numSet = new Set<int>([3, 1, 3]);
+console.log(numSet.size);
+const copied = new Array<string>(["m", "n"]);
+console.log(copied.length);
+console.log(copied[1]);

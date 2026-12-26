@@ -6646,8 +6646,56 @@ impl Checker {
                                     ),
                                 );
                             }
+                            // The iterable argument must actually hold
+                            // the constructed type's elements: entry
+                            // tuples for Map, elements for Set/Array.
+                            // Checking it against the expected type also
+                            // gives array literals their tuple context
+                            // (`new Map<string, int>([["a", 1]])`) —
+                            // without this, codegen strides over the
+                            // source with a layout the value does not
+                            // have, which corrupts memory at runtime.
+                            let iterable_ty = match &ty {
+                                Type::Map(key, value) => {
+                                    Type::Array(Box::new(Type::Tuple(vec![
+                                        (**key).clone(),
+                                        (**value).clone(),
+                                    ])))
+                                }
+                                Type::Set(elem) => {
+                                    Type::Array(Box::new((**elem).clone()))
+                                }
+                                Type::Array(elem) => {
+                                    Type::Array(Box::new((**elem).clone()))
+                                }
+                                _ => unreachable!(),
+                            };
                             for argument in args {
-                                self.check_argument_plain(argument);
+                                match argument {
+                                    CallArgument::Expression(expr) if args.len() == 1 => {
+                                        let actual =
+                                            self.check_expr_expected(expr, &iterable_ty);
+                                        self.require_assignable(
+                                            &actual,
+                                            &iterable_ty,
+                                            expr.span,
+                                            &format!("`new {}` argument", ident.name),
+                                        );
+                                    }
+                                    CallArgument::Expression(_) => {
+                                        self.check_argument_plain(argument);
+                                    }
+                                    CallArgument::Spread(expr) => {
+                                        self.check_expr(expr);
+                                        self.error(
+                                            expr.span,
+                                            format!(
+                                                "`new {}` does not take a spread argument",
+                                                ident.name
+                                            ),
+                                        );
+                                    }
+                                }
                             }
                             return ty;
                         }
@@ -7858,6 +7906,43 @@ mod tests {
         );
         // Chained calls keep flowing types.
         assert_ok("const nums = [1, 2, 3]; const r: int[] = nums.map(x => x * 2).filter(x => x > 2);");
+    }
+
+    #[test]
+    fn constructor_iterable_arguments_are_checked() {
+        // Inline entry literals get their tuple context from the
+        // constructed Map type.
+        assert_ok("const m = new Map<string, int>([[\"a\", 1], [\"b\", 2]]);");
+        assert_ok("const es: [string, int][] = [[\"a\", 1]]; const m = new Map<string, int>(es);");
+        assert_ok("const s = new Set<string>([\"a\", \"b\"]);");
+        assert_ok("const a = new Array<int>([1, 2, 3]);");
+        // An array of arrays is not an array of entry tuples: codegen
+        // would stride over it with the tuple layout and corrupt
+        // memory, so the checker must reject it.
+        assert_err(
+            "const es: int[][] = [[1, 2]]; const m = new Map<int, int>(es);",
+            "`new Map` argument: expected `Array<[int64, int64]>`, found `Array<Array<int64>>`",
+        );
+        assert_err(
+            "const m = new Map<string, int>([[\"a\", \"x\"]]);",
+            "expected `int64`, found `string`",
+        );
+        assert_err(
+            "const s = new Set<int>([\"a\"]);",
+            "expected `int64`, found `string`",
+        );
+        assert_err(
+            "const a = new Array<string>([1, 2]);",
+            "expected `string`, found `int64`",
+        );
+        assert_err(
+            "const xs = [1, 2]; const s = new Set<string>(xs);",
+            "`new Set` argument: expected `Array<string>`, found `Array<int64>`",
+        );
+        assert_err(
+            "const s = new Set<int>(...[1, 2]);",
+            "`new Set` does not take a spread argument",
+        );
     }
 
     #[test]

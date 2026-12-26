@@ -1,0 +1,3 @@
+map_entries_not_tuples.check.ers:2:29: error [E3001]: `new Map` argument: expected `Array<[int64, int64]>`, found `Array<Array<int64>>`
+const m = new Map<int, int>(entries);
+                            ^^^^^^^

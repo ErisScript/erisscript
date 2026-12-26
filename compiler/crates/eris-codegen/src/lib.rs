@@ -7223,7 +7223,15 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                 if let Some([CallArgument::Expression(src)]) = arguments {
                     let src_val = self.gen_expr(src)?;
                     if let Type::Array(src_elem) = src_val.ty.clone() {
-                        if *src_elem == elem {
+                        if *src_elem != elem {
+                            return err(
+                                span,
+                                format!(
+                                    "internal: `new Array` source element type `{src_elem}` does not match `{elem}`"
+                                ),
+                            );
+                        }
+                        {
                             let src_arr = self.expect_heap(&src_val, span)?;
                             let n = self.load_u64_at(src_arr, ARR_LEN_OFF, span)?;
                             let buf = self.entry_alloca_bytes(size.max(1) as u32, "newarr.buf", span)?;
@@ -7247,6 +7255,8 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                             be(self.builder.build_unconditional_branch(cond_bb), span)?;
                             self.builder.position_at_end(end_bb);
                         }
+                    } else {
+                        return err(span, "`new Array` expects an array argument".to_string());
                     }
                 }
                 Ok(v)
@@ -7278,12 +7288,26 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                             .unwrap()
                             .into_pointer_value();
                         let value = self.reg_temp(TVal::plain(result_ty.clone(), Val::Heap(map)));
-                        // Optional iterable of [K, V] tuples.
+                        // Optional iterable of [K, V] tuples. The
+                        // element type must be exactly the entry tuple:
+                        // striding over the source with a layout its
+                        // elements do not have corrupts memory (the
+                        // checker enforces this; keep the guard so a
+                        // checker hole can never become a segfault).
                         if let [CallArgument::Expression(source)] = args {
                             let source = self.gen_expr(source)?;
-                            let Type::Array(_) = source.ty else {
+                            let Type::Array(source_elem) = source.ty.clone() else {
                                 return err(span, "`new Map` expects an array of entries".to_string());
                             };
+                            let entry_ty = Type::Tuple(vec![key_ty.clone(), val_ty.clone()]);
+                            if *source_elem != entry_ty {
+                                return err(
+                                    span,
+                                    format!(
+                                        "internal: `new Map` entries element type `{source_elem}` does not match `{entry_ty}`"
+                                    ),
+                                );
+                            }
                             let src_arr = self.expect_heap(&source, span)?;
                             let n = self.load_u64_at(src_arr, ARR_LEN_OFF, span)?;
                             let idx_slot = self.entry_alloca(i64ty.into(), "newmap.i", span)?;
@@ -7297,7 +7321,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                             let has = be(self.builder.build_int_compare(IntPredicate::SLT, i, n, "newmap.has"), span)?;
                             be(self.builder.build_conditional_branch(has, body_bb, end_bb), span)?;
                             self.builder.position_at_end(body_bb);
-                            let elem_ty = Type::Tuple(vec![key_ty.clone(), val_ty.clone()]);
+                            let elem_ty = entry_ty;
                             let ep = self.array_elem_ptr(src_arr, i, &elem_ty, span)?;
                             let entry = self.load_element(&elem_ty, ep, true, span)?;
                             let key = self.load_named_field(&entry, "0", span)?;
@@ -7344,13 +7368,56 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                             .unwrap()
                             .into_pointer_value();
                         let value = self.reg_temp(TVal::plain(result_ty.clone(), Val::Heap(set)));
+                        // Optional iterable of values. A set is a map
+                        // object, NOT an array: fill it element by
+                        // element through `eris_set_add` (the array
+                        // fill loop would write array headers over the
+                        // map header and corrupt the heap).
                         if let [CallArgument::Expression(source)] = args {
                             let source = self.gen_expr(source)?;
-                            let Type::Array(_) = source.ty else {
+                            let Type::Array(source_elem) = source.ty.clone() else {
                                 return err(span, "`new Set` expects an array of values".to_string());
                             };
+                            if *source_elem != elem_ty {
+                                return err(
+                                    span,
+                                    format!(
+                                        "internal: `new Set` source element type `{source_elem}` does not match `{elem_ty}`"
+                                    ),
+                                );
+                            }
                             let src_arr = self.expect_heap(&source, span)?;
-                            self.array_extend(set, src_arr, &elem_ty, span)?;
+                            let n = self.load_u64_at(src_arr, ARR_LEN_OFF, span)?;
+                            let idx_slot = self.entry_alloca(i64ty.into(), "newset.i", span)?;
+                            be(self.builder.build_store(idx_slot, i64ty.const_zero()), span)?;
+                            let cond_bb = self.append_block("newset.cond");
+                            let body_bb = self.append_block("newset.body");
+                            let end_bb = self.append_block("newset.end");
+                            be(self.builder.build_unconditional_branch(cond_bb), span)?;
+                            self.builder.position_at_end(cond_bb);
+                            let i = be(self.builder.build_load(i64ty, idx_slot, "i"), span)?.into_int_value();
+                            let has = be(self.builder.build_int_compare(IntPredicate::SLT, i, n, "newset.has"), span)?;
+                            be(self.builder.build_conditional_branch(has, body_bb, end_bb), span)?;
+                            self.builder.position_at_end(body_bb);
+                            let ep = self.array_elem_ptr(src_arr, i, &elem_ty, span)?;
+                            let el = self.load_element(&elem_ty, ep, true, span)?;
+                            let key_buf = self.map_key_buf(&elem_ty, el.clone(), span)?;
+                            self.call_runtime(
+                                "eris_set_add",
+                                Some(self.context.i8_type().into()),
+                                &[pt, pt],
+                                &[set.into(), key_buf.into()],
+                                span,
+                            )?;
+                            // `eris_set_add` retains its own reference
+                            // to heap elements; the load's reference
+                            // ends here, inside the loop — frame-end
+                            // cleanup would only run once.
+                            self.release_val(&el, span)?;
+                            let next = be(self.builder.build_int_add(i, i64ty.const_int(1, false), "next"), span)?;
+                            be(self.builder.build_store(idx_slot, next), span)?;
+                            be(self.builder.build_unconditional_branch(cond_bb), span)?;
+                            self.builder.position_at_end(end_bb);
                         }
                         Ok(value)
                     }
