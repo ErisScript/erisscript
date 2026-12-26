@@ -265,6 +265,10 @@ pub const EK_STRVIEW: u64 = 18;
 /// union box, closure, cell): ownership is uniform because
 /// `eris_release` dispatches on the object's tag.
 pub const EK_HEAP: u64 = 19;
+/// Raw bytes with no ownership (Phase 9): raw pointers, `cstr`, and
+/// value types (C structs) stored inline. Never retained, released,
+/// or marked shared through — `kind_is_heap` excludes it.
+pub const EK_BLOB: u64 = 20;
 pub const EK_NULLABLE: u64 = 256;
 
 fn kind_is_heap(kind: u64) -> bool {

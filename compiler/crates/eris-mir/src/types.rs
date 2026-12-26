@@ -35,7 +35,9 @@ pub const EK_HEAP: u64 = 19;
 /// value types (C structs) stored inline in arrays. The runtime
 /// copies the bytes and never retains or releases through them.
 pub const EK_BLOB: u64 = 20;
-pub const EK_NULLABLE: u64 = 32;
+/// Must match the runtime crate (runtime/src/lib.rs) and the code
+/// generator: the nullable flag bit in a stored element kind.
+pub const EK_NULLABLE: u64 = 256;
 
 pub fn is_stringy(ty: &Type) -> bool {
     matches!(ty, Type::String | Type::StringView | Type::StrLit(_))

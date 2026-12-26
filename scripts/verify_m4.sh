@@ -83,7 +83,7 @@ echo "C-calls-Eris demo OK"
 
 echo "== 4. value-type stress (1M Vec3 additions) =="
 cat > "$SCRATCH/stress.ers" <<'EOF'
-value class Vec3 {
+struct Vec3 {
   x: float64;
   y: float64;
   z: float64;

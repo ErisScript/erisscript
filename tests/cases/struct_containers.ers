@@ -1,0 +1,112 @@
+// Regression: value types (`struct`) inside other containers —
+// class fields, function arguments and results, Map values,
+// nullable elements, destructuring, and callback methods. Class
+// and interface field types resolved from annotations used to stay
+// nominal (`Named`) while values carried the resolved struct form,
+// so storing a struct (or a struct array) into a class field was
+// rejected by codegen, and the field layout used an 8-byte size.
+
+struct Vec3 {
+  x: float64;
+  y: float64;
+  z: float64;
+
+  scale(f: float64): void {
+    this.x = this.x * f;
+    this.y = this.y * f;
+    this.z = this.z * f;
+  }
+}
+struct Item { n: int; v: float64; }
+
+class Holder {
+  items: Vec3[] = [];
+  single: Vec3 = { x: 0, y: 0, z: 0 };
+  tail: int = 7;
+
+  add(v: Vec3): void {
+    this.items.push(v);
+  }
+}
+
+function totalX(vs: Vec3[]): float64 {
+  let s = 0.0;
+  for (const v of vs) {
+    s += v.x;
+  }
+  return s;
+}
+
+function makePair(): Vec3[] {
+  return [{ x: 1, y: 1, z: 1 }, { x: 2, y: 2, z: 2 }];
+}
+
+// Struct array and struct as class fields; the field after the
+// struct must not be overwritten by it.
+const h = new Holder();
+h.add({ x: 3, y: 4, z: 5 });
+h.add({ x: 6, y: 7, z: 8 });
+console.log(h.items.length);
+console.log(h.items[0].y);
+console.log(h.items[1].z);
+h.single = { x: 10, y: 20, z: 30 };
+console.log(h.single.x);
+console.log(h.single.z);
+console.log(h.tail);
+
+// Assigned in the constructor rather than by an initializer.
+class Built {
+  items: Vec3[];
+  single: Vec3;
+  tail: int = 7;
+
+  constructor() {
+    this.items = [{ x: 1, y: 2, z: 3 }];
+    this.single = { x: 4, y: 5, z: 6 };
+  }
+}
+const built = new Built();
+console.log(built.items[0].z);
+console.log(built.single.y);
+console.log(built.tail);
+
+// Struct arrays cross function boundaries in both directions.
+console.log(totalX(h.items));
+const pair = makePair();
+console.log(pair[0].z);
+console.log(pair[1].x);
+pair[0].scale(10);
+console.log(pair[0].x);
+console.log(pair[1].x);
+
+// A struct array as a Map value.
+const byName = new Map<string, Vec3[]>();
+byName.set("k", pair);
+const got = byName.get("k");
+if (got !== null) {
+  console.log(got[1].z);
+  console.log(got.length);
+}
+
+// Nullable struct elements: present, absent, present.
+const withNull: (Vec3?)[] = [{ x: 1, y: 2, z: 3 }, null, { x: 4, y: 5, z: 6 }];
+console.log(withNull[0]?.y ?? -1);
+console.log(withNull[1]?.y ?? -1);
+console.log(withNull[2]?.z ?? -1);
+console.log(withNull.length);
+
+// Array callbacks and destructuring over struct elements.
+const xs = pair.map(v => v.x * 2);
+console.log(xs[0]);
+console.log(xs[1]);
+const [first, second] = pair;
+console.log(first.z);
+console.log(second.z);
+
+// sort with a comparator reads whole elements.
+const items: Item[] = [{ n: 2, v: 20 }, { n: 1, v: 10 }, { n: 3, v: 30 }];
+const sorted = [...items].sort((a, b) => a.n - b.n);
+console.log(sorted[0].v);
+console.log(sorted[1].v);
+console.log(sorted[2].v);
+console.log(items[0].v);

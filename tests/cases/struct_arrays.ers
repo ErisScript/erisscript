@@ -1,0 +1,143 @@
+// Regression: arrays of value types (`struct`) must use the
+// struct's C-layout size as the element stride. An earlier codegen
+// drift made every struct element occupy an 8-byte slot, so elements
+// larger than 8 bytes overlapped and read back each other's fields
+// (and `push` into an empty array could kill the program silently).
+
+struct One { v: float64; }                                // 8 bytes
+struct Two { a: float64; b: float64; }                    // 16 bytes
+struct Vec3 {                                             // 24 bytes
+  x: float64;
+  y: float64;
+  z: float64;
+
+  scale(f: float64): void {
+    this.x = this.x * f;
+    this.y = this.y * f;
+    this.z = this.z * f;
+  }
+}
+struct Big { a: float64; b: float64; c: float64; d: float64; e: float64; }  // 40 bytes
+struct Mixed { a: int32; b: float64; c: int16; d: bool; } // 24 bytes, padded
+struct Pad { flag: bool; v: float64; }                    // 16 bytes, padded
+struct Rect { origin: Vec3; width: int32; height: int32; } // nested struct field
+
+// Literal readback: every element, every field.
+const arr: Vec3[] = [
+  { x: 1, y: 2, z: 3 },
+  { x: 4, y: 5, z: 6 },
+  { x: 7, y: 8, z: 9 },
+];
+console.log(arr[0].x);
+console.log(arr[0].y);
+console.log(arr[0].z);
+console.log(arr[1].x);
+console.log(arr[1].y);
+console.log(arr[1].z);
+console.log(arr[2].x);
+console.log(arr[2].y);
+console.log(arr[2].z);
+console.log(arr.length);
+
+// Whole-element assignment replaces all fields, neighbours intact.
+arr[1] = { x: 40, y: 50, z: 60 };
+console.log(arr[1].x + arr[1].y + arr[1].z);
+console.log(arr[0].x + arr[2].z);
+
+// Writing one field of one element touches nothing else.
+arr[0].x = 100;
+console.log(arr[0].x);
+console.log(arr[0].y);
+console.log(arr[1].x);
+
+// A method on an element mutates it in place.
+arr[2].scale(2);
+console.log(arr[2].x);
+console.log(arr[2].z);
+console.log(arr[0].x);
+
+// for-of visits each element exactly once.
+let sum = 0.0;
+for (const v of arr) {
+  sum += v.x + v.y + v.z;
+}
+console.log(sum);
+
+// push into an empty array, then read length and the element back
+// (this shape used to exit silently with code 1).
+const pushed: Vec3[] = [];
+pushed.push({ x: 1, y: 2, z: 3 });
+console.log(pushed.length);
+console.log(pushed[0].y);
+console.log(pushed[0].z);
+pushed.push({ x: 4, y: 5, z: 6 });
+pushed.push({ x: 7, y: 8, z: 9 });
+pushed.push({ x: 10, y: 11, z: 12 });
+pushed.push({ x: 13, y: 14, z: 15 });
+console.log(pushed.length);
+console.log(pushed[4].x);
+console.log(pushed[3].z);
+
+// pop returns the last element intact.
+const last = pushed.pop();
+console.log(last?.x ?? -1);
+console.log(last?.z ?? -1);
+console.log(pushed.length);
+
+// slice and spread copy elements, not bytes of the wrong stride.
+const sl = arr.slice(1, 3);
+console.log(sl.length);
+console.log(sl[0].y);
+console.log(sl[1].z);
+const sp: Vec3[] = [...arr, { x: 9, y: 9, z: 9 }];
+console.log(sp.length);
+console.log(sp[3].x);
+console.log(sp[0].z);
+
+// Element sizes 8 / 16 / 40.
+const ones: One[] = [{ v: 1.5 }, { v: 2.5 }, { v: 3.5 }];
+console.log(ones[0].v + ones[1].v + ones[2].v);
+const twos: Two[] = [{ a: 1, b: 2 }, { a: 3, b: 4 }];
+console.log(twos[0].a + twos[0].b);
+console.log(twos[1].a + twos[1].b);
+const bigs: Big[] = [
+  { a: 1, b: 2, c: 3, d: 4, e: 5 },
+  { a: 10, b: 20, c: 30, d: 40, e: 50 },
+];
+console.log(bigs[0].a + bigs[0].e);
+console.log(bigs[1].a + bigs[1].e);
+console.log(bigs[1].c);
+
+// Mixed field types with padding between them.
+const mixed: Mixed[] = [
+  { a: 1, b: 2.5, c: 3, d: true },
+  { a: 4, b: 5.5, c: 6, d: false },
+];
+console.log(mixed[0].a + mixed[1].a);
+console.log(mixed[0].b + mixed[1].b);
+console.log(mixed[0].c + mixed[1].c);
+console.log(mixed[0].d);
+console.log(mixed[1].d);
+const pads: Pad[] = [{ flag: true, v: 1.25 }, { flag: false, v: 2.75 }];
+console.log(pads[0].v + pads[1].v);
+console.log(pads[0].flag);
+console.log(pads[1].flag);
+
+// A struct field inside a struct element (nested value types).
+const rects: Rect[] = [
+  { origin: { x: 1, y: 2, z: 3 }, width: 4, height: 5 },
+  { origin: { x: 6, y: 7, z: 8 }, width: 9, height: 10 },
+];
+console.log(rects[0].origin.z);
+console.log(rects[1].origin.x);
+console.log(rects[0].width + rects[1].height);
+
+// Nested arrays of structs.
+const grid: Vec3[][] = [
+  [{ x: 1, y: 2, z: 3 }],
+  [{ x: 4, y: 5, z: 6 }, { x: 7, y: 8, z: 9 }],
+];
+console.log(grid[0][0].z);
+console.log(grid[1][0].y);
+console.log(grid[1][1].x);
+console.log(grid[1].length);

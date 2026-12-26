@@ -224,27 +224,11 @@ const FRAME_STATE_OFF: u64 = 16;
 const FRAME_ENV_OFF: u64 = 24;
 const FRAME_LOCALS_OFF: u64 = 40;
 
-// Element kinds (must match the runtime crate).
-const EK_I8: u64 = 1;
-const EK_I16: u64 = 2;
-const EK_I32: u64 = 3;
-const EK_I64: u64 = 4;
-const EK_I128: u64 = 5;
-const EK_U8: u64 = 6;
-const EK_U16: u64 = 7;
-const EK_U32: u64 = 8;
-const EK_U64: u64 = 9;
-const EK_U128: u64 = 10;
-const EK_F32: u64 = 11;
-const EK_F64: u64 = 12;
-const EK_BOOL: u64 = 13;
-const EK_CHAR: u64 = 14;
+// Element kinds (must match the runtime crate). The full table
+// lives in `eris_mir::types`; only the kinds named directly by this
+// crate's code are kept here.
 const EK_STRING: u64 = 15;
-const EK_ARRAY: u64 = 16;
-const EK_ERROR: u64 = 17;
-const EK_STRVIEW: u64 = 18;
 const EK_HEAP: u64 = 19;
-const EK_NULLABLE: u64 = 256;
 
 // JSON DOM node kinds (must match the runtime crate).
 const JSON_KIND_NULL: u64 = 0;
@@ -882,42 +866,12 @@ fn resolve_named(
 }
 
 /// (slot size in bytes, runtime element kind) for an array element type.
+/// Delegates to the shared implementation in `eris_mir::types` — a
+/// local copy here previously drifted from it (it lacked the Phase 9
+/// arms, so value-type elements fell back to an 8-byte EK_HEAP slot
+/// and struct arrays overlapped their elements).
 fn elem_layout(ty: &Type) -> Option<(u64, u64)> {
-    Some(match ty {
-        Type::Bool => (1, EK_BOOL),
-        Type::Int8 => (1, EK_I8),
-        Type::Int16 => (2, EK_I16),
-        Type::Int32 => (4, EK_I32),
-        Type::Int64 => (8, EK_I64),
-        Type::Int128 => (16, EK_I128),
-        Type::UInt8 => (1, EK_U8),
-        Type::UInt16 => (2, EK_U16),
-        Type::UInt32 => (4, EK_U32),
-        Type::UInt64 | Type::Usize => (8, EK_U64),
-        Type::UInt128 => (16, EK_U128),
-        Type::Float32 => (4, EK_F32),
-        Type::Float64 => (8, EK_F64),
-        Type::Char32 => (4, EK_CHAR),
-        Type::String => (8, EK_STRING),
-        Type::Array(_) => (8, EK_ARRAY),
-        Type::Error => (8, EK_ERROR),
-        Type::StringView => (16, EK_STRVIEW),
-        // Phase 6 heap values are all single pointers in slots.
-        Type::StrLit(_) => (8, EK_STRING),
-        Type::BoolLit(_) => (1, EK_BOOL),
-        Type::Object(_)
-        | Type::Tuple(_)
-        | Type::Map(..)
-        | Type::Set(_)
-        | Type::Named(..)
-        | Type::Function(..)
-        | Type::Union(_) => (8, EK_HEAP),
-        Type::Nullable(inner) => {
-            let (size, kind) = elem_layout(inner)?;
-            (8 + size, kind + EK_NULLABLE)
-        }
-        _ => return None,
-    })
+    eris_mir::types::elem_layout(ty)
 }
 
 // ======================================================================
@@ -7514,7 +7468,9 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                     }
                     let field_ty = match ty {
                         Some(annotation) => {
-                            resolve_type_expr_as(annotation, &self.aliases, &subst)
+                            let resolved =
+                                resolve_type_expr_as(annotation, &self.aliases, &subst);
+                            eris_mir::types::fix_value_types(&resolved, &self.mir.value_types)
                         }
                         None => match init {
                             Some(init) => self.mir.bodies[*init]
@@ -8522,6 +8478,16 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                 fields.push((fname.clone(), field_ty));
             }
         }
+        // Field types resolved from annotations carry nominal
+        // references to value types (`Named("Vec3")`); rewrite them
+        // to the resolved `ValueStruct` form every other type in
+        // codegen uses, or stores/loads of such fields fail the
+        // identity check in `convert` (and lay out with the wrong
+        // element size). Parent fields arrive already fixed.
+        let fields: Vec<(String, Type)> = fields
+            .into_iter()
+            .map(|(n, t)| (n, eris_mir::types::fix_value_types(&t, &self.mir.value_types)))
+            .collect();
         let class_id = self.class_ids.get(name).copied().unwrap_or(0);
         let mut layout = Self::compute_layout(fields, CLASS_FIELDS_OFF, class_id, true);
         // Own methods: override in place or append a slot.
@@ -8718,6 +8684,24 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                 }
             }
         }
+        // Same value-type fix-up as `class_layout`: annotation-
+        // resolved types must reach the resolved `ValueStruct` form.
+        let fields: Vec<(String, Type)> = fields
+            .into_iter()
+            .map(|(n, t)| (n, eris_mir::types::fix_value_types(&t, &self.mir.value_types)))
+            .collect();
+        let methods: Vec<IfaceMethod> = methods
+            .into_iter()
+            .map(|m| IfaceMethod {
+                name: m.name,
+                param_tys: m
+                    .param_tys
+                    .iter()
+                    .map(|t| eris_mir::types::fix_value_types(t, &self.mir.value_types))
+                    .collect(),
+                ret: eris_mir::types::fix_value_types(&m.ret, &self.mir.value_types),
+            })
+            .collect();
         let layout = IfaceLayout { fields, methods };
         self.iface_layouts.insert(key, layout.clone());
         Ok(layout)
