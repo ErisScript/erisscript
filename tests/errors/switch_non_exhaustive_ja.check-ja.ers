@@ -1,0 +1,9 @@
+type Shape =
+  | { kind: "circle", radius: int }
+  | { kind: "rect", w: int, h: int };
+function area(s: Shape): int {
+  switch (s.kind) {
+    case "circle": return s.radius;
+  }
+  return 0;
+}

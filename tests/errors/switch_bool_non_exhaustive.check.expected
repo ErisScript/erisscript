@@ -1,0 +1,4 @@
+switch_bool_non_exhaustive.check.ers:2:11: error [E3018]: non-exhaustive switch: missing false
+  switch (b) {
+          ^
+help: add the missing cases or a `default` case

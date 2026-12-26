@@ -87,7 +87,7 @@ use eris_parser::{
     ArrayElement, ArrowBody, AssignmentOperator, BinaryOperator, CallArgument, CatchClause,
     ClassMember, Expr, ExprKind, ForEachHead, ForEachKind, ForInit, Function, Ident,
     InterfaceMember, Literal, LogicalOperator, MemberProperty, ObjectKey, ObjectProperty, Param,
-    Pattern, PatternElem, PatternProp, Program, Stmt, StmtKind, TypeExpr, TypeExprKind,
+    Pattern, PatternElem, PatternProp, Program, Stmt, StmtKind, SwitchCase, TypeExpr, TypeExprKind,
     UnaryOperator, VariableDeclaration, VariableKind,
 };
 use std::collections::{HashMap, HashSet};
@@ -121,6 +121,25 @@ impl TypeError {
         let message = eris_lexer::diag::message_for(code, &args, "en")
             .unwrap_or_else(|| code.to_string());
         TypeError { message, span, code, args, help: None, note: None }
+    }
+}
+
+/// One value of a finite discriminant type, for switch exhaustiveness
+/// (gap A-4): a string-literal tag, a boolean, or `null`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FiniteCase {
+    Str(String),
+    Bool(bool),
+    Null,
+}
+
+impl FiniteCase {
+    fn describe(&self) -> String {
+        match self {
+            FiniteCase::Str(value) => format!("\"{value}\""),
+            FiniteCase::Bool(value) => value.to_string(),
+            FiniteCase::Null => "null".to_string(),
+        }
     }
 }
 
@@ -2886,6 +2905,7 @@ impl Checker {
                     }
                     self.check_statements(&case.body);
                 }
+                self.check_switch_exhaustive(discriminant.span, &discriminant_ty, cases);
                 self.break_depth -= 1;
                 self.narrowed = snapshot;
                 self.pop_scope();
@@ -4338,6 +4358,100 @@ impl Checker {
     /// whose field is that literal; without, drop them. Members whose
     /// field is not a literal type prove nothing: they are dropped
     /// when `equal` and kept when not.
+    /// The complete set of values a type can take, when that set is
+    /// finite and enumerable: `bool`, string/bool literal types, and
+    /// unions of them — which includes the tag type of a discriminated
+    /// union (`event.kind` has type `"join" | "message"`) — plus `null`
+    /// for a nullable such type. `None` for every other type.
+    fn finite_case_set(ty: &Type) -> Option<Vec<FiniteCase>> {
+        fn collect(ty: &Type, out: &mut Vec<FiniteCase>) -> bool {
+            fn push(out: &mut Vec<FiniteCase>, case: FiniteCase) {
+                if !out.contains(&case) {
+                    out.push(case);
+                }
+            }
+            match ty {
+                Type::Bool => {
+                    push(out, FiniteCase::Bool(false));
+                    push(out, FiniteCase::Bool(true));
+                    true
+                }
+                Type::StrLit(value) => {
+                    push(out, FiniteCase::Str(value.clone()));
+                    true
+                }
+                Type::BoolLit(value) => {
+                    push(out, FiniteCase::Bool(*value));
+                    true
+                }
+                Type::Union(members) => members.iter().all(|member| collect(member, out)),
+                Type::Nullable(inner) => {
+                    collect(inner, out) && {
+                        push(out, FiniteCase::Null);
+                        true
+                    }
+                }
+                _ => false,
+            }
+        }
+        let mut out = Vec::new();
+        if collect(ty, &mut out) && !out.is_empty() {
+            Some(out)
+        } else {
+            None
+        }
+    }
+
+    /// Gap A-4: a switch over a finite discriminant type (see
+    /// `finite_case_set`) must cover every value, or have a `default`.
+    /// Without this check, a forgotten union member falls through
+    /// silently at runtime — the failure Rust's exhaustive `match`
+    /// rules out in the sources the self-hosted port translates.
+    /// Switches over non-finite types (strings, ints, class instances,
+    /// the port's int kind tags) are not checked; the throwing-default
+    /// discipline remains the guard there.
+    fn check_switch_exhaustive(
+        &mut self,
+        span: Span,
+        discriminant_ty: &Type,
+        cases: &[SwitchCase],
+    ) {
+        if cases.iter().any(|case| case.test.is_none()) {
+            return;
+        }
+        let Some(required) = Self::finite_case_set(discriminant_ty) else {
+            return;
+        };
+        let mut covered: Vec<FiniteCase> = Vec::new();
+        for case in cases {
+            let value = case.test.as_ref().and_then(|test| match &test.kind {
+                ExprKind::Literal(Literal::String(value)) => {
+                    Some(FiniteCase::Str(value.clone()))
+                }
+                ExprKind::Literal(Literal::Bool(value)) => Some(FiniteCase::Bool(*value)),
+                ExprKind::Literal(Literal::Null) => Some(FiniteCase::Null),
+                _ => None,
+            });
+            if let Some(value) = value {
+                if !covered.contains(&value) {
+                    covered.push(value);
+                }
+            }
+        }
+        let missing: Vec<String> = required
+            .iter()
+            .filter(|value| !covered.contains(value))
+            .map(|value| value.describe())
+            .collect();
+        if !missing.is_empty() {
+            self.error_coded(
+                span,
+                "E3018",
+                vec![("missing".to_string(), missing.join(", "))],
+            );
+        }
+    }
+
     fn narrow_tag(&mut self, root: &Ident, field: &str, literal: &Literal, equal: bool) {
         let Some(symbol) = self.lookup(&root.name).cloned() else {
             return;
@@ -8832,6 +8946,102 @@ mod tests {
             function bad(event: Event): string { return event.text; }
             "#,
             "not present on every member",
+        );
+    }
+
+    #[test]
+    fn switch_exhaustiveness_checks() {
+        // Exhaustive without a default: fine, for tag unions, bool,
+        // literal unions, and nullable literal unions (with `null`).
+        assert_ok(
+            r#"
+            type Event =
+              | { kind: "message", text: string }
+              | { kind: "join", user: string };
+            function viaSwitch(event: Event): string {
+              switch (event.kind) {
+                case "message": return event.text;
+                case "join": return event.user;
+              }
+              return "";
+            }
+            function boolSwitch(b: bool): int {
+              switch (b) {
+                case true: return 1;
+                case false: return 0;
+              }
+              return -1;
+            }
+            type Color = "red" | "green" | "blue";
+            function colorCode(c: Color): int {
+              switch (c) {
+                case "red": return 1;
+                case "green": return 2;
+                case "blue": return 3;
+              }
+              return 0;
+            }
+            function maybeCode(c: Color?): int {
+              switch (c) {
+                case "red": return 1;
+                case "green": return 2;
+                case "blue": return 3;
+                case null: return 0;
+              }
+              return -1;
+            }
+            // Non-finite discriminants are not checked.
+            function wordSwitch(word: string): int {
+              switch (word) {
+                case "apple": return 1;
+              }
+              return 0;
+            }
+            "#,
+        );
+        // A partial switch with a default is fine.
+        assert_ok(
+            r#"
+            type Event =
+              | { kind: "message", text: string }
+              | { kind: "join", user: string };
+            function viaSwitch(event: Event): string {
+              switch (event.kind) {
+                case "message": return event.text;
+                default: return event.user;
+              }
+            }
+            "#,
+        );
+        assert_err(
+            r#"
+            type Event =
+              | { kind: "message", text: string }
+              | { kind: "join", user: string };
+            function bad(event: Event): string {
+              switch (event.kind) {
+                case "message": return event.text;
+              }
+              return "";
+            }
+            "#,
+            "non-exhaustive switch: missing \"join\"",
+        );
+        assert_err(
+            "function bad(b: bool): int { switch (b) { case true: return 1; } return 0; }",
+            "non-exhaustive switch: missing false",
+        );
+        assert_err(
+            r#"type Color = "red" | "green" | "blue";
+            function bad(c: Color?): int {
+              switch (c) {
+                case "red": return 1;
+                case "green": return 2;
+                case "blue": return 3;
+              }
+              return 0;
+            }"#,
+            "non-exhaustive switch: missing null",
         );
     }
 

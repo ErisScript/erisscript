@@ -112,6 +112,10 @@ pub const CATALOG: &[Entry] = &[
     e("E3015", "type `{ty}` has no field `{name}`", Some("型 `{ty}` にフィールド `{name}` はありません"), None, None),
     e("E3016", "type `{ty}` has no member `{name}`", Some("型 `{ty}` にメンバー `{name}` はありません"), None, None),
     e("E3017", "field `stack` of `Error` is read-only", Some("`Error` のフィールド `stack` は読み取り専用です"), None, None),
+    e("E3018", "non-exhaustive switch: missing {missing}",
+      Some("網羅されていない switch です: {missing} が不足しています"),
+      Some("add the missing cases or a `default` case"),
+      Some("不足している case か、`default` case を追加してください")),
     // ---- Codegen (E4xxx) -------------------------------------------
     e("E4001", "{what} is not supported in codegen yet",
       Some("{what} はコード生成ではまだサポートされていません"), None, None),

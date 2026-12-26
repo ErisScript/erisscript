@@ -1,0 +1,4 @@
+switch_non_exhaustive.check.ers:5:11: error [E3018]: non-exhaustive switch: missing "rect"
+  switch (s.kind) {
+          ^^^^^^
+help: add the missing cases or a `default` case

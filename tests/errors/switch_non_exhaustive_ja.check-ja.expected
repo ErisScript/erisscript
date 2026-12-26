@@ -1,0 +1,4 @@
+switch_non_exhaustive_ja.check-ja.ers:5:11: error [E3018]: 網羅されていない switch です: "rect" が不足しています
+  switch (s.kind) {
+          ^^^^^^
+help: 不足している case か、`default` case を追加してください

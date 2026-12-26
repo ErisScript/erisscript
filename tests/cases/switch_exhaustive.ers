@@ -1,0 +1,41 @@
+// Exhaustive switches over finite discriminants need no `default`
+// (gap A-4): discriminated-union tags and bool are checked, so a
+// forgotten member is a compile error, not a silent fall-through.
+type Shape =
+  | { kind: "circle", radius: int }
+  | { kind: "rect", w: int, h: int };
+
+function shapeMeasure(s: Shape): int {
+  switch (s.kind) {
+    case "circle": return s.radius;
+    case "rect": return s.w * s.h;
+  }
+  return -1;
+}
+
+type Signal =
+  | { state: "on", level: int }
+  | { state: "off", level: int };
+
+function signalCode(s: Signal): int {
+  switch (s.state) {
+    case "on": return 1;
+    case "off": return 0;
+  }
+  return -1;
+}
+
+function yesNo(b: bool): string {
+  switch (b) {
+    case true: return "yes";
+    case false: return "no";
+  }
+  return "unreachable";
+}
+
+console.log(shapeMeasure({ kind: "circle", radius: 3 }));
+console.log(shapeMeasure({ kind: "rect", w: 2, h: 5 }));
+console.log(signalCode({ state: "on", level: 3 }));
+console.log(signalCode({ state: "off", level: 0 }));
+console.log(yesNo(true));
+console.log(yesNo(false));
