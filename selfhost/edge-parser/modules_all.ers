@@ -1,0 +1,9 @@
+import def from "./a.ers";
+import { one, two as dos } from "./b.ers";
+import def2, { three } from "./c.ers";
+import "./side.ers";
+export const x = 1;
+export function f(): void {}
+export { x as ex, f };
+export default function main(): void {}
+export class K {}

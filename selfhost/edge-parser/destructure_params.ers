@@ -1,0 +1,4 @@
+function pick({ id }: Item, [first]: int[]): int { return id + first; }
+function swap([a, b]: [int, int]): [int, int] { return [b, a]; }
+try { risky(); } catch ({ message }) { console.log(message); }
+const apply = ({ x = 1, y = 2 }: Point) => x + y;

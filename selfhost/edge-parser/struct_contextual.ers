@@ -1,0 +1,4 @@
+let struct = 1;
+const v = struct + 1;
+struct Foo { a: int }
+const f = new Foo(1);

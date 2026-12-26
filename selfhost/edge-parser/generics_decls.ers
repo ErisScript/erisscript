@@ -1,0 +1,4 @@
+function identity<T>(value: T): T { return value; }
+class Stack<T> { items: T[] = []; push(v: T): void { this.items.push(v); } }
+type Pair<A, B> = [A, B];
+function zip<A, B>(a: A[], b: B[]): Pair<A, B>[] { return []; }

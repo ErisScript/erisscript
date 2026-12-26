@@ -1,0 +1,13 @@
+let a = 1
+let b = 2
+function f(): int { return a + b }
+const v = f()
+console.log(v)
+function g(): int {
+  return
+  42;
+}
+for (;;) {
+  break
+  outer;
+}

@@ -1,0 +1,7 @@
+let of = 1;
+let type = 2;
+let from = 3;
+let async = 4;
+let static = 5;
+const total = of + type + from + async + static;
+function declare(): int { return 1; }

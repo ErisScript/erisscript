@@ -1,0 +1,8 @@
+for (let i = 0; i < 3; i++) { tick(i); }
+for (const n of nums) { use(n); }
+for (const k in obj) { use(k); }
+for (x of ys) { use(x); }
+for (let a = 0, b = 10; a < b; a++, b--) { step(); }
+for (;;) { break; }
+for (let v: int in src) { use(v); }
+for (init(); cond(); upd()) { body(); }

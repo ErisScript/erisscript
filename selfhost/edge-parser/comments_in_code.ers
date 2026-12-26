@@ -1,0 +1,4 @@
+const /* mid */ x = 1; // trail
+/* multi
+   line */
+function f(): int { /* in body */ return x; }

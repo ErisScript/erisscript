@@ -1,0 +1,6 @@
+const v = a + b * c ** d - e / f % g;
+const w = a << b >> c >>> d;
+const x = a & b | c ^ d;
+const y = a < b === c >= d !== e;
+const z = a ?? b || c && d;
+const u = a instanceof B && k in m;

@@ -1,0 +1,7 @@
+const a = new Foo();
+const b = new Foo(1, 2);
+const c = new a.b.C();
+const d = new Foo<int>(3);
+const e = new new Foo()();
+const f = new Foo().bar;
+const g = new Foo;

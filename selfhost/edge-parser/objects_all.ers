@@ -1,0 +1,3 @@
+const o = { name, score: 100, ...extra, greet() { return this.name; }, async load() { return 1; }, [computed]: 2, "str key": 3, 42: 4, 1.5: 5 };
+const empty = {};
+const nested = { a: { b: { c: 1 } } };

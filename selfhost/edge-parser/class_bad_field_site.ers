@@ -1,0 +1,1 @@
+class Xx { ccc: int; constructor() { this.ccc: int = 6; } }

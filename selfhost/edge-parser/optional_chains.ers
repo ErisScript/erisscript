@@ -1,0 +1,5 @@
+const a = user?.address?.city ?? "unknown";
+const b = arr?.[0];
+const c = fn?.(1, 2);
+const d = pair.0 + pair.1;
+const e = deep?.a?.b?.c;

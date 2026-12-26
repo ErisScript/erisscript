@@ -1,0 +1,4 @@
+const s = `a ${`b ${x} c`} d`;
+const t = `obj ${ { k: 1 }.k } end`;
+const u = `plain`;
+const v = `${a}${b}`;

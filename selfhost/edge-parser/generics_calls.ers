@@ -1,0 +1,8 @@
+const u = JSON.parse<User>(text);
+const m = new Map<string, Array<Array<int>>>();
+const v = identity<int>(42);
+const w = outer<string, int>(a, b);
+const lt = a < b;
+const gt = a > b;
+const cmp = a < b > c;
+const call = f<int>(1)(2);

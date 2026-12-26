@@ -1,0 +1,7 @@
+let x = a << b;
+x <<= 2;
+let y = a >> b;
+y >>= 2;
+let z = a >>> b;
+z >>>= 2;
+const w = a < b << c;

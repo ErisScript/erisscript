@@ -1,0 +1,3 @@
+class Animal { name: string = ""; static count: int = 0; constructor(n: string) { this.name = n; } speak(): string { return this.name; } static create(): Animal { return new Animal("x"); } }
+class Dog extends Animal implements Pet, Named { breed?: string; constructor(n: string) { super(n); } async fetch(): Promise<string> { return await load(); } }
+struct Vec3 { x: float; y: float; }

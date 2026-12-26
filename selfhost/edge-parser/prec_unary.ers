@@ -1,0 +1,7 @@
+const a = - -x;
+const b = !!y;
+const c = typeof z;
+const d = void 0;
+const e = delete o.p;
+const f = ~g + +h - -i;
+const j = await load();

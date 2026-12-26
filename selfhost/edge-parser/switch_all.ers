@@ -1,0 +1,3 @@
+switch (v) { case 1: one(); break; case 2: two(); default: other(); }
+switch (w) { default: d(); case 1: a(); case 2: }
+switch (x) {}

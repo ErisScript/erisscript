@@ -1,0 +1,3 @@
+const has = "x" in obj;
+for (const k in obj) { use(k); }
+const v = a in b ? 1 : 2;

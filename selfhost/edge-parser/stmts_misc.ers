@@ -1,0 +1,9 @@
+;
+{ let inner = 1; }
+do { step(); } while (running)
+while (ready) poll();
+if (a) b(); else if (c) d(); else e();
+for (;;) { break outer; }
+unsafe { const p = &x; const v = *p; }
+declare function nativeThing(x: int): int;
+throw new Error("boom");

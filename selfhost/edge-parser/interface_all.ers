@@ -1,0 +1,4 @@
+interface Shape { area(): float, name: string }
+interface Named { name: string; }
+interface Combo extends Shape, Named { extra?: int, run(): void; }
+interface Empty {}

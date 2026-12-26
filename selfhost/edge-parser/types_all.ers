@@ -1,0 +1,11 @@
+let a: string? | int[] | [string, bool] = null;
+let b: Map<string, Array<int>> = make();
+let c: (x: int, y: string) => bool = f;
+let d: (int) = 3;
+let e: { x: float, y?: string; z: int } = make();
+let f: "lit" | "other" | 42 | true = "lit";
+type U = | A | B;
+let g: std.Foo = make();
+let h: int[][] = [];
+let i: string?? = null;
+let j: [int, string][] = [];

@@ -1,0 +1,7 @@
+const a = (x + y) * z;
+const b = (x);
+const c = ((x));
+const d = (x, y);
+const e = (x: int) => x;
+const f = async (x);
+const g = async(x);

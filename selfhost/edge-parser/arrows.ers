@@ -1,0 +1,9 @@
+const a = x => x + 1;
+const b = (x: int): int => x * 2;
+const c = () => 42;
+const d = (x: int, y: int) => { return x + y; };
+const e = async x => await g(x);
+const f = async (x: int) => await g(x);
+const h = async => 1;
+const i = x => y => x + y;
+const j = (a: int = 3, ...rest: int[]) => a;
