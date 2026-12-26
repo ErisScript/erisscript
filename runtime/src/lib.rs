@@ -111,6 +111,8 @@
 //! such a task can never run again.
 #![allow(improper_ctypes_definitions, improper_ctypes)]
 
+mod unicode_tables;
+
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::io::Write;
@@ -1359,6 +1361,45 @@ pub unsafe extern "C" fn eris_str_at(ptr: *const u8, len: usize, idx: i64) -> *m
     unsafe { eris_str_char_at(ptr, len, idx) }
 }
 
+/// JS `codePointAt` (Phase 11, gap A-1): the Unicode code point at
+/// code-point index `idx` — the same index units `charAt` uses, not
+/// JS's UTF-16 code units. Returns -1 when the index is out of range
+/// (including negative); codegen wraps that as `null` in the `int?`
+/// result (a real code point is never negative).
+#[no_mangle]
+pub unsafe extern "C" fn eris_str_code_point_at(ptr: *const u8, len: usize, idx: i64) -> i64 {
+    let s = unsafe { str_of(ptr, len) };
+    if idx < 0 {
+        return -1;
+    }
+    match s.chars().nth(idx as usize) {
+        Some(c) => c as i64,
+        None => -1,
+    }
+}
+
+/// JS `String.fromCodePoint` (Phase 11, gap A-1): a new heap string
+/// holding the single character with code point `cp`. An invalid
+/// code point (negative, above U+10FFFF, or a UTF-16 surrogate —
+/// ErisScript strings are always valid UTF-8, so a lone surrogate
+/// cannot be represented) throws a catchable `Error`, mirroring the
+/// JS RangeError.
+#[no_mangle]
+pub unsafe extern "C" fn eris_str_from_code_point(cp: i64) -> *mut u8 {
+    let c = u32::try_from(cp).ok().and_then(char::from_u32);
+    match c {
+        Some(c) => {
+            let mut buf = [0u8; 4];
+            unsafe { string_from_str(c.encode_utf8(&mut buf)) }
+        }
+        None => unsafe {
+            throw_message(&format!(
+                "String.fromCodePoint: {cp} is not a valid Unicode code point"
+            ))
+        },
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn eris_str_index_of(
     ptr: *const u8,
@@ -1565,6 +1606,40 @@ pub extern "C" fn eris_bool_to_string(v: u8) -> *mut u8 {
 pub extern "C" fn eris_char_to_string(v: u32) -> *mut u8 {
     let c = char::from_u32(v).unwrap_or('\u{FFFD}');
     unsafe { string_from_str(&c.to_string()) }
+}
+
+/// Membership in a generated Unicode range table (sorted, disjoint,
+/// inclusive ranges — see `unicode_tables.rs`, Phase 11 gap A-3).
+fn in_ranges(table: &[(u32, u32)], cp: u32) -> bool {
+    table
+        .binary_search_by(|&(start, end)| {
+            if cp < start {
+                std::cmp::Ordering::Greater
+            } else if cp > end {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+        .is_ok()
+}
+
+/// Rust `char::is_alphabetic` (Phase 11, gap A-3), answered from
+/// the generated range table so the verdict is identical to the
+/// Rust predicate code point for code point. A value that is not a
+/// Unicode scalar value (a surrogate or above U+10FFFF) classifies
+/// as false — Rust's predicate is only defined on `char`, and no
+/// range covers those values.
+#[no_mangle]
+pub extern "C" fn eris_char_is_alphabetic(cp: u32) -> u8 {
+    in_ranges(unicode_tables::ALPHABETIC_RANGES, cp) as u8
+}
+
+/// Rust `char::is_alphanumeric` (Phase 11, gap A-3); same table
+/// discipline as `eris_char_is_alphabetic`.
+#[no_mangle]
+pub extern "C" fn eris_char_is_alphanumeric(cp: u32) -> u8 {
+    in_ranges(unicode_tables::ALPHANUMERIC_RANGES, cp) as u8
 }
 
 // =====================================================================
@@ -4553,6 +4628,48 @@ pub unsafe extern "C" fn eris_std_regex_split(pattern: *const u8, text: *const u
     unsafe { string_array(&parts) }
 }
 
+// ---------------------------------------------------------------------
+// std:encoding (Phase 11, gap A-1): UTF-8 byte codec behind the
+// JS-shaped TextEncoder / TextDecoder classes.
+// ---------------------------------------------------------------------
+
+/// The UTF-8 bytes of a string, as a new `uint8[]` (owned +1).
+#[no_mangle]
+pub unsafe extern "C" fn eris_std_encoding_encode(text: *const u8) -> *mut u8 {
+    let (ptr, len) = unsafe { string_bytes(text) };
+    let bytes = unsafe { bytes_of(ptr, len) };
+    let arr = unsafe { eris_array_new(1, EK_U8) };
+    for byte in bytes {
+        unsafe { array_push_fresh(arr, byte) };
+    }
+    arr
+}
+
+/// A new string decoded from a `uint8[]` (Phase 11, gap A-1). The
+/// input is validated as UTF-8: invalid input throws a catchable
+/// `Error` naming the first invalid byte index (the JS
+/// `TextDecoder` `{ fatal: true }` behavior; this decoder is always
+/// fatal — see std/encoding.ers).
+#[no_mangle]
+pub unsafe extern "C" fn eris_std_encoding_decode(bytes: *const u8) -> *mut u8 {
+    let len = unsafe { read_u64(bytes, ARR_LEN) } as usize;
+    let data = unsafe { read_ptr(bytes, ARR_DATA) };
+    let raw: &[u8] = if len == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(data, len) }
+    };
+    match std::str::from_utf8(raw) {
+        Ok(text) => unsafe { string_from_str(text) },
+        Err(e) => unsafe {
+            throw_message(&format!(
+                "TextDecoder.decode: input is not valid UTF-8 (first invalid byte at index {})",
+                e.valid_up_to()
+            ))
+        },
+    }
+}
+
 // =====================================================================
 // Phase 8: scheduler, task frames, promises, channels
 // =====================================================================
@@ -5942,6 +6059,78 @@ mod tests {
             eris_task_post(stuck);
             frame_release(stuck);
             assert_eq!(eris_sched_drive(), 2);
+        }
+    }
+
+    #[test]
+    fn code_point_at_and_from_code_point() {
+        let _serial = serial();
+        unsafe {
+            let base = live();
+            // "aé😀" — ASCII, 2-byte, 4-byte (astral) characters.
+            let s = string_from_str("a\u{e9}\u{1F600}");
+            let (ptr, len) = string_bytes(s);
+            assert_eq!(eris_str_code_point_at(ptr, len, 0), 0x61);
+            assert_eq!(eris_str_code_point_at(ptr, len, 1), 0xE9);
+            assert_eq!(eris_str_code_point_at(ptr, len, 2), 0x1F600);
+            assert_eq!(eris_str_code_point_at(ptr, len, 3), -1);
+            assert_eq!(eris_str_code_point_at(ptr, len, -1), -1);
+            eris_release(s);
+
+            let built = eris_str_from_code_point(0x1F600);
+            let (bptr, blen) = string_bytes(built);
+            assert_eq!(bytes_of(bptr, blen), "\u{1F600}".as_bytes());
+            eris_release(built);
+            assert_eq!(live(), base);
+        }
+    }
+
+    #[test]
+    fn char_classification_matches_rust_char() {
+        // Spot-check the generated tables against the live Rust
+        // predicates across range edges and representative planes;
+        // the exhaustive check is scripts/verify_unicode.sh.
+        let probes: &[u32] = &[
+            0x00, 0x30, 0x39, 0x41, 0x5A, 0x61, 0x7A, 0xAA, 0xB5, 0xBA, 0xC0, 0xFF, 0x101, 0x300,
+            0x370, 0x3B1, 0x5D0, 0x627, 0x901, 0x9041, 0x3042, 0x4E2D, 0xAC00, 0xD7FF, 0xE000,
+            0xFF21, 0x10400, 0x1D165, 0x10FFFF,
+        ];
+        for &cp in probes {
+            let c = char::from_u32(cp).expect("probe is a scalar value");
+            assert_eq!(
+                eris_char_is_alphabetic(cp) != 0,
+                c.is_alphabetic(),
+                "is_alphabetic U+{cp:04X}"
+            );
+            assert_eq!(
+                eris_char_is_alphanumeric(cp) != 0,
+                c.is_alphanumeric(),
+                "is_alphanumeric U+{cp:04X}"
+            );
+        }
+        // Non-scalar values classify as false.
+        assert_eq!(eris_char_is_alphabetic(0xD800), 0);
+        assert_eq!(eris_char_is_alphanumeric(0x110000), 0);
+    }
+
+    #[test]
+    fn encoding_encode_decode_round_trip() {
+        let _serial = serial();
+        unsafe {
+            let base = live();
+            let s = string_from_str("a\u{e9}\u{1F600}z");
+            let arr = eris_std_encoding_encode(s);
+            assert_eq!(read_u64(arr, ARR_LEN), 8); // 1 + 2 + 4 + 1 bytes
+            let data = read_ptr(arr, ARR_DATA);
+            let bytes = std::slice::from_raw_parts(data, 8);
+            assert_eq!(bytes, "a\u{e9}\u{1F600}z".as_bytes());
+            let back = eris_std_encoding_decode(arr);
+            let (ptr, len) = string_bytes(back);
+            assert_eq!(bytes_of(ptr, len), "a\u{e9}\u{1F600}z".as_bytes());
+            eris_release(back);
+            eris_release(arr);
+            eris_release(s);
+            assert_eq!(live(), base);
         }
     }
 }

@@ -170,7 +170,10 @@ fn op_uses(op: &MirOp, out: &mut Vec<(LocalId, UseKind)>) {
             call_args_uses(args, out);
         }
         MirOp::ConsolePrint { value } => out.push((*value, Consume)),
-        MirOp::MathCall { args, .. } | MirOp::JsonCall { args, .. } | MirOp::ParseCall { args, .. } => {
+        MirOp::MathCall { args, .. }
+        | MirOp::StringCall { args, .. }
+        | MirOp::JsonCall { args, .. }
+        | MirOp::ParseCall { args, .. } => {
             for id in args {
                 out.push((*id, Consume));
             }

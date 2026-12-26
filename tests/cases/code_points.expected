@@ -1,0 +1,27 @@
+97
+233
+128512
+122
+-1
+-1
+-1
+233
+Aé😀
+true
+3
+65
+122
+233
+12354
+20013
+128512
+1114111
+0
+233
+65
+233
+128512
+String.fromCodePoint: -1 is not a valid Unicode code point
+String.fromCodePoint: 1114112 is not a valid Unicode code point
+String.fromCodePoint: 55296 is not a valid Unicode code point
+String.fromCodePoint: 57343 is not a valid Unicode code point

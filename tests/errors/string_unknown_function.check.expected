@@ -1,0 +1,3 @@
+string_unknown_function.check.ers:1:11: error [E3000]: `String` has no function `bogus`
+const x = String.bogus(1);
+          ^^^^^^^^^^^^^^^

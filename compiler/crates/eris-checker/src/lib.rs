@@ -822,6 +822,7 @@ impl Checker {
     fn install_builtins(&mut self) {
         self.insert_builtin("console", Type::Named("::console".to_string(), Vec::new()));
         self.insert_builtin("Math", Type::Named("::math".to_string(), Vec::new()));
+        self.insert_builtin("String", Type::Named("::string".to_string(), Vec::new()));
         self.insert_builtin("JSON", Type::Named("::json".to_string(), Vec::new()));
         self.insert_builtin("Promise", Type::Named("::promise".to_string(), Vec::new()));
         self.insert_builtin(
@@ -6607,6 +6608,13 @@ impl Checker {
                     vec![req(Type::Int64)],
                     Type::nullable(Type::String),
                 )),
+                // Phase 11 (gap A-1): JS `codePointAt`, in the
+                // code-point index units every string operation in
+                // this language uses; null when out of range.
+                "codePointAt" => Some(sig(
+                    vec![req(Type::Int64)],
+                    Type::nullable(Type::Int64),
+                )),
                 "includes" | "startsWith" | "endsWith" => {
                     Some(sig(vec![req(Type::String)], Type::Bool))
                 }
@@ -6675,6 +6683,19 @@ impl Checker {
                     _ => None,
                 }
             }
+            // Phase 11 (gaps A-1/A-3): the char32 toolkit. The
+            // language has no casts, so `codePoint` is the typed
+            // bridge from a character to its code point value (the
+            // reverse bridge is `String.fromCodePoint`); the two
+            // classification methods mirror Rust's
+            // `char::is_alphabetic` / `char::is_alphanumeric`, which
+            // the ported lexer must match exactly.
+            Type::Char32 => match name {
+                "codePoint" => Some(sig(Vec::new(), Type::Int64)),
+                "isAlphabetic" | "isAlphanumeric" => Some(sig(Vec::new(), Type::Bool)),
+                "toString" => Some(sig(Vec::new(), Type::String)),
+                _ => None,
+            },
             ty if ty.is_primitive() => match name {
                 "toString" => Some(sig(Vec::new(), Type::String)),
                 _ => None,
@@ -7171,6 +7192,9 @@ impl Checker {
                 }
                 if object_ident.name == "Math" && self.is_builtin_named("Math", "::math") {
                     return self.check_math_call(&name.name, arguments, span);
+                }
+                if object_ident.name == "String" && self.is_builtin_named("String", "::string") {
+                    return self.check_string_call(&name.name, arguments, span);
                 }
                 if object_ident.name == "JSON" && self.is_builtin_named("JSON", "::json") {
                     return self.check_json_call(&name.name, type_args, arguments, span);
@@ -7944,6 +7968,54 @@ impl Checker {
             }
         }
         Type::Float64
+    }
+
+    /// The `String` builtin namespace (Phase 11, gap A-1): today it
+    /// carries only `fromCodePoint`, the JS-shaped way to build a
+    /// string from a Unicode code point. An invalid code point is a
+    /// runtime `Error` (the JS RangeError), not a compile error.
+    fn check_string_call(
+        &mut self,
+        method: &str,
+        arguments: &[CallArgument],
+        span: Span,
+    ) -> Type {
+        if method != "fromCodePoint" {
+            self.error(span, format!("`String` has no function `{method}`"));
+            for argument in arguments {
+                self.check_argument_plain(argument);
+            }
+            return Type::Never;
+        }
+        if arguments.len() != 1 {
+            self.error(
+                span,
+                "`String.fromCodePoint` called with the wrong number of arguments",
+            );
+        }
+        for argument in arguments {
+            match argument {
+                CallArgument::Expression(expr) => {
+                    let ty = self.check_expr(expr);
+                    // Like every index/length parameter in the
+                    // string API, the code point is an `int`; a
+                    // `char32` is accepted too (it is a code point).
+                    if !matches!(ty, Type::Int64 | Type::Char32 | Type::Never) {
+                        self.error(
+                            expr.span,
+                            format!(
+                                "`String.fromCodePoint` expects an integer code point, found `{ty}`"
+                            ),
+                        );
+                    }
+                }
+                CallArgument::Spread(expr) => {
+                    self.check_expr(expr);
+                    self.error(expr.span, "spread is not allowed here");
+                }
+            }
+        }
+        Type::String
     }
 
     /// Phase 8: `Promise.all` / `Promise.race` / `Promise.resolve`.

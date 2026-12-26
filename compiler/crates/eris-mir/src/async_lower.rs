@@ -489,7 +489,10 @@ fn op_uses(op: &MirOp, out: &mut Vec<LocalId>) {
             }
             args_uses(args, out);
         }
-        MirOp::MathCall { args, .. } | MirOp::JsonCall { args, .. } | MirOp::ParseCall { args, .. } => {
+        MirOp::MathCall { args, .. }
+        | MirOp::StringCall { args, .. }
+        | MirOp::JsonCall { args, .. }
+        | MirOp::ParseCall { args, .. } => {
             out.extend(args.iter().copied());
         }
         MirOp::PromiseCall { args, .. } => out.extend(args.iter().copied()),

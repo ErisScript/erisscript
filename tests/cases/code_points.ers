@@ -1,0 +1,47 @@
+// Phase 11 (gap A-1): codePointAt / String.fromCodePoint /
+// char32.codePoint. Indices are code-point indices, like every
+// string operation in this language.
+
+const s = "aé😀z";
+console.log(s.codePointAt(0));
+console.log(s.codePointAt(1));
+console.log(s.codePointAt(2));
+console.log(s.codePointAt(3));
+console.log(s.codePointAt(4) ?? -1);
+console.log(s.codePointAt(-1) ?? -1);
+console.log("".codePointAt(0) ?? -1);
+
+// A str view (slice result) answers codePointAt too.
+console.log("aé😀".slice(1).codePointAt(0));
+
+// Building strings from code points.
+const built = String.fromCodePoint(65) + String.fromCodePoint(0xE9) + String.fromCodePoint(0x1F600);
+console.log(built);
+console.log(built === "Aé😀");
+console.log(built.length);
+
+// Round trip: fromCodePoint then codePointAt(0) is the identity.
+const points: int[] = [0x41, 0x7A, 0xE9, 0x3042, 0x4E2D, 0x1F600, 0x10FFFF, 0x0];
+for (const cp of points) {
+  console.log(String.fromCodePoint(cp).codePointAt(0) ?? -999);
+}
+
+// A char32 is accepted as the code point argument.
+for (const ch of "é") {
+  console.log(String.fromCodePoint(ch).codePointAt(0));
+}
+
+// char32.codePoint(): the numeric value of an iterated character.
+for (const ch of "Aé😀") {
+  console.log(ch.codePoint());
+}
+
+// Invalid code points throw catchable Errors.
+for (const bad of [-1, 0x110000, 0xD800, 0xDFFF]) {
+  try {
+    String.fromCodePoint(bad);
+    console.log("no throw");
+  } catch (e) {
+    console.log(e.message);
+  }
+}

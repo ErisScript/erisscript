@@ -1,0 +1,63 @@
+// Phase 11 (gap A-3) differential checker: walks every Unicode
+// code point, classifies its character with char32.isAlphabetic /
+// isAlphanumeric, and prints the maximal ranges in the same text
+// format the table generator (runtime/gen_unicode_tables.rs)
+// emits from Rust's char::is_alphabetic / char::is_alphanumeric.
+// scripts/verify_unicode.sh diffs the two outputs; they must be
+// byte-identical.
+//
+// Surrogate code points are not characters (String.fromCodePoint
+// throws for them); like the generator, they count as "false" for
+// run building, so a run never spans the surrogate gap.
+
+function hex6(v: int): string {
+  const digits = "0123456789ABCDEF";
+  let out = "";
+  let x = v;
+  for (let i = 0; i < 6; i++) {
+    out = digits.charAt(x % 16) + out;
+    x = x / 16;
+  }
+  return out;
+}
+
+const aLines: string[] = [];
+const nLines: string[] = [];
+let aStart = -1;
+let nStart = -1;
+for (let cp = 0; cp <= 0x10FFFF; cp++) {
+  let a = false;
+  let n = false;
+  if (cp < 0xD800 || cp > 0xDFFF) {
+    for (const ch of String.fromCodePoint(cp)) {
+      a = ch.isAlphabetic();
+      n = ch.isAlphanumeric();
+    }
+  }
+  if (a && aStart < 0) {
+    aStart = cp;
+  }
+  if (!a && aStart >= 0) {
+    aLines.push(`A ${hex6(aStart)} ${hex6(cp - 1)}`);
+    aStart = -1;
+  }
+  if (n && nStart < 0) {
+    nStart = cp;
+  }
+  if (!n && nStart >= 0) {
+    nLines.push(`N ${hex6(nStart)} ${hex6(cp - 1)}`);
+    nStart = -1;
+  }
+}
+if (aStart >= 0) {
+  aLines.push(`A ${hex6(aStart)} ${hex6(0x10FFFF)}`);
+}
+if (nStart >= 0) {
+  nLines.push(`N ${hex6(nStart)} ${hex6(0x10FFFF)}`);
+}
+for (const line of aLines) {
+  console.log(line);
+}
+for (const line of nLines) {
+  console.log(line);
+}

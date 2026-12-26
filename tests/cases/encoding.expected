@@ -1,0 +1,17 @@
+8
+97 195 169 240 159 152 128 122
+0
+99
+true
+true
+true
+true
+true
+あ
+😀
+0
+Aé
+TextDecoder.decode: input is not valid UTF-8 (first invalid byte at index 0)
+TextDecoder.decode: input is not valid UTF-8 (first invalid byte at index 1)
+TextDecoder.decode: input is not valid UTF-8 (first invalid byte at index 0)
+TextDecoder.decode: input is not valid UTF-8 (first invalid byte at index 0)

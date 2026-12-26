@@ -1,0 +1,43 @@
+// std:encoding — UTF-8 byte encoding (SPEC §8, second tier;
+// Phase 11, gap A-1).
+//
+// The JS-shaped codec pair:
+//
+//   const enc = new TextEncoder();
+//   const bytes: uint8[] = enc.encode("aé😀");
+//   const dec = new TextDecoder();
+//   const text: string = dec.decode(bytes);
+//
+// Deliberate differences from JS:
+//
+// - `decode` always validates: invalid UTF-8 throws a catchable
+//   `Error` naming the first invalid byte index. (This is the JS
+//   `new TextDecoder("utf-8", { fatal: true })` behavior, made
+//   unconditional — silently replacing bad bytes would corrupt
+//   data, and ErisScript strings are always valid UTF-8.) There
+//   are no labels or options in this version: UTF-8 only.
+// - `encode` returns a plain `uint8[]` (JS returns a `Uint8Array`);
+//   indexing it (`bytes[i]`) reads one byte, with the usual array
+//   bounds checking.
+//
+// The `declare function` entries are the standard library's
+// internal native bindings (see std/README.md); they are not a
+// user-facing feature.
+
+declare function _encodeUtf8(text: string): uint8[];
+declare function _decodeUtf8(bytes: uint8[]): string;
+
+export class TextEncoder {
+  // The UTF-8 bytes of `text`.
+  encode(text: string): uint8[] {
+    return _encodeUtf8(text);
+  }
+}
+
+export class TextDecoder {
+  // The string decoded from UTF-8 `bytes`. Throws when the bytes
+  // are not valid UTF-8.
+  decode(bytes: uint8[]): string {
+    return _decodeUtf8(bytes);
+  }
+}

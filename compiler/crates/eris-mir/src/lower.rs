@@ -5729,9 +5729,15 @@ impl<'a> Lowerer<'a> {
                 }
                 result.unwrap_or_else(|| self.expr_ty(e))
             }
+            Type::Char32 => match name {
+                "codePoint" => Type::Int64,
+                "isAlphabetic" | "isAlphanumeric" => Type::Bool,
+                _ => Type::String,
+            },
             t if types::is_stringy(t) => match name {
                 "charAt" => Type::String,
                 "at" => Type::nullable(Type::String),
+                "codePointAt" => Type::nullable(Type::Int64),
                 "includes" | "startsWith" | "endsWith" => Type::Bool,
                 "indexOf" => Type::Int64,
                 "slice" => Type::StringView,
@@ -6307,6 +6313,20 @@ impl<'a> Lowerer<'a> {
                         span,
                     );
                     return Ok((v, Type::Float64));
+                }
+                "String" => {
+                    for arg in arguments {
+                        if matches!(arg, CallArgument::Spread(_)) {
+                            return Err(MirError::unsupported(span, "spread arguments to `String`"));
+                        }
+                    }
+                    let args = self.eval_plain_args(b, arguments)?;
+                    let v = b.produce(
+                        &Type::String,
+                        MirOp::StringCall { method: method_name, args },
+                        span,
+                    );
+                    return Ok((v, Type::String));
                 }
                 "JSON" => {
                     let args = self.eval_plain_args(b, arguments)?;

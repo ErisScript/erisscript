@@ -554,6 +554,9 @@ pub enum MirOp {
     ConsoleEnd,
     /// `Math.<method>(...)`; result is always `float64`.
     MathCall { method: String, args: Vec<LocalId> },
+    /// `String.<method>(...)` (Phase 11, gap A-1); today the only
+    /// method is `fromCodePoint`, whose result is a `string`.
+    StringCall { method: String, args: Vec<LocalId> },
     /// `JSON.<method>(...)`; the destination local's type carries
     /// the parse target.
     JsonCall { method: String, args: Vec<LocalId> },
@@ -802,6 +805,7 @@ fn fmt_op(body: &MirBody, op: &MirOp) -> String {
         }
         MirOp::ConsoleEnd => "console.end".to_string(),
         MirOp::MathCall { method, args } => format!("math.{method}({})", fmt_args(body, args)),
+        MirOp::StringCall { method, args } => format!("string.{method}({})", fmt_args(body, args)),
         MirOp::JsonCall { method, args } => format!("json.{method}({})", fmt_args(body, args)),
         MirOp::ParseCall { name, args } => format!("{name}({})", fmt_args(body, args)),
         MirOp::CallValue { callee, args } => {

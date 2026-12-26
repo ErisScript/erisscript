@@ -1,0 +1,39 @@
+// Phase 11 (gap A-3): char32.isAlphabetic / isAlphanumeric must
+// match Rust's char::is_alphabetic / char::is_alphanumeric code
+// point for code point. These spot checks pin range edges and
+// representative planes; the exhaustive differential check is
+// scripts/verify_unicode.sh (tests/unicode_diff.ers).
+
+function classify(cp: int): string {
+  let out = "none";
+  for (const ch of String.fromCodePoint(cp)) {
+    out = `${ch.isAlphabetic()}/${ch.isAlphanumeric()}`;
+  }
+  return out;
+}
+
+const probes: int[] = [
+  // ASCII edges: @ A Z [ _ ` a z { / 0 9 :
+  0x40, 0x41, 0x5A, 0x5B, 0x5F, 0x60, 0x61, 0x7A, 0x7B, 0x2F, 0x30, 0x39, 0x3A,
+  // Latin-1: ª µ ² ¼
+  0xAA, 0xB5, 0xB2, 0xBC,
+  // Combining marks and signs
+  0x300, 0x901, 0x1D165,
+  // Hebrew, Arabic, Arabic-Indic digit
+  0x5D0, 0x627, 0x660,
+  // Japanese: hiragana, prolonged sound mark, katakana middle dot, CJK
+  0x3042, 0x30FC, 0x30A0, 0x4E2D,
+  // Hangul: syllable, jamo
+  0xAC00, 0xD7B0,
+  // Fullwidth digit and letter
+  0xFF10, 0xFF21,
+  // Letter-like numerics: Roman numeral, Runic number
+  0x2160, 0x16EE,
+  // Astral letter (Deseret) and a non-letter (emoji)
+  0x10400, 0x1F600,
+  // Private use and the last code point
+  0xE000, 0x10FFFF,
+];
+for (const cp of probes) {
+  console.log(cp, classify(cp));
+}

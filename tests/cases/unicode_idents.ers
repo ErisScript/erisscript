@@ -1,0 +1,31 @@
+// Non-ASCII identifiers (Phase 11, gap A-3): identifier start /
+// continue follow Rust's full-Unicode char::is_alphabetic /
+// char::is_alphanumeric, so Japanese, Greek and accented names
+// lex as single identifiers.
+
+const 変数 = 41;
+let 日本語の値 = 変数 + 1;
+console.log(日本語の値);
+
+const π値 = 3;
+console.log(π値 * 14);
+
+function 面積(w: int, h: int): int {
+  return w * h;
+}
+console.log(面積(6, 7));
+
+const café = 1;
+const naïve2 = 2;
+console.log(café + naïve2);
+
+class カウンタ {
+  値: int = 0;
+  増やす(): void {
+    this.値++;
+  }
+}
+const c = new カウンタ();
+c.増やす();
+c.増やす();
+console.log(c.値);

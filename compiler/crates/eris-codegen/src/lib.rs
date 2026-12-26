@@ -304,6 +304,9 @@ fn native_symbol(merged: &str) -> Option<(&'static str, String)> {
         ("regex", "_captures") => "eris_std_regex_captures",
         ("regex", "_replace") => "eris_std_regex_replace",
         ("regex", "_split") => "eris_std_regex_split",
+        // std:encoding (Phase 11, gap A-1)
+        ("encoding", "_encodeUtf8") => "eris_std_encoding_encode",
+        ("encoding", "_decodeUtf8") => "eris_std_encoding_decode",
         _ => return None,
     };
     Some((symbol, fname.to_string()))
@@ -3871,6 +3874,14 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                 let f = self.load_named_field(&obj, method, span)?;
                 self.gen_closure_call(f, arguments, span)
             }
+            // Phase 11 (gaps A-1/A-3): the char32 toolkit. Other
+            // char32 methods (`toString`) keep falling through to
+            // the primitive arm below.
+            Type::Char32
+                if matches!(method, "codePoint" | "isAlphabetic" | "isAlphanumeric") =>
+            {
+                self.char_method(obj, method, span)
+            }
             _ => {
                 // Primitive `toString()` and friends.
                 if method == "toString" {
@@ -3879,6 +3890,53 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                 }
                 unsupported(span, &format!("method `.{method}` on this type"))
             }
+        }
+    }
+
+    /// The `char32` methods (Phase 11, gaps A-1/A-3): `codePoint`
+    /// widens the character to its code point value; the two
+    /// classification methods ask the runtime's generated Unicode
+    /// tables (identical to Rust's `char::is_alphabetic` /
+    /// `char::is_alphanumeric` by construction).
+    fn char_method(
+        &mut self,
+        obj: TVal<'ctx>,
+        method: &str,
+        span: Span,
+    ) -> GResult<TVal<'ctx>> {
+        let v = self.expect_scalar(&obj, span)?.into_int_value();
+        match method {
+            "codePoint" => {
+                let wide = be(
+                    self.builder.build_int_z_extend(v, self.context.i64_type(), "char.cp"),
+                    span,
+                )?;
+                Ok(TVal::plain(Type::Int64, Val::Scalar(wide.into())))
+            }
+            "isAlphabetic" | "isAlphanumeric" => {
+                let name = if method == "isAlphabetic" {
+                    "eris_char_is_alphabetic"
+                } else {
+                    "eris_char_is_alphanumeric"
+                };
+                let i8t: BasicTypeEnum<'ctx> = self.context.i8_type().into();
+                let i32t: BasicTypeEnum<'ctx> = self.context.i32_type().into();
+                let r = self
+                    .call_runtime(name, Some(i8t), &[i32t], &[v.into()], span)?
+                    .unwrap()
+                    .into_int_value();
+                let b = be(
+                    self.builder.build_int_compare(
+                        IntPredicate::NE,
+                        r,
+                        self.context.i8_type().const_zero(),
+                        "char.class",
+                    ),
+                    span,
+                )?;
+                Ok(TVal::plain(Type::Bool, Val::Scalar(b.into())))
+            }
+            _ => unsupported(span, &format!("method `.{method}` on `char32`")),
         }
     }
 
@@ -3939,6 +3997,28 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                 TVal::plain(
                     Type::Nullable(Box::new(Type::String)),
                     Val::Heap(obj),
+                )
+            }
+            "codePointAt" => {
+                let idx = self.arg_int(&args, 0, method, span)?;
+                let r = self
+                    .call_runtime("eris_str_code_point_at", Some(i64t), &[pt, i64t, i64t], &[ptr.into(), len.into(), idx.into()], span)?
+                    .unwrap()
+                    .into_int_value();
+                // The runtime returns -1 for out of range; a real
+                // code point is never negative.
+                let present = be(
+                    self.builder.build_int_compare(
+                        IntPredicate::SGE,
+                        r,
+                        self.context.i64_type().const_zero(),
+                        "cpa.present",
+                    ),
+                    span,
+                )?;
+                TVal::plain(
+                    Type::Nullable(Box::new(Type::Int64)),
+                    Val::Nullable { present, inner: Box::new(Val::Scalar(r.into())) },
                 )
             }
             "includes" | "startsWith" | "endsWith" => {
@@ -5888,6 +5968,44 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
             _ => return unsupported(span, &format!("`Math.{method}`")),
         };
         Ok(TVal::plain(Type::Float64, Val::Scalar(result.into())))
+    }
+
+    /// The `String` builtin namespace (Phase 11, gap A-1): today
+    /// only `fromCodePoint`, which the runtime validates (an
+    /// invalid code point throws a catchable `Error` there).
+    fn gen_string_call(
+        &mut self,
+        method: &str,
+        arguments: &[MirCallArg],
+        span: Span,
+    ) -> GResult<TVal<'ctx>> {
+        let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
+        let i64t: BasicTypeEnum<'ctx> = self.context.i64_type().into();
+        match method {
+            "fromCodePoint" => {
+                if arguments.len() != 1 {
+                    return err(span, "`String.fromCodePoint` takes exactly one argument");
+                }
+                let MirCallArg::Value(id) = &arguments[0] else {
+                    return unsupported(span, "spread arguments to `String`");
+                };
+                let v = self.val_of(*id, span)?;
+                let raw = self.expect_scalar(&v, span)?.into_int_value();
+                let cp = self.to_i64(raw, &v.ty, span)?;
+                let obj = self
+                    .call_runtime(
+                        "eris_str_from_code_point",
+                        Some(pt),
+                        &[i64t],
+                        &[cp.into()],
+                        span,
+                    )?
+                    .unwrap()
+                    .into_pointer_value();
+                Ok(self.reg_temp(TVal::plain(Type::String, Val::Heap(obj))))
+            }
+            _ => unsupported(span, &format!("`String.{method}`")),
+        }
     }
 
     /// The global `parseInt` / `parseFloat` (checker-builtin): JS
@@ -14391,6 +14509,11 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                 let args: Vec<MirCallArg> =
                     args.iter().map(|id| MirCallArg::Value(*id)).collect();
                 self.gen_math_call(method, &args, span)
+            }
+            MirOp::StringCall { method, args } => {
+                let args: Vec<MirCallArg> =
+                    args.iter().map(|id| MirCallArg::Value(*id)).collect();
+                self.gen_string_call(method, &args, span)
             }
             MirOp::JsonCall { method, args } => {
                 let args: Vec<MirCallArg> =
