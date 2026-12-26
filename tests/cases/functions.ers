@@ -1,0 +1,43 @@
+function fib(n: int): int {
+  if (n < 2) {
+    return n;
+  }
+  return fib(n - 1) + fib(n - 2);
+}
+console.log(fib(15));
+
+function greet(name: string, punct: string = "!"): string {
+  return "Hello, " + name + punct;
+}
+console.log(greet("Sofia"));
+console.log(greet("Sofia", "?"));
+
+function add(a: int, b: int): int {
+  return a + b;
+}
+function twice(f: int): int {
+  return add(f, f);
+}
+console.log(twice(21));
+
+let total = 0;
+function bump(by: int): void {
+  total += by;
+}
+bump(5);
+bump(7);
+console.log(total);
+
+function isEven(n: int): bool {
+  return n % 2 === 0;
+}
+function isOdd(n: int): bool {
+  return !isEven(n);
+}
+console.log(isEven(4), isOdd(4), isOdd(7));
+
+function shout(s: string): string {
+  return s + s;
+}
+const loud = shout("ha");
+console.log(loud, loud.length);

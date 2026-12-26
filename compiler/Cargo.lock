@@ -29,11 +29,20 @@ dependencies = [
 [[package]]
 name = "eris-cli"
 version = "0.1.0"
+dependencies = [
+ "eris-checker",
+ "eris-codegen",
+ "eris-lexer",
+ "eris-parser",
+]
 
 [[package]]
 name = "eris-codegen"
 version = "0.1.0"
 dependencies = [
+ "eris-checker",
+ "eris-lexer",
+ "eris-parser",
  "inkwell",
 ]
 

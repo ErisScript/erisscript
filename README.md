@@ -52,7 +52,7 @@ flowchart LR
 | Phase 1 | 字句解析 | ✅ 完了 |
 | Phase 2 | 構文解析 | ✅ 完了 |
 | Phase 3 | 型検査 | ✅ 完了 |
-| Phase 4 | コード生成 v0.1（FizzBuzz がネイティブで動く） | |
+| Phase 4 | コード生成 v0.1（FizzBuzz がネイティブで動く） | ✅ 完了（M1） |
 | Phase 5 | ランタイム基礎（参照カウント、例外） | |
 | Phase 6 | 言語機能の拡充 | |
 | Phase 7 | std 核 | |

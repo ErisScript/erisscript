@@ -9,3 +9,7 @@ name = "eris"
 path = "src/main.rs"
 
 [dependencies]
+eris-lexer = { path = "../eris-lexer" }
+eris-parser = { path = "../eris-parser" }
+eris-checker = { path = "../eris-checker" }
+eris-codegen = { path = "../eris-codegen" }

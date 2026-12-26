@@ -1,0 +1,13 @@
+const name = "world";
+console.log("Hello, " + name + "!");
+console.log(`Hello, ${name}!`);
+let count = 3;
+console.log(`count=${count}, double=${count * 2}, ok=${count > 2}`);
+const greeting: string = "hi";
+console.log(greeting + " " + 42 + " " + true + " " + 1.5);
+console.log("abc".length, "".length, "hello".length);
+console.log("apple" < "banana", "abc" === "abc", "abc" !== "abd");
+const s = "a" + "b" + "c";
+console.log(s, s.length);
+console.log(`empty template`);
+console.log(1 + " is one");

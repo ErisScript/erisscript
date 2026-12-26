@@ -6,3 +6,6 @@ license.workspace = true
 
 [dependencies]
 inkwell = { version = "0.7", features = ["llvm18-1-prefer-dynamic"] }
+eris-lexer = { path = "../eris-lexer" }
+eris-parser = { path = "../eris-parser" }
+eris-checker = { path = "../eris-checker" }

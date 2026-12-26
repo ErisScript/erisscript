@@ -1,0 +1,36 @@
+// Integer arithmetic keeps Rust/C semantics: division truncates toward
+// zero and `%` takes the sign of the dividend.
+console.log(1 + 2 * 3);
+console.log((1 + 2) * 3);
+console.log(7 / 2);
+console.log(-7 / 2);
+console.log(7 % 3);
+console.log(-7 % 3);
+console.log(2 ** 10);
+console.log(10 - 4 - 3);
+console.log(1 << 10);
+console.log(1024 >> 4);
+console.log(5 & 3, 5 | 3, 5 ^ 3, ~5);
+let x = 10;
+x += 5;
+x *= 2;
+x -= 6;
+x /= 4;
+console.log(x);
+x++;
+console.log(x, ++x, x--, x);
+// Float arithmetic.
+console.log(1.5 + 2.25);
+console.log(7.0 / 2.0);
+console.log(2.5 * 4.0);
+console.log(1 + 0.5);
+console.log(3.0);
+// Comparisons and logic.
+console.log(3 < 5, 3 >= 5, 4 === 4, 4 !== 4);
+console.log(true && false, true || false, !true);
+const big: int64 = 9223372036854775807;
+console.log(big);
+const small: int32 = 42;
+console.log(small + 1);
+const ratio: float64 = 0.25;
+console.log(ratio * 8.0);
