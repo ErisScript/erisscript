@@ -116,6 +116,20 @@ fn op_uses(op: &MirOp, out: &mut Vec<(LocalId, UseKind)>) {
             out.push((*l, Borrow));
             out.push((*r, Borrow));
         }
+        MirOp::StrAppendLocal { var, r } => {
+            // The variable's reference is consumed and replaced by
+            // the op: opaque for elision purposes (never a borrow,
+            // so no rule may treat a neighbouring copy of the
+            // variable as covered by it).
+            out.push((*var, Other));
+            out.push((*r, Borrow));
+        }
+        MirOp::StrAppendGlobal { r, .. } => {
+            // The global is not a local; the op is also absent from
+            // the `op_can_call` whitelist, so Rule B's global window
+            // check conservatively rejects any window containing it.
+            out.push((*r, Borrow));
+        }
         MirOp::Unary { arg, .. } | MirOp::Bump { src: arg, .. } => out.push((*arg, Borrow)),
         MirOp::ToString { src } => out.push((*src, Other)),
         MirOp::Compound { cur, value, .. } => {

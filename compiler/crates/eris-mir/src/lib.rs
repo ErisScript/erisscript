@@ -500,6 +500,23 @@ pub enum MirOp {
     /// Convert any supported value to an owned string.
     ToString { src: LocalId },
     StrConcat { l: LocalId, r: LocalId },
+    /// Statement-level owning append: `var += r` (or `var = var + r`)
+    /// where `var` is a slot local of type `string`. The variable's
+    /// own reference is consumed by the append: the runtime grows
+    /// the buffer in place when the string is uniquely owned and
+    /// not shared, and otherwise concatenates into a fresh object
+    /// and releases the old one — either way the variable's slot
+    /// ends up holding the result's reference and no separate store
+    /// or old-value release follows. `r` is borrowed. Produces no
+    /// value; the assignment's result (when needed) is a subsequent
+    /// `Copy(var)`, exactly as in the plain-concat lowering.
+    StrAppendLocal { var: LocalId, r: LocalId },
+    /// The global-variable form of `StrAppendLocal` (`g += x` /
+    /// `g = g + x` at the top level): same consumption contract
+    /// against the global's slot. The lowering keeps the usual
+    /// `GuardGlobal` around it for shared-marked globals, exactly
+    /// as the plain-concat lowering does.
+    StrAppendGlobal { name: String, r: LocalId },
     /// `value + delta` for `++` / `--` on a scalar value.
     Bump { src: LocalId, delta: i64 },
     /// The compound-assignment core: `cur <binop> value` in the
@@ -720,6 +737,12 @@ fn fmt_op(body: &MirBody, op: &MirOp) -> String {
         MirOp::Unary { op, arg } => format!("unary {op:?} {}", l(arg)),
         MirOp::ToString { src } => format!("to_string {}", l(src)),
         MirOp::StrConcat { l: a, r: b } => format!("str_concat {} {}", l(a), l(b)),
+        MirOp::StrAppendLocal { var, r } => {
+            format!("str_append_local {} <- {}", l(var), l(r))
+        }
+        MirOp::StrAppendGlobal { name, r } => {
+            format!("str_append_global {name} <- {}", l(r))
+        }
         MirOp::Bump { src, delta } => format!("bump {} {delta:+}", l(src)),
         MirOp::Compound { op, cur, value, target } => {
             format!("compound {op:?} {} {} in {}", l(cur), l(value), ty(target))

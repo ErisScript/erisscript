@@ -197,9 +197,11 @@ fn be<T>(result: Result<T, inkwell::builder::BuilderError>, span: Span) -> GResu
     ))
 }
 
-// Heap object field offsets (must match the runtime crate).
+// Heap object field offsets (must match the runtime crate). The
+// string capacity field at offset 56 is runtime-private (only
+// `eris_str_append` reads it); the byte payload starts at 64.
 const STR_LEN_OFF: u64 = 48;
-const STR_BYTES_OFF: u64 = 56;
+const STR_BYTES_OFF: u64 = 64;
 const ARR_LEN_OFF: u64 = 48;
 const ARR_CAP_OFF: u64 = 56;
 const ARR_ESIZE_OFF: u64 = 64;
@@ -1858,7 +1860,9 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         bytes.extend_from_slice(&0u64.to_le_bytes()); // registry prev
         bytes.extend_from_slice(&0u64.to_le_bytes()); // collector scratch
         bytes.extend_from_slice(&0u64.to_le_bytes()); // collector flags
-        bytes.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(&(s.len() as u64).to_le_bytes()); // len
+        bytes.extend_from_slice(&(s.len() as u64).to_le_bytes()); // cap
+        debug_assert_eq!(bytes.len(), STR_BYTES_OFF as usize);
         bytes.extend_from_slice(s.as_bytes());
         let init = self.context.const_string(&bytes, false);
         let name = format!(".strobj.{}", self.str_counter);
@@ -3505,6 +3509,82 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         // bytes): their temporaries stay unconsumed and are released
         // at frame end like any other borrowed value.
         Ok(self.reg_temp(TVal::plain(Type::String, Val::Heap(obj))))
+    }
+
+    /// `var += r` / `var = var + r` on a slot local of type
+    /// `string` (the MIR `StrAppendLocal` op): hand the variable's
+    /// own reference to `eris_str_append`, which consumes it —
+    /// growing the buffer in place when the string is uniquely
+    /// owned, or concatenating into a fresh object and releasing
+    /// the old one when it is not — and store the resulting object
+    /// back into the variable's slot. The store is a plain leaf
+    /// store, NOT `store_var`: the slot's previous reference was
+    /// consumed by the runtime call, so releasing it here would
+    /// double-release.
+    fn str_append_local(
+        &mut self,
+        var_id: LocalId,
+        r: &TVal<'ctx>,
+        span: Span,
+    ) -> GResult<()> {
+        let var = self.local_var(var_id, span)?;
+        if var.cell.is_some() {
+            // The MIR lowering only emits this op for slot locals:
+            // a cell local's content is owned by the cell, and the
+            // cell path keeps the plain concat lowering.
+            return err(
+                span,
+                "internal: StrAppendLocal on a cell local".to_string(),
+            );
+        }
+        self.str_append_into(&var, r, span)
+    }
+
+    /// The global form of `str_append_local` (top-level `g += x` /
+    /// `g = g + x`): same consumption contract against the global's
+    /// slot.
+    fn str_append_global(
+        &mut self,
+        name: &str,
+        r: &TVal<'ctx>,
+        span: Span,
+    ) -> GResult<()> {
+        let var = self.globals.get(name).cloned().ok_or_else(|| CodegenError { code: "E4000", args: Vec::new(), help: None, note: None,
+            message: format!("internal: unknown global `{name}`"),
+            span,
+        })?;
+        self.str_append_into(&var, r, span)
+    }
+
+    /// Shared core of the owning-append ops: load the variable's
+    /// current string object, let `eris_str_append` consume the
+    /// slot's reference to it, and store the resulting object back
+    /// with a plain leaf store (never `store_var` — the old
+    /// reference is already gone, see `str_append_local`).
+    fn str_append_into(
+        &mut self,
+        var: &VarInfo<'ctx>,
+        r: &TVal<'ctx>,
+        span: Span,
+    ) -> GResult<()> {
+        let old = self.load_leaves(&var.ty, &var.slots, span)?;
+        let old = TVal::plain(var.ty.clone(), old);
+        let obj = self.expect_heap(&old, span)?;
+        let (bp, bl) = self.str_bytes(r, span)?;
+        let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
+        let i64t: BasicTypeEnum<'ctx> = self.context.i64_type().into();
+        let new_obj = self
+            .call_runtime(
+                "eris_str_append",
+                Some(pt),
+                &[pt, pt, i64t],
+                &[obj.into(), bp.into(), bl.into()],
+                span,
+            )?
+            .unwrap()
+            .into_pointer_value();
+        self.store_leaves(&var.slots, &Val::Heap(new_obj), span)?;
+        Ok(())
     }
 
     fn str_compare(
@@ -14082,6 +14162,16 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                 let l = self.val_of(*l, span)?;
                 let r = self.val_of(*r, span)?;
                 self.str_concat(l, r, span)
+            }
+            MirOp::StrAppendLocal { var, r } => {
+                let r = self.val_of(*r, span)?;
+                self.str_append_local(*var, &r, span)?;
+                Ok(TVal::plain(Type::Void, Val::None))
+            }
+            MirOp::StrAppendGlobal { name, r } => {
+                let r = self.val_of(*r, span)?;
+                self.str_append_global(name, &r, span)?;
+                Ok(TVal::plain(Type::Void, Val::None))
             }
             MirOp::Bump { src, delta } => {
                 let v = self.val_of(*src, span)?;

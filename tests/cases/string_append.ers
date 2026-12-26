@@ -1,0 +1,229 @@
+// Owning-append correctness (Phase 10.5): `s += x` and `s = s + x`
+// on a slot-local string may grow the buffer in place when the
+// string is uniquely owned, and must fall back to a fresh concat
+// whenever another reference exists. Every observable result —
+// contents, lengths, equality, map behaviour, aliases — must be
+// identical either way.
+
+// 1. `+=` accumulation across many capacity doublings.
+let a = "";
+for (let i = 0; i < 100; i++) {
+  a += "abcdefghij";
+}
+console.log(a.length);
+console.log(a.slice(0, 10));
+console.log(a.slice(990));
+// The same content built through the plain concat path must compare
+// equal byte for byte.
+let b = "";
+for (let i = 0; i < 100; i++) {
+  const t = b + "abcdefghij";
+  b = t;
+}
+console.log(a === b);
+console.log(a === "abcdefghij");
+
+// 2. Interleaved reads: intermediates kept in an array must never
+// change (keeping them retains them, so later appends must copy).
+let s = "";
+const kept: string[] = [];
+for (let i = 0; i < 5; i++) {
+  s += "xy";
+  kept.push(s);
+}
+console.log(kept.length);
+console.log(kept[0]);
+console.log(kept[1]);
+console.log(kept[2]);
+console.log(kept[3]);
+console.log(kept[4]);
+console.log(s);
+
+// 3. `s = s + x` accumulation (the benchmark shape).
+let g = "seed";
+for (let i = 0; i < 50; i++) {
+  g = g + "0123456789";
+}
+console.log(g.length);
+console.log(g.slice(0, 4));
+console.log(g.slice(4, 14));
+console.log(g.slice(494));
+
+// 4. An alias keeps the old value: appends must not mutate it.
+let h2 = "ab" + "cd";
+const alias2 = h2;
+h2 += "ef";
+console.log(alias2);
+console.log(h2);
+h2 = h2 + "gh";
+console.log(alias2);
+console.log(h2);
+
+// 5. Self-append (the right operand holds its own reference, so the
+// in-place path must not be taken).
+let self1 = "ab" + "cd";
+self1 += self1;
+console.log(self1);
+let self2 = "wx" + "yz";
+self2 = self2 + self2;
+console.log(self2);
+
+// 6. The right-hand side reads the variable being appended to; it
+// must see the value from before the append.
+let r = "n=";
+r += r.length;
+console.log(r);
+r = r + r.length;
+console.log(r);
+
+// 7. Map keys built by concatenation. Inserting retains the key, so
+// appending to the variable afterwards must not disturb the entry.
+const m = new Map<string, int>();
+let k = "";
+for (let i = 0; i < 10; i++) {
+  k += "ab";
+}
+m.set(k, 42);
+k += "zz";
+console.log(k);
+console.log(m.get("abababababababababab") ?? -1);
+console.log(m.get(k) ?? -1);
+console.log(m.size);
+m.set(k, 7);
+console.log(m.size);
+console.log(m.get("ababababababababababzz") ?? -1);
+console.log(m.has("abababababababababab"));
+
+// 8. Split/join round trip on a grown string.
+let j = "";
+for (let i = 0; i < 20; i++) {
+  j += "ab,";
+}
+const parts = j.split(",");
+console.log(parts.length);
+const rejoined = parts.join(",");
+console.log(rejoined === j);
+console.log(rejoined.length);
+
+// 9. A string stored in a container is retained: appending to the
+// variable must leave the stored element alone.
+let c = "x" + "y";
+const box: string[] = [c];
+c += "z";
+console.log(box[0]);
+console.log(c);
+
+// 10. Appends before a throw: the catch block reads the new value.
+let e = "start";
+try {
+  e += "-mid";
+  throw new Error("boom");
+} catch (err) {
+  console.log(e);
+}
+console.log(e);
+
+// 11. Function-local accumulators are independent per call.
+function build(n: int): string {
+  let out = "";
+  for (let i = 0; i < n; i++) {
+    out += "ab";
+  }
+  return out;
+}
+const b1 = build(3);
+const b2 = build(5);
+console.log(b1);
+console.log(b2);
+console.log(b1);
+
+// 12. Template literals on both append forms.
+let t = "A";
+t += `-${1 + 2}-`;
+console.log(t);
+t = t + `x${"y"}z`;
+console.log(t);
+
+// 13. Empty appends.
+let mt = "q" + "q";
+mt += "";
+console.log(mt);
+mt = mt + "";
+console.log(mt.length);
+
+// 14. Multi-byte content: length counts characters, growth is in
+// bytes, and slices stay on character boundaries.
+let u = "";
+for (let i = 0; i < 10; i++) {
+  u += "あ";
+}
+console.log(u.length);
+console.log(u.charAt(9));
+console.log(u.slice(2, 4));
+
+// 15. A string published to a task is shared: appending afterwards
+// in the publisher must not change the published value.
+async function readIt(x: string): string {
+  return x;
+}
+let sh = "one" + "1";
+const p = readIt(sh);
+sh += "two";
+console.log(await p);
+console.log(sh);
+
+// 16. Searching a grown string.
+let f = "";
+for (let i = 0; i < 30; i++) {
+  f += "abc";
+}
+console.log(f.indexOf("cab"));
+console.log(f.includes("abcabc"));
+console.log(f.startsWith("abc"));
+console.log(f.endsWith("abc"));
+
+// 17. Cross-check a long accumulation against join (an independent
+// construction through the plain concat path).
+const pieces: string[] = [];
+let acc = "";
+for (let i = 0; i < 200; i++) {
+  const piece = "p" + i + ";";
+  pieces.push(piece);
+  acc += piece;
+}
+console.log(acc === pieces.join(""));
+console.log(acc.length);
+
+// 18. Appends under a while loop and inside branches.
+let w = "";
+let wi = 0;
+while (true) {
+  if (wi >= 7) {
+    break;
+  }
+  w += "z";
+  wi++;
+}
+console.log(w);
+let br = "";
+for (let i = 0; i < 6; i++) {
+  if (i % 2 === 0) {
+    br += "e";
+  } else {
+    br += "o";
+  }
+}
+console.log(br);
+
+// 19. Element compound assignment keeps working (it uses the plain
+// concat lowering). (Member `+=` on a string field is a pre-existing
+// codegen error, on the baseline compiler too; it is not exercised
+// here.)
+const arr2: string[] = ["E"];
+arr2[0] += "?";
+console.log(arr2[0]);
+
+// 20. An assignment expression's value is the appended string.
+let z = "z" + "z";
+console.log(z = z + "!");
+console.log(z);

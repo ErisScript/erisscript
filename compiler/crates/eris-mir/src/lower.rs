@@ -4040,6 +4040,38 @@ impl<'a> Lowerer<'a> {
         };
         match operator {
             Assign => {
+                // `g = g + x` on a string global is the
+                // owning-append form of this statement (the global
+                // form of the local fast path; same exact-shape and
+                // evaluation-order argument).
+                if var_ty == Type::String {
+                    if let ExprKind::Binary {
+                        operator: BinaryOperator::Add,
+                        left,
+                        right,
+                    } = &value.kind
+                    {
+                        if let ExprKind::Identifier(lid) = &left.kind {
+                            if lid.name == name && b.lookup_var(&lid.name).is_none() {
+                                let (v, _) = self.expr(b, right)?;
+                                let vs = b.produce(
+                                    &Type::String,
+                                    MirOp::ToString { src: v },
+                                    span,
+                                );
+                                b.emit(
+                                    MirStmtKind::Op(MirOp::StrAppendGlobal {
+                                        name: name.clone(),
+                                        r: vs,
+                                    }),
+                                    span,
+                                );
+                                let result = load(b);
+                                return Ok((result, var_ty));
+                            }
+                        }
+                    }
+                }
                 let (v, _) = self.expr(b, value)?;
                 self.store_global(b, &name, &var_ty, v, span);
                 let result = load(b);
@@ -4092,6 +4124,22 @@ impl<'a> Lowerer<'a> {
                 self.store_global(b, &name, &var_ty, v, span);
                 b.goto(end_bb, span);
                 b.switch_to(end_bb);
+                b.unguard(span);
+                let result = load(b);
+                Ok((result, var_ty))
+            }
+            AddAssign if var_ty == Type::String => {
+                // Owning-append fast path (the global form of the
+                // local `+=` fast path): the guard is the same one
+                // the concat lowering below takes, and the runtime
+                // consumes the global slot's own reference.
+                b.emit(MirStmtKind::GuardGlobal(name.clone()), span);
+                let (v, _) = self.expr(b, value)?;
+                let vs = b.produce(&Type::String, MirOp::ToString { src: v }, span);
+                b.emit(
+                    MirStmtKind::Op(MirOp::StrAppendGlobal { name: name.clone(), r: vs }),
+                    span,
+                );
                 b.unguard(span);
                 let result = load(b);
                 Ok((result, var_ty))
@@ -4353,6 +4401,52 @@ impl<'a> Lowerer<'a> {
                 let var_ty = b.local_ty(var);
                 match operator {
                     Assign => {
+                        // `var = var + x` on a slot-local string is
+                        // the owning-append form of this statement
+                        // (see the AddAssign fast path). The shape
+                        // is exact — the whole right-hand side is a
+                        // single `+` whose left operand is this
+                        // variable — so evaluation order and
+                        // observability match the concat lowering:
+                        // `x` is evaluated (and may read the
+                        // variable's current value) before the
+                        // append executes. A left-nested chain
+                        // (`var = var + a + b`) deliberately does
+                        // NOT take this path: the second operand
+                        // would be evaluated after the first append,
+                        // while the plain lowering evaluates it
+                        // against the variable's original value.
+                        if var_ty == Type::String
+                            && b.locals[var].kind == LocalKind::Slot
+                        {
+                            if let ExprKind::Binary {
+                                operator: BinaryOperator::Add,
+                                left,
+                                right,
+                            } = &value.kind
+                            {
+                                if let ExprKind::Identifier(lid) = &left.kind {
+                                    if b.lookup_var(&lid.name) == Some(var) {
+                                        let (v, _) = self.expr(b, right)?;
+                                        let vs = b.produce(
+                                            &Type::String,
+                                            MirOp::ToString { src: v },
+                                            span,
+                                        );
+                                        b.emit(
+                                            MirStmtKind::Op(MirOp::StrAppendLocal {
+                                                var,
+                                                r: vs,
+                                            }),
+                                            span,
+                                        );
+                                        let result =
+                                            b.produce(&var_ty, MirOp::Copy(var), span);
+                                        return Ok((result, var_ty));
+                                    }
+                                }
+                            }
+                        }
                         let (v, _) = self.expr(b, value)?;
                         self.store_local(b, var, v, span);
                         let result = b.produce(&var_ty, MirOp::Copy(var), span);
@@ -4410,6 +4504,32 @@ impl<'a> Lowerer<'a> {
                         if guarded {
                             b.unguard(span);
                         }
+                        let result = b.produce(&var_ty, MirOp::Copy(var), span);
+                        Ok((result, var_ty))
+                    }
+                    AddAssign
+                        if var_ty == Type::String
+                            && b.locals[var].kind == LocalKind::Slot =>
+                    {
+                        // Owning-append fast path: the runtime
+                        // consumes the variable's own reference
+                        // (growing the buffer in place when the
+                        // string is uniquely owned), so there is no
+                        // copy of the old value, no separate store
+                        // and no old-value release. Slot locals only:
+                        // a cell local's content is owned by the
+                        // cell, and cells keep the concat lowering
+                        // below. Evaluation order is unchanged: the
+                        // value expression runs (and may read the
+                        // variable's current value) before the
+                        // append statement executes.
+                        let (v, _) = self.expr(b, value)?;
+                        let vs =
+                            b.produce(&Type::String, MirOp::ToString { src: v }, span);
+                        b.emit(
+                            MirStmtKind::Op(MirOp::StrAppendLocal { var, r: vs }),
+                            span,
+                        );
                         let result = b.produce(&var_ty, MirOp::Copy(var), span);
                         Ok((result, var_ty))
                     }

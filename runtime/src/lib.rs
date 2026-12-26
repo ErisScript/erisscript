@@ -23,7 +23,7 @@
 //! ```
 //!
 //! Payloads:
-//! - string: `len: u64` at 48, UTF-8 bytes at 56.
+//! - string: `len: u64` at 48, `cap: u64` at 56, UTF-8 bytes at 64.
 //! - array: `len: u64` at 48, `cap: u64` at 56, `elem_size: u64` at 64,
 //!   `elem_kind: u64` at 72, `data: *mut u8` at 80 (separately allocated
 //!   element buffer, so growth never moves the array object itself).
@@ -222,9 +222,14 @@ const MAP_OBJ_SIZE: usize = 120;
 /// literals emitted as static objects by the code generator).
 const IMMORTAL: u64 = u64::MAX;
 
-// String payload.
+// String payload: byte length at 48, byte capacity at 56, bytes at
+// 64. The capacity is the allocation's payload size (`alloc size =
+// STR_BYTES + cap`); it exists so a uniquely-owned string can grow
+// in place (see `eris_str_append`). It is not observable from the
+// language: every reader uses the length only.
 const STR_LEN: usize = 48;
-const STR_BYTES: usize = 56;
+const STR_CAP: usize = 56;
+const STR_BYTES: usize = 64;
 
 // Array payload.
 const ARR_LEN: usize = 48;
@@ -763,8 +768,8 @@ unsafe fn free_object(obj: *mut u8) {
 unsafe fn free_payload_and_object(obj: *mut u8, release_children: bool) {
     match unsafe { read_u64(obj, OFF_TAG) } {
         TAG_STRING => {
-            let len = unsafe { read_u64(obj, STR_LEN) } as usize;
-            unsafe { std::alloc::dealloc(obj, layout(STR_BYTES + len)) };
+            let cap = unsafe { read_u64(obj, STR_CAP) } as usize;
+            unsafe { std::alloc::dealloc(obj, layout(STR_BYTES + cap)) };
         }
         TAG_ARRAY => {
             let len = unsafe { read_u64(obj, ARR_LEN) } as usize;
@@ -1052,6 +1057,7 @@ unsafe fn str_of<'a>(ptr: *const u8, len: usize) -> &'a str {
 unsafe fn string_from_bytes(bytes: &[u8]) -> *mut u8 {
     let obj = unsafe { alloc_obj(STR_BYTES + bytes.len(), TAG_STRING) };
     unsafe { write_u64(obj, STR_LEN, bytes.len() as u64) };
+    unsafe { write_u64(obj, STR_CAP, bytes.len() as u64) };
     if !bytes.is_empty() {
         unsafe {
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), obj.add(STR_BYTES), bytes.len())
@@ -1141,6 +1147,104 @@ pub unsafe extern "C" fn eris_str_concat(
     out.extend_from_slice(unsafe { bytes_of(a_ptr, a_len) });
     out.extend_from_slice(unsafe { bytes_of(b_ptr, b_len) });
     unsafe { string_from_bytes(&out) }
+}
+
+/// Grow a heap string object's allocation so its capacity is at
+/// least `need` bytes, preserving header and contents. The object
+/// is unregistered before the realloc and re-registered after: the
+/// registry's intrusive links live inside the object and its
+/// neighbours point at the old address, so a move must not leave
+/// the list pointing at freed storage. Returns the (possibly
+/// moved) object. Capacity growth is amortised: at least double
+/// the previous capacity.
+unsafe fn string_grow(obj: *mut u8, need: usize) -> *mut u8 {
+    let old_cap = unsafe { read_u64(obj, STR_CAP) } as usize;
+    let new_cap = old_cap.saturating_mul(2).max(need).max(16);
+    unsafe { registry_remove(obj) };
+    let new_obj = unsafe {
+        std::alloc::realloc(obj, layout(STR_BYTES + old_cap), STR_BYTES + new_cap)
+    };
+    if new_obj.is_null() {
+        std::process::abort();
+    }
+    unsafe { write_u64(new_obj, STR_CAP, new_cap as u64) };
+    unsafe { registry_insert(new_obj) };
+    new_obj
+}
+
+/// Append `b`'s bytes to the heap string `a`, **consuming** the
+/// caller's owned reference to `a` (the owning-concat fast path;
+/// code generation emits this for `s += x` and `s = s + x` on a
+/// slot local — see the MIR `StrAppendLocal` op).
+///
+/// When `a` is uniquely owned (refcount exactly 1: the consumed
+/// reference is the only owning reference in the program — every
+/// container, cell, closure and map retains what it holds), is not
+/// shared with other tasks, and is a plain string object, its
+/// buffer grows in place and the same object is returned with the
+/// appended length. No other reference exists, so no observer can
+/// see the change: strings stay immutable from the language's point
+/// of view. (A `str` view into `a` holds no reference, but a view's
+/// validity already ends when its owner's value is released — which
+/// the plain-concat path does at this very store — so growing does
+/// not weaken that contract.)
+///
+/// In every other case (aliased, shared, immortal) this behaves
+/// exactly like `eris_str_concat` into a fresh object, after which
+/// the consumed reference to `a` is released.
+///
+/// `b` may point into `a`'s own live bytes (defence in depth: with
+/// refcount 1 the caller cannot actually present such a view, since
+/// materialising one from `a` requires a value that would hold a
+/// reference); the offset is recorded before any realloc and the
+/// copy has memmove semantics.
+#[no_mangle]
+pub unsafe extern "C" fn eris_str_append(
+    a: *mut u8,
+    b_ptr: *const u8,
+    b_len: usize,
+) -> *mut u8 {
+    if a.is_null() {
+        return unsafe { eris_str_concat(a, 0, b_ptr, b_len) };
+    }
+    let rc = unsafe { read_u64(a, OFF_RC) };
+    let tag = unsafe { read_u64(a, OFF_TAG) };
+    if rc == 1 && tag == TAG_STRING && !unsafe { is_shared(a) } {
+        let old_len = unsafe { read_u64(a, STR_LEN) } as usize;
+        let cap = unsafe { read_u64(a, STR_CAP) } as usize;
+        let new_len = old_len + b_len;
+        let b_off = if b_len > 0 && !b_ptr.is_null() {
+            let base = unsafe { a.add(STR_BYTES) } as usize;
+            let p = b_ptr as usize;
+            if p >= base && p + b_len <= base + old_len {
+                Some(p - base)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let obj = if new_len <= cap {
+            a
+        } else {
+            unsafe { string_grow(a, new_len) }
+        };
+        if b_len > 0 {
+            let dst = unsafe { obj.add(STR_BYTES + old_len) };
+            match b_off {
+                Some(off) => unsafe {
+                    std::ptr::copy(obj.add(STR_BYTES + off), dst, b_len)
+                },
+                None => unsafe { std::ptr::copy_nonoverlapping(b_ptr, dst, b_len) },
+            }
+        }
+        unsafe { write_u64(obj, STR_LEN, new_len as u64) };
+        return obj;
+    }
+    let (a_ptr, a_len) = unsafe { string_bytes(a) };
+    let out = unsafe { eris_str_concat(a_ptr, a_len, b_ptr, b_len) };
+    unsafe { eris_release(a) };
+    out
 }
 
 #[no_mangle]
@@ -5545,6 +5649,115 @@ mod tests {
         // Simulates a task that suspends forever: it neither
         // resolves nor finishes, so the live count never drops.
         let _ = frame;
+    }
+
+    unsafe fn str_contents(obj: *const u8) -> Vec<u8> {
+        let (p, l) = unsafe { string_bytes(obj) };
+        unsafe { bytes_of(p, l) }.to_vec()
+    }
+
+    #[test]
+    fn str_append_grows_uniquely_owned_in_place() {
+        let _serial = serial();
+        unsafe {
+            let base = live();
+            let mut s = eris_str_new(b"abcdefghij".as_ptr(), 10);
+            assert_eq!(live(), base + 1);
+            // First append must grow (cap == len == 10): the object
+            // may move, but no new object is registered and the
+            // refcount stays 1.
+            s = eris_str_append(s, b"klmno".as_ptr(), 5);
+            assert_eq!(live(), base + 1);
+            assert_eq!(str_contents(s), b"abcdefghijklmno".to_vec());
+            assert_eq!(read_u64(s, OFF_RC), 1);
+            // Capacity is now at least 20, so this append fits: the
+            // object must NOT move.
+            let before = s;
+            s = eris_str_append(s, b"pq".as_ptr(), 2);
+            assert_eq!(s, before);
+            assert_eq!(str_contents(s), b"abcdefghijklmnopq".to_vec());
+            // Repeated growth keeps the content exact and the
+            // registry count flat.
+            for _ in 0..50 {
+                s = eris_str_append(s, b"0123456789".as_ptr(), 10);
+            }
+            assert_eq!(live(), base + 1);
+            let contents = str_contents(s);
+            assert_eq!(contents.len(), 17 + 500);
+            assert_eq!(&contents[..17], b"abcdefghijklmnopq");
+            assert_eq!(&contents[17..27], b"0123456789");
+            eris_release(s);
+            assert_eq!(live(), base);
+        }
+    }
+
+    #[test]
+    fn str_append_aliased_falls_back_and_releases_consumed_ref() {
+        let _serial = serial();
+        unsafe {
+            let base = live();
+            let s = eris_str_new(b"abcd".as_ptr(), 4);
+            eris_retain(s); // a second owning reference (an alias)
+            let out = eris_str_append(s, b"ef".as_ptr(), 2);
+            // Fresh object; the original is untouched and now held
+            // only by the alias (the consumed reference was
+            // released by the append).
+            assert_ne!(out, s);
+            assert_eq!(str_contents(out), b"abcdef".to_vec());
+            assert_eq!(str_contents(s), b"abcd".to_vec());
+            assert_eq!(read_u64(s, OFF_RC), 1);
+            assert_eq!(live(), base + 2);
+            eris_release(out);
+            eris_release(s);
+            assert_eq!(live(), base);
+        }
+    }
+
+    #[test]
+    fn str_append_shared_falls_back() {
+        let _serial = serial();
+        unsafe {
+            let base = live();
+            let s = eris_str_new(b"one".as_ptr(), 3);
+            eris_mark_shared(s);
+            let out = eris_str_append(s, b"two".as_ptr(), 3);
+            // The shared object is never mutated in place: the
+            // append produced a fresh object and released the
+            // consumed reference, freeing the shared original.
+            assert_ne!(out, s);
+            assert_eq!(str_contents(out), b"onetwo".to_vec());
+            assert_eq!(live(), base + 1);
+            eris_release(out);
+            assert_eq!(live(), base);
+        }
+    }
+
+    #[test]
+    fn str_append_growth_keeps_registry_intact() {
+        let _serial = serial();
+        unsafe {
+            let base = live();
+            let a = eris_str_new(b"aaa".as_ptr(), 3);
+            let mut mid = eris_str_new(b"m".as_ptr(), 1);
+            let z = eris_str_new(b"zzz".as_ptr(), 3);
+            assert_eq!(live(), base + 3);
+            // Grow the middle object repeatedly (it moves through
+            // the registry); neighbours must stay reachable and a
+            // collection pass must see exactly three live strings.
+            for _ in 0..20 {
+                mid = eris_str_append(mid, b"0123456789".as_ptr(), 10);
+            }
+            assert_eq!(live(), base + 3);
+            assert_eq!(str_contents(a), b"aaa".to_vec());
+            assert_eq!(str_contents(z), b"zzz".to_vec());
+            assert_eq!(str_contents(mid).len(), 1 + 200);
+            eris_collect_cycles();
+            assert_eq!(live(), base + 3);
+            eris_release(a);
+            eris_release(mid);
+            eris_release(z);
+            assert_eq!(live(), base);
+        }
     }
 
     // Kept last among the scheduler tests: it starts the worker

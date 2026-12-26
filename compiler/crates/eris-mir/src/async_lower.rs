@@ -440,6 +440,11 @@ fn op_uses(op: &MirOp, out: &mut Vec<LocalId>) {
             out.push(*l);
             out.push(*r);
         }
+        MirOp::StrAppendLocal { var, r } => {
+            out.push(*var);
+            out.push(*r);
+        }
+        MirOp::StrAppendGlobal { r, .. } => out.push(*r),
         MirOp::Unary { arg, .. } | MirOp::Bump { src: arg, .. } => out.push(*arg),
         MirOp::Compound { cur, value, .. } => {
             out.push(*cur);
