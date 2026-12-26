@@ -57,7 +57,7 @@ function esc(s: string): string {
 // message for `lang`, else the stored message; catalog help for
 // `lang`, else the stored help. Returns [message, help].
 function localized(err: LexError, lang: string): [string, string?] {
-  const message = messageFor(err.code, err.args, lang) ?? err.msg;
+  const message = messageFor(err.code, err.args, lang) ?? err.message;
   const help = helpFor(err.code, err.args, lang) ?? err.help;
   return [message, help];
 }
@@ -91,7 +91,7 @@ function main(): void {
     const ja = localized(e, "ja");
     const richEn = renderRich(display, source, e.span, e.code, en[0], en[1], e.note);
     const richJa = renderRich(display, source, e.span, e.code, ja[0], ja[1], e.note);
-    out += `E ${e.code} ${e.span.start} ${e.span.end} ${e.span.line} ${e.span.col} args=[${argParts.join(",")}] msg=${esc(e.msg)} msgja=${esc(ja[0])} help=${en[1] !== null ? esc(en[1] ?? "") : "-"} helpja=${ja[1] !== null ? esc(ja[1] ?? "") : "-"} rich=${esc(richEn)} richja=${esc(richJa)}\n`;
+    out += `E ${e.code} ${e.span.start} ${e.span.end} ${e.span.line} ${e.span.col} args=[${argParts.join(",")}] msg=${esc(e.message)} msgja=${esc(ja[0])} help=${en[1] !== null ? esc(en[1] ?? "") : "-"} helpja=${ja[1] !== null ? esc(ja[1] ?? "") : "-"} rich=${esc(richEn)} richja=${esc(richJa)}\n`;
   }
   writeStdout(out);
 }

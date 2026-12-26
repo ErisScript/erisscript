@@ -11,15 +11,23 @@
 # Corpus: every *.ers file in the repository (tests, std, examples,
 # bench, scripts, selfhost itself) plus the targeted edge sources
 # under selfhost/edge/. Files under selfhost/edge/rust-crash/ are
-# inputs on which the RUST dump tool itself fails (a lexer panic on
-# unknown multi-byte escapes; read_to_string on invalid UTF-8) —
-# they are expected to classify RUST-CRASH and are not divergences.
+# inputs on which the RUST dump tool itself fails — only the
+# invalid-UTF-8 input remains there (read_to_string rejects it;
+# the lexer's input contract is a string). The unknown-multi-byte-
+# escape inputs that used to sit there (the Rust lexer panicked on
+# a mid-char byte index) moved to the normal edge corpus once the
+# lexer was fixed; they now compare byte-for-byte like the rest.
 #
-# The ErisScript dump driver is built with `eris build --release`:
-# stage0's DEBUG builds mis-run this program (a stage0 ownership
-# defect — repeated catalog renders in a debug-built binary corrupt
-# heap state; release builds run the identical source correctly).
-# The defect is stage0's, not the port's; see the stage report.
+# The ErisScript dump driver is built in DEBUG mode (plain
+# `eris build`). History: it used to be built with --release
+# because stage0's DEBUG builds mis-ran this program (a stage0
+# ownership defect — repeated catalog renders in a debug-built
+# binary corrupted heap state; release builds ran the identical
+# source correctly). That defect is fixed at the root in eris-mir
+# (return-with-aliasing-conversion released the returned heap
+# reference; method-call result types on nullable receivers fell
+# back to a span-keyed map that collides across chained calls),
+# so the harness deliberately exercises the default debug mode.
 #
 # Usage: selfhost/run_diff.sh [workdir]
 # Exit code: 0 when every corpus file matches (rust-crash files
@@ -40,12 +48,12 @@ if [ ! -x "$RUST_LEXDUMP" ]; then
   (cd "$ROOT/compiler" && flock -w 1800 "$HOME/workspace/.cargo-build.lock" \
     env CARGO_BUILD_JOBS=2 cargo build -p eris-lexer --example lexdump) || exit 1
 fi
-# --- Build the ported dump driver (release; see header) ------------
+# --- Build the ported dump driver (debug; see header) --------------
 if [ ! -x "$ERIS" ]; then
   (cd "$ROOT/compiler" && flock -w 1800 "$HOME/workspace/.cargo-build.lock" \
     env CARGO_BUILD_JOBS=2 cargo build) || exit 1
 fi
-(cd "$ROOT" && "$ERIS" build --release selfhost/lexdump_main.ers -o "$ERIS_LEXDUMP") || exit 1
+(cd "$ROOT" && "$ERIS" build selfhost/lexdump_main.ers -o "$ERIS_LEXDUMP") || exit 1
 
 pass=0; fail=0; eris_crash=0; rust_crash=0; expected_crash=0
 failed_files=""

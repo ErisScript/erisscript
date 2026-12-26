@@ -1,0 +1,32 @@
+// Regression (stage0 defect found by the Phase 11 Stage 1 port):
+// the result type of a method call on a nullable receiver was
+// taken from the checker's span-keyed expression-type map, whose
+// key (the expression's start offset) is shared by every call in
+// a chain — `x.m().n()` starts both calls at `x`. A chained call
+// on a nullable receiver therefore picked up the OUTER call's
+// result type, and codegen treated the value as that type (an
+// `int` result read as a string object: segfault). The lowerer
+// now dispatches on the nullable's inner type structurally.
+class Sq {
+  s: int = 3;
+  area(): int { return this.s * this.s; }
+}
+const e: Sq? = new Sq();
+if (e !== null) {
+  console.log("inconsole: " + e.area().toString());
+}
+function viaLocal(): int {
+  const q: Sq? = new Sq();
+  if (q !== null) { return q.area(); }
+  return -1;
+}
+console.log("via local: " + viaLocal().toString());
+
+const t: string? = "hello";
+console.log(t !== null ? t.toUpperCase() : "null");
+const arr: int[]? = [1, 2, 3];
+console.log(arr !== null ? arr.length.toString() : "null");
+const m2 = new Map<string, int>();
+m2.set("k", 7);
+const v = m2.get("k");
+console.log("map: " + (v !== null ? v.toString() : "null"));

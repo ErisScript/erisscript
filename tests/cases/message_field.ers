@@ -1,0 +1,24 @@
+// Regression (stage0 defect found by the Phase 11 Stage 1 port):
+// the MIR lowerer routed ANY member assignment to a property
+// named `message` to the Error-message path and rejected non-
+// Error classes, though the checker accepts a user class with a
+// `message` field. Only actual Error receivers take the special
+// path now; a class's own `message` field is an ordinary field.
+class LexError {
+  message: string = "";
+  code: string = "";
+  describe(): string { return this.code + ": " + this.message; }
+}
+const e = new LexError();
+e.message = "boom";
+e.message += "!";
+e.code = "E1001";
+console.log(e.describe());
+
+// The real Error path is unchanged.
+try {
+  throw new Error("original");
+} catch (err) {
+  err.message = "replaced";
+  console.log("err: " + err.message);
+}

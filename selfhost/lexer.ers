@@ -177,12 +177,12 @@ export class Token {
 }
 
 export class LexError {
-  // The diagnostic message. (The Rust field is `message`; it is
-  // named `msg` here because stage0's MIR lowerer routes every
-  // `.message` assignment to the Error-message path and rejects it
-  // for non-Error classes — eris-mir/src/lower.rs:5122. The data
-  // shape is otherwise exactly the Rust one.)
-  msg: string;
+  // The diagnostic message. (Named `msg` in the first port because
+  // stage0's MIR lowerer routed every `.message` assignment to the
+  // Error-message path and rejected it for non-Error classes;
+  // that routing defect is fixed, so the field carries its Rust
+  // name, `message`, again.)
+  message: string;
   span: Span;
   // Stable diagnostic code (SPEC §7.5), e.g. "E1001".
   code: string;
@@ -191,7 +191,7 @@ export class LexError {
   help: string?;
   note: string?;
   constructor(message: string, span: Span, code: string, args: DiagArg[], help: string?, note: string?) {
-    this.msg = message;
+    this.message = message;
     this.span = span;
     this.code = code;
     this.args = args;

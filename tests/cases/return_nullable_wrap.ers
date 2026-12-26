@@ -1,0 +1,49 @@
+// Regression (stage0 defects found by the Phase 11 Stage 1 port):
+// a `return` whose value is converted by re-interpreting the
+// source's own heap reference — T -> T? (nullable wrap) or a class
+// value viewed as a base class — must transfer the source
+// temporary's ownership to the caller. The lowerer used to release
+// the source temporary during return cleanup, freeing the returned
+// value under the caller (garbage strings in debug builds, where
+// the next allocation reuses the block; segfaults for classes).
+function build(): string? {
+  let out = "start";
+  out += "-middle";
+  out += "-end";
+  return out;
+}
+const held = build();
+const junk: string[] = [];
+for (let i = 0; i < 2000; i++) {
+  junk.push("junkjunkjunk" + i.toString());
+}
+console.log(held);
+console.log(held === "start-middle-end" ? "OK" : "CORRUPT");
+
+class Sq {
+  s: int = 3;
+  area(): int { return this.s * this.s; }
+}
+function mkNullable(): Sq? {
+  const q = new Sq();
+  return q;
+}
+const d = mkNullable();
+console.log(d !== null ? d.area().toString() : "null");
+
+class Base { name: string = "base"; }
+class Sub extends Base { extra: string = "sub-extra"; }
+function mkBase(): Base {
+  const s = new Sub();
+  return s;
+}
+function mkBaseN(): Base? {
+  const s = new Sub();
+  return s;
+}
+const a = mkBase();
+const junk2: string[] = [];
+for (let i = 0; i < 50; i++) { junk2.push("zzzzzzzzzzzzzzzzzzzz" + i.toString()); }
+console.log(a.name);
+const bn = mkBaseN();
+console.log(bn !== null ? bn.name : "null");

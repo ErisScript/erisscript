@@ -120,13 +120,13 @@ export function entry(code: string): Entry? {
 }
 
 // NOTE: the catalog is a module-level table, exactly like Rust's
-// static CATALOG, and `entry` scans it. (A stage0 DEBUG-build
-// defect makes repeated catalog renders corrupt heap state — a
-// later lookup of the same code can crash or read null fields;
-// release builds run the same code correctly. The Stage 1
-// differential harness therefore builds its dump driver with
-// `eris build --release`. See the stage report for the minimal
-// repros; the defect is in stage0, not in this port.)
+// static CATALOG, and `entry` scans it. (A stage0 defect once
+// made repeated catalog renders corrupt heap state in DEBUG
+// builds only — a later lookup could crash or read null fields;
+// release builds ran the same code correctly. Both root causes
+// were in eris-mir's lowerer and are fixed; the differential
+// harness builds its dump driver in DEBUG mode again. Details:
+// run_diff.sh's header and the stage0-fix report.)
 
 
 // The code points of `s`, in order.

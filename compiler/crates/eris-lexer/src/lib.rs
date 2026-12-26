@@ -317,7 +317,20 @@ impl<'a> Lexer<'a> {
     }
 
     fn current_char(&self) -> char {
-        self.text[self.pos..].chars().next().unwrap_or('\0')
+        // The byte cursor can sit inside a multi-byte char: the
+        // unknown-escape fallback in `lex_escape` consumes a single
+        // byte of the escaped char (keeping that byte as a char, as
+        // JS does), which leaves `pos` mid-char. Slicing there
+        // panics ("byte index is not a char boundary"), so decode
+        // the char that CONTAINS the cursor; the caller's bump loop
+        // then re-consumes the char's remaining bytes. At a char
+        // boundary — every other call site — this is exactly the
+        // next char.
+        let mut start = self.pos;
+        while start > 0 && !self.text.is_char_boundary(start) {
+            start -= 1;
+        }
+        self.text[start..].chars().next().unwrap_or('\0')
     }
 
     fn lex_number(&mut self, start: usize, line: u32, col: u32, nb: bool) {

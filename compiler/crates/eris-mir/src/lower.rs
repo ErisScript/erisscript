@@ -1288,6 +1288,10 @@ impl<'a> BodyB<'a> {
         self.locals[id].ty.clone()
     }
 
+    fn set_local_ty(&mut self, id: LocalId, ty: Type) {
+        self.locals[id].ty = ty;
+    }
+
     fn var_kind(&self, name: &str) -> LocalKind {
         if self.boxed.contains(name) {
             LocalKind::Cell
@@ -1695,6 +1699,63 @@ struct ExprBodySpec<'a> {
 // ======================================================================
 
 impl<'a> Lowerer<'a> {
+    /// Whether codegen's `convert` for `source -> target` re-uses the
+    /// source value's own heap reference — a pure re-interpretation
+    /// with no new object: the nullable wrap of the same inner type
+    /// (`wrap_nullable` returns the value itself), a nullable-to-
+    /// nullable conversion whose inner conversion re-uses, and a
+    /// class value viewed as one of its base classes (codegen's
+    /// `is_ancestor` arm). Productive conversions (union/interface
+    /// boxing, shape copies, string materialisation) build a new
+    /// value and are NOT transfers: the source keeps its ownership.
+    fn convert_transfers_source(&self, source: &Type, target: &Type) -> bool {
+        match (source, target) {
+            (s, Type::Nullable(inner)) if **inner == *s => true,
+            (Type::Nullable(a), Type::Nullable(b)) => {
+                self.convert_transfers_source(a, b)
+            }
+            (Type::Named(..), Type::Named(..)) => {
+                self.named_convert_transfers(source, target)
+            }
+            _ => false,
+        }
+    }
+
+    /// Class -> base class, mirroring codegen's `is_ancestor` walk.
+    /// Interface targets are excluded: they box (`box_iface`), which
+    /// is productive even when the target is also an ancestor.
+    fn named_convert_transfers(&self, source: &Type, target: &Type) -> bool {
+        let Type::Named(target_name, _) = target else {
+            return false;
+        };
+        if self.interfaces.iter().any(|i| i.name.name == *target_name) {
+            return false;
+        }
+        let mut current = source.clone();
+        for _ in 0..64 {
+            if current == *target {
+                return true;
+            }
+            let Type::Named(name, args) = &current else {
+                return false;
+            };
+            let Some(&decl) = self.class_ast.get(name) else {
+                return false;
+            };
+            let Some(extends) = &decl.extends else {
+                return false;
+            };
+            let subst: HashMap<String, Type> = self.classes[self.class_by_name[name]]
+                .type_params
+                .iter()
+                .cloned()
+                .zip(args.iter().cloned())
+                .collect();
+            current = self.resolve_type_subst(extends, &subst);
+        }
+        false
+    }
+
     /// Convert a produced value to a target type (mirrors codegen's
     /// `convert`): identity when the types match, otherwise a
     /// `Convert` op whose result is NOT a registered temporary (the
@@ -1918,7 +1979,20 @@ impl<'a> Lowerer<'a> {
         if let Some(e) = value {
             let (v, _) = self.expr(b, e)?;
             if ret_ty != Type::Void {
+                let v_ty = b.local_ty(v).clone();
                 let cv = self.convert(b, v, &ret_ty, span);
+                if cv != v && self.convert_transfers_source(&v_ty, &ret_ty) {
+                    // The conversion re-interprets the source's own
+                    // heap reference (nullable wrap of the same inner
+                    // type, base-class view): the returned value IS
+                    // the source temporary's reference, so its
+                    // ownership transfers to the caller — the exit
+                    // cleanup below must not release it. (For
+                    // productive conversions the converted value is a
+                    // new object and the source keeps its own
+                    // ownership; it is released as usual.)
+                    b.consume_temp(v);
+                }
                 b.consume_temp(cv);
                 ret_local = Some(cv);
             }
@@ -2188,7 +2262,23 @@ impl<'a> Lowerer<'a> {
             Pattern::Identifier(ident) => {
                 let local = b.declare_var(&ident.name, &ty, declarator.span);
                 if let Some(init) = &declarator.init {
-                    let (value, _) = self.expr(b, init)?;
+                    let (value, value_ty) = self.expr(b, init)?;
+                    if declarator.ty.is_none() {
+                        // The declared type came from the checker's
+                        // span-keyed `expr_ty`, whose key — a
+                        // file-relative span start — collides
+                        // across merged modules (the module
+                        // linker's documented limitation), so an
+                        // unannotated local can be declared with
+                        // another file's expression type. The
+                        // evaluated type is computed structurally
+                        // and is the truth; adopt it before the
+                        // store and all later uses. (The declared
+                        // type still served the initializer's own
+                        // evaluation — a closure capturing the
+                        // variable itself resolves against it.)
+                        b.set_local_ty(local, value_ty);
+                    }
                     self.store_local(b, local, value, declarator.span);
                 }
                 Ok(())
@@ -5120,9 +5210,28 @@ impl<'a> Lowerer<'a> {
                 }
             }
             MemberProperty::Identifier(name) if name.name == "message" => {
+                // `error.message = ...` is special — an Error's
+                // message lives outside the field layout — but only
+                // for actual Error receivers. A user class may
+                // declare its own `message` field; that is an
+                // ordinary named-field assignment. Decide on the
+                // evaluated receiver type. The static shape
+                // (`Class.message = ...`, the object naming a class
+                // rather than a value) cannot be an Error receiver
+                // and keeps the named path, which handles statics.
+                if matches!(&object.kind, ExprKind::Identifier(ns)
+                    if b.lookup_var(&ns.name).is_none()
+                        && b.lookup_fn(&ns.name).is_none()
+                        && !self.globals.iter().any(|g| g.name == ns.name)
+                        && self.class_by_name.contains_key(&ns.name))
+                {
+                    return self.gen_named_assignment(b, operator, object, name, value, span);
+                }
                 let (obj, obj_ty) = self.expr(b, object)?;
                 if obj_ty != Type::Error {
-                    return Err(MirError::unsupported(span, "assignment to this property"));
+                    return self.gen_named_assignment_eval(
+                        b, operator, obj, obj_ty, name, value, span,
+                    );
                 }
                 match operator {
                     Assign => {
@@ -5363,6 +5472,25 @@ impl<'a> Lowerer<'a> {
             }
         }
         let (obj, obj_ty) = self.expr(b, object)?;
+        self.gen_named_assignment_eval(b, operator, obj, obj_ty, name, value, span)
+    }
+
+    /// Named-field assignment with the receiver already evaluated
+    /// (split out of `gen_named_assignment` so the `.message`
+    /// routing in `gen_member_assignment` can decide Error-vs-field
+    /// on the evaluated receiver type and reuse this for real
+    /// `message` fields).
+    fn gen_named_assignment_eval(
+        &mut self,
+        b: &mut BodyB<'a>,
+        operator: AssignmentOperator,
+        obj: LocalId,
+        obj_ty: Type,
+        name: &'a Ident,
+        value: &'a Expr,
+        span: Span,
+    ) -> LResult<(LocalId, Type)> {
+        use AssignmentOperator::*;
         match &obj_ty {
             Type::Object(_) | Type::Tuple(_) | Type::Named(..) => {
                 let field_ty = self.named_field_ty(b, &obj_ty, &name.name, span)?;
@@ -5664,6 +5792,20 @@ impl<'a> Lowerer<'a> {
             }
         };
         match obj_ty {
+            // A method call on a nullable receiver dispatches on the
+            // inner type (codegen's `dispatch_method` unwraps after a
+            // presence check). Without this arm the result type fell
+            // back to the checker's span-keyed `expr_ty`, whose key —
+            // the expression's start offset — is shared by every call
+            // in a chain (`x.m().n()` starts both calls at `x`), so a
+            // chained call on a nullable receiver picked up the OUTER
+            // call's result type and codegen treated the value as
+            // that type (e.g. an `int` result read as a string
+            // object: segfault).
+            Type::Nullable(inner) => {
+                let inner = (**inner).clone();
+                self.method_call_ty(b, &inner, name, args, e)
+            }
             Type::Named(class, targs) => {
                 if let Some(Type::Function(_, ret)) = self.method_fn_ty(b, class, targs, name) {
                     return *ret;
