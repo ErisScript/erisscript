@@ -815,7 +815,22 @@ impl<'a> Lowerer<'a> {
             param_tys.push(ty);
         }
         let ret = if let Some(annotation) = &f.return_type {
-            self.resolve_type_subst(annotation, subst)
+            let resolved = self.resolve_type_subst(annotation, subst);
+            // An async function may be annotated with the caller-
+            // visible `Promise<T>` (TS style) or the plain payload
+            // type `T`; either way the body returns the unwrapped
+            // payload. Callers re-wrap (see `decl_ret_ty`). Mirrors
+            // the checker's unwrap in `check_function_ctx`.
+            if f.is_async {
+                match resolved {
+                    Type::Named(name, mut args) if name == "Promise" && args.len() == 1 => {
+                        args.remove(0)
+                    }
+                    other => other,
+                }
+            } else {
+                resolved
+            }
         } else {
             self.infer_return_type(f)?
         };

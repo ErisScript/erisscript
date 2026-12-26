@@ -3360,6 +3360,15 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                 self.consume_temp(&value);
                 obj
             }
+            Type::Char32 => {
+                // Must precede the integer guard arm below: `is_int`
+                // includes Char32, but a char stringifies as the
+                // character itself, not its decimal code point.
+                let v = self.expect_scalar(&value, span)?.into_int_value();
+                self.call_runtime("eris_char_to_string", Some(pt), &[self.context.i32_type().into()], &[v.into()], span)?
+                    .unwrap()
+                    .into_pointer_value()
+            }
             t if is_int(t) && int_width(t) <= 64 => {
                 let v = self.expect_scalar(&value, span)?.into_int_value();
                 let v = self.to_i64(v, t, span)?;
@@ -3400,12 +3409,6 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
             Type::Bool => {
                 let v = self.expect_scalar(&value, span)?.into_int_value();
                 self.call_runtime("eris_bool_to_string", Some(pt), &[self.context.bool_type().into()], &[v.into()], span)?
-                    .unwrap()
-                    .into_pointer_value()
-            }
-            Type::Char32 => {
-                let v = self.expect_scalar(&value, span)?.into_int_value();
-                self.call_runtime("eris_char_to_string", Some(pt), &[self.context.i32_type().into()], &[v.into()], span)?
                     .unwrap()
                     .into_pointer_value()
             }
@@ -11787,7 +11790,24 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                 param_defaults.push(param.default);
             }
             let ret = if let Some(annotation) = &decl.return_type {
-                self.resolve_type(annotation)
+                let resolved = self.resolve_type(annotation);
+                // An async function may be annotated with the caller-
+                // visible `Promise<T>` (TS style) or the plain payload
+                // type `T`; either way this is the payload type.
+                // Callers re-wrap in `Promise` for async declarations.
+                // Mirrors the unwrap in MIR's `fn_signature`.
+                if decl.is_async {
+                    match resolved {
+                        Type::Named(name, mut args)
+                            if name == "Promise" && args.len() == 1 =>
+                        {
+                            args.remove(0)
+                        }
+                        other => other,
+                    }
+                } else {
+                    resolved
+                }
             } else if let Some(body) = decl.body {
                 let raw = self.mir.bodies[body].ret_ty.clone();
                 subst_type_map(&raw, subst)

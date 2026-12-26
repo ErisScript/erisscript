@@ -1,0 +1,50 @@
+// An async function may be annotated with the caller-visible
+// `Promise<T>` (TS style) or with the plain payload type `T`;
+// the body returns the payload either way. Both spellings must
+// accept plain values, template literals, and awaited results.
+
+// Promise<T> annotation.
+async function plainP(): Promise<string> {
+  return "plain";
+}
+async function tmplP(): Promise<string> {
+  const who = "world";
+  return `hello ${who}`;
+}
+async function awaitP(): Promise<string> {
+  const v = await Promise.resolve("awaited");
+  return v;
+}
+async function numP(): Promise<int> {
+  return 40 + 2;
+}
+
+// Plain payload annotation.
+async function plainS(): string {
+  return "plainS";
+}
+async function tmplS(): string {
+  const n = 42;
+  return `n=${n}`;
+}
+async function awaitS(): string {
+  const v = await Promise.resolve("awaitedS");
+  return v;
+}
+
+console.log(await plainP());
+console.log(await tmplP());
+console.log(await awaitP());
+console.log(await numP());
+console.log(await plainS());
+console.log(await tmplS());
+console.log(await awaitS());
+
+// The two spellings compose: a Promise-annotated function can
+// await a payload-annotated one and vice versa.
+async function combo(): Promise<string> {
+  const a = await plainS();
+  const b = await tmplP();
+  return a + "/" + b;
+}
+console.log(await combo());

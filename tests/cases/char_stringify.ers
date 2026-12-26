@@ -1,0 +1,40 @@
+// A char32 stringifies as the character itself in every
+// conversion path (toString, template interpolation, string
+// concatenation, array join) — not as its decimal code point.
+// console.log and JSON.stringify already rendered it correctly.
+
+// Chars come from string iteration.
+for (const c of "A") {
+  console.log(c.toString());
+  console.log(`${c}`);
+  console.log("x" + c);
+  console.log(c + "y");
+}
+
+// Multi-byte characters survive stringification intact.
+for (const c of "あ") {
+  console.log(c.toString());
+  console.log(`[${c}]`);
+}
+
+// char32[] join renders the characters, with and without a
+// separator.
+const chars: char[] = [];
+for (const c of "hi!") {
+  chars.push(c);
+}
+console.log(chars.join(""));
+console.log(chars.join("-"));
+
+const word: char[] = [];
+for (const c of "あい") {
+  word.push(c);
+}
+console.log(word.join(""));
+
+// Numbers still stringify as decimal digits: the char arm must
+// not swallow the integer conversion.
+console.log(`${42}`);
+console.log(65.toString());
+const nums: int[] = [65, 66];
+console.log(nums.join(""));
