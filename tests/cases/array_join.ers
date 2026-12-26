@@ -1,0 +1,89 @@
+// Array.prototype.join: the string fast path (plain and nullable
+// string elements) and the general element loop (all other types).
+// Null elements render as the text `null` — the language's nullable
+// stringification — not as empty strings.
+
+// String arrays: default, custom, empty and over-long separators.
+const ss: string[] = ["a", "bb", "ccc"];
+console.log(ss.join());
+console.log(ss.join("-"));
+console.log(ss.join(""));
+console.log(ss.join("::"));
+console.log(ss.join("-----"));
+
+// Empty and single-element arrays.
+const empty: string[] = [];
+console.log("[" + empty.join("-") + "]");
+console.log("[" + ["only"].join("-") + "]");
+console.log("[" + [""].join("-") + "]");
+console.log(["", ""].join("-"));
+
+// Nullable string elements.
+const ns: (string?)[] = ["x", null, "z"];
+console.log(ns.join("-"));
+console.log(ns.join());
+const allNull: (string?)[] = [null, null];
+console.log(allNull.join("-"));
+const oneNull: (string?)[] = [null];
+console.log(oneNull.join("-"));
+
+// Unicode elements and separators.
+const uni: string[] = ["あ", "🙂", "é"];
+console.log(uni.join("・"));
+console.log(uni.join("🙂"));
+
+// General loop: numbers, floats, bools, nullable numbers, objects.
+console.log([1, 20, 300].join("-"));
+console.log([1, 20, 300].join());
+console.log([1.5, 2.25].join("|"));
+console.log([true, false].join(","));
+const ni: (int?)[] = [5, null, 7];
+console.log(ni.join("-"));
+class P { name: string = "p"; }
+const objs: P[] = [new P(), new P()];
+console.log(objs.join("-"));
+
+// Many parts: the result is checked against a string built by an
+// independent construction (repeated append), plus its length.
+const parts: string[] = [];
+let expected = "";
+for (let i = 0; i < 300; i++) {
+  parts.push("ab");
+  if (i > 0) { expected += "-"; }
+  expected += "ab";
+}
+const joined = parts.join("-");
+console.log(joined === expected);
+console.log(joined.length);
+console.log(parts.length);
+
+// Many nullable parts, same cross-check.
+const nparts: (string?)[] = [];
+let nexpected = "";
+for (let i = 0; i < 100; i++) {
+  if (i > 0) { nexpected += ","; }
+  if (i % 2 === 0) {
+    nparts.push("v");
+    nexpected += "v";
+  } else {
+    nparts.push(null);
+    nexpected += "null";
+  }
+}
+const njoined = nparts.join(",");
+console.log(njoined === nexpected);
+console.log(njoined.length);
+
+// Join does not mutate the array, and earlier results are
+// independent values.
+const before = ss.join("-");
+ss.push("dddd");
+console.log(before);
+console.log(ss.join("-"));
+console.log(ss.length);
+
+// Split/join round trip (the benchmark shape, small scale).
+const text = "aebecede";
+const pieces = text.split("e");
+console.log(pieces.length);
+console.log(pieces.join("e") === text);

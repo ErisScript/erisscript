@@ -239,6 +239,7 @@ const FRAME_LOCALS_OFF: u64 = 40;
 // crate's code are kept here.
 const EK_STRING: u64 = 15;
 const EK_HEAP: u64 = 19;
+const EK_NULLABLE: u64 = 256;
 
 // JSON DOM node kinds (must match the runtime crate).
 const JSON_KIND_NULL: u64 = 0;
@@ -4790,6 +4791,41 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         Ok(be(self.builder.build_load(self.context.bool_type(), slot, "neq"), span)?.into_int_value())
     }
 
+    /// Append raw bytes to the accumulator string held in `acc_slot`
+    /// (the `array_join` general loop). `eris_str_append` consumes
+    /// the slot's reference to the old accumulator — growing its
+    /// buffer in place while it is uniquely owned, which it is from
+    /// the first (fallback) concatenation on, since the slot holds
+    /// the only reference — so no separate release of the old
+    /// accumulator is emitted, and the accumulated bytes are copied
+    /// an amortised-constant number of times rather than once per
+    /// element. The appended bytes are borrowed: the caller's value
+    /// keeps its own ownership.
+    fn str_append_acc(
+        &mut self,
+        acc_slot: PointerValue<'ctx>,
+        ptr: PointerValue<'ctx>,
+        len: IntValue<'ctx>,
+        span: Span,
+    ) -> GResult<()> {
+        let acc = be(self.builder.build_load(self.ptr_type(), acc_slot, "acc"), span)?
+            .into_pointer_value();
+        let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
+        let i64t: BasicTypeEnum<'ctx> = self.context.i64_type().into();
+        let out = self
+            .call_runtime(
+                "eris_str_append",
+                Some(pt),
+                &[pt, pt, i64t],
+                &[acc.into(), ptr.into(), len.into()],
+                span,
+            )?
+            .unwrap()
+            .into_pointer_value();
+        be(self.builder.build_store(acc_slot, out), span)?;
+        Ok(())
+    }
+
     fn array_join(
         &mut self,
         obj: &TVal<'ctx>,
@@ -4823,6 +4859,31 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         };
         let (sep_ptr, sep_len) = self.str_bytes(&sep, span)?;
         let arr = self.expect_heap(obj, span)?;
+        // Fast path: string arrays (plain or nullable elements) are
+        // joined by a dedicated runtime helper that sizes the result
+        // once and copies each element exactly once. The general
+        // loop below remains for element types that need per-element
+        // stringification; it accumulates with the owning append, so
+        // it also copies each byte a bounded number of times instead
+        // of re-copying the whole accumulator once per element.
+        if let Some((_, kind)) = elem_layout(elem) {
+            if kind == EK_STRING || kind == EK_STRING + EK_NULLABLE {
+                let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
+                let i64t: BasicTypeEnum<'ctx> = self.context.i64_type().into();
+                let out = self
+                    .call_runtime(
+                        "eris_array_join",
+                        Some(pt),
+                        &[pt, pt, i64t],
+                        &[arr.into(), sep_ptr.into(), sep_len.into()],
+                        span,
+                    )?
+                    .unwrap()
+                    .into_pointer_value();
+                let v = TVal::plain(Type::String, Val::Heap(out));
+                return Ok(self.reg_temp(v));
+            }
+        }
         let i64t = self.context.i64_type();
         // Accumulator and index in slots (loops + calls in between).
         let acc_slot = self.entry_alloca(self.ptr_type().into(), "join.acc", span)?;
@@ -4848,14 +4909,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         )?;
         be(self.builder.build_conditional_branch(first, elem_bb, sep_bb), span)?;
         self.builder.position_at_end(sep_bb);
-        let acc = be(self.builder.build_load(self.ptr_type(), acc_slot, "acc"), span)?.into_pointer_value();
-        let acc_val = TVal::plain(Type::String, Val::Heap(acc));
-        let sep_val = TVal::plain(Type::StringView, Val::Str { ptr: sep_ptr, len: sep_len });
-        let joined = self.str_concat(acc_val, sep_val, span)?;
-        let joined_obj = self.expect_heap(&joined, span)?;
-        self.consume_temp(&joined);
-        be(self.builder.build_store(acc_slot, joined_obj), span)?;
-        self.call_release(acc, span)?;
+        self.str_append_acc(acc_slot, sep_ptr, sep_len, span)?;
         be(self.builder.build_unconditional_branch(elem_bb), span)?;
         self.builder.position_at_end(elem_bb);
         let elem_ptr = self.array_elem_ptr(arr, pos, elem, span)?;
@@ -4863,14 +4917,9 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         let current_borrow = current.clone();
         let text = self.to_string_val(current, span)?;
         let text_borrow = text.clone();
-        let acc = be(self.builder.build_load(self.ptr_type(), acc_slot, "acc"), span)?.into_pointer_value();
-        let acc_val = TVal::plain(Type::String, Val::Heap(acc));
-        let joined = self.str_concat(acc_val, text, span)?;
-        let joined_obj = self.expect_heap(&joined, span)?;
-        self.consume_temp(&joined);
-        be(self.builder.build_store(acc_slot, joined_obj), span)?;
-        self.call_release(acc, span)?;
-        // The element's text was only borrowed for the concatenation.
+        let (tp, tl) = self.str_bytes(&text, span)?;
+        self.str_append_acc(acc_slot, tp, tl, span)?;
+        // The element's text was only borrowed for the append.
         // Release it now (per iteration, not at statement end): for a
         // plain string element the text *is* the element's retained
         // reference; for a nullable element the text is a fresh string

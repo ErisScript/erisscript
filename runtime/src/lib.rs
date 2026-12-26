@@ -1702,6 +1702,87 @@ fn arr_slice_range(len: i64, start: Option<i64>, end: Option<i64>) -> (usize, us
     }
 }
 
+/// `Array.prototype.join` for string arrays (element kind EK_STRING,
+/// optionally under EK_NULLABLE): the joined string is built in two
+/// passes over the elements — total length first, a single
+/// allocation, then each element and separator copied exactly once.
+/// Code generation routes only those two element kinds here; every
+/// other element type goes through the general element loop in
+/// codegen (which stringifies per element). The previous general
+/// shape for strings — re-concatenating the whole accumulator once
+/// per element — copied O(elements × result) bytes.
+///
+/// Element rendering matches code generation's `to_string_val` for
+/// these element types: a present string contributes its bytes; an
+/// absent (null) element contributes the text `null`, the same
+/// rendering the general path gives nullable values. The array is
+/// only read, never mutated; the container lock is taken like the
+/// other whole-array operations so a shared array cannot change
+/// under the read.
+#[no_mangle]
+pub unsafe extern "C" fn eris_array_join(
+    arr: *mut u8,
+    sep_ptr: *const u8,
+    sep_len: usize,
+) -> *mut u8 {
+    unsafe { container_lock(arr) };
+    let out = unsafe { eris_array_join_inner(arr, sep_ptr, sep_len) };
+    guard_unlock_top();
+    out
+}
+
+unsafe fn eris_array_join_inner(
+    arr: *mut u8,
+    sep_ptr: *const u8,
+    sep_len: usize,
+) -> *mut u8 {
+    let len = unsafe { read_u64(arr, ARR_LEN) } as usize;
+    let esize = unsafe { read_u64(arr, ARR_ESIZE) } as usize;
+    let ekind = unsafe { read_u64(arr, ARR_EKIND) };
+    let data = unsafe { read_ptr(arr, ARR_DATA) };
+    let nullable = ekind & EK_NULLABLE != 0;
+    debug_assert_eq!(ekind & !EK_NULLABLE, EK_STRING);
+    // (byte pointer, byte length) of element `i`'s rendering. For a
+    // nullable array the slot is the 16-byte (present byte, pointer)
+    // pair the element layout defines; an absent element renders as
+    // the literal text `null`.
+    let elem_bytes = |i: usize| -> (*const u8, usize) {
+        let slot = unsafe { data.add(i * esize) };
+        if nullable {
+            if unsafe { *slot } == 0 {
+                return (b"null".as_ptr(), 4);
+            }
+            let obj = unsafe { read_ptr(slot, 8) };
+            return unsafe { string_bytes(obj) };
+        }
+        let obj = unsafe { read_ptr(slot, 0) };
+        unsafe { string_bytes(obj) }
+    };
+    let mut total: usize = 0;
+    for i in 0..len {
+        if i > 0 {
+            total += sep_len;
+        }
+        total += elem_bytes(i).1;
+    }
+    let obj = unsafe { alloc_obj(STR_BYTES + total, TAG_STRING) };
+    unsafe { write_u64(obj, STR_LEN, total as u64) };
+    unsafe { write_u64(obj, STR_CAP, total as u64) };
+    let mut dst = unsafe { obj.add(STR_BYTES) };
+    for i in 0..len {
+        if i > 0 && sep_len > 0 {
+            unsafe { std::ptr::copy_nonoverlapping(sep_ptr, dst, sep_len) };
+            dst = unsafe { dst.add(sep_len) };
+        }
+        let (p, l) = elem_bytes(i);
+        if l > 0 {
+            unsafe { std::ptr::copy_nonoverlapping(p, dst, l) };
+            dst = unsafe { dst.add(l) };
+        }
+    }
+    obj
+}
+
 /// A new array holding copies of the elements in `[start, end)`; heap
 /// elements are retained for the new array.
 #[no_mangle]
@@ -5756,6 +5837,73 @@ mod tests {
             eris_release(a);
             eris_release(mid);
             eris_release(z);
+            assert_eq!(live(), base);
+        }
+    }
+
+    #[test]
+    fn array_join_string_elements() {
+        let _serial = serial();
+        unsafe {
+            let base = live();
+            let arr = eris_array_new(8, EK_STRING);
+            for part in ["a", "bb", "ccc"] {
+                array_push_ptr_fresh(arr, string_from_str(part));
+            }
+            let out = eris_array_join(arr, b"-".as_ptr(), 1);
+            assert_eq!(str_contents(out), b"a-bb-ccc".to_vec());
+            eris_release(out);
+            let out = eris_array_join(arr, b",".as_ptr(), 1);
+            assert_eq!(str_contents(out), b"a,bb,ccc".to_vec());
+            eris_release(out);
+            let out = eris_array_join(arr, std::ptr::null(), 0);
+            assert_eq!(str_contents(out), b"abbccc".to_vec());
+            eris_release(out);
+            // The source array is only read: length and elements
+            // are untouched, and repeated joins agree.
+            assert_eq!(read_u64(arr, ARR_LEN), 3);
+            let again = eris_array_join(arr, b"-".as_ptr(), 1);
+            assert_eq!(str_contents(again), b"a-bb-ccc".to_vec());
+            eris_release(again);
+            eris_release(arr);
+            assert_eq!(live(), base);
+            // An empty array joins to the empty string.
+            let empty = eris_array_new(8, EK_STRING);
+            let out = eris_array_join(empty, b"-".as_ptr(), 1);
+            assert_eq!(str_contents(out), Vec::<u8>::new());
+            eris_release(out);
+            eris_release(empty);
+            assert_eq!(live(), base);
+        }
+    }
+
+    #[test]
+    fn array_join_nullable_elements_render_null() {
+        let _serial = serial();
+        unsafe {
+            let base = live();
+            let arr = eris_array_new(16, EK_STRING + EK_NULLABLE);
+            // Slots are the element layout's (present byte, pointer)
+            // pairs; pushing transfers the string reference to the
+            // array.
+            let mut slot = [0u8; 16];
+            let set_slot = |slot: &mut [u8; 16], present: u8, obj: *mut u8| {
+                slot[0] = present;
+                std::ptr::write_unaligned(
+                    slot.as_mut_ptr().add(8) as *mut *mut u8,
+                    obj,
+                );
+            };
+            set_slot(&mut slot, 1, string_from_str("x"));
+            eris_array_push(arr, slot.as_ptr());
+            set_slot(&mut slot, 0, std::ptr::null_mut());
+            eris_array_push(arr, slot.as_ptr());
+            set_slot(&mut slot, 1, string_from_str("z"));
+            eris_array_push(arr, slot.as_ptr());
+            let out = eris_array_join(arr, b"-".as_ptr(), 1);
+            assert_eq!(str_contents(out), b"x-null-z".to_vec());
+            eris_release(out);
+            eris_release(arr);
             assert_eq!(live(), base);
         }
     }
