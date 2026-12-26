@@ -24,23 +24,59 @@
 //!   wrapping that string in an `Error`; throwing any other non-Error value
 //!   is an error.
 //!
+//! Phase 6 adds:
+//! - class and interface declarations: fields, methods, constructors,
+//!   statics, single inheritance with `super(...)`/`super.method(...)`,
+//!   and `this`. Interface conformance is STRUCTURAL: a class or object
+//!   shape conforms to an interface when it has every field with an
+//!   assignable type and every method with equal parameter types and an
+//!   assignable return type; `implements` clauses are verified against
+//!   the same rule, and any conforming value may be used where the
+//!   interface is expected;
+//! - generic functions and classes: type arguments are taken from the
+//!   explicit list or inferred by unifying parameter types with
+//!   argument types; instantiations are recorded in
+//!   `CheckOutput::generic_calls` for codegen's monomorphisation.
+//!   Generic methods and generic function *values* are not supported;
+//! - discriminated-union narrowing: comparing a member access
+//!   (`event.kind`) against a string/bool literal narrows the root
+//!   variable in `if` branches and `switch` cases, via the literal
+//!   types `StrLit`/`BoolLit` that annotations can declare;
+//! - destructuring patterns in declarations, parameters, catch clauses
+//!   and loop heads; `switch` statements; type aliases (expanded at
+//!   resolve time with substitution);
+//! - field definite assignment: a non-nullable field without an
+//!   initializer must be assigned on every straight-line path through
+//!   the constructor (both branches of an `if`/`else`, the `finally`
+//!   of a `try`); nullable fields may be left null. Method return
+//!   types are inferred like functions', with unannotated methods
+//!   checked before the constructor and annotated methods so calls
+//!   between methods work in any declaration order;
+//! - statics are accessed through the class name only: using one
+//!   through `this` or an instance is an error naming the fix;
+//! - a `stringview` is assignable to `string` (codegen materialises
+//!   a copy); the read-only `length`/`size` guard applies to the
+//!   builtin containers/strings, not to user fields of those names;
+//! - spread call arguments make arity dynamic (no static too-few /
+//!   too-many errors when a spread is present).
+//!
 //! Deferred:
-//! - class/interface checking and `this` (their syntax arrives in Phase 6);
-//!   unresolved capitalised type/constructor names are kept as nominal
-//!   `Type::Named` placeholders until declarations exist;
-//! - generic function definitions and monomorphisation: generic *calls* are
-//!   only resolved for builtins such as `JSON.parse<T>` and collection
-//!   constructors in this phase;
-//! - discriminated-union narrowing beyond null narrowing, definite-assignment
-//!   merging across branches, async/`Promise` return wrapping (Phase 8), and
-//!   a separate array-view type for `slice` (it returns `Array<T>` here).
+//! - definite-assignment merging across branches *for variables and
+//!   narrowing* (field definite assignment above is implemented),
+//!   async/`Promise` return wrapping (Phase 8), a separate array-view
+//!   type for `slice` (it returns `Array<T>` here), array callback
+//!   methods (`map`/`filter` — SPEC §3.3's `nums.map(...)` example is
+//!   not yet modelled), and narrowing of member paths such as
+//!   `this.currentChannel` (bind a local first, as in SPEC's own
+//!   examples).
 
 use eris_lexer::Span;
 use eris_parser::{
-    ArrayElement, ArrowBody, AssignmentOperator, BinaryOperator, CallArgument, CatchClause, Expr,
-    ExprKind, ForEachHead, ForEachKind, ForInit, Function, Ident, Literal, LogicalOperator,
-    MemberProperty, ObjectKey, ObjectProperty, Param, Program, Stmt, StmtKind, TypeExpr,
-    TypeExprKind, UnaryOperator, VariableDeclaration, VariableKind,
+    ArrayElement, ArrowBody, AssignmentOperator, BinaryOperator, CallArgument, CatchClause,
+    ClassMember, Expr, ExprKind, ForEachHead, ForEachKind, ForInit, Function, Ident,
+    InterfaceMember, Literal, LogicalOperator, MemberProperty, ObjectKey, ObjectProperty, Param,
+    Pattern, PatternElem, PatternProp, Program, Stmt, StmtKind, TypeExpr, TypeExprKind,
+    UnaryOperator, VariableDeclaration, VariableKind,
 };
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -58,6 +94,11 @@ pub struct CheckOutput {
     /// span's byte-offset start. Later codegen phases consume this instead
     /// of re-deriving expression types.
     pub expr_types: HashMap<usize, Type>,
+    /// Generic call instantiations, keyed by the call expression's span
+    /// start: (the generic function's declaration span start, the
+    /// inferred or explicit type arguments in parameter order). Codegen
+    /// monomorphises exactly these instantiations.
+    pub generic_calls: HashMap<usize, (usize, Vec<Type>)>,
 }
 
 /// The checker's canonical type representation.
@@ -100,12 +141,22 @@ pub enum Type {
     Nullable(Box<Type>),
     /// Structural object shape. Fields are stored sorted by name.
     Object(Vec<(String, Type)>),
-    /// A user/named type whose declaration is not known to this phase
-    /// (classes/interfaces land in Phase 6), or `Promise<T>`.
+    /// A user/named type: a declared class or interface, or a nominal
+    /// placeholder for a name with no visible declaration (for example
+    /// `Promise<T>`, whose wrapping is Phase 8's business).
     Named(String, Vec<Type>),
     /// A canonical union of two or more non-null types. Null is never a
     /// member; a nullable union is `Nullable(Union(...))`.
     Union(Vec<Type>),
+    /// A string literal type, from a literal in a type annotation
+    /// (`kind: "message"`). Assignable to `string`, and to itself only.
+    StrLit(String),
+    /// A boolean literal type (`flag: true`).
+    BoolLit(bool),
+    /// A generic type parameter inside the declaration that introduces
+    /// it. Never appears in a checked program's final types; codegen
+    /// only sees it substituted away by monomorphisation.
+    TypeVar(String),
 }
 
 impl Type {
@@ -293,6 +344,9 @@ impl fmt::Display for Type {
                 }
                 Ok(())
             }
+            Type::StrLit(value) => write!(f, "\"{value}\""),
+            Type::BoolLit(value) => write!(f, "{value}"),
+            Type::TypeVar(name) => write!(f, "{name}"),
         }
     }
 }
@@ -311,13 +365,19 @@ pub fn check_with_output(program: &Program) -> CheckOutput {
     checker.check_statements(&program.body);
     checker.pop_scope();
     checker.pop_scope();
-    CheckOutput { errors: checker.errors, expr_types: checker.expr_types }
+    CheckOutput {
+        errors: checker.errors,
+        expr_types: checker.expr_types,
+        generic_calls: checker.generic_calls,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
 struct FnSig {
     params: Vec<ParamInfo>,
     ret: Type,
+    /// Generic type parameter names (empty for ordinary functions).
+    type_params: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -343,6 +403,7 @@ impl FnSig {
                     })
                     .collect(),
                 ret: (**ret).clone(),
+                type_params: Vec::new(),
             }),
             _ => None,
         }
@@ -374,11 +435,67 @@ struct Symbol {
     /// express optional/default/rest parameters, so calls to a declared
     /// function are validated against this when it is present.
     fn_sig: Option<FnSig>,
+    /// For function declarations: the declaration's span start, so a
+    /// generic call can name the definition codegen must instantiate.
+    decl_span: Option<usize>,
 }
 
 #[derive(Debug, Default)]
 struct Scope {
     symbols: HashMap<String, Symbol>,
+}
+
+/// One instance field of a class (inherited fields included, parents
+/// first — the same order codegen lays out).
+#[derive(Debug, Clone, PartialEq)]
+struct ClassFieldInfo {
+    name: String,
+    ty: Type,
+    optional: bool,
+    has_init: bool,
+}
+
+/// A declared interface, with inherited members merged in. Member
+/// types are written with the interface's own type parameters as
+/// `Type::TypeVar`s; substitute when the interface is instantiated.
+#[derive(Debug, Clone)]
+struct InterfaceInfo {
+    type_params: Vec<String>,
+    /// (name, type, optional) — includes inherited fields.
+    fields: Vec<(String, Type, bool)>,
+    /// Includes inherited methods.
+    methods: HashMap<String, FnSig>,
+}
+
+/// A declared class, with inherited members merged in (substituted
+/// with the `extends` type arguments). Member types use the class's
+/// own type parameters as `Type::TypeVar`s.
+#[derive(Debug, Clone)]
+struct ClassInfo {
+    type_params: Vec<String>,
+    /// Instance fields, parents first, then own fields in declaration
+    /// order.
+    fields: Vec<ClassFieldInfo>,
+    /// All methods (inherited included): name -> (declaring class,
+    /// the declaring class's type arguments in terms of this class,
+    /// signature).
+    methods: HashMap<String, (String, Vec<Type>, FnSig)>,
+    statics: HashMap<String, FnSig>,
+    static_fields: Vec<(String, Type)>,
+    /// The effective constructor signature: the declared constructor,
+    /// or the parent's for a derived class without one, or empty.
+    ctor: FnSig,
+    has_explicit_ctor: bool,
+    /// The resolved `extends` type (`Named(parent, args)`), if any.
+    extends: Option<Type>,
+    /// Interfaces named in the `implements` clause (resolved).
+    implements: Vec<Type>,
+}
+
+#[derive(Debug, Clone)]
+struct AliasInfo {
+    type_params: Vec<String>,
+    target: TypeExpr,
 }
 
 #[derive(Debug, Default)]
@@ -398,13 +515,37 @@ struct FunctionCtx {
 struct Checker {
     errors: Vec<TypeError>,
     expr_types: HashMap<usize, Type>,
+    generic_calls: HashMap<usize, (usize, Vec<Type>)>,
     scopes: Vec<Scope>,
     narrowed: HashMap<u32, Type>,
     next_id: u32,
     function_stack: Vec<FunctionCtx>,
     decl_contexts: Vec<DeclContext>,
     loop_depth: usize,
+    break_depth: usize,
     quiet: usize,
+    // Phase 6 declaration registries.
+    class_decls: HashMap<String, eris_parser::ClassDecl>,
+    interface_decls: HashMap<String, eris_parser::InterfaceDecl>,
+    classes: HashMap<String, ClassInfo>,
+    interfaces: HashMap<String, InterfaceInfo>,
+    aliases: HashMap<String, AliasInfo>,
+    /// Names whose info is currently being built (inheritance cycles).
+    building: HashSet<String>,
+    /// Stack of in-scope generic type parameter name sets.
+    type_var_scopes: Vec<HashSet<String>>,
+    /// Stack of type-variable substitutions (alias expansion).
+    subst_stack: Vec<HashMap<String, Type>>,
+    /// Aliases currently being expanded (cycle detection).
+    alias_expanding: HashSet<String>,
+    /// `this` types of enclosing class members, innermost last.
+    this_stack: Vec<Type>,
+    /// Set by class-member checking just before `check_function` runs:
+    /// the `this` type to push for that function's body.
+    pending_this: Option<Type>,
+    /// (source, target) display pairs whose conformance is already
+    /// being decided, so recursive interface types terminate.
+    conforming: std::cell::RefCell<HashSet<(String, String)>>,
 }
 
 impl Checker {
@@ -412,13 +553,27 @@ impl Checker {
         Checker {
             errors: Vec::new(),
             expr_types: HashMap::new(),
+            generic_calls: HashMap::new(),
             scopes: Vec::new(),
             narrowed: HashMap::new(),
             next_id: 1,
             function_stack: Vec::new(),
             decl_contexts: Vec::new(),
             loop_depth: 0,
+            break_depth: 0,
             quiet: 0,
+            class_decls: HashMap::new(),
+            interface_decls: HashMap::new(),
+            classes: HashMap::new(),
+            interfaces: HashMap::new(),
+            aliases: HashMap::new(),
+            building: HashSet::new(),
+            type_var_scopes: Vec::new(),
+            subst_stack: Vec::new(),
+            alias_expanding: HashSet::new(),
+            this_stack: Vec::new(),
+            pending_this: None,
+            conforming: std::cell::RefCell::new(HashSet::new()),
         }
     }
 
@@ -449,7 +604,8 @@ impl Checker {
         kind: SymbolKind,
         assigned: bool,
     ) -> Symbol {
-        let symbol = Symbol { id: self.new_id(), ty, kind, assigned, fn_sig: None };
+        let symbol =
+            Symbol { id: self.new_id(), ty, kind, assigned, fn_sig: None, decl_span: None };
         if let Some(scope) = self.scopes.last_mut() {
             scope.symbols.insert(name.to_string(), symbol.clone());
         }
@@ -533,6 +689,22 @@ impl Checker {
 
     fn resolve_type(&mut self, ty: &TypeExpr) -> Type {
         match &ty.kind {
+            TypeExprKind::Literal(literal) => match literal {
+                Literal::String(value) => Type::StrLit(value.clone()),
+                Literal::Bool(value) => Type::BoolLit(*value),
+                Literal::Int(raw) => {
+                    let _ = raw;
+                    self.error(
+                        ty.span,
+                        "numeric literal types are not supported; use a numeric type",
+                    );
+                    Type::Never
+                }
+                Literal::Float(_) | Literal::Null => {
+                    self.error(ty.span, "this literal cannot be used as a type");
+                    Type::Never
+                }
+            },
             TypeExprKind::Named { name, args } => self.resolve_named(name, args, ty.span),
             TypeExprKind::Array(inner) => {
                 let inner = self.resolve_type(inner);
@@ -644,9 +816,88 @@ impl Checker {
                 Type::Error
             }
             _ => {
-                // User-defined nominal type. Declarations (interface/class)
-                // arrive in Phase 6, so the name is kept as a nominal
-                // placeholder and compared by name and arguments.
+                // A type variable currently being substituted (alias
+                // expansion) resolves to the substituted type.
+                if let Some(mapped) = self
+                    .subst_stack
+                    .iter()
+                    .rev()
+                    .find_map(|map| map.get(name).cloned())
+                {
+                    if !args.is_empty() {
+                        self.error(span, format!("type parameter `{name}` takes no type arguments"));
+                    }
+                    return mapped;
+                }
+                // An in-scope generic type parameter.
+                if args.is_empty() && self.is_type_var(name) {
+                    return Type::TypeVar(name.to_string());
+                }
+                // A type alias expands to its target with substitution.
+                if let Some(alias) = self.aliases.get(name).cloned() {
+                    let resolved_args: Vec<Type> =
+                        args.iter().map(|arg| self.resolve_type(arg)).collect();
+                    if resolved_args.len() != alias.type_params.len() {
+                        self.error(
+                            span,
+                            format!(
+                                "type alias `{name}` expects {} type argument(s), found {}",
+                                alias.type_params.len(),
+                                resolved_args.len()
+                            ),
+                        );
+                        return Type::Never;
+                    }
+                    if !self.alias_expanding.insert(name.to_string()) {
+                        self.error(span, format!("circular type alias `{name}`"));
+                        return Type::Never;
+                    }
+                    let map = Self::type_arg_map(&alias.type_params, &resolved_args);
+                    self.subst_stack.push(map);
+                    let expanded = self.resolve_type(&alias.target);
+                    self.subst_stack.pop();
+                    self.alias_expanding.remove(name);
+                    return expanded;
+                }
+                // A declared class or interface: a nominal type whose
+                // type arguments are checked against the declaration.
+                if self.class_decls.contains_key(name) || self.interface_decls.contains_key(name) {
+                    let expected = if self.building.contains(name) {
+                        // The declaration is currently being built —
+                        // a self-referential use (a field of the
+                        // class's own type, a mutually recursive pair,
+                        // ...). Read the arity from the declaration
+                        // instead of forcing the build.
+                        self.class_decls
+                            .get(name)
+                            .map(|decl| decl.type_params.len())
+                            .or_else(|| {
+                                self.interface_decls.get(name).map(|decl| decl.type_params.len())
+                            })
+                            .unwrap_or(0)
+                    } else if let Some(info) = self.class_info(name) {
+                        info.type_params.len()
+                    } else if let Some(info) = self.interface_info(name) {
+                        info.type_params.len()
+                    } else {
+                        0
+                    };
+                    if args.len() != expected {
+                        self.error(
+                            span,
+                            format!(
+                                "`{name}` expects {expected} type argument(s), found {}",
+                                args.len()
+                            ),
+                        );
+                    }
+                    let args: Vec<Type> =
+                        args.iter().map(|arg| self.resolve_type(arg)).collect();
+                    return Type::Named(name.to_string(), args);
+                }
+                // An undeclared name stays a nominal placeholder (for
+                // example `Promise<T>`); it is compared by name and
+                // arguments and cannot be constructed or inspected.
                 let args: Vec<Type> =
                     args.iter().map(|arg| self.resolve_type(arg)).collect();
                 Type::Named(name.to_string(), args)
@@ -671,10 +922,698 @@ impl Checker {
     }
 
     // ------------------------------------------------------------------
+    // Phase 6: declarations, substitution, conformance
+    // ------------------------------------------------------------------
+
+    fn push_type_vars(&mut self, names: &[String]) {
+        self.type_var_scopes.push(names.iter().cloned().collect());
+    }
+
+    fn pop_type_vars(&mut self) {
+        self.type_var_scopes.pop();
+    }
+
+    fn is_type_var(&self, name: &str) -> bool {
+        self.type_var_scopes.iter().rev().any(|scope| scope.contains(name))
+    }
+
+    /// Substitute type variables throughout a type.
+    fn subst_type(ty: &Type, map: &HashMap<String, Type>) -> Type {
+        match ty {
+            Type::TypeVar(name) => map.get(name).cloned().unwrap_or_else(|| ty.clone()),
+            Type::Array(inner) => Type::Array(Box::new(Self::subst_type(inner, map))),
+            Type::Map(key, value) => Type::Map(
+                Box::new(Self::subst_type(key, map)),
+                Box::new(Self::subst_type(value, map)),
+            ),
+            Type::Set(inner) => Type::Set(Box::new(Self::subst_type(inner, map))),
+            Type::Tuple(items) => {
+                Type::Tuple(items.iter().map(|item| Self::subst_type(item, map)).collect())
+            }
+            Type::Function(params, ret) => Type::Function(
+                params.iter().map(|param| Self::subst_type(param, map)).collect(),
+                Box::new(Self::subst_type(ret, map)),
+            ),
+            Type::Nullable(inner) => Type::nullable(Self::subst_type(inner, map)),
+            Type::Object(fields) => Type::object(
+                fields
+                    .iter()
+                    .map(|(name, ty)| (name.clone(), Self::subst_type(ty, map)))
+                    .collect(),
+            ),
+            Type::Named(name, args) => Type::Named(
+                name.clone(),
+                args.iter().map(|arg| Self::subst_type(arg, map)).collect(),
+            ),
+            Type::Union(members) => {
+                Type::union(members.iter().map(|m| Self::subst_type(m, map)).collect())
+            }
+            other => other.clone(),
+        }
+    }
+
+    fn subst_sig(sig: &FnSig, map: &HashMap<String, Type>) -> FnSig {
+        FnSig {
+            params: sig
+                .params
+                .iter()
+                .map(|param| ParamInfo {
+                    name: param.name.clone(),
+                    ty: Self::subst_type(&param.ty, map),
+                    optional: param.optional,
+                    rest: param.rest,
+                })
+                .collect(),
+            ret: Self::subst_type(&sig.ret, map),
+            type_params: sig.type_params.clone(),
+        }
+    }
+
+    fn type_arg_map(params: &[String], args: &[Type]) -> HashMap<String, Type> {
+        params.iter().cloned().zip(args.iter().cloned()).collect()
+    }
+
+    /// Collect the type declarations of a block so their names resolve
+    /// regardless of declaration order within the block.
+    fn register_declarations(&mut self, statements: &[Stmt]) {
+        for stmt in statements {
+            match &stmt.kind {
+                StmtKind::ClassDeclaration(class) => {
+                    let name = class.name.name.clone();
+                    if self.class_decls.contains_key(&name)
+                        || self.interface_decls.contains_key(&name)
+                    {
+                        self.error(
+                            class.name.span,
+                            format!("duplicate type declaration of `{name}`"),
+                        );
+                        continue;
+                    }
+                    self.class_decls.insert(name, class.clone());
+                }
+                StmtKind::InterfaceDeclaration(interface) => {
+                    let name = interface.name.name.clone();
+                    if self.class_decls.contains_key(&name)
+                        || self.interface_decls.contains_key(&name)
+                    {
+                        self.error(
+                            interface.name.span,
+                            format!("duplicate type declaration of `{name}`"),
+                        );
+                        continue;
+                    }
+                    self.interface_decls.insert(name, interface.clone());
+                }
+                StmtKind::TypeAliasDeclaration(alias) => {
+                    let name = alias.name.name.clone();
+                    if self.aliases.contains_key(&name) {
+                        self.error(
+                            alias.name.span,
+                            format!("duplicate type alias `{name}`"),
+                        );
+                        continue;
+                    }
+                    self.aliases.insert(
+                        name,
+                        AliasInfo {
+                            type_params: alias
+                                .type_params
+                                .iter()
+                                .map(|ident| ident.name.clone())
+                                .collect(),
+                            target: alias.target.clone(),
+                        },
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn class_info(&mut self, name: &str) -> Option<ClassInfo> {
+        if let Some(info) = self.classes.get(name) {
+            return Some(info.clone());
+        }
+        let decl = self.class_decls.get(name)?.clone();
+        if !self.building.insert(name.to_string()) {
+            self.error(decl.name.span, format!("circular class inheritance involving `{name}`"));
+            return None;
+        }
+        let info = self.build_class(&decl);
+        self.building.remove(name);
+        self.classes.insert(name.to_string(), info.clone());
+        Some(info)
+    }
+
+    fn interface_info(&mut self, name: &str) -> Option<InterfaceInfo> {
+        if let Some(info) = self.interfaces.get(name) {
+            return Some(info.clone());
+        }
+        let decl = self.interface_decls.get(name)?.clone();
+        if !self.building.insert(name.to_string()) {
+            self.error(
+                decl.name.span,
+                format!("circular interface inheritance involving `{name}`"),
+            );
+            return None;
+        }
+        let info = self.build_interface(&decl);
+        self.building.remove(name);
+        self.interfaces.insert(name.to_string(), info.clone());
+        Some(info)
+    }
+
+    /// A signature from a method/constructor AST: parameter and return
+    /// types come from annotations (a literal default also fixes a
+    /// parameter's type). Missing information becomes `Never`/`Void`
+    /// here; `check_class_decl` reports the problems properly.
+    fn method_sig(&mut self, function: &Function) -> FnSig {
+        let mut params = Vec::new();
+        for param in &function.params {
+            let mut ty = if let Some(annotation) = &param.ty {
+                self.resolve_type(annotation)
+            } else if let Some(default) = &param.default {
+                match &default.kind {
+                    ExprKind::Literal(literal) => self.literal_type(literal),
+                    _ => Type::Never,
+                }
+            } else {
+                Type::Never
+            };
+            if param.optional {
+                ty = Type::nullable(ty);
+            }
+            params.push(ParamInfo {
+                name: pattern_name(&param.pattern),
+                ty,
+                optional: param.optional || param.default.is_some(),
+                rest: param.rest,
+            });
+        }
+        let ret = match &function.return_type {
+            Some(annotation) => self.resolve_type(annotation),
+            None => Type::Void,
+        };
+        FnSig {
+            params,
+            ret,
+            type_params: function.type_params.iter().map(|i| i.name.clone()).collect(),
+        }
+    }
+
+    fn build_class(&mut self, decl: &eris_parser::ClassDecl) -> ClassInfo {
+        let own_name = decl.name.name.clone();
+        let type_params: Vec<String> =
+            decl.type_params.iter().map(|ident| ident.name.clone()).collect();
+        self.push_type_vars(&type_params);
+
+        let mut fields: Vec<ClassFieldInfo> = Vec::new();
+        let mut methods: HashMap<String, (String, Vec<Type>, FnSig)> = HashMap::new();
+        let mut statics: HashMap<String, FnSig> = HashMap::new();
+        let mut static_fields: Vec<(String, Type)> = Vec::new();
+        let mut parent_ctor: Option<FnSig> = None;
+        let mut extends_ty: Option<Type> = None;
+
+        if let Some(extends_expr) = &decl.extends {
+            let resolved = self.resolve_type(extends_expr);
+            match &resolved {
+                Type::Named(parent_name, parent_args) => {
+                    let parent_name = parent_name.clone();
+                    let parent_args = parent_args.clone();
+                    if let Some(parent) = self.class_info(&parent_name) {
+                        let map = Self::type_arg_map(&parent.type_params, &parent_args);
+                        for field in &parent.fields {
+                            fields.push(ClassFieldInfo {
+                                name: field.name.clone(),
+                                ty: Self::subst_type(&field.ty, &map),
+                                optional: field.optional,
+                                has_init: field.has_init,
+                            });
+                        }
+                        for (method_name, (declaring, declaring_args, sig)) in &parent.methods {
+                            methods.insert(
+                                method_name.clone(),
+                                (
+                                    declaring.clone(),
+                                    declaring_args
+                                        .iter()
+                                        .map(|arg| Self::subst_type(arg, &map))
+                                        .collect(),
+                                    Self::subst_sig(sig, &map),
+                                ),
+                            );
+                        }
+                        for (method_name, sig) in &parent.statics {
+                            statics.insert(method_name.clone(), Self::subst_sig(sig, &map));
+                        }
+                        for (field_name, field_ty) in &parent.static_fields {
+                            static_fields
+                                .push((field_name.clone(), Self::subst_type(field_ty, &map)));
+                        }
+                        parent_ctor = Some(Self::subst_sig(&parent.ctor, &map));
+                        extends_ty = Some(resolved.clone());
+                    } else {
+                        self.error(
+                            extends_expr.span,
+                            format!("`{parent_name}` is not a declared class"),
+                        );
+                    }
+                }
+                Type::Never => {}
+                other => {
+                    self.error(
+                        extends_expr.span,
+                        format!("a class can only extend another class, found `{other}`"),
+                    );
+                }
+            }
+        }
+
+        let mut ctor: Option<FnSig> = None;
+        for member in &decl.members {
+            match member {
+                ClassMember::Field { name, ty, init, optional, is_static, .. } => {
+                    let field_ty = match ty {
+                        Some(annotation) => self.resolve_type(annotation),
+                        None => match init {
+                            Some(init) => match &init.kind {
+                                ExprKind::Literal(literal) => self.literal_type(literal),
+                                _ => Type::Never,
+                            },
+                            None => Type::Never,
+                        },
+                    };
+                    let field_ty = if *optional {
+                        Type::nullable(field_ty)
+                    } else {
+                        field_ty
+                    };
+                    if *is_static {
+                        static_fields.push((name.name.clone(), field_ty));
+                    } else {
+                        fields.push(ClassFieldInfo {
+                            name: name.name.clone(),
+                            ty: field_ty,
+                            optional: *optional,
+                            has_init: init.is_some(),
+                        });
+                    }
+                }
+                ClassMember::Method { function, is_static } => {
+                    let sig = self.method_sig(function);
+                    let method_name = function
+                        .name
+                        .as_ref()
+                        .map(|ident| ident.name.clone())
+                        .unwrap_or_default();
+                    if method_name == "constructor" {
+                        if *is_static {
+                            self.error(function.span, "a constructor cannot be `static`");
+                        }
+                        ctor = Some(sig);
+                    } else if *is_static {
+                        statics.insert(method_name, sig);
+                    } else {
+                        methods.insert(
+                            method_name,
+                            (
+                                own_name.clone(),
+                                type_params
+                                    .iter()
+                                    .map(|name| Type::TypeVar(name.clone()))
+                                    .collect(),
+                                sig,
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+
+        let implements: Vec<Type> = decl
+            .implements
+            .iter()
+            .map(|ty| self.resolve_type(ty))
+            .collect();
+        self.pop_type_vars();
+
+        let has_explicit_ctor = ctor.is_some();
+        let ctor = ctor.or(parent_ctor).unwrap_or(FnSig {
+            params: Vec::new(),
+            ret: Type::Void,
+            type_params: Vec::new(),
+        });
+        ClassInfo {
+            type_params,
+            fields,
+            methods,
+            statics,
+            static_fields,
+            ctor,
+            has_explicit_ctor,
+            extends: extends_ty,
+            implements,
+        }
+    }
+
+    fn build_interface(&mut self, decl: &eris_parser::InterfaceDecl) -> InterfaceInfo {
+        let type_params: Vec<String> =
+            decl.type_params.iter().map(|ident| ident.name.clone()).collect();
+        self.push_type_vars(&type_params);
+        let mut fields: Vec<(String, Type, bool)> = Vec::new();
+        let mut methods: HashMap<String, FnSig> = HashMap::new();
+        for extends_expr in &decl.extends {
+            let resolved = self.resolve_type(extends_expr);
+            if let Type::Named(parent_name, parent_args) = &resolved {
+                let parent_name = parent_name.clone();
+                let parent_args = parent_args.clone();
+                if let Some(parent) = self.interface_info(&parent_name) {
+                    let map = Self::type_arg_map(&parent.type_params, &parent_args);
+                    for (name, ty, optional) in &parent.fields {
+                        fields.push((name.clone(), Self::subst_type(ty, &map), *optional));
+                    }
+                    for (name, sig) in &parent.methods {
+                        methods.insert(name.clone(), Self::subst_sig(sig, &map));
+                    }
+                } else {
+                    self.error(
+                        extends_expr.span,
+                        format!("`{parent_name}` is not a declared interface"),
+                    );
+                }
+            } else if resolved != Type::Never {
+                self.error(
+                    extends_expr.span,
+                    format!("an interface can only extend interfaces, found `{resolved}`"),
+                );
+            }
+        }
+        for member in &decl.members {
+            match member {
+                InterfaceMember::Field { name, ty, optional, .. } => {
+                    let mut field_ty = self.resolve_type(ty);
+                    if *optional {
+                        field_ty = Type::nullable(field_ty);
+                    }
+                    fields.push((name.clone(), field_ty, *optional));
+                }
+                InterfaceMember::Method { name, params, return_type, .. } => {
+                    let mut infos = Vec::new();
+                    for param in params {
+                        let mut ty = match &param.ty {
+                            Some(annotation) => self.resolve_type(annotation),
+                            None => Type::Never,
+                        };
+                        if param.optional {
+                            ty = Type::nullable(ty);
+                        }
+                        infos.push(ParamInfo {
+                            name: pattern_name(&param.pattern),
+                            ty,
+                            optional: param.optional || param.default.is_some(),
+                            rest: param.rest,
+                        });
+                    }
+                    let ret = match return_type {
+                        Some(annotation) => self.resolve_type(annotation),
+                        None => Type::Void,
+                    };
+                    methods.insert(
+                        name.name.clone(),
+                        FnSig { params: infos, ret, type_params: Vec::new() },
+                    );
+                }
+            }
+        }
+        self.pop_type_vars();
+        InterfaceInfo { type_params, fields, methods }
+    }
+
+    /// The fields of a value type as (name, type) pairs, if it has a
+    /// fixed shape: object literals, class instances, interfaces, and
+    /// the builtin `Error`.
+    fn shape_fields(&mut self, ty: &Type) -> Option<Vec<(String, Type)>> {
+        match ty {
+            Type::Object(fields) => Some(fields.clone()),
+            Type::Error => Some(vec![("message".to_string(), Type::String)]),
+            Type::Named(name, args) => {
+                if let Some(info) = self.class_info(name) {
+                    let map = Self::type_arg_map(&info.type_params, args);
+                    return Some(
+                        info.fields
+                            .iter()
+                            .map(|field| {
+                                (field.name.clone(), Self::subst_type(&field.ty, &map))
+                            })
+                            .collect(),
+                    );
+                }
+                if let Some(info) = self.interface_info(name) {
+                    let map = Self::type_arg_map(&info.type_params, args);
+                    return Some(
+                        info.fields
+                            .iter()
+                            .map(|(name, ty, _)| (name.clone(), Self::subst_type(ty, &map)))
+                            .collect(),
+                    );
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// The method signature of a value type (class or interface),
+    /// substituted with the type's arguments.
+    fn named_method(&mut self, ty: &Type, name: &str) -> Option<FnSig> {
+        if let Type::Named(type_name, args) = ty {
+            if let Some(info) = self.class_info(type_name) {
+                if let Some((_, _, sig)) = info.methods.get(name) {
+                    let map = Self::type_arg_map(&info.type_params, args);
+                    return Some(Self::subst_sig(sig, &map));
+                }
+                return None;
+            }
+            if let Some(info) = self.interface_info(type_name) {
+                if let Some(sig) = info.methods.get(name) {
+                    let map = Self::type_arg_map(&info.type_params, args);
+                    return Some(Self::subst_sig(sig, &map));
+                }
+            }
+        }
+        None
+    }
+
+    /// Quiet member lookup used for unions and conformance: the type of
+    /// field or method `name` on `ty`, without reporting errors.
+    fn try_member_type(&mut self, ty: &Type, name: &str) -> Option<Type> {
+        if let Some(fields) = self.shape_fields(ty) {
+            if let Some((_, field_ty)) = fields.iter().find(|(n, _)| n == name) {
+                return Some(field_ty.clone());
+            }
+        }
+        if let Some(sig) = self.named_method(ty, name) {
+            return Some(sig.as_type());
+        }
+        if let Type::Object(fields) = ty {
+            if let Some((_, field_ty)) = fields.iter().find(|(n, _)| n == name) {
+                if let Type::Function(_, _) = field_ty {
+                    return Some(field_ty.clone());
+                }
+            }
+        }
+        None
+    }
+
+    /// Structural conformance of a value type to an interface type:
+    /// every interface field is present with an assignable type, and
+    /// every interface method is present with equal parameter types and
+    /// an assignable return type. `implements` clauses are checked
+    /// against this, and any value may be used where an interface is
+    /// expected when it conforms (structural typing).
+    fn conforms(&mut self, source: &Type, target: &Type) -> bool {
+        let Type::Named(iface_name, iface_args) = target else {
+            return false;
+        };
+        let Some(info) = self.interface_info(iface_name) else {
+            return false;
+        };
+        let key = (source.to_string(), target.to_string());
+        if !self.conforming.borrow_mut().insert(key.clone()) {
+            return true; // already being decided: assume conformance
+        }
+        let map = Self::type_arg_map(&info.type_params, iface_args);
+        let mut ok = true;
+        for (field_name, field_ty, optional) in &info.fields {
+            let wanted = Self::subst_type(field_ty, &map);
+            match self.try_member_type(source, field_name) {
+                Some(actual) => {
+                    if !self.is_assignable(&actual, &wanted) {
+                        ok = false;
+                        break;
+                    }
+                }
+                None => {
+                    if !*optional {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if ok {
+            for (method_name, sig) in &info.methods {
+                let wanted = Self::subst_sig(sig, &map);
+                match self.named_method(source, method_name) {
+                    Some(actual) => {
+                        let params_match = actual.params.len() == wanted.params.len()
+                            && actual
+                                .params
+                                .iter()
+                                .zip(wanted.params.iter())
+                                .all(|(a, b)| a.ty == b.ty);
+                        if !params_match || !self.is_assignable(&actual.ret, &wanted.ret) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    None => {
+                        // An object shape may provide the method as a
+                        // function-typed field.
+                        match self.try_member_type(source, method_name) {
+                            Some(Type::Function(params, ret)) => {
+                                let params_match = params.len() == wanted.params.len()
+                                    && params
+                                        .iter()
+                                        .zip(wanted.params.iter())
+                                        .all(|(a, b)| a == &b.ty);
+                                if !params_match || !self.is_assignable(&ret, &wanted.ret) {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            _ => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.conforming.borrow_mut().remove(&key);
+        ok
+    }
+
+    /// The type of class `source` viewed as its ancestor `target`
+    /// (walking the `extends` chain with substitution), if it is one.
+    fn class_view_as(&mut self, source: &Type, target_name: &str) -> Option<Type> {
+        let Type::Named(source_name, source_args) = source else {
+            return None;
+        };
+        let mut current = Type::Named(source_name.clone(), source_args.clone());
+        for _ in 0..64 {
+            let Type::Named(current_name, current_args) = &current else {
+                return None;
+            };
+            if *current_name == *target_name {
+                return Some(current.clone());
+            }
+            let info = self.class_info(current_name)?;
+            let map = Self::type_arg_map(&info.type_params, current_args);
+            match &info.extends {
+                Some(extends) => {
+                    current = Self::subst_type(extends, &map);
+                }
+                None => return None,
+            }
+        }
+        None
+    }
+
+    /// Unify a generic parameter pattern with an actual argument type,
+    /// binding type variables. Returns false on a structural mismatch.
+    fn unify(&mut self, pattern: &Type, actual: &Type, subst: &mut HashMap<String, Type>) -> bool {
+        match pattern {
+            Type::TypeVar(name) => match subst.get(name) {
+                Some(existing) => {
+                    existing == actual
+                        || self.is_assignable(actual, existing)
+                        || self.is_assignable(existing, actual)
+                }
+                None => {
+                    subst.insert(name.clone(), actual.clone());
+                    true
+                }
+            },
+            Type::Array(inner) => match actual {
+                Type::Array(actual_inner) => self.unify(inner, actual_inner, subst),
+                _ => false,
+            },
+            Type::Map(key, value) => match actual {
+                Type::Map(actual_key, actual_value) => {
+                    self.unify(key, actual_key, subst)
+                        && self.unify(value, actual_value, subst)
+                }
+                _ => false,
+            },
+            Type::Set(inner) => match actual {
+                Type::Set(actual_inner) => self.unify(inner, actual_inner, subst),
+                _ => false,
+            },
+            Type::Tuple(items) => match actual {
+                Type::Tuple(actual_items) if items.len() == actual_items.len() => items
+                    .iter()
+                    .zip(actual_items.iter())
+                    .all(|(item, actual)| self.unify(item, actual, subst)),
+                _ => false,
+            },
+            Type::Nullable(inner) => match actual {
+                Type::Nullable(actual_inner) => self.unify(inner, actual_inner, subst),
+                Type::Null => true,
+                other => self.unify(inner, other, subst),
+            },
+            Type::Function(params, ret) => match actual {
+                Type::Function(actual_params, actual_ret)
+                    if params.len() == actual_params.len() =>
+                {
+                    params
+                        .iter()
+                        .zip(actual_params.iter())
+                        .all(|(param, actual)| self.unify(param, actual, subst))
+                        && self.unify(ret, actual_ret, subst)
+                }
+                _ => false,
+            },
+            Type::Named(name, args) => match actual {
+                Type::Named(actual_name, actual_args)
+                    if name == actual_name && args.len() == actual_args.len() =>
+                {
+                    args.iter()
+                        .zip(actual_args.iter())
+                        .all(|(arg, actual)| self.unify(arg, actual, subst))
+                }
+                _ => false,
+            },
+            Type::Object(fields) => match actual {
+                Type::Object(actual_fields) => fields.iter().all(|(name, ty)| {
+                    actual_fields
+                        .iter()
+                        .find(|(n, _)| n == name)
+                        .map(|(_, actual_ty)| self.unify(ty, actual_ty, subst))
+                        .unwrap_or(false)
+                }),
+                _ => false,
+            },
+            other => other == actual || self.is_assignable(actual, other),
+        }
+    }
+
+    // ------------------------------------------------------------------
     // Type relations
     // ------------------------------------------------------------------
 
-    fn is_assignable(&self, source: &Type, target: &Type) -> bool {
+    fn is_assignable(&mut self, source: &Type, target: &Type) -> bool {
         if source == &Type::Never || source == target {
             return true;
         }
@@ -691,21 +1630,45 @@ impl Checker {
             }
             (Type::Nullable(_), _) => false,
             (_, Type::Union(members)) => {
-                members.iter().any(|member| self.is_assignable(source, member))
+                let mut result = false;
+                for member in members.clone() {
+                    if self.is_assignable(source, &member) {
+                        result = true;
+                        break;
+                    }
+                }
+                result
             }
             (Type::Union(members), _) => {
-                members.iter().all(|member| self.is_assignable(member, target))
+                let mut result = true;
+                for member in members.clone() {
+                    if !self.is_assignable(&member, target) {
+                        result = false;
+                        break;
+                    }
+                }
+                result
             }
             (Type::String, Type::StringView) => true,
-            (Type::Object(source_fields), Type::Object(target_fields)) => target_fields
-                .iter()
-                .all(|(name, target_ty)| {
+            // A view may be copied into an owned string (codegen
+            // materialises the copy), as with `s.slice(..)` results.
+            (Type::StringView, Type::String) => true,
+            (Type::StrLit(_), Type::String) | (Type::StrLit(_), Type::StringView) => true,
+            (Type::BoolLit(_), Type::Bool) => true,
+            (Type::Object(source_fields), Type::Object(target_fields)) => {
+                let source_fields = source_fields.clone();
+                let target_fields = target_fields.clone();
+                target_fields.iter().all(|(name, target_ty)| {
                     source_fields
                         .iter()
                         .find(|(source_name, _)| source_name == name)
-                        .map(|(_, source_ty)| self.is_assignable(source_ty, target_ty))
+                        .map(|(_, source_ty)| {
+                            let source_ty = source_ty.clone();
+                            self.is_assignable(&source_ty, target_ty)
+                        })
                         .unwrap_or(false)
-                }),
+                })
+            }
             (Type::Tuple(source_items), Type::Tuple(target_items)) => {
                 source_items.len() == target_items.len()
                     && source_items
@@ -715,6 +1678,61 @@ impl Checker {
             }
             (Type::Function(source_params, source_ret), Type::Function(target_params, target_ret)) => {
                 source_params == target_params && self.is_assignable(source_ret, target_ret)
+            }
+            (Type::Named(..), Type::Named(..)) => {
+                let source = source.clone();
+                let target = target.clone();
+                let (Type::Named(source_name, _), Type::Named(target_name, _)) =
+                    (&source, &target)
+                else {
+                    unreachable!()
+                };
+                if source_name == target_name {
+                    // Same nominal type with different arguments:
+                    // type arguments are invariant.
+                    return false;
+                }
+                // A class value is assignable to an ancestor class
+                // (with the ancestor's arguments as seen from it).
+                if self.class_decls.contains_key(source_name)
+                    && self.class_decls.contains_key(target_name)
+                {
+                    if let Some(viewed) = self.class_view_as(&source, target_name) {
+                        return viewed == target;
+                    }
+                }
+                // Anything with the right shape is assignable to an
+                // interface (structural conformance).
+                if self.interface_decls.contains_key(target_name) {
+                    return self.conforms(&source, &target);
+                }
+                false
+            }
+            (Type::Object(..), Type::Named(..)) => {
+                let source = source.clone();
+                let target = target.clone();
+                let Type::Named(target_name, _) = &target else { unreachable!() };
+                if self.interface_decls.contains_key(target_name) {
+                    return self.conforms(&source, &target);
+                }
+                false
+            }
+            (Type::Named(..), Type::Object(target_fields)) => {
+                let source = source.clone();
+                let target_fields = target_fields.clone();
+                match self.shape_fields(&source) {
+                    Some(source_fields) => target_fields.iter().all(|(name, target_ty)| {
+                        source_fields
+                            .iter()
+                            .find(|(source_name, _)| source_name == name)
+                            .map(|(_, source_ty)| {
+                                let source_ty = source_ty.clone();
+                                self.is_assignable(&source_ty, target_ty)
+                            })
+                            .unwrap_or(false)
+                    }),
+                    None => false,
+                }
             }
             _ => false,
         }
@@ -790,7 +1808,7 @@ impl Checker {
     /// Least upper bound used for conditional expressions and inferred
     /// return types: equal types, numeric promotion, null widening, or a
     /// canonical union.
-    fn join_types(&self, left: &Type, right: &Type) -> Type {
+    fn join_types(&mut self, left: &Type, right: &Type) -> Type {
         if left == right {
             return left.clone();
         }
@@ -829,7 +1847,7 @@ impl Checker {
     /// Stricter join for array literal elements: numeric promotion and null
     /// widening are fine, unrelated types are not (that is what tuples and
     /// explicit unions are for).
-    fn join_array_element(&self, left: &Type, right: &Type) -> Option<Type> {
+    fn join_array_element(&mut self, left: &Type, right: &Type) -> Option<Type> {
         let joined = self.join_types(left, right);
         match joined {
             Type::Union(_) => None,
@@ -837,7 +1855,7 @@ impl Checker {
         }
     }
 
-    fn comparable(&self, left: &Type, right: &Type) -> bool {
+    fn comparable(&mut self, left: &Type, right: &Type) -> bool {
         if left == &Type::Never || right == &Type::Never || left == right {
             return true;
         }
@@ -853,7 +1871,36 @@ impl Checker {
                 self.comparable(inner, other)
             }
             (Type::Union(members), other) | (other, Type::Union(members)) => {
-                members.iter().any(|member| self.comparable(member, other))
+                let members = members.clone();
+                let other = other.clone();
+                members.iter().any(|member| self.comparable(member, &other))
+            }
+            (Type::StrLit(_), Type::StrLit(_)) => true,
+            (Type::StrLit(_), Type::String)
+            | (Type::String, Type::StrLit(_))
+            | (Type::StrLit(_), Type::StringView)
+            | (Type::StringView, Type::StrLit(_)) => true,
+            (Type::BoolLit(_), Type::Bool) | (Type::Bool, Type::BoolLit(_)) => true,
+            (Type::Named(..), Type::Named(..)) => {
+                let left = left.clone();
+                let right = right.clone();
+                let (Type::Named(left_name, _), Type::Named(right_name, _)) = (&left, &right)
+                else {
+                    return false;
+                };
+                if left_name == right_name {
+                    return true;
+                }
+                // Related when one is an ancestor of the other, or
+                // when one conforms to the other as an interface.
+                if self.class_view_as(&left, right_name).is_some()
+                    || self.class_view_as(&right, left_name).is_some()
+                {
+                    return true;
+                }
+                (self.interface_decls.contains_key(right_name) && self.conforms(&left, &right))
+                    || (self.interface_decls.contains_key(left_name)
+                        && self.conforms(&right, &left))
             }
             _ => false,
         }
@@ -886,6 +1933,9 @@ impl Checker {
 
 impl Checker {
     fn check_statements(&mut self, statements: &[Stmt]) {
+        // Type declarations of this block are registered first so class,
+        // interface and alias names resolve in any order.
+        self.register_declarations(statements);
         // Pre-register function declarations of this block so calls do not
         // depend on declaration order (variables stay strictly sequential:
         // no hoisting for `let`/`const`).
@@ -915,6 +1965,7 @@ impl Checker {
                         if let Some(stored) = scope.symbols.get_mut(&name.name) {
                             if stored.id == symbol.id {
                                 stored.fn_sig = Some(sig);
+                                stored.decl_span = Some(function.span.start);
                             }
                         }
                     }
@@ -940,6 +1991,11 @@ impl Checker {
     /// declaration reports them properly.
     fn quiet_signature(&mut self, function: &Function) -> FnSig {
         self.quiet += 1;
+        let type_params: Vec<String> =
+            function.type_params.iter().map(|ident| ident.name.clone()).collect();
+        if !type_params.is_empty() {
+            self.push_type_vars(&type_params);
+        }
         let mut params = Vec::new();
         for param in &function.params {
             let mut ty = if let Some(annotation) = &param.ty {
@@ -956,7 +2012,7 @@ impl Checker {
                 ty = Type::nullable(ty);
             }
             params.push(ParamInfo {
-                name: param.name.name.clone(),
+                name: pattern_name(&param.pattern),
                 ty,
                 optional: param.optional || param.default.is_some(),
                 rest: param.rest,
@@ -966,8 +2022,11 @@ impl Checker {
             Some(annotation) => self.resolve_type(annotation),
             None => Type::Void,
         };
+        if !type_params.is_empty() {
+            self.pop_type_vars();
+        }
         self.quiet -= 1;
-        FnSig { params, ret }
+        FnSig { params, ret, type_params }
     }
 
     fn literal_type(&self, literal: &Literal) -> Type {
@@ -1027,14 +2086,18 @@ impl Checker {
                 let snapshot = self.narrowed.clone();
                 self.apply_narrowing(condition, true);
                 self.loop_depth += 1;
+                self.break_depth += 1;
                 self.check_statement(body);
                 self.loop_depth -= 1;
+                self.break_depth -= 1;
                 self.narrowed = snapshot;
             }
             StmtKind::DoWhile { body, condition } => {
                 self.loop_depth += 1;
+                self.break_depth += 1;
                 self.check_statement(body);
                 self.loop_depth -= 1;
+                self.break_depth -= 1;
                 let condition_ty = self.check_expr(condition);
                 self.require_bool(&condition_ty, condition.span, "do-while condition");
             }
@@ -1059,8 +2122,10 @@ impl Checker {
                     self.apply_narrowing(condition, true);
                 }
                 self.loop_depth += 1;
+                self.break_depth += 1;
                 self.check_statement(body);
                 self.loop_depth -= 1;
+                self.break_depth -= 1;
                 self.narrowed = snapshot;
                 if let Some(update) = update {
                     self.check_expr(update);
@@ -1072,7 +2137,7 @@ impl Checker {
                 let item_ty = self.iteration_item(&iterable_ty, *kind, iterable.span);
                 self.push_scope();
                 match head {
-                    ForEachHead::Declaration { name, ty, .. } => {
+                    ForEachHead::Declaration { pattern, ty, .. } => {
                         let declared = match ty {
                             Some(annotation) => {
                                 let annotation = self.resolve_type(annotation);
@@ -1080,7 +2145,7 @@ impl Checker {
                                     self.require_assignable(
                                         &item_ty,
                                         &annotation,
-                                        name.span,
+                                        iterable.span,
                                         "for loop variable",
                                     );
                                 }
@@ -1088,27 +2153,23 @@ impl Checker {
                             }
                             None => item_ty.clone(),
                         };
-                        if self.lookup_current(&name.name).is_some() {
-                            self.error(
-                                name.span,
-                                format!("duplicate declaration of `{}`", name.name),
-                            );
-                        } else {
-                            self.insert_symbol(
-                                &name.name,
-                                declared,
-                                SymbolKind::Variable { mutable: true },
-                                true,
-                            );
-                        }
+                        self.bind_pattern(
+                            pattern,
+                            &declared,
+                            SymbolKind::Variable { mutable: true },
+                            true,
+                            iterable.span,
+                        );
                     }
                     ForEachHead::Expression(expr) => {
                         self.lvalue_type(expr, LvaluePurpose::Assign);
                     }
                 }
                 self.loop_depth += 1;
+                self.break_depth += 1;
                 self.check_statement(body);
                 self.loop_depth -= 1;
+                self.break_depth -= 1;
                 self.pop_scope();
             }
             StmtKind::Break(label) | StmtKind::Continue(label) => {
@@ -1120,7 +2181,8 @@ impl Checker {
                 if label.is_some() {
                     self.error(stmt.span, "labels are not supported yet");
                 }
-                if self.loop_depth == 0 {
+                let depth = if what == "break" { self.break_depth } else { self.loop_depth };
+                if depth == 0 {
                     self.error(stmt.span, format!("`{what}` used outside of a loop"));
                 }
             }
@@ -1146,6 +2208,104 @@ impl Checker {
                 if let Some(finalizer) = finalizer {
                     self.check_block(finalizer);
                 }
+            }
+            StmtKind::ClassDeclaration(class) => {
+                self.check_class_decl(class);
+            }
+            StmtKind::InterfaceDeclaration(interface) => {
+                // Building the info resolves and validates member types.
+                self.interface_info(&interface.name.name);
+                let mut seen: HashSet<String> = HashSet::new();
+                for member in &interface.members {
+                    let member_name = match member {
+                        InterfaceMember::Field { name, .. } => name.clone(),
+                        InterfaceMember::Method { name, .. } => name.name.clone(),
+                    };
+                    if !seen.insert(member_name.clone()) {
+                        self.error(
+                            stmt.span,
+                            format!(
+                                "duplicate member `{member_name}` in interface `{}`",
+                                interface.name.name
+                            ),
+                        );
+                    }
+                }
+            }
+            StmtKind::TypeAliasDeclaration(alias) => {
+                // Resolve the target once so malformed aliases are
+                // reported at the declaration.
+                let type_params: Vec<String> =
+                    alias.type_params.iter().map(|ident| ident.name.clone()).collect();
+                if !type_params.is_empty() {
+                    self.push_type_vars(&type_params);
+                }
+                self.resolve_type(&alias.target);
+                if !type_params.is_empty() {
+                    self.pop_type_vars();
+                }
+            }
+            StmtKind::Switch { discriminant, cases } => {
+                let discriminant_ty = self.check_expr(discriminant);
+                self.push_scope();
+                let snapshot = self.narrowed.clone();
+                self.break_depth += 1;
+                // Tag literals of the non-default cases, for narrowing
+                // the `default` case by elimination.
+                let tag_tests: Vec<Literal> = cases
+                    .iter()
+                    .filter_map(|case| match &case.test {
+                        Some(test) => match &test.kind {
+                            ExprKind::Literal(literal) => Some(literal.clone()),
+                            _ => None,
+                        },
+                        None => None,
+                    })
+                    .collect();
+                for case in cases {
+                    self.narrowed = snapshot.clone();
+                    if case.test.is_none() {
+                        if let ExprKind::Member { object, property, .. } = &discriminant.kind {
+                            if let (ExprKind::Identifier(root), MemberProperty::Identifier(field)) =
+                                (&object.kind, property)
+                            {
+                                for literal in &tag_tests {
+                                    self.narrow_tag(root, &field.name, literal, false);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(test) = &case.test {
+                        let test_ty = self.check_expr(test);
+                        if discriminant_ty != Type::Never
+                            && test_ty != Type::Never
+                            && !self.comparable(&discriminant_ty, &test_ty)
+                        {
+                            self.error(
+                                test.span,
+                                format!(
+                                    "case value of type `{test_ty}` can never equal the \
+                                     switch discriminant of type `{discriminant_ty}`"
+                                ),
+                            );
+                        }
+                        // Tag narrowing: `switch (event.kind)` narrows
+                        // `event` inside each case.
+                        if let (ExprKind::Member { object, property, .. }, ExprKind::Literal(literal)) =
+                            (&discriminant.kind, &test.kind)
+                        {
+                            if let (ExprKind::Identifier(root), MemberProperty::Identifier(field)) =
+                                (&object.kind, property)
+                            {
+                                self.narrow_tag(root, &field.name, literal, true);
+                            }
+                        }
+                    }
+                    self.check_statements(&case.body);
+                }
+                self.break_depth -= 1;
+                self.narrowed = snapshot;
+                self.pop_scope();
             }
         }
     }
@@ -1182,15 +2342,195 @@ impl Checker {
     fn check_catch(&mut self, handler: &CatchClause) {
         self.push_scope();
         if let Some(param) = &handler.param {
-            self.insert_symbol(
-                &param.name,
-                Type::Error,
+            self.bind_pattern(
+                param,
+                &Type::Error,
                 SymbolKind::Variable { mutable: true },
                 true,
+                handler.span,
             );
         }
         self.check_statements(&handler.body);
         self.pop_scope();
+    }
+
+    /// Bind every identifier of a destructuring pattern to the
+    /// corresponding part of `ty`, reporting shape mismatches. Used for
+    /// variable declarations, parameters, catch parameters and loop
+    /// heads. `kind` is the symbol kind for the bound names.
+    fn bind_pattern(
+        &mut self,
+        pattern: &Pattern,
+        ty: &Type,
+        kind: SymbolKind,
+        assigned: bool,
+        span: Span,
+    ) {
+        match pattern {
+            Pattern::Identifier(ident) => {
+                if self.lookup_current(&ident.name).is_some() {
+                    let message = if kind == SymbolKind::Parameter {
+                        format!("duplicate parameter `{}`", ident.name)
+                    } else {
+                        format!("duplicate declaration of `{}`", ident.name)
+                    };
+                    self.error(ident.span, message);
+                    return;
+                }
+                self.insert_symbol(&ident.name, ty.clone(), kind, assigned);
+            }
+            Pattern::Array(elements) => {
+                let elem_ty: Option<Type> = match ty {
+                    Type::Array(inner) => Some((**inner).clone()),
+                    Type::Never => None,
+                    _ => None,
+                };
+                let tuple_items: Option<Vec<Type>> = match ty {
+                    Type::Tuple(items) => Some(items.clone()),
+                    _ => None,
+                };
+                if elem_ty.is_none() && tuple_items.is_none() && *ty != Type::Never {
+                    self.error(
+                        span,
+                        format!("cannot destructure `{ty}` with an array pattern"),
+                    );
+                }
+                let mut index = 0usize;
+                for element in elements {
+                    match element {
+                        PatternElem::Hole => {
+                            index += 1;
+                        }
+                        PatternElem::Rest(inner) => {
+                            let rest_ty = match (&elem_ty, &tuple_items) {
+                                (Some(elem), _) => Type::Array(Box::new(elem.clone())),
+                                (None, Some(items)) => {
+                                    Type::Tuple(items.iter().skip(index).cloned().collect())
+                                }
+                                _ => Type::Never,
+                            };
+                            self.bind_pattern(inner, &rest_ty, kind, assigned, span);
+                        }
+                        PatternElem::Pattern { pattern: inner, default } => {
+                            let mut item_ty = match (&elem_ty, &tuple_items) {
+                                (Some(elem), _) => elem.clone(),
+                                (None, Some(items)) => {
+                                    items.get(index).cloned().unwrap_or_else(|| {
+                                        if default.is_none() {
+                                            self.error(
+                                                span,
+                                                format!(
+                                                    "tuple has no element at position {index} \
+                                                     to destructure"
+                                                ),
+                                            );
+                                        }
+                                        Type::Never
+                                    })
+                                }
+                                _ => Type::Never,
+                            };
+                            if let Some(default) = default {
+                                if let Type::Nullable(inner) = &item_ty {
+                                    let inner = (**inner).clone();
+                                    let actual = self.check_expr_expected(default, &inner);
+                                    self.require_assignable(
+                                        &actual,
+                                        &inner,
+                                        default.span,
+                                        "destructuring default",
+                                    );
+                                    item_ty = inner;
+                                } else {
+                                    let actual = self.check_expr_expected(default, &item_ty);
+                                    self.require_assignable(
+                                        &actual,
+                                        &item_ty,
+                                        default.span,
+                                        "destructuring default",
+                                    );
+                                }
+                            }
+                            self.bind_pattern(inner, &item_ty, kind, assigned, span);
+                            index += 1;
+                        }
+                    }
+                }
+            }
+            Pattern::Object(properties) => {
+                let fields: Option<Vec<(String, Type)>> = match ty {
+                    Type::Never => None,
+                    _ => self.shape_fields(ty),
+                };
+                if fields.is_none() && *ty != Type::Never {
+                    self.error(
+                        span,
+                        format!("cannot destructure `{ty}` with an object pattern"),
+                    );
+                }
+                let fields = fields.unwrap_or_default();
+                let mut taken: HashSet<String> = HashSet::new();
+                for property in properties {
+                    match property {
+                        PatternProp::Rest(ident) => {
+                            let remaining: Vec<(String, Type)> = fields
+                                .iter()
+                                .filter(|(name, _)| !taken.contains(name))
+                                .cloned()
+                                .collect();
+                            self.bind_pattern(
+                                &Pattern::Identifier(ident.clone()),
+                                &Type::object(remaining),
+                                kind,
+                                assigned,
+                                span,
+                            );
+                        }
+                        PatternProp::Field { key, key_span, pattern: inner, default } => {
+                            taken.insert(key.clone());
+                            let mut field_ty = match fields.iter().find(|(n, _)| n == key) {
+                                Some((_, field_ty)) => field_ty.clone(),
+                                None => {
+                                    if default.is_none() {
+                                        self.error(
+                                            *key_span,
+                                            format!("type `{ty}` has no field `{key}`"),
+                                        );
+                                    }
+                                    Type::Never
+                                }
+                            };
+                            if let Some(default) = default {
+                                if let Type::Nullable(inner_ty) = &field_ty {
+                                    let inner_ty = (**inner_ty).clone();
+                                    let actual =
+                                        self.check_expr_expected(default, &inner_ty);
+                                    self.require_assignable(
+                                        &actual,
+                                        &inner_ty,
+                                        default.span,
+                                        "destructuring default",
+                                    );
+                                    field_ty = inner_ty;
+                                } else if field_ty != Type::Never {
+                                    let actual =
+                                        self.check_expr_expected(default, &field_ty);
+                                    self.require_assignable(
+                                        &actual,
+                                        &field_ty,
+                                        default.span,
+                                        "destructuring default",
+                                    );
+                                } else {
+                                    self.check_expr(default);
+                                }
+                            }
+                            self.bind_pattern(inner, &field_ty, kind, assigned, span);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn check_return(&mut self, value: Option<&Expr>, span: Span) {
@@ -1278,7 +2618,7 @@ impl Checker {
 
     /// Whether two return types can be the two branches of one inferred
     /// return type: identical, numerically promoted, or null-widened.
-    fn unify_return(&self, left: &Type, right: &Type) -> Option<Type> {
+    fn unify_return(&mut self, left: &Type, right: &Type) -> Option<Type> {
         if left == right {
             return Some(left.clone());
         }
@@ -1308,7 +2648,11 @@ impl Checker {
 
     fn check_variable_declaration(&mut self, declaration: &VariableDeclaration) {
         for declarator in &declaration.declarations {
-            let name = &declarator.name;
+            let label = pattern_first_name(&declarator.pattern);
+            let name_span = match &declarator.pattern {
+                Pattern::Identifier(ident) => ident.span,
+                _ => declarator.span,
+            };
             let annotation =
                 declarator.ty.as_ref().map(|ty| self.resolve_type(ty));
             let mut assigned = false;
@@ -1320,7 +2664,7 @@ impl Checker {
                             &actual,
                             annotation,
                             init.span,
-                            &format!("initializer for `{}`", name.name),
+                            &format!("initializer for `{label}`"),
                         );
                     }
                     assigned = true;
@@ -1334,9 +2678,8 @@ impl Checker {
                             self.error(
                                 declarator.span,
                                 format!(
-                                    "cannot infer a type for `{}` from a `void` value; \
-                                     add a type annotation",
-                                    name.name
+                                    "cannot infer a type for `{label}` from a `void` value; \
+                                     add a type annotation"
                                 ),
                             );
                             Type::Never
@@ -1345,9 +2688,8 @@ impl Checker {
                             self.error(
                                 declarator.span,
                                 format!(
-                                    "cannot infer a type for `{}` from `null` alone; \
-                                     annotate it, for example `{}: SomeType?`",
-                                    name.name, name.name
+                                    "cannot infer a type for `{label}` from `null` alone; \
+                                     annotate it, for example `{label}: SomeType?`"
                                 ),
                             );
                             Type::Never
@@ -1359,7 +2701,7 @@ impl Checker {
                     if declaration.kind == VariableKind::Const {
                         self.error(
                             declarator.span,
-                            format!("`const {}` requires an initializer", name.name),
+                            format!("`const {label}` requires an initializer"),
                         );
                     }
                     annotation.clone()
@@ -1368,28 +2710,330 @@ impl Checker {
                     self.error(
                         declarator.span,
                         format!(
-                            "`{}` has neither an initializer nor a type annotation, so its \
+                            "`{label}` has neither an initializer nor a type annotation, so its \
                              type cannot be determined; ErisScript has no `any` fallback — \
-                             add one of them",
-                            name.name
+                             add one of them"
                         ),
                     );
                     Type::Never
                 }
             };
-            if self.lookup_current(&name.name).is_some() {
-                self.error(
-                    name.span,
-                    format!("duplicate declaration of `{}`", name.name),
-                );
-                continue;
-            }
-            self.insert_symbol(
-                &name.name,
-                declared,
+            self.bind_pattern(
+                &declarator.pattern,
+                &declared,
                 SymbolKind::Variable { mutable: declaration.kind == VariableKind::Let },
                 assigned,
+                name_span,
             );
+        }
+    }
+
+    /// Check a class declaration: field initializers, method and
+    /// constructor bodies, `super(...)` discipline, and the
+    /// `implements` conformance of the class against its interfaces.
+    fn check_class_decl(&mut self, class: &eris_parser::ClassDecl) {
+        let class_name = class.name.name.clone();
+        let Some(info) = self.class_info(&class_name) else {
+            return;
+        };
+        let type_params: Vec<String> =
+            class.type_params.iter().map(|ident| ident.name.clone()).collect();
+        let this_ty = Type::Named(
+            class_name.clone(),
+            type_params.iter().map(|name| Type::TypeVar(name.clone())).collect(),
+        );
+        if !type_params.is_empty() {
+            self.push_type_vars(&type_params);
+        }
+
+        // Field initializers first.
+        let mut ctor_function: Option<&Function> = None;
+        for member in &class.members {
+            match member {
+                ClassMember::Field { name, ty, init, is_static, span, .. } => {
+                    if ty.is_none() {
+                        if let Some(init) = init {
+                            if !matches!(init.kind, ExprKind::Literal(_)) {
+                                self.error(
+                                    *span,
+                                    format!(
+                                        "field `{}` needs a type annotation; its type cannot \
+                                         be inferred from a non-literal initializer",
+                                        name.name
+                                    ),
+                                );
+                            }
+                        } else {
+                            self.error(
+                                *span,
+                                format!(
+                                    "field `{}` needs a type annotation; ErisScript has no \
+                                     `any` fallback",
+                                    name.name
+                                ),
+                            );
+                        }
+                    }
+                    if let Some(init) = init {
+                        let field_ty = if *is_static {
+                            info.static_fields
+                                .iter()
+                                .find(|(n, _)| n == &name.name)
+                                .map(|(_, ty)| ty.clone())
+                        } else {
+                            info.fields
+                                .iter()
+                                .find(|field| field.name == name.name)
+                                .map(|field| field.ty.clone())
+                        };
+                        if !*is_static {
+                            self.this_stack.push(this_ty.clone());
+                        }
+                        match field_ty {
+                            Some(field_ty) => {
+                                let actual = self.check_expr_expected(init, &field_ty);
+                                self.require_assignable(
+                                    &actual,
+                                    &field_ty,
+                                    init.span,
+                                    &format!("initializer for field `{}`", name.name),
+                                );
+                            }
+                            None => {
+                                self.check_expr(init);
+                            }
+                        }
+                        if !*is_static {
+                            self.this_stack.pop();
+                        }
+                    }
+                }
+                ClassMember::Method { .. } => {}
+            }
+        }
+
+        // Method bodies, in an order that makes return-type inference
+        // useful inside the class: methods without a return
+        // annotation are checked first (their inferred types are
+        // recorded in the class info as they complete), then the
+        // constructor, then the annotated methods. (This mirrors the
+        // inference rule for plain functions — a body is inferred
+        // when it is checked — while letting the common pattern of an
+        // annotated method calling an unannotated helper work in any
+        // declaration order.)
+        let mut methods: Vec<(&Function, bool)> = Vec::new();
+        for member in &class.members {
+            if let ClassMember::Method { function, is_static } = member {
+                if function.name.as_ref().map(|n| n.name.as_str()) == Some("constructor") {
+                    ctor_function = Some(function);
+                } else {
+                    methods.push((function, *is_static));
+                }
+            }
+        }
+        for pass in 0..3 {
+            if pass == 1 {
+                // The constructor runs between the unannotated and
+                // annotated method passes.
+                if let Some(ctor) = ctor_function {
+                    self.pending_this = Some(this_ty.clone());
+                    self.check_function(ctor, None, false);
+                    self.pending_this = None;
+                }
+                continue;
+            }
+            for (function, is_static) in &methods {
+                let unannotated = function.return_type.is_none();
+                if (pass == 0) != unannotated {
+                    continue;
+                }
+                let function = *function;
+                let is_static = *is_static;
+                if is_static {
+                    self.check_function(function, None, false);
+                } else {
+                    self.pending_this = Some(this_ty.clone());
+                    let final_ty = self.check_function(function, None, false);
+                    self.pending_this = None;
+                    // Record the final (possibly inferred) return
+                    // type in the class info for later callers.
+                    if let Type::Function(_, ret) = final_ty {
+                        if let Some(mut stored) = self.classes.get(&class_name).cloned() {
+                            let method_name = function.name.as_ref().unwrap().name.clone();
+                            if let Some((_, _, sig)) = stored.methods.get_mut(&method_name) {
+                                sig.ret = (*ret).clone();
+                            }
+                            self.classes.insert(class_name.clone(), stored);
+                        }
+                    }
+                }
+            }
+        }
+
+        // `super(...)` discipline for derived constructors.
+        if let Some(ctor) = ctor_function {
+            if info.extends.is_some() {
+                self.check_super_call(ctor, &info);
+            }
+        }
+
+        // Definite assignment: a non-nullable field without an
+        // initializer must be assigned by the constructor.
+        self.check_field_assignment(class, &info, ctor_function);
+
+        // `implements` conformance (structural).
+        for implemented in &info.implements {
+            if let Type::Named(iface_name, _) = implemented {
+                if self.interface_decls.contains_key(iface_name)
+                    && !self.conforms(&this_ty, implemented)
+                {
+                    self.error(
+                        class.name.span,
+                        format!(
+                            "class `{class_name}` does not conform to interface \
+                             `{implemented}` (a field or method is missing or has the \
+                             wrong type)"
+                        ),
+                    );
+                }
+            }
+        }
+        if !type_params.is_empty() {
+            self.pop_type_vars();
+        }
+    }
+
+    /// Definite assignment of fields: an instance field declared in
+    /// this class with no initializer and a non-nullable type must be
+    /// assigned on every path through the class's own constructor.
+    /// Fields with initializers, nullable (`T?` or `field?: T`)
+    /// fields, and inherited fields (the parent constructor's
+    /// responsibility) are exempt.
+    fn check_field_assignment(
+        &mut self,
+        class: &eris_parser::ClassDecl,
+        info: &ClassInfo,
+        ctor: Option<&Function>,
+    ) {
+        let mut required: Vec<(String, Type, Span)> = Vec::new();
+        for member in &class.members {
+            let ClassMember::Field { name, is_static, span, .. } = member else {
+                continue;
+            };
+            if *is_static {
+                continue;
+            }
+            let Some(field) = info.fields.iter().rev().find(|f| f.name == name.name) else {
+                continue;
+            };
+            if field.has_init || field.optional {
+                continue;
+            }
+            if matches!(field.ty, Type::Nullable(_) | Type::Never) {
+                continue;
+            }
+            required.push((name.name.clone(), field.ty.clone(), *span));
+        }
+        if required.is_empty() {
+            return;
+        }
+        match ctor {
+            Some(ctor) => {
+                let names: std::collections::HashSet<&str> =
+                    required.iter().map(|(n, _, _)| n.as_str()).collect();
+                let mut assigned: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
+                definite_assignments(&ctor.body, &names, &mut assigned);
+                for (name, ty, _) in &required {
+                    if !assigned.contains(name) {
+                        self.error(
+                            ctor.span,
+                            format!(
+                                "field `{name}` is not definitely assigned in the \
+                                 constructor; assign `this.{name}` in the constructor, \
+                                 give the field an initializer, or make it nullable \
+                                 (`{ty}?`)"
+                            ),
+                        );
+                    }
+                }
+            }
+            None => {
+                for (name, ty, span) in &required {
+                    self.error(
+                        *span,
+                        format!(
+                            "field `{name}` has no initializer and the class has no \
+                             constructor that assigns it; give it an initializer, \
+                             assign `this.{name}` in a constructor, or make it \
+                             nullable (`{ty}?`)"
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    fn check_super_call(&mut self, ctor: &Function, info: &ClassInfo) {
+        // Find the first top-level statement that calls `super(...)`
+        // and make sure no `this` is used before it.
+        let mut super_index: Option<usize> = None;
+        for (index, stmt) in ctor.body.iter().enumerate() {
+            if let StmtKind::Expression(expr) = &stmt.kind {
+                if let ExprKind::Call { callee, .. } = &expr.kind {
+                    if matches!(callee.kind, ExprKind::Super) {
+                        super_index = Some(index);
+                        break;
+                    }
+                }
+            }
+            if stmt_uses_this(stmt) {
+                break;
+            }
+        }
+        match super_index {
+            Some(index) => {
+                for stmt in &ctor.body[..index] {
+                    if stmt_uses_this(stmt) {
+                        self.error(
+                            stmt.span,
+                            "`this` cannot be used before `super(...)` in a derived constructor",
+                        );
+                        break;
+                    }
+                }
+            }
+            None => {
+                let parent_required = info
+                    .ctor
+                    .params
+                    .iter()
+                    .filter(|param| !param.optional && !param.rest)
+                    .count();
+                let _ = parent_required;
+                // The effective ctor in `info` is this class's own when
+                // explicit; the parent's requirement is re-derived from
+                // the extends chain: if the parent declares required
+                // constructor parameters, a super call is mandatory.
+                if let Some(Type::Named(parent_name, parent_args)) = &info.extends {
+                    if let Some(parent) = self.class_info(parent_name) {
+                        let map = Self::type_arg_map(&parent.type_params, parent_args);
+                        let parent_ctor = Self::subst_sig(&parent.ctor, &map);
+                        let required = parent_ctor
+                            .params
+                            .iter()
+                            .filter(|param| !param.optional && !param.rest)
+                            .count();
+                        if required > 0 {
+                            self.error(
+                                ctor.span,
+                                "a derived class constructor must call `super(...)` \
+                                 (the parent constructor has required parameters)",
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1440,6 +3084,11 @@ impl Checker {
             },
             _ => (None, None),
         };
+        let type_params: Vec<String> =
+            function.type_params.iter().map(|ident| ident.name.clone()).collect();
+        if !type_params.is_empty() {
+            self.push_type_vars(&type_params);
+        }
         let annotated_ret =
             function.return_type.as_ref().map(|ty| self.resolve_type(ty));
         let expected_ret = annotated_ret.or(expected_ret);
@@ -1449,6 +3098,7 @@ impl Checker {
         let provisional = FnSig {
             params: sig.params.clone(),
             ret: expected_ret.clone().unwrap_or(Type::Void),
+            type_params: type_params.clone(),
         };
         if is_declaration {
             if let Some(name) = &function.name {
@@ -1464,6 +3114,7 @@ impl Checker {
                             kind: SymbolKind::Function,
                             assigned: true,
                             fn_sig: Some(provisional.clone()),
+                            decl_span: Some(function.span.start),
                         },
                     );
                 }
@@ -1478,9 +3129,19 @@ impl Checker {
             );
             if let Some(symbol) = self.lookup_mut(&name.name) {
                 symbol.fn_sig = Some(provisional.clone());
+                symbol.decl_span = Some(function.span.start);
             }
         }
 
+        // A class member's `this` (installed by check_class_decl) is in
+        // scope for the whole body; arrows inside capture it lexically.
+        let this_pushed = match self.pending_this.take() {
+            Some(this_ty) => {
+                self.this_stack.push(this_ty);
+                true
+            }
+            None => false,
+        };
         self.function_stack.push(FunctionCtx {
             expected: expected_ret.clone(),
             inferred: None,
@@ -1489,7 +3150,13 @@ impl Checker {
         });
         self.check_statements(&function.body);
         let ctx = self.function_stack.pop().unwrap();
+        if this_pushed {
+            self.this_stack.pop();
+        }
         self.pop_scope();
+        if !type_params.is_empty() {
+            self.pop_type_vars();
+        }
 
         let final_ret = match &expected_ret {
             Some(ret) => {
@@ -1505,7 +3172,11 @@ impl Checker {
             }
             None => inferred_return(&ctx, block_definitely_returns(&function.body)),
         };
-        let final_sig = FnSig { params: sig.params.clone(), ret: final_ret };
+        let final_sig = FnSig {
+            params: sig.params.clone(),
+            ret: final_ret,
+            type_params: type_params.clone(),
+        };
         let final_type = final_sig.as_type();
         if is_declaration {
             if let Some(name) = &function.name {
@@ -1583,7 +3254,7 @@ impl Checker {
             }
             None => inferred_return(&ctx, body_returns),
         };
-        FnSig { params: sig.params, ret: final_ret }.as_type()
+        FnSig { params: sig.params, ret: final_ret, type_params: Vec::new() }.as_type()
     }
 
     /// Processes parameters inside a freshly pushed function scope: resolves
@@ -1596,6 +3267,7 @@ impl Checker {
     ) -> FnSig {
         let mut infos: Vec<ParamInfo> = Vec::new();
         for (index, param) in params.iter().enumerate() {
+            let label = pattern_first_name(&param.pattern);
             let annotation = param.ty.as_ref().map(|ty| self.resolve_type(ty));
             let default_ty = match (&annotation, &param.default) {
                 (Some(annotation), Some(default)) => {
@@ -1604,7 +3276,7 @@ impl Checker {
                         &actual,
                         annotation,
                         default.span,
-                        &format!("default value for parameter `{}`", param.name.name),
+                        &format!("default value for parameter `{label}`"),
                     );
                     Some(actual)
                 }
@@ -1620,10 +3292,9 @@ impl Checker {
                     self.error(
                         param.span,
                         format!(
-                            "parameter `{}` has no type annotation and no default value, so \
+                            "parameter `{label}` has no type annotation and no default value, so \
                              its type cannot be inferred; ErisScript has no `any` fallback — \
-                             annotate it, for example `{}: int`",
-                            param.name.name, param.name.name
+                             annotate it, for example `{label}: int`"
                         ),
                     );
                     Type::Never
@@ -1635,33 +3306,24 @@ impl Checker {
             if param.rest && !matches!(ty, Type::Array(_)) && ty != Type::Never {
                 self.error(
                     param.span,
-                    format!(
-                        "rest parameter `{}` must have an array type, found `{ty}`",
-                        param.name.name
-                    ),
+                    format!("rest parameter `{label}` must have an array type, found `{ty}`"),
                 );
             }
-            if self.lookup_current(&param.name.name).is_some() {
-                self.error(
-                    param.name.span,
-                    format!("duplicate parameter `{}`", param.name.name),
-                );
-                continue;
-            }
-            self.insert_symbol(
-                &param.name.name,
-                ty.clone(),
+            self.bind_pattern(
+                &param.pattern,
+                &ty,
                 SymbolKind::Parameter,
                 true,
+                param.span,
             );
             infos.push(ParamInfo {
-                name: param.name.name.clone(),
+                name: pattern_name(&param.pattern),
                 ty,
                 optional: param.optional || param.default.is_some(),
                 rest: param.rest,
             });
         }
-        FnSig { params: infos, ret: Type::Void }
+        FnSig { params: infos, ret: Type::Void, type_params: Vec::new() }
     }
 
     // ------------------------------------------------------------------
@@ -1689,6 +3351,34 @@ impl Checker {
                     {
                         self.narrow_one(ident, null_case);
                     }
+                    // `event.kind === "message"` narrows a discriminated
+                    // union by its literal tag field.
+                    let tag_parts = match (&left.kind, &right.kind) {
+                        (
+                            ExprKind::Member { object, property, .. },
+                            ExprKind::Literal(literal),
+                        ) => match (&object.kind, property) {
+                            (
+                                ExprKind::Identifier(root),
+                                MemberProperty::Identifier(field),
+                            ) => Some((root.clone(), field.name.clone(), literal.clone())),
+                            _ => None,
+                        },
+                        (
+                            ExprKind::Literal(literal),
+                            ExprKind::Member { object, property, .. },
+                        ) => match (&object.kind, property) {
+                            (
+                                ExprKind::Identifier(root),
+                                MemberProperty::Identifier(field),
+                            ) => Some((root.clone(), field.name.clone(), literal.clone())),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    if let Some((root, field, literal)) = tag_parts {
+                        self.narrow_tag(&root, &field, &literal, null_case);
+                    }
                 }
             }
             ExprKind::Logical { operator, left, right } => match operator {
@@ -1707,6 +3397,60 @@ impl Checker {
             }
             _ => {}
         }
+    }
+
+    /// Narrow the variable `root` by comparing its field `field`
+    /// against a literal tag: with `equal`, keep the union members
+    /// whose field is that literal; without, drop them. Members whose
+    /// field is not a literal type prove nothing: they are dropped
+    /// when `equal` and kept when not.
+    fn narrow_tag(&mut self, root: &Ident, field: &str, literal: &Literal, equal: bool) {
+        let Some(symbol) = self.lookup(&root.name).cloned() else {
+            return;
+        };
+        let current = self
+            .narrowed
+            .get(&symbol.id)
+            .cloned()
+            .unwrap_or_else(|| symbol.ty.clone());
+        let members: Vec<Type> = match &current {
+            Type::Union(members) => members.clone(),
+            Type::Nullable(inner) => match &**inner {
+                Type::Union(members) => members.clone(),
+                other => vec![other.clone()],
+            },
+            other => vec![other.clone()],
+        };
+        let mut kept: Vec<Type> = Vec::new();
+        let mut any_literal_field = false;
+        for member in &members {
+            let field_ty = self.try_member_type(member, field);
+            let verdict = match (&field_ty, literal) {
+                (Some(Type::StrLit(value)), Literal::String(wanted)) => {
+                    any_literal_field = true;
+                    Some(value == wanted)
+                }
+                (Some(Type::BoolLit(value)), Literal::Bool(wanted)) => {
+                    any_literal_field = true;
+                    Some(value == wanted)
+                }
+                _ => None,
+            };
+            let keep = match verdict {
+                Some(matches) => matches == equal,
+                None => !equal,
+            };
+            if keep {
+                kept.push(member.clone());
+            }
+        }
+        if !any_literal_field {
+            return;
+        }
+        // The tag comparison itself proves the value is not null in
+        // the branch where it holds; the narrowed type drops `null`.
+        let narrowed = Type::union(kept);
+        self.narrowed.insert(symbol.id, narrowed);
     }
 
     fn narrow_one(&mut self, ident: &Ident, to_null: bool) {
@@ -1765,6 +3509,247 @@ impl Checker {
     }
 }
 
+/// Shallow scan: does this statement mention `this` anywhere?
+fn stmt_uses_this(stmt: &Stmt) -> bool {
+    fn expr_uses_this(expr: &Expr) -> bool {
+        match &expr.kind {
+            ExprKind::This => true,
+            ExprKind::Array(elements) => elements.iter().any(|element| match element {
+                eris_parser::ArrayElement::Expression(inner)
+                | eris_parser::ArrayElement::Spread(inner) => expr_uses_this(inner),
+            }),
+            ExprKind::Object(properties) => properties.iter().any(|property| match property {
+                ObjectProperty::KeyValue { value, .. } => expr_uses_this(value),
+                ObjectProperty::Spread(inner) => expr_uses_this(inner),
+                _ => false,
+            }),
+            ExprKind::Unary { argument, .. } => expr_uses_this(argument),
+            ExprKind::Update { argument, .. } => expr_uses_this(argument),
+            ExprKind::Binary { left, right, .. }
+            | ExprKind::Logical { left, right, .. } => {
+                expr_uses_this(left) || expr_uses_this(right)
+            }
+            ExprKind::Assignment { target, value, .. } => {
+                expr_uses_this(target) || expr_uses_this(value)
+            }
+            ExprKind::Conditional { condition, consequent, alternate } => {
+                expr_uses_this(condition)
+                    || expr_uses_this(consequent)
+                    || expr_uses_this(alternate)
+            }
+            ExprKind::Call { callee, arguments, .. } => {
+                expr_uses_this(callee)
+                    || arguments.iter().any(|argument| match argument {
+                        CallArgument::Expression(inner) | CallArgument::Spread(inner) => {
+                            expr_uses_this(inner)
+                        }
+                    })
+            }
+            ExprKind::Member { object, property, .. } => {
+                expr_uses_this(object)
+                    || match property {
+                        MemberProperty::Computed(index) => expr_uses_this(index),
+                        MemberProperty::Identifier(_) => false,
+                    }
+            }
+            ExprKind::New { callee, arguments, .. } => {
+                expr_uses_this(callee)
+                    || arguments
+                        .as_deref()
+                        .unwrap_or(&[])
+                        .iter()
+                        .any(|argument| match argument {
+                            CallArgument::Expression(inner)
+                            | CallArgument::Spread(inner) => expr_uses_this(inner),
+                        })
+            }
+            ExprKind::Template { expressions, .. } => {
+                expressions.iter().any(expr_uses_this)
+            }
+            _ => false,
+        }
+    }
+    match &stmt.kind {
+        StmtKind::Expression(expr) => expr_uses_this(expr),
+        StmtKind::Return(Some(expr)) => expr_uses_this(expr),
+        StmtKind::Throw(expr) => expr_uses_this(expr),
+        StmtKind::VariableDeclaration(declaration) => declaration
+            .declarations
+            .iter()
+            .any(|declarator| declarator.init.as_ref().map(expr_uses_this).unwrap_or(false)),
+        StmtKind::Block(statements) => statements.iter().any(stmt_uses_this),
+        StmtKind::If { condition, consequent, alternate } => {
+            expr_uses_this(condition)
+                || stmt_uses_this(consequent)
+                || alternate.as_ref().map(|alt| stmt_uses_this(alt)).unwrap_or(false)
+        }
+        _ => false,
+    }
+}
+
+/// Collect the fields a statement sequence definitely assigns
+/// through `this.<field> = ...`, following straight-line flow:
+/// blocks sequence; an `if`/`else` contributes the intersection of
+/// its branches (an `if` without `else` contributes nothing new);
+/// a `try` contributes only its `finally`; loops and `switch`
+/// contribute nothing (their bodies may not run, or may be entered
+/// at any case). Assignments performed by methods the constructor
+/// calls are not tracked (the same rule TypeScript applies).
+fn definite_assignments(
+    statements: &[Stmt],
+    required: &std::collections::HashSet<&str>,
+    assigned: &mut std::collections::HashSet<String>,
+) {
+    for stmt in statements {
+        match &stmt.kind {
+            StmtKind::Expression(expr) => scan_assignments(expr, required, assigned),
+            StmtKind::Block(body) => definite_assignments(body, required, assigned),
+            StmtKind::VariableDeclaration(decl) => {
+                for declarator in &decl.declarations {
+                    if let Some(init) = &declarator.init {
+                        scan_assignments(init, required, assigned);
+                    }
+                }
+            }
+            StmtKind::If { condition, consequent, alternate } => {
+                scan_assignments(condition, required, assigned);
+                if let Some(alternate) = alternate {
+                    let mut then_set = assigned.clone();
+                    definite_assignments(
+                        std::slice::from_ref(consequent.as_ref()),
+                        required,
+                        &mut then_set,
+                    );
+                    let mut else_set = assigned.clone();
+                    definite_assignments(
+                        std::slice::from_ref(alternate.as_ref()),
+                        required,
+                        &mut else_set,
+                    );
+                    *assigned = then_set.intersection(&else_set).cloned().collect();
+                }
+            }
+            StmtKind::Try { finalizer, .. } => {
+                if let Some(finalizer) = finalizer {
+                    definite_assignments(finalizer, required, assigned);
+                }
+            }
+            StmtKind::Return(value) => {
+                if let Some(value) = value {
+                    scan_assignments(value, required, assigned);
+                }
+            }
+            StmtKind::Throw(value) => scan_assignments(value, required, assigned),
+            _ => {}
+        }
+    }
+}
+
+/// Record the `this.<field>` assignments an expression definitely
+/// performs when evaluated. Assignments in straight-line positions
+/// (including call arguments and nested assignment values) count;
+/// conditional branches, logical right-hand sides and nested
+/// function bodies do not (they may never run).
+fn scan_assignments(
+    expr: &Expr,
+    required: &std::collections::HashSet<&str>,
+    assigned: &mut std::collections::HashSet<String>,
+) {
+    match &expr.kind {
+        ExprKind::Assignment { target, value, .. } => {
+            scan_assignments(value, required, assigned);
+            if let ExprKind::Member { object, property, .. } = &target.kind {
+                if let MemberProperty::Identifier(field) = property {
+                    if matches!(object.kind, ExprKind::This)
+                        && required.contains(field.name.as_str())
+                    {
+                        assigned.insert(field.name.clone());
+                    }
+                }
+                scan_assignments(object, required, assigned);
+                if let MemberProperty::Computed(index) = property {
+                    scan_assignments(index, required, assigned);
+                }
+            }
+        }
+        ExprKind::Update { argument, .. } => {
+            if let ExprKind::Member { object, property, .. } = &argument.kind {
+                if let MemberProperty::Identifier(field) = property {
+                    if matches!(object.kind, ExprKind::This)
+                        && required.contains(field.name.as_str())
+                    {
+                        assigned.insert(field.name.clone());
+                    }
+                }
+            }
+        }
+        ExprKind::Call { callee, arguments, .. } => {
+            scan_assignments(callee, required, assigned);
+            for arg in arguments {
+                match arg {
+                    CallArgument::Expression(e) | CallArgument::Spread(e) => {
+                        scan_assignments(e, required, assigned)
+                    }
+                }
+            }
+        }
+        ExprKind::Member { object, property, .. } => {
+            scan_assignments(object, required, assigned);
+            if let MemberProperty::Computed(index) = property {
+                scan_assignments(index, required, assigned);
+            }
+        }
+        ExprKind::Binary { left, right, .. } | ExprKind::Logical { left, right, .. } => {
+            scan_assignments(left, required, assigned);
+            if matches!(expr.kind, ExprKind::Binary { .. }) {
+                scan_assignments(right, required, assigned);
+            }
+        }
+        ExprKind::Unary { argument, .. } => scan_assignments(argument, required, assigned),
+        ExprKind::Conditional { condition, .. } => {
+            scan_assignments(condition, required, assigned)
+        }
+        ExprKind::Array(elements) => {
+            for element in elements {
+                match element {
+                    eris_parser::ArrayElement::Expression(e)
+                    | eris_parser::ArrayElement::Spread(e) => {
+                        scan_assignments(e, required, assigned)
+                    }
+                }
+            }
+        }
+        ExprKind::Object(properties) => {
+            for property in properties {
+                match property {
+                    eris_parser::ObjectProperty::KeyValue { value, .. } => {
+                        scan_assignments(value, required, assigned)
+                    }
+                    eris_parser::ObjectProperty::Spread(e) => {
+                        scan_assignments(e, required, assigned)
+                    }
+                    _ => {}
+                }
+            }
+        }
+        ExprKind::New { arguments: Some(arguments), .. } => {
+            for arg in arguments {
+                match arg {
+                    CallArgument::Expression(e) | CallArgument::Spread(e) => {
+                        scan_assignments(e, required, assigned)
+                    }
+                }
+            }
+        }
+        ExprKind::Template { expressions, .. } => {
+            for e in expressions {
+                scan_assignments(e, required, assigned);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn block_definitely_returns(statements: &[Stmt]) -> bool {
     fn stmt_returns(stmt: &Stmt) -> bool {
         match &stmt.kind {
@@ -1780,6 +3765,27 @@ fn block_definitely_returns(statements: &[Stmt]) -> bool {
                         .as_ref()
                         .map(|h| block_definitely_returns(&h.body))
                         .unwrap_or(true)
+            }
+            StmtKind::Switch { cases, .. } => {
+                // Definite when there is a `default` and every entry
+                // point reaches a return (allowing fallthrough through
+                // cases that do not break).
+                if !cases.iter().any(|case| case.test.is_none()) {
+                    return false;
+                }
+                let mut suffix_returns = false;
+                for case in cases.iter().rev() {
+                    let returns = block_definitely_returns(&case.body);
+                    let breaks = case
+                        .body
+                        .iter()
+                        .any(|stmt| matches!(stmt.kind, StmtKind::Break(_)));
+                    suffix_returns = returns || (!breaks && suffix_returns);
+                    if !suffix_returns {
+                        return false;
+                    }
+                }
+                suffix_returns
             }
             _ => false,
         }
@@ -1848,16 +3854,42 @@ impl Checker {
                         Literal::String(_) if *expected == Type::StringView => {
                             return Type::StringView;
                         }
+                        Literal::String(value) => {
+                            if let Type::StrLit(wanted) = expected {
+                                if wanted == value {
+                                    return Type::StrLit(value.clone());
+                                }
+                            }
+                        }
+                        Literal::Bool(value) => {
+                            if let Type::BoolLit(wanted) = expected {
+                                if wanted == value {
+                                    return Type::BoolLit(*value);
+                                }
+                            }
+                        }
                         _ => {}
                     }
                 }
                 self.literal_type(literal)
             }
             ExprKind::Identifier(ident) => self.check_identifier(ident),
-            ExprKind::This => {
+            ExprKind::This => match self.this_stack.last() {
+                Some(ty) => ty.clone(),
+                None => {
+                    self.error(
+                        expr.span,
+                        "`this` is only available inside a class method, constructor, \
+                         or field initializer",
+                    );
+                    Type::Never
+                }
+            },
+            ExprKind::Super => {
                 self.error(
                     expr.span,
-                    "`this` is only available inside class methods (classes arrive in Phase 6)",
+                    "`super` is only valid as `super(...)` or `super.method(...)` \
+                     inside a derived class",
                 );
                 Type::Never
             }
@@ -1903,7 +3935,23 @@ impl Checker {
             }
             ExprKind::Binary { operator, left, right } => {
                 let left_ty = self.check_expr(left);
-                let right_ty = self.check_expr(right);
+                let right_ty = if *operator == BinaryOperator::InstanceOf {
+                    // The right side of `instanceof` names a class or
+                    // interface; it is not a value expression.
+                    match &right.kind {
+                        ExprKind::Identifier(ident)
+                            if self.class_decls.contains_key(&ident.name)
+                                || self.interface_decls.contains_key(&ident.name) =>
+                        {
+                            let named = Type::Named(ident.name.clone(), Vec::new());
+                            self.expr_types.insert(right.span.start, named.clone());
+                            named
+                        }
+                        _ => self.check_expr(right),
+                    }
+                } else {
+                    self.check_expr(right)
+                };
                 self.binary_result(*operator, &left_ty, &right_ty, expr.span)
             }
             ExprKind::Logical { operator, left, right } => {
@@ -2364,12 +4412,98 @@ impl Checker {
             return Type::Map(Box::new(key_ty), Box::new(value_ty));
         }
 
+        let mut expected_named: Option<Type> = None;
         let expected_fields: Option<Vec<(String, Type)>> = match expected {
             Some(Type::Object(fields)) => Some(fields.clone()),
+            Some(named @ Type::Named(name, args)) => {
+                if self.interface_decls.contains_key(name) {
+                    match self.interface_info(name) {
+                        Some(info) => {
+                            let map = Self::type_arg_map(&info.type_params, args);
+                            expected_named = Some(named.clone());
+                            Some(
+                                info.fields
+                                    .iter()
+                                    .map(|(field_name, field_ty, optional)| {
+                                        let mut ty = Self::subst_type(field_ty, &map);
+                                        if *optional {
+                                            ty = Type::nullable(ty);
+                                        }
+                                        (field_name.clone(), ty)
+                                    })
+                                    .collect(),
+                            )
+                        }
+                        None => None,
+                    }
+                } else if self.class_decls.contains_key(name) {
+                    self.error(
+                        span,
+                        format!(
+                            "class `{name}` values are created with `new`, not with an \
+                             object literal"
+                        ),
+                    );
+                    None
+                } else {
+                    None
+                }
+            }
+            Some(Type::Union(members)) => {
+                // Discriminated-union construction: pick the member
+                // whose literal-typed fields match the literal values
+                // written here, and check against that member's shape.
+                let members = members.clone();
+                let mut chosen: Option<Vec<(String, Type)>> = None;
+                for member in &members {
+                    let Type::Object(fields) = member else {
+                        continue;
+                    };
+                    let mut consistent = true;
+                    for property in properties {
+                        let ObjectProperty::KeyValue { key, value } = property else {
+                            continue;
+                        };
+                        let Some(key_name) = self.object_key_name(key) else {
+                            continue;
+                        };
+                        let Some((_, field_ty)) =
+                            fields.iter().find(|(n, _)| *n == key_name)
+                        else {
+                            consistent = false;
+                            break;
+                        };
+                        let matches = match (&value.kind, field_ty) {
+                            (
+                                ExprKind::Literal(Literal::String(written)),
+                                Type::StrLit(wanted),
+                            ) => written == wanted,
+                            (
+                                ExprKind::Literal(Literal::Bool(written)),
+                                Type::BoolLit(wanted),
+                            ) => written == wanted,
+                            _ => true,
+                        };
+                        if !matches {
+                            consistent = false;
+                            break;
+                        }
+                    }
+                    if consistent {
+                        chosen = Some(fields.clone());
+                        break;
+                    }
+                }
+                chosen
+            }
             _ => None,
         };
         let mut fields: Vec<(String, Type)> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
+        // Fields whose current entry came from a spread: a later
+        // explicit property overrides them (JS semantics), while two
+        // explicit properties with the same name are an error.
+        let mut spread_names: HashSet<String> = HashSet::new();
         for property in properties {
             match property {
                 ObjectProperty::KeyValue { key, value } => {
@@ -2382,11 +4516,12 @@ impl Checker {
                         );
                         continue;
                     };
-                    if !seen.insert(name.clone()) {
+                    if !seen.insert(name.clone()) && !spread_names.remove(&name) {
                         self.error(key_span(key), format!("duplicate object field `{name}`"));
                         self.check_expr(value);
                         continue;
                     }
+                    fields.retain(|(n, _)| *n != name);
                     let field_ty = match expected_fields
                         .as_ref()
                         .and_then(|fields| fields.iter().find(|(n, _)| *n == name))
@@ -2407,10 +4542,11 @@ impl Checker {
                     fields.push((name, field_ty));
                 }
                 ObjectProperty::Shorthand(ident) => {
-                    if !seen.insert(ident.name.clone()) {
+                    if !seen.insert(ident.name.clone()) && !spread_names.remove(&ident.name) {
                         self.error(ident.span, format!("duplicate object field `{}`", ident.name));
                         continue;
                     }
+                    fields.retain(|(n, _)| *n != ident.name);
                     let ty = self.check_identifier(ident);
                     fields.push((ident.name.clone(), ty));
                 }
@@ -2419,23 +4555,12 @@ impl Checker {
                     match spread_ty {
                         Type::Object(spread_fields) => {
                             for (name, ty) in spread_fields {
-                                match fields.iter_mut().find(|(n, _)| *n == name) {
-                                    Some((_, existing)) => {
-                                        if *existing != ty {
-                                            self.error(
-                                                expr.span,
-                                                format!(
-                                                    "spread field `{name}` has type `{ty}`, \
-                                                     conflicting with `{existing}`"
-                                                ),
-                                            );
-                                        }
-                                    }
-                                    None => {
-                                        seen.insert(name.clone());
-                                        fields.push((name, ty));
-                                    }
-                                }
+                                // Later wins: a spread replaces any
+                                // earlier field of the same name.
+                                seen.insert(name.clone());
+                                spread_names.insert(name.clone());
+                                fields.retain(|(n, _)| *n != name);
+                                fields.push((name, ty));
                             }
                         }
                         Type::Never => {}
@@ -2452,10 +4577,11 @@ impl Checker {
                         self.error(key_span(key), "method keys must be literal names");
                         continue;
                     };
-                    if !seen.insert(name.clone()) {
+                    if !seen.insert(name.clone()) && !spread_names.remove(&name) {
                         self.error(key_span(key), format!("duplicate object field `{name}`"));
                         continue;
                     }
+                    fields.retain(|(n, _)| *n != name);
                     let field_expected = expected_fields
                         .as_ref()
                         .and_then(|fields| fields.iter().find(|(n, _)| *n == name))
@@ -2482,7 +4608,7 @@ impl Checker {
                     self.error(span, format!("object literal is missing field `{name}`"));
                 }
             }
-            return Type::Object(expected_fields.clone());
+            return expected_named.unwrap_or(Type::Object(expected_fields.clone()));
         }
         if fields.is_empty() && properties.is_empty() {
             self.error(
@@ -2604,6 +4730,35 @@ impl Checker {
         }
     }
 
+    /// Whether the receiver of a member access declares a field
+    /// with this name — used to scope the read-only `length`/`size`
+    /// guard to the builtin containers and strings (a user field
+    /// with one of those names is assignable). Only simple
+    /// receivers (`this`, a variable) are resolved; anything else
+    /// conservatively counts as not declaring the field.
+    fn receiver_declares_field(&mut self, object: &Expr, name: &str) -> bool {
+        let ty = match &object.kind {
+            ExprKind::This => self.this_stack.last().cloned(),
+            ExprKind::Identifier(ident) => self.lookup(&ident.name).map(|s| s.ty.clone()),
+            _ => None,
+        };
+        let Some(ty) = ty else { return false };
+        match &ty {
+            Type::Object(fields) => fields.iter().any(|(n, _)| n == name),
+            Type::Named(type_name, _) => {
+                let type_name = type_name.clone();
+                if let Some(info) = self.class_info(&type_name) {
+                    info.fields.iter().any(|f| f.name == name)
+                } else if let Some(info) = self.interface_info(&type_name) {
+                    info.fields.iter().any(|(n, _, _)| n == name)
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+
     fn lvalue_type(&mut self, expr: &Expr, purpose: LvaluePurpose) -> Option<Type> {
         match &expr.kind {
             ExprKind::Identifier(ident) => {
@@ -2648,7 +4803,7 @@ impl Checker {
                 self.expr_types.insert(expr.span.start, symbol.ty.clone());
                 Some(symbol.ty)
             }
-            ExprKind::Member { optional, property, .. } => {
+            ExprKind::Member { optional, property, object } => {
                 if *optional {
                     self.error(
                         expr.span,
@@ -2659,7 +4814,13 @@ impl Checker {
                 }
                 let ty = self.check_expr(expr);
                 if let MemberProperty::Identifier(name) = property {
-                    if name.name == "length" || name.name == "size" {
+                    // `length` / `size` are read-only on the builtin
+                    // containers and strings — but a user type may
+                    // declare a field with one of those names, and
+                    // that field is assignable.
+                    if (name.name == "length" || name.name == "size")
+                        && !self.receiver_declares_field(object, &name.name)
+                    {
                         self.error(
                             expr.span,
                             format!("`{}` is read-only and cannot be assigned", name.name),
@@ -2735,6 +4896,26 @@ impl Checker {
         optional: bool,
         span: Span,
     ) -> Type {
+        // Static member access through a class name: `Counter.count`,
+        // `Stack.create` — the class name is not a value, so it is
+        // resolved here instead of by `check_expr`.
+        if let ExprKind::Identifier(ident) = &object.kind {
+            if self.lookup(&ident.name).is_none() && self.class_decls.contains_key(&ident.name) {
+                let class_name = ident.name.clone();
+                self.expr_types
+                    .insert(object.span.start, Type::Named(class_name.clone(), Vec::new()));
+                return match property {
+                    MemberProperty::Identifier(member) => {
+                        self.static_member_type(&class_name, &member.name, span)
+                    }
+                    MemberProperty::Computed(index) => {
+                        self.check_expr(index);
+                        self.error(span, "static members are accessed by name");
+                        Type::Never
+                    }
+                };
+            }
+        }
         let object_ty = self.check_expr(object);
         let (effective, wrap) = self.unwrap_chain(&object_ty, optional, object, span);
         let result = match property {
@@ -2753,6 +4934,21 @@ impl Checker {
         }
     }
 
+    /// The type of a static field or method of a class.
+    fn static_member_type(&mut self, class_name: &str, member: &str, span: Span) -> Type {
+        let Some(info) = self.class_info(class_name) else {
+            return Type::Never;
+        };
+        if let Some((_, field_ty)) = info.static_fields.iter().find(|(n, _)| n == member) {
+            return field_ty.clone();
+        }
+        if let Some(sig) = info.statics.get(member) {
+            return sig.as_type();
+        }
+        self.error(span, format!("class `{class_name}` has no static member `{member}`"));
+        Type::Never
+    }
+
     fn member_field_type(&mut self, ty: &Type, name: &str, span: Span) -> Type {
         if *ty == Type::Never {
             return Type::Never;
@@ -2761,6 +4957,118 @@ impl Checker {
             return sig.as_type();
         }
         match ty {
+            Type::Named(type_name, args) => {
+                let type_name = type_name.clone();
+                let args = args.clone();
+                if self.class_decls.contains_key(&type_name)
+                    || self.interface_decls.contains_key(&type_name)
+                {
+                    if let Some(member_ty) = self.try_member_type(ty, name) {
+                        return member_ty;
+                    }
+                    // A static member reached through an instance
+                    // (including `this.`): name the fix instead of a
+                    // bare "no member" error.
+                    if self.class_decls.contains_key(&type_name) {
+                        if let Some(info) = self.class_info(&type_name) {
+                            if info.statics.contains_key(name)
+                                || info.static_fields.iter().any(|(n, _)| n == name)
+                            {
+                                self.error(
+                                    span,
+                                    format!(
+                                        "`{name}` is a static member of class \
+                                         `{type_name}`; access it through the class \
+                                         name as `{type_name}.{name}`, not through \
+                                         `this` or an instance"
+                                    ),
+                                );
+                                return Type::Never;
+                            }
+                        }
+                    }
+                    return self.unknown_member(ty, name, span);
+                }
+                match type_name.as_str() {
+                    "::console" => match name {
+                        "log" | "error" | "warn" => {
+                            Type::Function(Vec::new(), Box::new(Type::Void))
+                        }
+                        _ => self.unknown_member(ty, name, span),
+                    },
+                    "::math" => match math_signature(name) {
+                        Some(_) => math_member_type(name),
+                        None => self.unknown_member(ty, name, span),
+                    },
+                    "::json" => match name {
+                        "parse" => Type::Function(vec![Type::String], Box::new(Type::Never)),
+                        "stringify" => {
+                            Type::Function(vec![Type::String], Box::new(Type::String))
+                        }
+                        _ => self.unknown_member(ty, name, span),
+                    },
+                    _ => self.unknown_member(ty, name, span),
+                }
+            }
+            Type::Union(members) => {
+                // A member may be read from a union without narrowing
+                // only when every member has it: with the same type,
+                // or with literal types (the tag field), whose union
+                // is the result.
+                let members = members.clone();
+                let mut found: Vec<Type> = Vec::new();
+                for member in &members {
+                    match self.try_member_type(member, name) {
+                        Some(member_ty) => found.push(member_ty),
+                        None => {
+                            self.error(
+                                span,
+                                format!(
+                                    "member `{name}` is not present on every member of \
+                                     `{ty}`; narrow the union first (for example with a \
+                                     tag check)"
+                                ),
+                            );
+                            return Type::Never;
+                        }
+                    }
+                }
+                let first = found[0].clone();
+                if found.iter().all(|ty| *ty == first) {
+                    return first;
+                }
+                if found
+                    .iter()
+                    .all(|ty| matches!(ty, Type::StrLit(_) | Type::BoolLit(_)))
+                {
+                    return Type::union(found);
+                }
+                self.error(
+                    span,
+                    format!(
+                        "member `{name}` has different types across the members of `{ty}`; \
+                         narrow the union first"
+                    ),
+                );
+                Type::Never
+            }
+            Type::StrLit(_) => {
+                if name == "length" {
+                    Type::Int64
+                } else {
+                    self.unknown_member(ty, name, span)
+                }
+            }
+            Type::TypeVar(name) => {
+                self.error(
+                    span,
+                    format!(
+                        "cannot access member `{name}` of the generic type parameter \
+                         `{name}`; constrain it or use a concrete type"
+                    ),
+                );
+                Type::Never
+            }
             Type::Object(fields) => match fields.iter().find(|(n, _)| n == name) {
                 Some((_, field_ty)) => field_ty.clone(),
                 None => {
@@ -2804,25 +5112,6 @@ impl Checker {
                     self.unknown_member(ty, name, span)
                 }
             }
-            Type::Named(marker, _) if marker == "::console" => match name {
-                "log" | "error" | "warn" => {
-                    Type::Function(Vec::new(), Box::new(Type::Void))
-                }
-                _ => self.unknown_member(ty, name, span),
-            },
-            Type::Named(marker, _) if marker == "::math" => {
-                match math_signature(name) {
-                    Some(_) => math_member_type(name),
-                    None => self.unknown_member(ty, name, span),
-                }
-            }
-            Type::Named(marker, _) if marker == "::json" => match name {
-                "parse" => Type::Function(vec![Type::String], Box::new(Type::Never)),
-                "stringify" => {
-                    Type::Function(vec![Type::String], Box::new(Type::String))
-                }
-                _ => self.unknown_member(ty, name, span),
-            },
             _ => self.unknown_member(ty, name, span),
         }
     }
@@ -2906,6 +5195,19 @@ impl Checker {
                 self.error(span, "a `Map` is read with `.get(key)`, not with an index");
                 Type::Never
             }
+            Type::Named(..) => match &index.kind {
+                ExprKind::Literal(Literal::String(key)) => {
+                    let key = key.clone();
+                    self.member_field_type(ty, &key, span)
+                }
+                _ => {
+                    self.error(
+                        span,
+                        "a class or interface value can only be indexed with a literal key",
+                    );
+                    Type::Never
+                }
+            },
             _ => {
                 self.error(span, format!("type `{ty}` cannot be indexed"));
                 Type::Never
@@ -2927,11 +5229,12 @@ impl Checker {
                 })
                 .collect(),
             ret,
+            type_params: Vec::new(),
         };
         let req = |ty: Type| (ty, false, false);
         let opt = |ty: Type| (ty, true, false);
         match ty {
-            Type::String | Type::StringView => match name {
+            Type::String | Type::StringView | Type::StrLit(_) => match name {
                 "charAt" => Some(sig(vec![req(Type::Int64)], Type::String)),
                 "at" => Some(sig(
                     vec![req(Type::Int64)],
@@ -3060,6 +5363,37 @@ fn compound_binary(operator: AssignmentOperator) -> BinaryOperator {
     }
 }
 
+/// The identifier a pattern binds directly, or an empty string for a
+/// destructuring pattern (used for signature parameter names).
+fn pattern_name(pattern: &Pattern) -> String {
+    match pattern {
+        Pattern::Identifier(ident) => ident.name.clone(),
+        _ => String::new(),
+    }
+}
+
+/// The first identifier a pattern binds (for error messages).
+fn pattern_first_name(pattern: &Pattern) -> String {
+    match pattern {
+        Pattern::Identifier(ident) => ident.name.clone(),
+        Pattern::Array(elements) => elements
+            .iter()
+            .find_map(|element| match element {
+                PatternElem::Pattern { pattern, .. } => Some(pattern_first_name(pattern)),
+                PatternElem::Rest(inner) => Some(pattern_first_name(inner)),
+                PatternElem::Hole => None,
+            })
+            .unwrap_or_else(|| "value".to_string()),
+        Pattern::Object(properties) => properties
+            .iter()
+            .find_map(|property| match property {
+                PatternProp::Field { pattern, .. } => Some(pattern_first_name(pattern)),
+                PatternProp::Rest(ident) => Some(ident.name.clone()),
+            })
+            .unwrap_or_else(|| "value".to_string()),
+    }
+}
+
 fn key_span(key: &ObjectKey) -> Span {
     match key {
         ObjectKey::Identifier(_, span)
@@ -3168,38 +5502,104 @@ impl Checker {
                 return Type::Error;
             }
         }
+        // `super(...)` and `super.method(...)` inside a derived class.
+        if matches!(callee.kind, ExprKind::Super) {
+            return self.check_super_ctor_call(arguments, span);
+        }
+        if let ExprKind::Member { object, property: MemberProperty::Identifier(name), .. } =
+            &callee.kind
+        {
+            if matches!(object.kind, ExprKind::Super) {
+                return self.check_super_method_call(&name.name, arguments, span);
+            }
+        }
+
+        // A declared function is validated against its full signature,
+        // which (unlike `Type::Function`) knows optional/default/rest
+        // parameters. Generic functions go through instantiation.
+        if let ExprKind::Identifier(ident) = &callee.kind {
+            if let Some(symbol) = self.lookup(&ident.name).cloned() {
+                if let Some(sig) = symbol.fn_sig.clone() {
+                    self.check_expr(callee);
+                    if !sig.type_params.is_empty() {
+                        return self.check_generic_call(
+                            &sig,
+                            symbol.decl_span,
+                            type_args,
+                            arguments,
+                            span,
+                        );
+                    }
+                    if !type_args.is_empty() {
+                        self.error(
+                            span,
+                            format!("`{}` is not a generic function", ident.name),
+                        );
+                        for arg in type_args {
+                            self.resolve_type(arg);
+                        }
+                    }
+                    if optional {
+                        self.error(
+                            span,
+                            format!(
+                                "optional call (`?.()`) requires a nullable function, \
+                                 found `{}`",
+                                sig.as_type()
+                            ),
+                        );
+                    }
+                    self.validate_arguments(&sig, arguments, span);
+                    return sig.ret.clone();
+                }
+            }
+        }
         if !type_args.is_empty() {
             self.error(
                 span,
-                "generic call type arguments are only resolved for builtins such as \
-                 `JSON.parse<T>` in this phase; generic functions arrive in Phase 6",
+                "generic call type arguments are only supported for generic \
+                 functions and builtins such as `JSON.parse<T>`",
             );
             for arg in type_args {
                 self.resolve_type(arg);
             }
         }
 
-        // A declared function is validated against its full signature,
-        // which (unlike `Type::Function`) knows optional/default/rest
-        // parameters.
-        if let ExprKind::Identifier(ident) = &callee.kind {
-            if let Some(sig) = self
-                .lookup(&ident.name)
-                .and_then(|symbol| symbol.fn_sig.clone())
-            {
-                self.check_expr(callee);
-                if optional {
-                    self.error(
-                        span,
-                        format!(
-                            "optional call (`?.()`) requires a nullable function, \
-                             found `{}`",
-                            sig.as_type()
-                        ),
+        // Static method call through a class name.
+        if let ExprKind::Member { object, property: MemberProperty::Identifier(name), .. } =
+            &callee.kind
+        {
+            if let ExprKind::Identifier(object_ident) = &object.kind {
+                if self.lookup(&object_ident.name).is_none()
+                    && self.class_decls.contains_key(&object_ident.name)
+                {
+                    let class_name = object_ident.name.clone();
+                    self.expr_types.insert(
+                        object.span.start,
+                        Type::Named(class_name.clone(), Vec::new()),
                     );
+                    let info = self.class_info(&class_name);
+                    match info.and_then(|info| info.statics.get(&name.name).cloned()) {
+                        Some(sig) => {
+                            self.expr_types.insert(callee.span.start, sig.as_type());
+                            self.validate_arguments(&sig, arguments, span);
+                            return sig.ret.clone();
+                        }
+                        None => {
+                            self.error(
+                                callee.span,
+                                format!(
+                                    "class `{class_name}` has no static method `{}`",
+                                    name.name
+                                ),
+                            );
+                            for argument in arguments {
+                                self.check_argument_plain(argument);
+                            }
+                            return Type::Never;
+                        }
+                    }
                 }
-                self.validate_arguments(&sig, arguments, span);
-                return sig.ret.clone();
             }
         }
 
@@ -3218,6 +5618,11 @@ impl Checker {
                 return Type::Never;
             }
             if let Some(sig) = self.method_signature(&effective, &name.name) {
+                self.expr_types.insert(callee.span.start, sig.as_type());
+                self.validate_arguments(&sig, arguments, span);
+                return if wrap { Type::nullable(sig.ret.clone()) } else { sig.ret.clone() };
+            }
+            if let Some(sig) = self.named_method(&effective, &name.name) {
                 self.expr_types.insert(callee.span.start, sig.as_type());
                 self.validate_arguments(&sig, arguments, span);
                 return if wrap { Type::nullable(sig.ret.clone()) } else { sig.ret.clone() };
@@ -3256,6 +5661,238 @@ impl Checker {
             }
         };
         self.call_function_type(&effective, arguments, optional, callee, span, wrap)
+    }
+
+    /// The parent class type of the class whose member is being
+    /// checked (from the top of the `this` stack), if it has one.
+    fn current_parent(&mut self) -> Option<(String, Type)> {
+        let this_ty = self.this_stack.last()?.clone();
+        let Type::Named(class_name, _) = &this_ty else {
+            return None;
+        };
+        let class_name = class_name.clone();
+        let info = self.class_info(&class_name)?;
+        let map = Self::type_arg_map(
+            &info.type_params,
+            &match &this_ty {
+                Type::Named(_, args) => args.clone(),
+                _ => Vec::new(),
+            },
+        );
+        info.extends
+            .as_ref()
+            .map(|extends| (class_name, Self::subst_type(extends, &map)))
+    }
+
+    fn check_super_ctor_call(&mut self, arguments: &[CallArgument], span: Span) -> Type {
+        match self.current_parent() {
+            Some((_, parent_ty)) => {
+                let Type::Named(parent_name, parent_args) = &parent_ty else {
+                    unreachable!()
+                };
+                let parent_name = parent_name.clone();
+                let parent_args = parent_args.clone();
+                match self.class_info(&parent_name) {
+                    Some(info) => {
+                        let map = Self::type_arg_map(&info.type_params, &parent_args);
+                        let sig = Self::subst_sig(&info.ctor, &map);
+                        self.validate_arguments(&sig, arguments, span);
+                    }
+                    None => {
+                        for argument in arguments {
+                            self.check_argument_plain(argument);
+                        }
+                    }
+                }
+            }
+            None => {
+                self.error(
+                    span,
+                    "`super(...)` is only valid in the constructor of a derived class",
+                );
+                for argument in arguments {
+                    self.check_argument_plain(argument);
+                }
+            }
+        }
+        Type::Void
+    }
+
+    fn check_super_method_call(
+        &mut self,
+        name: &str,
+        arguments: &[CallArgument],
+        span: Span,
+    ) -> Type {
+        match self.current_parent() {
+            Some((_, parent_ty)) => {
+                match self.named_method(&parent_ty, name) {
+                    Some(sig) => {
+                        self.validate_arguments(&sig, arguments, span);
+                        sig.ret.clone()
+                    }
+                    None => {
+                        self.error(
+                            span,
+                            format!("the parent class has no method `{name}`"),
+                        );
+                        for argument in arguments {
+                            self.check_argument_plain(argument);
+                        }
+                        Type::Never
+                    }
+                }
+            }
+            None => {
+                self.error(span, "`super` is only valid inside a derived class");
+                for argument in arguments {
+                    self.check_argument_plain(argument);
+                }
+                Type::Never
+            }
+        }
+    }
+
+    /// A call to a generic function: type arguments come from the
+    /// explicit list or are inferred by unifying parameter types with
+    /// argument types. The instantiation is recorded for codegen's
+    /// monomorphisation.
+    fn check_generic_call(
+        &mut self,
+        sig: &FnSig,
+        decl_span: Option<usize>,
+        type_args: &[TypeExpr],
+        arguments: &[CallArgument],
+        span: Span,
+    ) -> Type {
+        let mut subst: HashMap<String, Type> = HashMap::new();
+        if !type_args.is_empty() {
+            if type_args.len() != sig.type_params.len() {
+                self.error(
+                    span,
+                    format!(
+                        "expected {} type argument(s), found {}",
+                        sig.type_params.len(),
+                        type_args.len()
+                    ),
+                );
+            }
+            for (param, arg) in sig.type_params.iter().zip(type_args.iter()) {
+                let resolved = self.resolve_type(arg);
+                subst.insert(param.clone(), resolved);
+            }
+        }
+        // Check the arguments once, keeping their types for inference
+        // and validation.
+        let mut arg_tys: Vec<Option<Type>> = Vec::new();
+        for argument in arguments {
+            match argument {
+                CallArgument::Expression(expr) => {
+                    arg_tys.push(Some(self.check_expr(expr)));
+                }
+                CallArgument::Spread(expr) => {
+                    let spread_ty = self.check_expr(expr);
+                    arg_tys.push(match spread_ty {
+                        Type::Array(inner) => Some(*inner),
+                        _ => None,
+                    });
+                }
+            }
+        }
+        if subst.len() < sig.type_params.len() {
+            let rest_index = sig.params.iter().position(|param| param.rest);
+            for (index, arg_ty) in arg_tys.iter().enumerate() {
+                let Some(arg_ty) = arg_ty else { continue };
+                let pattern = match rest_index {
+                    Some(rest) if index >= rest => match &sig.params[rest].ty {
+                        Type::Array(inner) => (**inner).clone(),
+                        other => other.clone(),
+                    },
+                    _ => match sig.params.get(index) {
+                        Some(param) => param.ty.clone(),
+                        None => continue,
+                    },
+                };
+                self.unify(&pattern, arg_ty, &mut subst);
+            }
+        }
+        let mut complete = true;
+        for param in &sig.type_params {
+            if !subst.contains_key(param) {
+                self.error(
+                    span,
+                    format!(
+                        "cannot infer the type argument `{param}`; write it explicitly, \
+                         for example `f<{param}>(...)` with a concrete type"
+                    ),
+                );
+                complete = false;
+            }
+        }
+        if !complete {
+            return Type::Never;
+        }
+        let ordered: Vec<Type> = sig
+            .type_params
+            .iter()
+            .map(|param| subst[param].clone())
+            .collect();
+        let concrete = Self::subst_sig(sig, &Self::type_arg_map(&sig.type_params, &ordered));
+        // Validate arity and argument types against the substituted
+        // signature (the arguments were already checked above).
+        let rest_index = concrete.params.iter().position(|param| param.rest);
+        let required = concrete
+            .params
+            .iter()
+            .take_while(|param| !param.optional && !param.rest)
+            .count();
+        let plain_count = arguments
+            .iter()
+            .filter(|arg| matches!(arg, CallArgument::Expression(_)))
+            .count();
+        // A spread argument supplies a runtime number of arguments,
+        // so static arity checks do not apply.
+        let has_spread = arguments
+            .iter()
+            .any(|arg| matches!(arg, CallArgument::Spread(_)));
+        if !has_spread && plain_count < required {
+            self.error(
+                span,
+                format!("too few arguments: expected at least {required}, found {plain_count}"),
+            );
+        }
+        if !has_spread && rest_index.is_none() && plain_count > concrete.params.len() {
+            self.error(
+                span,
+                format!(
+                    "too many arguments: expected at most {}, found {plain_count}",
+                    concrete.params.len()
+                ),
+            );
+        }
+        for (index, (argument, arg_ty)) in arguments.iter().zip(arg_tys.iter()).enumerate() {
+            let expected = match rest_index {
+                Some(rest) if index >= rest => match &concrete.params[rest].ty {
+                    Type::Array(inner) => Some((**inner).clone()),
+                    other => Some(other.clone()),
+                },
+                _ => concrete.params.get(index).map(|param| param.ty.clone()),
+            };
+            if let (CallArgument::Expression(expr), Some(actual), Some(expected)) =
+                (argument, arg_ty, &expected)
+            {
+                if *actual != Type::Never && !self.arg_assignable(actual, expected) {
+                    self.error(
+                        expr.span,
+                        format!("argument: expected `{expected}`, found `{actual}`"),
+                    );
+                }
+            }
+        }
+        if let Some(decl_span) = decl_span {
+            self.generic_calls.insert(span.start, (decl_span, ordered));
+        }
+        concrete.ret.clone()
     }
 
     fn call_function_type(
@@ -3301,7 +5938,7 @@ impl Checker {
 
     /// Argument assignability for calls: like `is_assignable`, plus a
     /// read-only string view may be passed where an owned string is read.
-    fn arg_assignable(&self, actual: &Type, expected: &Type) -> bool {
+    fn arg_assignable(&mut self, actual: &Type, expected: &Type) -> bool {
         self.is_assignable(actual, expected)
             || (*expected == Type::String && *actual == Type::StringView)
     }
@@ -3322,7 +5959,12 @@ impl Checker {
             .iter()
             .filter(|arg| matches!(arg, CallArgument::Expression(_)))
             .count();
-        if plain_count < required {
+        // A spread argument supplies a runtime number of arguments,
+        // so static arity checks do not apply.
+        let has_spread = arguments
+            .iter()
+            .any(|arg| matches!(arg, CallArgument::Spread(_)));
+        if !has_spread && plain_count < required {
             self.error(
                 span,
                 format!(
@@ -3330,7 +5972,7 @@ impl Checker {
                 ),
             );
         }
-        if rest_index.is_none() && plain_count > sig.params.len() {
+        if !has_spread && rest_index.is_none() && plain_count > sig.params.len() {
             self.error(
                 span,
                 format!(
@@ -3577,8 +6219,123 @@ impl Checker {
                 }
                 _ => {}
             }
-            // A capitalised unknown name is a user class whose declaration
-            // arrives in Phase 6; keep it as a nominal type for now.
+            // Construction of a declared class: validate the arguments
+            // against the (substituted) constructor signature. Type
+            // arguments come from the explicit list or are inferred
+            // from the constructor arguments.
+            if self.class_decls.contains_key(&ident.name) {
+                let class_name = ident.name.clone();
+                let Some(info) = self.class_info(&class_name) else {
+                    return Type::Never;
+                };
+                let mut subst: HashMap<String, Type> = HashMap::new();
+                if !type_args.is_empty() {
+                    if type_args.len() != info.type_params.len() {
+                        self.error(
+                            span,
+                            format!(
+                                "`{class_name}` expects {} type argument(s), found {}",
+                                info.type_params.len(),
+                                type_args.len()
+                            ),
+                        );
+                    }
+                    for (param, arg) in info.type_params.iter().zip(type_args.iter()) {
+                        let resolved = self.resolve_type(arg);
+                        subst.insert(param.clone(), resolved);
+                    }
+                }
+                let ctor = Self::subst_sig(&info.ctor, &subst);
+                if subst.len() < info.type_params.len() {
+                    // Infer the remaining arguments from the arguments
+                    // themselves: check them plainly, unify, then
+                    // validate against the final signature.
+                    let mut arg_tys: Vec<Type> = Vec::new();
+                    for argument in args {
+                        match argument {
+                            CallArgument::Expression(expr) => {
+                                arg_tys.push(self.check_expr(expr));
+                            }
+                            CallArgument::Spread(expr) => {
+                                self.check_expr(expr);
+                                arg_tys.push(Type::Never);
+                            }
+                        }
+                    }
+                    for (index, arg_ty) in arg_tys.iter().enumerate() {
+                        if let Some(param) = info.ctor.params.get(index) {
+                            self.unify(&param.ty, arg_ty, &mut subst);
+                        }
+                    }
+                    for param in &info.type_params {
+                        if !subst.contains_key(param) {
+                            self.error(
+                                span,
+                                format!(
+                                    "cannot infer the type argument `{param}` of \
+                                     `{class_name}`; write it explicitly, for example \
+                                     `new {class_name}<...>(...)`"
+                                ),
+                            );
+                            subst.insert(param.clone(), Type::Never);
+                        }
+                    }
+                    let ordered: Vec<Type> = info
+                        .type_params
+                        .iter()
+                        .map(|param| subst[param].clone())
+                        .collect();
+                    let concrete = Self::subst_sig(
+                        &info.ctor,
+                        &Self::type_arg_map(&info.type_params, &ordered),
+                    );
+                    for (index, (argument, arg_ty)) in
+                        args.iter().zip(arg_tys.iter()).enumerate()
+                    {
+                        if let (CallArgument::Expression(expr), Some(param)) =
+                            (argument, concrete.params.get(index))
+                        {
+                            if *arg_ty != Type::Never
+                                && !self.arg_assignable(arg_ty, &param.ty)
+                            {
+                                self.error(
+                                    expr.span,
+                                    format!(
+                                        "argument: expected `{}`, found `{arg_ty}`",
+                                        param.ty
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                    let ty = Type::Named(class_name.clone(), ordered);
+                    self.expr_types.insert(callee.span.start, ty.clone());
+                    return ty;
+                }
+                let ordered: Vec<Type> = info
+                    .type_params
+                    .iter()
+                    .map(|param| subst[param].clone())
+                    .collect();
+                let ty = Type::Named(class_name.clone(), ordered);
+                self.expr_types.insert(callee.span.start, ty.clone());
+                self.validate_arguments(&ctor, args, span);
+                return ty;
+            }
+            if self.interface_decls.contains_key(&ident.name) {
+                self.error(
+                    span,
+                    format!(
+                        "`{}` is an interface; it cannot be constructed with `new`",
+                        ident.name
+                    ),
+                );
+                for argument in args {
+                    self.check_argument_plain(argument);
+                }
+                return Type::Never;
+            }
+            // A capitalised unknown name is kept as a nominal type.
             if self.lookup(&ident.name).is_none()
                 && ident.name.chars().next().map(|c| c.is_uppercase()).unwrap_or(false)
             {
@@ -3599,10 +6356,7 @@ impl Checker {
         if callee_ty != Type::Never {
             self.error(
                 span,
-                format!(
-                    "`{callee_ty}` cannot be constructed with `new` yet; class \
-                     constructors arrive in Phase 6"
-                ),
+                format!("`{callee_ty}` cannot be constructed with `new`"),
             );
         }
         Type::Never
@@ -3844,6 +6598,344 @@ mod tests {
             }
             const v = maybe(true);
             if (v !== null) { const n: int = v; }
+            "#,
+        );
+    }
+
+    #[test]
+    // ---------------- Phase 6 ----------------
+
+    #[test]
+    fn classes_and_interfaces_check() {
+        assert_ok(
+            r#"
+            interface Shape { area(): float64; name: string }
+            class Circle implements Shape {
+              radius: float64 = 0;
+              name: string = "circle";
+              constructor(r: float64) { this.radius = r; }
+              area(): float64 { return 3.25 * this.radius * this.radius; }
+            }
+            const c = new Circle(2.0);
+            const s: Shape = c;
+            const a: float64 = s.area();
+            const n: string = c.name;
+            "#,
+        );
+        // Structural conformance without an implements clause.
+        assert_ok(
+            r#"
+            interface Named { name: string }
+            const value: Named = { name: "x" };
+            class Thing { name: string = "t"; }
+            const thing: Named = new Thing();
+            "#,
+        );
+        assert_err(
+            r#"
+            interface Shape { area(): float64 }
+            class Blob implements Shape { size: int = 0; }
+            "#,
+            "does not conform",
+        );
+        assert_err(
+            "class A { x: int = 0; } const a = new A(1);",
+            "too many arguments",
+        );
+    }
+
+    #[test]
+    fn inheritance_and_super_check() {
+        assert_ok(
+            r#"
+            class Animal {
+              name: string = "";
+              constructor(n: string) { this.name = n; }
+              speak(): string { return "..."; }
+            }
+            class Dog extends Animal {
+              constructor(n: string) { super(n); }
+              speak(): string { return "woof " + super.speak(); }
+            }
+            const d: Animal = new Dog("rex");
+            const text: string = d.speak();
+            "#,
+        );
+        assert_err(
+            r#"
+            class Animal { constructor(n: string) {} }
+            class Dog extends Animal { constructor() {} }
+            "#,
+            "must call `super(...)`",
+        );
+    }
+
+    #[test]
+    fn generic_functions_and_classes_check() {
+        assert_ok(
+            r#"
+            function identity<T>(value: T): T { return value; }
+            const n: int = identity(41);
+            const s: string = identity<string>("x");
+            class Stack<T> {
+              items: T[] = [];
+              push(v: T): void { this.items.push(v); }
+              pop(): T? { return this.items.pop(); }
+            }
+            const stack = new Stack<int>();
+            stack.push(1);
+            const top = stack.pop();
+            if (top !== null) { const v: int = top; }
+            "#,
+        );
+        assert_err(
+            "function identity<T>(value: T): T { return value; } const n: string = identity(41);",
+            "expected `string`, found `int64`",
+        );
+        assert_err(
+            "class Stack<T> { items: T[] = []; } const s = new Stack();",
+            "cannot infer the type argument",
+        );
+    }
+
+    #[test]
+    fn discriminated_union_narrowing_checks() {
+        assert_ok(
+            r#"
+            type Event =
+              | { kind: "message", text: string }
+              | { kind: "join", user: string };
+            function describe(event: Event): string {
+              if (event.kind === "message") {
+                return event.text;
+              }
+              return event.user;
+            }
+            function viaSwitch(event: Event): string {
+              switch (event.kind) {
+                case "message": return event.text;
+                default: return event.user;
+              }
+            }
+            const e: Event = { kind: "join", user: "sofia" };
+            "#,
+        );
+        assert_err(
+            r#"
+            type Event =
+              | { kind: "message", text: string }
+              | { kind: "join", user: string };
+            function bad(event: Event): string { return event.text; }
+            "#,
+            "not present on every member",
+        );
+    }
+
+    #[test]
+    fn destructuring_and_rest_check() {
+        assert_ok(
+            r#"
+            const pair: [string, int] = ["a", 1];
+            const [label, count] = pair;
+            const n: int = count;
+            const user = { name: "sofia", score: 10 };
+            const { name, score: points } = user;
+            const p: int = points;
+            function sum(first: int, ...rest: int[]): int {
+              let total = first;
+              for (const v of rest) { total += v; }
+              return total;
+            }
+            const total: int = sum(1, 2, 3);
+            function head([first]: int[]): int { return first; }
+            "#,
+        );
+        assert_err(
+            "const [a, b] = 42;",
+            "cannot destructure",
+        );
+    }
+
+    #[test]
+    fn statics_and_this_rules() {
+        assert_ok(
+            r#"
+            class Counter {
+              static count: int = 0;
+              static bump(): int { Counter.count += 1; return Counter.count; }
+              value: int = 0;
+              inc(): void { this.value += 1; }
+            }
+            const c: int = Counter.bump();
+            "#,
+        );
+        assert_err("const x = this;", "`this` is only available");
+        assert_err(
+            "class A { static bad(): int { return this.x; } x: int = 0; }",
+            "`this` is only available",
+        );
+    }
+
+    #[test]
+    fn static_members_through_this_are_an_error() {
+        // The user's pinned class shape: statics are reached through
+        // the class name, never through `this` or an instance.
+        assert_ok(
+            r#"
+            class Xx {
+              static aaa: int = 5;
+              bbb: string;
+              ccc: int = 6;
+              constructor() {
+                this.bbb = "hello";
+                console.log(this.plus());
+              }
+              plus(): int {
+                return Xx.aaa + this.ccc;
+              }
+            }
+            const x = new Xx();
+            "#,
+        );
+        assert_err(
+            "class A { static n: int = 1; m(): int { return this.n; } }",
+            "is a static member of class `A`; access it through the class name as `A.n`",
+        );
+        assert_err(
+            "class A { static n: int = 1; m(): void { this.n = 2; } }",
+            "is a static member of class `A`",
+        );
+        assert_err(
+            "class A { static n: int = 1; } const a = new A(); const v: int = a.n;",
+            "is a static member of class `A`",
+        );
+        // Static fields are writable through the class name.
+        assert_ok(
+            "class A { static n: int = 1; } A.n = 2; const v: int = A.n;",
+        );
+    }
+
+    #[test]
+    fn field_definite_assignment() {
+        // Assigned in the constructor: fine.
+        assert_ok("class A { x: string; constructor() { this.x = \"a\"; } }");
+        // Never assigned: an error naming the remedies.
+        assert_err(
+            "class A { x: string; constructor() {} }",
+            "field `x` is not definitely assigned in the constructor",
+        );
+        // No constructor at all: also an error.
+        assert_err(
+            "class A { x: string; }",
+            "field `x` has no initializer and the class has no constructor",
+        );
+        // Nullable and optional fields may stay unassigned (null).
+        assert_ok("class A { x: string?; constructor() {} }");
+        assert_ok("class A { x?: string; constructor() {} }");
+        assert_ok("class A { x: string?; }");
+        // An initializer counts as assignment.
+        assert_ok("class A { x: int = 0; }");
+        // Assignment in both branches of an if/else counts...
+        assert_ok(
+            r#"
+            class A {
+              x: string;
+              constructor(flag: bool) {
+                if (flag) { this.x = "a"; } else { this.x = "b"; }
+              }
+            }
+            "#,
+        );
+        // ...assignment in only one branch does not.
+        assert_err(
+            r#"
+            class A {
+              x: string;
+              constructor(flag: bool) {
+                if (flag) { this.x = "a"; }
+              }
+            }
+            "#,
+            "not definitely assigned",
+        );
+        // Assignment inside a loop body does not count (it may not run).
+        assert_err(
+            r#"
+            class A {
+              x: string;
+              constructor() {
+                for (let i = 0; i < 1; i++) { this.x = "a"; }
+              }
+            }
+            "#,
+            "not definitely assigned",
+        );
+        // Inherited fields are the parent constructor's business.
+        assert_ok(
+            r#"
+            class P { x: string; constructor() { this.x = "p"; } }
+            class C extends P { y: int = 1; constructor() { super(); } }
+            "#,
+        );
+    }
+
+    #[test]
+    fn method_return_types_infer_like_functions() {
+        // An unannotated method's return type is inferred, and other
+        // methods may call it regardless of declaration order.
+        assert_ok(
+            r#"
+            class Calc {
+              a(): int { return this.b() + 1; }
+              b() { return 41; }
+            }
+            const c = new Calc();
+            const v: int = c.b();
+            "#,
+        );
+    }
+
+    #[test]
+    fn stringview_assigns_to_string() {
+        // A view may be copied into an owned string (e.g. a slice
+        // result stored in a string variable or field).
+        assert_ok(
+            r#"
+            let s = "abcdef";
+            s = s.slice(1, 3);
+            const t: string = "hello".slice(0, 2);
+            class Holder { text: string = ""; set(v: string): void { this.text = v; } }
+            const h = new Holder();
+            h.set("xyz".slice(0, 1));
+            "#,
+        );
+    }
+
+    #[test]
+    fn user_size_field_is_assignable_but_builtin_length_is_not() {
+        assert_ok(
+            r#"
+            class Style { size: int; constructor(size: int) { this.size = size; } }
+            const st = new Style(3);
+            st.size = 9;
+            "#,
+        );
+        assert_err("const a = [1, 2]; a.length = 5;", "read-only");
+        assert_err(
+            "const m = new Map<string, int>(); m.size = 5;",
+            "read-only",
+        );
+    }
+
+    #[test]
+    fn spread_call_arity_is_dynamic() {
+        // A spread supplies a runtime number of arguments, so the
+        // static too-few/too-many checks do not fire.
+        assert_ok(
+            r#"
+            function sum(first: int, ...rest: int[]): int { return first; }
+            const v = sum(...[5, 6]);
+            const w = sum(1, ...[2, 3]);
             "#,
         );
     }

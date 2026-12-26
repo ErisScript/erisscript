@@ -1,0 +1,20 @@
+// Branch-produced heap values: the ternary operator, `??` and
+// switch must carry freshly constructed values across their merge
+// points (regression coverage for branch temporary handling).
+class Box {
+  v: int;
+  constructor(v: int) { this.v = v; }
+}
+const b = true ? new Box(1) : new Box(2);
+console.log(b.v);
+const s = false ? "aa" : "bb";
+console.log(s);
+let x: Box? = null;
+const c = x ?? new Box(9);
+console.log(c.v);
+const word = "banana";
+switch (word) {
+  case "apple": console.log("a"); break;
+  case "banana": console.log("b"); break;
+  default: console.log("d");
+}

@@ -1,0 +1,23 @@
+// The class shape the user pinned down: a static field with an
+// annotation and initializer, an instance field declared without an
+// initializer (definitely assigned in the constructor), an instance
+// field with an initializer, and a method that reads the static
+// through the class name and the field through `this`.
+class Xx {
+  static aaa: int = 5;
+  bbb: string;
+  ccc: int = 6;
+  constructor() {
+    this.bbb = "hello";
+    console.log(this.plus());
+  }
+  plus(): int {
+    return Xx.aaa + this.ccc;
+  }
+}
+
+const x = new Xx();
+console.log(x.bbb);
+console.log(Xx.aaa);
+Xx.aaa = 7;
+console.log(x.plus());

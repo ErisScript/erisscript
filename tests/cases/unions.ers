@@ -1,0 +1,17 @@
+// Discriminated unions: object shapes tagged by a literal field,
+// narrowed by tag comparison; the non-matching member's fields are
+// only reachable after the check.
+type Shape =
+  | { kind: "circle", radius: int }
+  | { kind: "rect", w: int, h: int };
+function describe(s: Shape): string {
+  if (s.kind === "circle") {
+    return "circle r=" + s.radius.toString();
+  }
+  return "rect " + s.w.toString() + "x" + s.h.toString();
+}
+console.log(describe({ kind: "circle", radius: 3 }));
+console.log(describe({ kind: "rect", w: 2, h: 5 }));
+const s: Shape = { kind: "rect", w: 1, h: 1 };
+console.log(s.kind);
+console.log(s.kind === "rect");

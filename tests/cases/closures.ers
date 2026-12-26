@@ -1,0 +1,17 @@
+// Closures capture enclosing variables by reference (heap cells):
+// a mutation inside the closure is visible outside and vice versa,
+// and two closures from the same factory are independent.
+function makeCounter(): () => int {
+  let count = 0;
+  return () => { count += 1; return count; };
+}
+const next = makeCounter();
+console.log(next());
+console.log(next());
+const other = makeCounter();
+console.log(other());
+let base = 10;
+const addBase = (x: int): int => x + base;
+console.log(addBase(1));
+base = 100;
+console.log(addBase(1));

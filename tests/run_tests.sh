@@ -33,5 +33,18 @@ for src in tests/cases/*.ers; do
         "$ERIS" run "$src" || true
     fi
 done
+# Check-only fixtures: sources that must pass `eris check` (they use
+# async / Phase 7 library stubs, so they are not compiled to binaries).
+for src in tests/fixtures/*.ers; do
+    [ -e "$src" ] || continue
+    count=$((count + 1))
+    if "$ERIS" check "$src" 2>/tmp/eris_test_err.txt; then
+        passed=$((passed + 1))
+        echo "PASS $src (check)"
+    else
+        echo "FAIL $src (check)"
+        cat /tmp/eris_test_err.txt >&2 || true
+    fi
+done
 echo "language tests: $passed/$count passed"
 [ "$passed" -eq "$count" ]

@@ -38,24 +38,10 @@ struct Frontend {
     output: eris_checker::CheckOutput,
 }
 
-/// Lex + parse + check. On any error, print all of them and return None.
+/// Parse + module-link + check. On any error, print all of them and
+/// return None.
 fn frontend(path: &Path) -> Option<Frontend> {
-    let source = match std::fs::read_to_string(path) {
-        Ok(source) => source,
-        Err(e) => {
-            eprintln!("{}: error: cannot read file: {e}", path.display());
-            return None;
-        }
-    };
-    let program = match eris_parser::parse(&source) {
-        Ok(program) => program,
-        Err(errors) => {
-            for error in &errors {
-                report(path, error.span, &error.message);
-            }
-            return None;
-        }
-    };
+    let program = link_modules(path)?;
     let output = eris_checker::check_with_output(&program);
     if !output.errors.is_empty() {
         for error in &output.errors {
@@ -64,6 +50,868 @@ fn frontend(path: &Path) -> Option<Frontend> {
         return None;
     }
     Some(Frontend { program, output })
+}
+
+// ---------------------------------------------------------------------
+// Module linker (Phase 6)
+//
+// Modules are linked at the source level: the entry file's relative
+// imports are resolved recursively, every non-entry module's
+// top-level names are prefixed (`m{i}$name`) so modules cannot
+// collide, imported bindings are rewritten to the exporter's final
+// names, and the bodies are concatenated dependencies-first into a
+// single program for the checker and codegen. Only relative
+// specifiers (`./`, `../`) resolve; anything else (e.g. `std:...`)
+// is an error until Phase 7 provides external modules. Circular
+// imports are an error. Default exports/imports work through the
+// parser's `default` export entry.
+//
+// Known limitation: the merged AST keeps each file's original spans,
+// and the checker's expression-type map is keyed by span start, so
+// expressions from different files can share a key. Codegen already
+// avoids trusting that map at the sensitive positions (member
+// expressions, literals, `new`); the rest is best-effort.
+// ---------------------------------------------------------------------
+
+use eris_parser::*;
+use std::collections::{HashMap, HashSet};
+
+struct LoadedModule {
+    display: PathBuf,
+    program: Program,
+    /// Top-level names this module declares, in declaration order.
+    top_names: Vec<String>,
+    /// Import statements paired with the resolved module index.
+    deps: Vec<(usize, Import)>,
+    /// Prefix for this module's top-level names ("" for the entry).
+    prefix: String,
+    /// exported name -> final (merged-program) name.
+    export_finals: HashMap<String, String>,
+}
+
+struct Loader {
+    modules: Vec<LoadedModule>,
+    by_canon: HashMap<PathBuf, usize>,
+    /// Module indices currently being loaded (cycle detection).
+    stack: Vec<usize>,
+    /// Module indices in completion order: dependencies first,
+    /// the entry module last.
+    order: Vec<usize>,
+}
+
+impl Loader {
+    fn load(&mut self, path: &Path, display: &Path) -> Option<usize> {
+        let canon = match std::fs::canonicalize(path) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("{}: error: cannot read file: {e}", display.display());
+                return None;
+            }
+        };
+        if let Some(&idx) = self.by_canon.get(&canon) {
+            if self.stack.contains(&idx) {
+                let mut chain: Vec<String> = self
+                    .stack
+                    .iter()
+                    .skip_while(|&&i| i != idx)
+                    .map(|&i| self.modules[i].display.display().to_string())
+                    .collect();
+                chain.push(display.display().to_string());
+                eprintln!("error: circular import detected: {}", chain.join(" -> "));
+                return None;
+            }
+            return Some(idx);
+        }
+        let source = match std::fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("{}: error: cannot read file: {e}", display.display());
+                return None;
+            }
+        };
+        let program = match eris_parser::parse(&source) {
+            Ok(p) => p,
+            Err(errors) => {
+                for error in &errors {
+                    report(display, error.span, &error.message);
+                }
+                return None;
+            }
+        };
+        let idx = self.modules.len();
+        self.by_canon.insert(canon, idx);
+        let top_names = top_level_names(&program);
+        let imports = program.imports.clone();
+        self.modules.push(LoadedModule {
+            display: display.to_path_buf(),
+            program,
+            top_names,
+            deps: Vec::new(),
+            prefix: String::new(),
+            export_finals: HashMap::new(),
+        });
+        self.stack.push(idx);
+        let mut deps: Vec<(usize, Import)> = Vec::new();
+        for import in &imports {
+            if !import.source.starts_with('.') {
+                report(
+                    display,
+                    import.span,
+                    &format!(
+                        "external modules are not available yet (Phase 7): `{}`",
+                        import.source
+                    ),
+                );
+                return None;
+            }
+            let base = display.parent().unwrap_or_else(|| Path::new("."));
+            let mut candidate = base.join(&import.source);
+            if !candidate.exists() && candidate.extension().is_none() {
+                let with_ext = candidate.with_extension("ers");
+                if with_ext.exists() {
+                    candidate = with_ext;
+                }
+            }
+            if !candidate.exists() {
+                report(
+                    display,
+                    import.span,
+                    &format!(
+                        "cannot find module `{}` imported from `{}`",
+                        import.source,
+                        display.display()
+                    ),
+                );
+                return None;
+            }
+            let dep = self.load(&candidate, &candidate)?;
+            deps.push((dep, import.clone()));
+        }
+        self.modules[idx].deps = deps;
+        self.stack.pop();
+        self.order.push(idx);
+        Some(idx)
+    }
+}
+
+/// All names a program binds at its top level.
+fn top_level_names(program: &Program) -> Vec<String> {
+    fn pattern_names(pattern: &Pattern, out: &mut Vec<String>) {
+        match pattern {
+            Pattern::Identifier(ident) => out.push(ident.name.clone()),
+            Pattern::Array(elements) => {
+                for element in elements {
+                    match element {
+                        PatternElem::Pattern { pattern, .. } => pattern_names(pattern, out),
+                        PatternElem::Rest(inner) => pattern_names(inner, out),
+                        PatternElem::Hole => {}
+                    }
+                }
+            }
+            Pattern::Object(props) => {
+                for prop in props {
+                    if let PatternProp::Field { pattern, .. } = prop {
+                        pattern_names(pattern, out);
+                    }
+                    if let PatternProp::Rest(ident) = prop {
+                        out.push(ident.name.clone());
+                    }
+                }
+            }
+        }
+    }
+    let mut names = Vec::new();
+    for stmt in &program.body {
+        match &stmt.kind {
+            StmtKind::FunctionDeclaration(f) => {
+                if let Some(name) = &f.name {
+                    names.push(name.name.clone());
+                }
+            }
+            StmtKind::ClassDeclaration(d) => names.push(d.name.name.clone()),
+            StmtKind::InterfaceDeclaration(d) => names.push(d.name.name.clone()),
+            StmtKind::TypeAliasDeclaration(d) => names.push(d.name.name.clone()),
+            StmtKind::VariableDeclaration(decl) => {
+                for declarator in &decl.declarations {
+                    pattern_names(&declarator.pattern, &mut names);
+                }
+            }
+            _ => {}
+        }
+    }
+    names
+}
+
+/// Scope-aware renaming of one module's AST: identifiers that
+/// resolve to the module's top-level declarations or its imported
+/// bindings are rewritten through `map`; anything shadowed by a
+/// local binding (parameter, local variable, nested function, catch
+/// parameter, type parameter) is left alone. Class member names,
+/// object literal keys and member properties are never renamed.
+struct Renamer<'a> {
+    map: &'a HashMap<String, String>,
+    scopes: Vec<HashSet<String>>,
+    type_scopes: Vec<HashSet<String>>,
+}
+
+fn rename_module(program: &mut Program, map: &HashMap<String, String>) {
+    if map.is_empty() {
+        return;
+    }
+    let mut renamer = Renamer { map, scopes: Vec::new(), type_scopes: Vec::new() };
+    for stmt in &mut program.body {
+        renamer.stmt(stmt, true);
+    }
+}
+
+impl Renamer<'_> {
+    fn renamed(&self, name: &str) -> Option<String> {
+        if self.scopes.iter().any(|s| s.contains(name)) {
+            None
+        } else {
+            self.map.get(name).cloned()
+        }
+    }
+
+    fn renamed_type(&self, name: &str) -> Option<String> {
+        if self.type_scopes.iter().any(|s| s.contains(name)) {
+            None
+        } else {
+            self.map.get(name).cloned()
+        }
+    }
+
+    fn bind_top_pattern(&mut self, pattern: &mut Pattern) {
+        match pattern {
+            Pattern::Identifier(ident) => {
+                if let Some(new) = self.map.get(&ident.name).cloned() {
+                    ident.name = new;
+                }
+            }
+            Pattern::Array(elements) => {
+                for element in elements {
+                    match element {
+                        PatternElem::Pattern { pattern, default } => {
+                            self.bind_top_pattern(pattern);
+                            if let Some(d) = default {
+                                self.expr(d);
+                            }
+                        }
+                        PatternElem::Rest(inner) => self.bind_top_pattern(inner),
+                        PatternElem::Hole => {}
+                    }
+                }
+            }
+            Pattern::Object(props) => {
+                for prop in props {
+                    match prop {
+                        PatternProp::Field { pattern, default, .. } => {
+                            self.bind_top_pattern(pattern);
+                            if let Some(d) = default {
+                                self.expr(d);
+                            }
+                        }
+                        PatternProp::Rest(ident) => {
+                            if let Some(new) = self.map.get(&ident.name).cloned() {
+                                ident.name = new;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn pattern_names(pattern: &Pattern, out: &mut Vec<String>) {
+        match pattern {
+            Pattern::Identifier(ident) => out.push(ident.name.clone()),
+            Pattern::Array(elements) => {
+                for element in elements {
+                    match element {
+                        PatternElem::Pattern { pattern, .. } => Self::pattern_names(pattern, out),
+                        PatternElem::Rest(inner) => Self::pattern_names(inner, out),
+                        PatternElem::Hole => {}
+                    }
+                }
+            }
+            Pattern::Object(props) => {
+                for prop in props {
+                    match prop {
+                        PatternProp::Field { pattern, .. } => Self::pattern_names(pattern, out),
+                        PatternProp::Rest(ident) => out.push(ident.name.clone()),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Walk a pattern's default-value expressions (bindings in the
+    /// pattern itself are the caller's business).
+    fn pattern_defaults(&mut self, pattern: &mut Pattern) {
+        match pattern {
+            Pattern::Identifier(_) => {}
+            Pattern::Array(elements) => {
+                for element in elements {
+                    match element {
+                        PatternElem::Pattern { pattern, default } => {
+                            if let Some(d) = default {
+                                self.expr(d);
+                            }
+                            self.pattern_defaults(pattern);
+                        }
+                        PatternElem::Rest(inner) => self.pattern_defaults(inner),
+                        PatternElem::Hole => {}
+                    }
+                }
+            }
+            Pattern::Object(props) => {
+                for prop in props {
+                    if let PatternProp::Field { pattern, default, .. } = prop {
+                        if let Some(d) = default {
+                            self.expr(d);
+                        }
+                        self.pattern_defaults(pattern);
+                    }
+                }
+            }
+        }
+    }
+
+    fn ty(&mut self, ty: &mut TypeExpr) {
+        match &mut ty.kind {
+            TypeExprKind::Named { name, args } => {
+                if let Some(new) = self.renamed_type(name) {
+                    *name = new;
+                }
+                for arg in args {
+                    self.ty(arg);
+                }
+            }
+            TypeExprKind::Literal(_) => {}
+            TypeExprKind::Array(inner) => self.ty(inner),
+            TypeExprKind::Nullable(inner) => self.ty(inner),
+            TypeExprKind::Union(members) => {
+                for m in members {
+                    self.ty(m);
+                }
+            }
+            TypeExprKind::Tuple(members) => {
+                for m in members {
+                    self.ty(m);
+                }
+            }
+            TypeExprKind::Object(members) => {
+                for m in members {
+                    self.ty(&mut m.ty);
+                }
+            }
+            TypeExprKind::Function { params, return_type } => {
+                for p in params {
+                    self.ty(&mut p.ty);
+                }
+                self.ty(return_type);
+            }
+        }
+    }
+
+    /// Walk a function (declaration, expression, method or arrow
+    /// body): parameters open a scope, type parameters open a type
+    /// scope. The function's own name is the caller's business.
+    fn function(&mut self, f: &mut Function) {
+        self.type_scopes.push(f.type_params.iter().map(|t| t.name.clone()).collect());
+        self.scopes.push(HashSet::new());
+        for param in &mut f.params {
+            let mut names = Vec::new();
+            Self::pattern_names(&param.pattern, &mut names);
+            if let Some(scope) = self.scopes.last_mut() {
+                scope.extend(names);
+            }
+        }
+        for param in &mut f.params {
+            if let Some(t) = &mut param.ty {
+                self.ty(t);
+            }
+            self.pattern_defaults(&mut param.pattern);
+            if let Some(d) = &mut param.default {
+                self.expr(d);
+            }
+        }
+        if let Some(ret) = &mut f.return_type {
+            self.ty(ret);
+        }
+        for stmt in &mut f.body {
+            self.stmt(stmt, false);
+        }
+        self.scopes.pop();
+        self.type_scopes.pop();
+    }
+
+    fn stmt(&mut self, stmt: &mut Stmt, top: bool) {
+        match &mut stmt.kind {
+            StmtKind::Empty => {}
+            StmtKind::Block(stmts) => {
+                self.scopes.push(HashSet::new());
+                // Function declarations hoist within their block.
+                for s in stmts.iter() {
+                    if let StmtKind::FunctionDeclaration(f) = &s.kind {
+                        if let Some(name) = &f.name {
+                            if let Some(scope) = self.scopes.last_mut() {
+                                scope.insert(name.name.clone());
+                            }
+                        }
+                    }
+                }
+                for s in stmts {
+                    self.stmt(s, false);
+                }
+                self.scopes.pop();
+            }
+            StmtKind::Expression(e) => self.expr(e),
+            StmtKind::VariableDeclaration(decl) => {
+                for declarator in &mut decl.declarations {
+                    if let Some(init) = &mut declarator.init {
+                        self.expr(init);
+                    }
+                    if let Some(t) = &mut declarator.ty {
+                        self.ty(t);
+                    }
+                    if top {
+                        self.bind_top_pattern(&mut declarator.pattern);
+                    } else {
+                        self.pattern_defaults(&mut declarator.pattern);
+                        let mut names = Vec::new();
+                        Self::pattern_names(&declarator.pattern, &mut names);
+                        if let Some(scope) = self.scopes.last_mut() {
+                            scope.extend(names);
+                        }
+                    }
+                }
+            }
+            StmtKind::FunctionDeclaration(f) => {
+                if top {
+                    if let Some(name) = &mut f.name {
+                        if let Some(new) = self.map.get(&name.name).cloned() {
+                            name.name = new;
+                        }
+                    }
+                }
+                self.function(f);
+            }
+            StmtKind::Return(e) => {
+                if let Some(e) = e {
+                    self.expr(e);
+                }
+            }
+            StmtKind::If { condition, consequent, alternate } => {
+                self.expr(condition);
+                self.stmt(consequent, false);
+                if let Some(alt) = alternate {
+                    self.stmt(alt, false);
+                }
+            }
+            StmtKind::While { condition, body } => {
+                self.expr(condition);
+                self.stmt(body, false);
+            }
+            StmtKind::DoWhile { body, condition } => {
+                self.stmt(body, false);
+                self.expr(condition);
+            }
+            StmtKind::For { init, condition, update, body } => {
+                self.scopes.push(HashSet::new());
+                if let Some(init) = init {
+                    match &mut **init {
+                        ForInit::VariableDeclaration(decl) => {
+                            for declarator in &mut decl.declarations {
+                                if let Some(e) = &mut declarator.init {
+                                    self.expr(e);
+                                }
+                                if let Some(t) = &mut declarator.ty {
+                                    self.ty(t);
+                                }
+                                self.pattern_defaults(&mut declarator.pattern);
+                                let mut names = Vec::new();
+                                Self::pattern_names(&declarator.pattern, &mut names);
+                                if let Some(scope) = self.scopes.last_mut() {
+                                    scope.extend(names);
+                                }
+                            }
+                        }
+                        ForInit::Expression(e) => self.expr(e),
+                    }
+                }
+                if let Some(c) = condition {
+                    self.expr(c);
+                }
+                if let Some(u) = update {
+                    self.expr(u);
+                }
+                self.stmt(body, false);
+                self.scopes.pop();
+            }
+            StmtKind::ForEach { head, iterable, body, .. } => {
+                self.expr(iterable);
+                self.scopes.push(HashSet::new());
+                match head {
+                    ForEachHead::Declaration { pattern, ty, .. } => {
+                        if let Some(t) = ty {
+                            self.ty(t);
+                        }
+                        self.pattern_defaults(pattern);
+                        let mut names = Vec::new();
+                        Self::pattern_names(pattern, &mut names);
+                        if let Some(scope) = self.scopes.last_mut() {
+                            scope.extend(names);
+                        }
+                    }
+                    ForEachHead::Expression(e) => self.expr(e),
+                }
+                self.stmt(body, false);
+                self.scopes.pop();
+            }
+            StmtKind::Break(_) | StmtKind::Continue(_) => {}
+            StmtKind::Throw(e) => self.expr(e),
+            StmtKind::Try { block, handler, finalizer } => {
+                self.scopes.push(HashSet::new());
+                for s in block {
+                    self.stmt(s, false);
+                }
+                self.scopes.pop();
+                if let Some(handler) = handler {
+                    self.scopes.push(HashSet::new());
+                    if let Some(pattern) = &mut handler.param {
+                        let mut names = Vec::new();
+                        Self::pattern_names(pattern, &mut names);
+                        if let Some(scope) = self.scopes.last_mut() {
+                            scope.extend(names);
+                        }
+                        self.pattern_defaults(pattern);
+                    }
+                    for s in &mut handler.body {
+                        self.stmt(s, false);
+                    }
+                    self.scopes.pop();
+                }
+                if let Some(finalizer) = finalizer {
+                    self.scopes.push(HashSet::new());
+                    for s in finalizer {
+                        self.stmt(s, false);
+                    }
+                    self.scopes.pop();
+                }
+            }
+            StmtKind::ClassDeclaration(decl) => {
+                if top {
+                    if let Some(new) = self.map.get(&decl.name.name).cloned() {
+                        decl.name.name = new;
+                    }
+                } else if let Some(scope) = self.scopes.last_mut() {
+                    scope.insert(decl.name.name.clone());
+                }
+                self.type_scopes
+                    .push(decl.type_params.iter().map(|t| t.name.clone()).collect());
+                if let Some(parent) = &mut decl.extends {
+                    self.ty(parent);
+                }
+                for iface in &mut decl.implements {
+                    self.ty(iface);
+                }
+                for member in &mut decl.members {
+                    match member {
+                        ClassMember::Field { init, ty, .. } => {
+                            if let Some(t) = ty {
+                                self.ty(t);
+                            }
+                            if let Some(init) = init {
+                                self.expr(init);
+                            }
+                        }
+                        ClassMember::Method { function, .. } => self.function(function),
+                    }
+                }
+                self.type_scopes.pop();
+            }
+            StmtKind::InterfaceDeclaration(decl) => {
+                if top {
+                    if let Some(new) = self.map.get(&decl.name.name).cloned() {
+                        decl.name.name = new;
+                    }
+                }
+                self.type_scopes
+                    .push(decl.type_params.iter().map(|t| t.name.clone()).collect());
+                for parent in &mut decl.extends {
+                    self.ty(parent);
+                }
+                for member in &mut decl.members {
+                    match member {
+                        InterfaceMember::Field { ty, .. } => self.ty(ty),
+                        InterfaceMember::Method { params, return_type, .. } => {
+                            for param in params {
+                                if let Some(t) = &mut param.ty {
+                                    self.ty(t);
+                                }
+                            }
+                            if let Some(ret) = return_type {
+                                self.ty(ret);
+                            }
+                        }
+                    }
+                }
+                self.type_scopes.pop();
+            }
+            StmtKind::TypeAliasDeclaration(decl) => {
+                if top {
+                    if let Some(new) = self.map.get(&decl.name.name).cloned() {
+                        decl.name.name = new;
+                    }
+                }
+                self.type_scopes
+                    .push(decl.type_params.iter().map(|t| t.name.clone()).collect());
+                self.ty(&mut decl.target);
+                self.type_scopes.pop();
+            }
+            StmtKind::Switch { discriminant, cases } => {
+                self.expr(discriminant);
+                self.scopes.push(HashSet::new());
+                for case in cases {
+                    if let Some(test) = &mut case.test {
+                        self.expr(test);
+                    }
+                    for s in &mut case.body {
+                        self.stmt(s, false);
+                    }
+                }
+                self.scopes.pop();
+            }
+        }
+    }
+
+    fn expr(&mut self, expr: &mut Expr) {
+        match &mut expr.kind {
+            ExprKind::Literal(_) | ExprKind::This | ExprKind::Super => {}
+            ExprKind::Identifier(ident) => {
+                if let Some(new) = self.renamed(&ident.name) {
+                    ident.name = new;
+                }
+            }
+            ExprKind::Array(elements) => {
+                for element in elements {
+                    match element {
+                        ArrayElement::Expression(e) => self.expr(e),
+                        ArrayElement::Spread(e) => self.expr(e),
+                    }
+                }
+            }
+            ExprKind::Object(properties) => {
+                for property in properties {
+                    match property {
+                        ObjectProperty::KeyValue { key, value } => {
+                            if let ObjectKey::Computed(e) = key {
+                                self.expr(e);
+                            }
+                            self.expr(value);
+                        }
+                        ObjectProperty::Shorthand(ident) => {
+                            if let Some(new) = self.renamed(&ident.name) {
+                                // The key keeps the original name; only
+                                // the value reference is renamed.
+                                let span = ident.span;
+                                let value = Expr {
+                                    kind: ExprKind::Identifier(Ident { name: new, span }),
+                                    span,
+                                };
+                                *property = ObjectProperty::KeyValue {
+                                    key: ObjectKey::Identifier(ident.name.clone(), span),
+                                    value,
+                                };
+                            }
+                        }
+                        ObjectProperty::Spread(e) => self.expr(e),
+                        ObjectProperty::Method { function, .. } => self.function(function),
+                    }
+                }
+            }
+            ExprKind::Function(f) => {
+                if let Some(name) = &f.name {
+                    self.scopes.push(HashSet::from([name.name.clone()]));
+                    self.function(f);
+                    self.scopes.pop();
+                } else {
+                    self.function(f);
+                }
+            }
+            ExprKind::ArrowFunction { params, return_type, body, .. } => {
+                self.scopes.push(HashSet::new());
+                for param in params.iter() {
+                    let mut names = Vec::new();
+                    Self::pattern_names(&param.pattern, &mut names);
+                    if let Some(scope) = self.scopes.last_mut() {
+                        scope.extend(names);
+                    }
+                }
+                for param in params {
+                    if let Some(t) = &mut param.ty {
+                        self.ty(t);
+                    }
+                    self.pattern_defaults(&mut param.pattern);
+                    if let Some(d) = &mut param.default {
+                        self.expr(d);
+                    }
+                }
+                if let Some(ret) = return_type {
+                    self.ty(ret);
+                }
+                match body {
+                    ArrowBody::Expression(e) => self.expr(e),
+                    ArrowBody::Block(stmts) => {
+                        for s in stmts {
+                            self.stmt(s, false);
+                        }
+                    }
+                }
+                self.scopes.pop();
+            }
+            ExprKind::Template { expressions, .. } => {
+                for e in expressions {
+                    self.expr(e);
+                }
+            }
+            ExprKind::Unary { argument, .. } => self.expr(argument),
+            ExprKind::Update { argument, .. } => self.expr(argument),
+            ExprKind::Binary { left, right, .. } | ExprKind::Logical { left, right, .. } => {
+                self.expr(left);
+                self.expr(right);
+            }
+            ExprKind::Assignment { target, value, .. } => {
+                self.expr(target);
+                self.expr(value);
+            }
+            ExprKind::Conditional { condition, consequent, alternate } => {
+                self.expr(condition);
+                self.expr(consequent);
+                self.expr(alternate);
+            }
+            ExprKind::Call { callee, type_args, arguments, .. } => {
+                self.expr(callee);
+                for t in type_args {
+                    self.ty(t);
+                }
+                for arg in arguments {
+                    match arg {
+                        CallArgument::Expression(e) => self.expr(e),
+                        CallArgument::Spread(e) => self.expr(e),
+                    }
+                }
+            }
+            ExprKind::Member { object, property, .. } => {
+                self.expr(object);
+                if let MemberProperty::Computed(e) = property {
+                    self.expr(e);
+                }
+            }
+            ExprKind::New { callee, type_args, arguments } => {
+                self.expr(callee);
+                for t in type_args {
+                    self.ty(t);
+                }
+                if let Some(arguments) = arguments {
+                    for arg in arguments {
+                        match arg {
+                            CallArgument::Expression(e) => self.expr(e),
+                            CallArgument::Spread(e) => self.expr(e),
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Load the entry file and its relative imports, rename and merge
+/// them into one program (dependencies first, entry last).
+fn link_modules(entry: &Path) -> Option<Program> {
+    let mut loader = Loader {
+        modules: Vec::new(),
+        by_canon: HashMap::new(),
+        stack: Vec::new(),
+        order: Vec::new(),
+    };
+    let entry_idx = loader.load(entry, entry)?;
+    // Prefixes: every module but the entry, numbered in load order.
+    let mut counter = 0usize;
+    for &idx in &loader.order {
+        if idx != entry_idx {
+            loader.modules[idx].prefix = format!("m{counter}$");
+            counter += 1;
+        }
+    }
+    // Rename maps and export finals, dependencies first (the order
+    // list guarantees an exporter is processed before its importers).
+    let order = loader.order.clone();
+    for &idx in &order {
+        let is_entry = idx == entry_idx;
+        let prefix = loader.modules[idx].prefix.clone();
+        let mut map: HashMap<String, String> = HashMap::new();
+        if !is_entry {
+            for name in &loader.modules[idx].top_names {
+                map.insert(name.clone(), format!("{prefix}{name}"));
+            }
+        }
+        for (dep, import) in &loader.modules[idx].deps {
+            let dep = *dep;
+            for (imported, local) in &import.names {
+                match loader.modules[dep].export_finals.get(imported) {
+                    Some(final_name) => {
+                        map.insert(local.clone(), final_name.clone());
+                    }
+                    None => {
+                        report(
+                            &loader.modules[idx].display.clone(),
+                            import.span,
+                            &format!(
+                                "`{}` does not export `{}`",
+                                loader.modules[dep].display.display(),
+                                imported
+                            ),
+                        );
+                        return None;
+                    }
+                }
+            }
+        }
+        let mut finals: HashMap<String, String> = HashMap::new();
+        for (exported, local) in &loader.modules[idx].program.exports {
+            let final_name = if let Some(mapped) = map.get(local) {
+                mapped.clone()
+            } else if loader.modules[idx].top_names.contains(local) {
+                if is_entry {
+                    local.clone()
+                } else {
+                    format!("{prefix}{local}")
+                }
+            } else {
+                report(
+                    &loader.modules[idx].display.clone(),
+                    loader.modules[idx].program.span,
+                    &format!("`{local}` is exported but is not declared in this module"),
+                );
+                return None;
+            };
+            finals.insert(exported.clone(), final_name);
+        }
+        loader.modules[idx].export_finals = finals;
+        rename_module(&mut loader.modules[idx].program, &map);
+    }
+    let mut body: Vec<Stmt> = Vec::new();
+    for &idx in &order {
+        body.append(&mut loader.modules[idx].program.body);
+    }
+    Some(Program {
+        body,
+        span: loader.modules[entry_idx].program.span,
+        imports: Vec::new(),
+        exports: Vec::new(),
+    })
 }
 
 fn find_runtime() -> Option<PathBuf> {

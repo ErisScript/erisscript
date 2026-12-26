@@ -1,0 +1,12 @@
+// Modules: named imports of a function, a constant, a class and a
+// type from a relative module file, linked into one program by the
+// CLI (see tests/modules/util.ers).
+import { greet, answer, Counter, Pair } from "../modules/util.ers";
+console.log(greet("world"));
+console.log(answer);
+const c = new Counter();
+c.inc();
+c.inc();
+console.log(c.n);
+const p: Pair = ["hp", 100];
+console.log(p[0], p[1]);

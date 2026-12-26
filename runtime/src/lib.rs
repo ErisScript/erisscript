@@ -106,6 +106,54 @@ const OFF_FLAGS: usize = 40;
 const TAG_STRING: u64 = 1;
 const TAG_ARRAY: u64 = 2;
 const TAG_ERROR: u64 = 3;
+// Phase 6 tags.
+const TAG_STRUCT: u64 = 4; // object shapes, class instances, tuples, closures
+const TAG_MAP: u64 = 5;
+const TAG_SET: u64 = 6;
+const TAG_IFACE: u64 = 7; // interface box: (data ptr, vtable ptr)
+const TAG_UNION: u64 = 8; // discriminated-union box
+const TAG_CELL: u64 = 9; // closure capture cell
+
+// Struct payload: descriptor pointer at 48, fields from 56. The
+// descriptor is a static u64 array in the compiled binary:
+// [total_size, class_id, child_count, child_offset...]. Children are
+// the byte offsets of fields holding a heap pointer (possibly null).
+const STRUCT_DESC: usize = 48;
+const STRUCT_FIELDS: usize = 56;
+
+// Interface box payload: data pointer at 48 (owned), vtable pointer
+// at 56 (static or heap-allocated, never owned by the box).
+const IFACE_DATA: usize = 48;
+const IFACE_VTABLE: usize = 56;
+const IFACE_OBJ_SIZE: usize = 64;
+
+// Union box payload: member tag index at 48, heap child pointer at
+// 56 (the active member's value when it is heap-owning, else null),
+// inline member bytes at 64 (32 bytes: the member's flattened slot
+// layout, same as an array element slot).
+const UNION_TAG: usize = 48;
+const UNION_CHILD: usize = 56;
+const UNION_INLINE: usize = 64;
+const UNION_OBJ_SIZE: usize = 96;
+
+// Capture cell payload: when the captured variable's type is
+// heap-owning, its pointer lives at 48 (and is the cell's child);
+// otherwise its flattened value bytes live at 56 (32 bytes reserved).
+const CELL_CHILD: usize = 48;
+const CELL_INLINE: usize = 56;
+const CELL_OBJ_SIZE: usize = 96;
+
+// Map/Set payload (both tags share the layout; a set has val_size 0).
+const MAP_ENTRIES: usize = 48; // *mut u8: dense entry buffer
+const MAP_LEN: usize = 56;
+const MAP_CAP: usize = 64; // entry buffer capacity (entries)
+const MAP_INDEX: usize = 72; // *mut u8: i64 open-addressing index
+const MAP_ICAP: usize = 80; // index capacity (power of two)
+const MAP_KEY_KIND: usize = 88;
+const MAP_KEY_SIZE: usize = 96;
+const MAP_VAL_KIND: usize = 104;
+const MAP_VAL_SIZE: usize = 112;
+const MAP_OBJ_SIZE: usize = 120;
 
 /// Refcount value marking an object that must never be freed (string
 /// literals emitted as static objects by the code generator).
@@ -148,10 +196,32 @@ pub const EK_STRING: u64 = 15;
 pub const EK_ARRAY: u64 = 16;
 pub const EK_ERROR: u64 = 17;
 pub const EK_STRVIEW: u64 = 18;
+/// Any other heap object pointer (struct, map, set, interface box,
+/// union box, closure, cell): ownership is uniform because
+/// `eris_release` dispatches on the object's tag.
+pub const EK_HEAP: u64 = 19;
 pub const EK_NULLABLE: u64 = 256;
 
 fn kind_is_heap(kind: u64) -> bool {
-    matches!(kind & !EK_NULLABLE, EK_STRING | EK_ARRAY | EK_ERROR)
+    matches!(
+        kind & !EK_NULLABLE,
+        EK_STRING | EK_ARRAY | EK_ERROR | EK_HEAP
+    )
+}
+
+/// Retain the heap reference held in a slot of the given element kind,
+/// if it has one (mirror of `release_element`).
+unsafe fn retain_element(kind: u64, elem: *const u8) {
+    if kind & EK_NULLABLE != 0 {
+        let present = unsafe { *elem } != 0;
+        if present && kind_is_heap(kind) {
+            let child = unsafe { read_ptr(elem, 8) };
+            unsafe { eris_retain(child) };
+        }
+    } else if kind_is_heap(kind) {
+        let child = unsafe { read_ptr(elem, 0) };
+        unsafe { eris_retain(child) };
+    }
 }
 
 unsafe fn read_u64(p: *const u8, off: usize) -> u64 {
@@ -235,7 +305,8 @@ unsafe fn alloc_obj(total: usize, tag: u64) -> *mut u8 {
     unsafe { registry_insert(p) };
     // Periodic cycle collection (the new object is a root: rc = 1 with
     // no heap-internal references yet, and its payload is zeroed, so
-    // traversing it is safe).
+    // traversing it is safe — `for_each_child` treats a struct whose
+    // descriptor has not been stored yet as childless).
     let n = ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
     if n % 4096 == 4095 {
         unsafe { collect_cycles_inner() };
@@ -328,6 +399,45 @@ unsafe fn free_payload_and_object(obj: *mut u8, release_children: bool) {
             }
             unsafe { std::alloc::dealloc(obj, layout(ERR_OBJ_SIZE)) };
         }
+        TAG_STRUCT => {
+            let desc = unsafe { read_ptr(obj, STRUCT_DESC) };
+            let total = unsafe { read_u64(desc, 0) } as usize;
+            if release_children {
+                let count = unsafe { read_u64(desc, 16) } as usize;
+                for i in 0..count {
+                    let off = unsafe { read_u64(desc, 24 + i * 8) } as usize;
+                    let child = unsafe { read_ptr(obj, off) };
+                    if !child.is_null() {
+                        unsafe { eris_release(child) };
+                    }
+                }
+            }
+            unsafe { std::alloc::dealloc(obj, layout(total)) };
+        }
+        TAG_MAP | TAG_SET => {
+            unsafe { map_free_storage(obj, release_children) };
+        }
+        TAG_IFACE => {
+            let data = unsafe { read_ptr(obj, IFACE_DATA) };
+            if release_children && !data.is_null() {
+                unsafe { eris_release(data) };
+            }
+            unsafe { std::alloc::dealloc(obj, layout(IFACE_OBJ_SIZE)) };
+        }
+        TAG_UNION => {
+            let child = unsafe { read_ptr(obj, UNION_CHILD) };
+            if release_children && !child.is_null() {
+                unsafe { eris_release(child) };
+            }
+            unsafe { std::alloc::dealloc(obj, layout(UNION_OBJ_SIZE)) };
+        }
+        TAG_CELL => {
+            let child = unsafe { read_ptr(obj, CELL_CHILD) };
+            if release_children && !child.is_null() {
+                unsafe { eris_release(child) };
+            }
+            unsafe { std::alloc::dealloc(obj, layout(CELL_OBJ_SIZE)) };
+        }
         _ => {}
     }
 }
@@ -358,6 +468,44 @@ unsafe fn for_each_child(obj: *mut u8, mut f: impl FnMut(*mut u8)) {
             let msg = unsafe { read_ptr(obj, ERR_MSG) };
             if !msg.is_null() {
                 f(msg);
+            }
+        }
+        TAG_STRUCT => {
+            let desc = unsafe { read_ptr(obj, STRUCT_DESC) };
+            // The periodic collector can run inside `alloc_obj`,
+            // before `eris_struct_new` has stored the descriptor:
+            // such an object is still zeroed and has no children.
+            if desc.is_null() {
+                return;
+            }
+            let count = unsafe { read_u64(desc, 16) } as usize;
+            for i in 0..count {
+                let off = unsafe { read_u64(desc, 24 + i * 8) } as usize;
+                let child = unsafe { read_ptr(obj, off) };
+                if !child.is_null() {
+                    f(child);
+                }
+            }
+        }
+        TAG_MAP | TAG_SET => {
+            unsafe { map_for_each_child(obj, &mut f) };
+        }
+        TAG_IFACE => {
+            let data = unsafe { read_ptr(obj, IFACE_DATA) };
+            if !data.is_null() {
+                f(data);
+            }
+        }
+        TAG_UNION => {
+            let child = unsafe { read_ptr(obj, UNION_CHILD) };
+            if !child.is_null() {
+                f(child);
+            }
+        }
+        TAG_CELL => {
+            let child = unsafe { read_ptr(obj, CELL_CHILD) };
+            if !child.is_null() {
+                f(child);
             }
         }
         _ => {}
@@ -1249,6 +1397,506 @@ pub unsafe extern "C" fn eris_panic(ptr: *const u8, len: usize) -> ! {
 }
 
 // =====================================================================
+// Structs, cells, interface boxes, union boxes (Phase 6)
+// =====================================================================
+
+/// Allocate a struct object (object shape, class instance, tuple or
+/// closure) whose layout is described by the static descriptor at
+/// `desc`: `[total_size, class_id, child_count, child_offset...]`.
+/// The object is zero-initialised; the caller stores the fields.
+#[no_mangle]
+pub unsafe extern "C" fn eris_struct_new(desc: *const u64) -> *mut u8 {
+    let total = unsafe { read_u64(desc as *const u8, 0) } as usize;
+    let obj = unsafe { alloc_obj(total.max(STRUCT_FIELDS), TAG_STRUCT) };
+    unsafe { write_ptr(obj, STRUCT_DESC, desc as *mut u8) };
+    obj
+}
+
+/// The class id stored in a struct object's descriptor (0 for plain
+/// objects/tuples/closures). Used by `instanceof`.
+#[no_mangle]
+pub unsafe extern "C" fn eris_struct_class_id(obj: *const u8) -> u64 {
+    if obj.is_null() {
+        return 0;
+    }
+    match unsafe { read_u64(obj, OFF_TAG) } {
+        TAG_STRUCT => {
+            let desc = unsafe { read_ptr(obj, STRUCT_DESC) };
+            unsafe { read_u64(desc, 8) }
+        }
+        TAG_IFACE => {
+            let data = unsafe { read_ptr(obj, IFACE_DATA) };
+            if data.is_null() {
+                0
+            } else {
+                unsafe { eris_struct_class_id(data) }
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Allocate a capture cell for a closure-captured variable.
+#[no_mangle]
+pub unsafe extern "C" fn eris_cell_new() -> *mut u8 {
+    unsafe { alloc_obj(CELL_OBJ_SIZE, TAG_CELL) }
+}
+
+/// Allocate an interface box owning a reference to `data` (retained
+/// here) plus the static/dynamic vtable pointer `vtable`.
+#[no_mangle]
+pub unsafe extern "C" fn eris_iface_new(data: *mut u8, vtable: *const u8) -> *mut u8 {
+    let obj = unsafe { alloc_obj(IFACE_OBJ_SIZE, TAG_IFACE) };
+    unsafe { eris_retain(data) };
+    unsafe { write_ptr(obj, IFACE_DATA, data) };
+    unsafe { write_ptr(obj, IFACE_VTABLE, vtable as *mut u8) };
+    obj
+}
+
+/// Allocate a discriminated-union box for member `tag` (an index into
+/// the canonical member list of the union type).
+#[no_mangle]
+pub unsafe extern "C" fn eris_union_new(tag: u64) -> *mut u8 {
+    let obj = unsafe { alloc_obj(UNION_OBJ_SIZE, TAG_UNION) };
+    unsafe { write_u64(obj, UNION_TAG, tag) };
+    obj
+}
+
+/// Plain heap allocation that is never freed (used for the dynamic
+/// vtables of interface-to-interface coercions; bounded and tiny).
+#[no_mangle]
+pub unsafe extern "C" fn eris_alloc_bytes(size: u64) -> *mut u8 {
+    let p = unsafe { std::alloc::alloc(layout(size as usize)) };
+    if p.is_null() {
+        std::process::abort();
+    }
+    unsafe { std::ptr::write_bytes(p, 0, size as usize) };
+    p
+}
+
+// =====================================================================
+// Maps and sets (Phase 6)
+// =====================================================================
+//
+// One storage engine serves both tags: a set is a map with value size
+// zero. Entries live in a dense buffer in insertion order (deletions
+// leave dead entries, skipped by iteration); an open-addressing index
+// of entry positions gives lookup. Keys compare by content for string
+// keys (EK_STRING, possibly under EK_NULLABLE) and by raw slot bytes
+// otherwise, so other heap keys use identity. Heap keys and values are
+// retained on insertion and released on overwrite/delete/clear/free.
+
+const ENTRY_HASH: usize = 0;
+const ENTRY_ALIVE: usize = 8;
+const ENTRY_KEY: usize = 16;
+
+fn align8(n: usize) -> usize {
+    (n + 7) & !7
+}
+
+fn map_entry_stride(obj: *const u8) -> usize {
+    let key_size = unsafe { read_u64(obj, MAP_KEY_SIZE) } as usize;
+    let val_size = unsafe { read_u64(obj, MAP_VAL_SIZE) } as usize;
+    ENTRY_KEY + align8(key_size) + align8(val_size)
+}
+
+fn map_value_offset(obj: *const u8) -> usize {
+    let key_size = unsafe { read_u64(obj, MAP_KEY_SIZE) } as usize;
+    ENTRY_KEY + align8(key_size)
+}
+
+unsafe fn map_entry_ptr(obj: *const u8, index: usize) -> *mut u8 {
+    let entries = unsafe { read_ptr(obj, MAP_ENTRIES) };
+    unsafe { entries.add(index * map_entry_stride(obj)) }
+}
+
+/// The byte range that identifies a key slot for hashing: the string
+/// contents for string keys, the raw slot bytes otherwise.
+unsafe fn map_key_bytes<'a>(obj: *const u8, slot: *const u8) -> &'a [u8] {
+    let kind = unsafe { read_u64(obj, MAP_KEY_KIND) };
+    let size = unsafe { read_u64(obj, MAP_KEY_SIZE) } as usize;
+    if kind & !EK_NULLABLE == EK_STRING {
+        let ptr = if kind & EK_NULLABLE != 0 {
+            if unsafe { *slot } == 0 {
+                return &[];
+            }
+            unsafe { read_ptr(slot, 8) }
+        } else {
+            unsafe { read_ptr(slot, 0) }
+        };
+        if ptr.is_null() {
+            return &[];
+        }
+        let (p, l) = unsafe { string_bytes(ptr) };
+        return unsafe { bytes_of(p, l) };
+    }
+    unsafe { bytes_of(slot, size) }
+}
+
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    if hash == 0 {
+        hash = 1;
+    }
+    hash
+}
+
+unsafe fn map_key_hash(obj: *const u8, slot: *const u8) -> u64 {
+    fnv1a(unsafe { map_key_bytes(obj, slot) })
+}
+
+unsafe fn map_keys_equal(obj: *const u8, a: *const u8, b: *const u8) -> bool {
+    unsafe { map_key_bytes(obj, a) == map_key_bytes(obj, b) }
+}
+
+unsafe fn map_index_get(obj: *const u8, index: *const i64, icap: usize, hash: u64) -> i64 {
+    if icap == 0 {
+        return -1;
+    }
+    let mask = (icap - 1) as u64;
+    let mut slot = (hash & mask) as usize;
+    loop {
+        let entry = unsafe { *index.add(slot) };
+        if entry < 0 {
+            return -1;
+        }
+        let entry_ptr = unsafe { map_entry_ptr(obj, entry as usize) };
+        if unsafe { read_u64(entry_ptr, ENTRY_HASH) } == hash {
+            return entry;
+        }
+        slot = (slot + 1) & mask as usize;
+    }
+}
+
+unsafe fn map_reindex(obj: *mut u8) {
+    let len = unsafe { read_u64(obj, MAP_LEN) } as usize;
+    let cap = unsafe { read_u64(obj, MAP_CAP) } as usize;
+    let mut icap = 16usize;
+    while icap < (len + 1) * 2 {
+        icap *= 2;
+    }
+    let old = unsafe { read_ptr(obj, MAP_INDEX) };
+    let old_icap = unsafe { read_u64(obj, MAP_ICAP) } as usize;
+    if !old.is_null() && old_icap > 0 {
+        let old_layout =
+            std::alloc::Layout::from_size_align(old_icap * 8, 8).unwrap();
+        unsafe { std::alloc::dealloc(old, old_layout) };
+    }
+    let layout = std::alloc::Layout::from_size_align(icap * 8, 8).unwrap();
+    let index = unsafe { std::alloc::alloc(layout) } as *mut i64;
+    if index.is_null() {
+        std::process::abort();
+    }
+    for i in 0..icap {
+        unsafe { *index.add(i) = -1 };
+    }
+    unsafe { write_ptr(obj, MAP_INDEX, index as *mut u8) };
+    unsafe { write_u64(obj, MAP_ICAP, icap as u64) };
+    let mask = (icap - 1) as u64;
+    for i in 0..cap {
+        let entry_ptr = unsafe { map_entry_ptr(obj, i) };
+        if unsafe { *entry_ptr.add(ENTRY_ALIVE) } == 0 {
+            continue;
+        }
+        let hash = unsafe { read_u64(entry_ptr, ENTRY_HASH) };
+        let mut slot = (hash & mask) as usize;
+        while unsafe { *index.add(slot) } >= 0 {
+            slot = (slot + 1) & mask as usize;
+        }
+        unsafe { *index.add(slot) = i as i64 };
+    }
+}
+
+/// Find the entry position for `key` (a slot of key_size bytes), or -1.
+unsafe fn map_find(obj: *const u8, key: *const u8) -> i64 {
+    let icap = unsafe { read_u64(obj, MAP_ICAP) } as usize;
+    if icap == 0 {
+        return -1;
+    }
+    let index = unsafe { read_ptr(obj, MAP_INDEX) } as *const i64;
+    let hash = unsafe { map_key_hash(obj, key) };
+    let mask = (icap - 1) as u64;
+    let mut slot = (hash & mask) as usize;
+    loop {
+        let entry = unsafe { *index.add(slot) };
+        if entry < 0 {
+            return -1;
+        }
+        let entry_ptr = unsafe { map_entry_ptr(obj, entry as usize) };
+        if unsafe { read_u64(entry_ptr, ENTRY_HASH) } == hash
+            && unsafe { map_keys_equal(obj, entry_ptr.add(ENTRY_KEY), key) }
+        {
+            return entry;
+        }
+        slot = (slot + 1) & mask as usize;
+    }
+}
+
+unsafe fn map_grow_entries(obj: *mut u8) {
+    let cap = unsafe { read_u64(obj, MAP_CAP) } as usize;
+    let stride = map_entry_stride(obj);
+    let new_cap = if cap == 0 { 8 } else { cap * 2 };
+    let new_layout = std::alloc::Layout::from_size_align(stride * new_cap, 8).unwrap();
+    let new_buf = unsafe { std::alloc::alloc(new_layout) };
+    if new_buf.is_null() {
+        std::process::abort();
+    }
+    unsafe { std::ptr::write_bytes(new_buf, 0, stride * new_cap) };
+    let old = unsafe { read_ptr(obj, MAP_ENTRIES) };
+    if !old.is_null() && cap > 0 {
+        unsafe { std::ptr::copy_nonoverlapping(old, new_buf, stride * cap) };
+        let old_layout = std::alloc::Layout::from_size_align(stride * cap, 8).unwrap();
+        unsafe { std::alloc::dealloc(old, old_layout) };
+    }
+    unsafe { write_ptr(obj, MAP_ENTRIES, new_buf) };
+    unsafe { write_u64(obj, MAP_CAP, new_cap as u64) };
+}
+
+unsafe fn map_new(tag: u64, key_kind: u64, key_size: u64, val_kind: u64, val_size: u64) -> *mut u8 {
+    let obj = unsafe { alloc_obj(MAP_OBJ_SIZE, tag) };
+    unsafe { write_u64(obj, MAP_KEY_KIND, key_kind) };
+    unsafe { write_u64(obj, MAP_KEY_SIZE, key_size) };
+    unsafe { write_u64(obj, MAP_VAL_KIND, val_kind) };
+    unsafe { write_u64(obj, MAP_VAL_SIZE, val_size) };
+    obj
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn eris_map_new(
+    key_kind: u64,
+    key_size: u64,
+    val_kind: u64,
+    val_size: u64,
+) -> *mut u8 {
+    unsafe { map_new(TAG_MAP, key_kind, key_size, val_kind, val_size) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn eris_set_new(key_kind: u64, key_size: u64) -> *mut u8 {
+    unsafe { map_new(TAG_SET, key_kind, key_size, 0, 0) }
+}
+
+/// Insert or overwrite. Key and value bytes are copied from the given
+/// slots; heap keys/values are retained for the container.
+unsafe fn map_put(obj: *mut u8, key: *const u8, value: *const u8) -> bool {
+    let key_kind = unsafe { read_u64(obj, MAP_KEY_KIND) };
+    let key_size = unsafe { read_u64(obj, MAP_KEY_SIZE) } as usize;
+    let val_kind = unsafe { read_u64(obj, MAP_VAL_KIND) };
+    let val_size = unsafe { read_u64(obj, MAP_VAL_SIZE) } as usize;
+    let existing = unsafe { map_find(obj, key) };
+    if existing >= 0 {
+        let entry_ptr = unsafe { map_entry_ptr(obj, existing as usize) };
+        let val_ptr = unsafe { entry_ptr.add(map_value_offset(obj)) };
+        if val_size > 0 {
+            unsafe { release_element(val_kind, val_ptr) };
+            unsafe { std::ptr::copy_nonoverlapping(value, val_ptr, val_size) };
+            unsafe { retain_element(val_kind, val_ptr) };
+        }
+        return false;
+    }
+    // Append a new entry at the end of the dense buffer (its position
+    // may exceed the live length: deletions leave dead entries).
+    let cap = unsafe { read_u64(obj, MAP_CAP) } as usize;
+    // Entries are stored at positions 0..cap_used; track the used count
+    // in the entries themselves by scanning for the first never-used
+    // slot: positions beyond the high-water mark have hash 0.
+    let mut pos = 0usize;
+    let mut reused = false;
+    // Prefer reusing a dead slot would break insertion order, so always
+    // append at the high-water mark instead.
+    let _ = &mut reused;
+    while pos < cap {
+        let entry_ptr = unsafe { map_entry_ptr(obj, pos) };
+        if unsafe { read_u64(entry_ptr, ENTRY_HASH) } == 0 {
+            break;
+        }
+        pos += 1;
+    }
+    if pos >= cap {
+        unsafe { map_grow_entries(obj) };
+    }
+    let entry_ptr = unsafe { map_entry_ptr(obj, pos) };
+    let hash = unsafe { map_key_hash(obj, key) };
+    unsafe { write_u64(entry_ptr, ENTRY_HASH, hash) };
+    unsafe { *entry_ptr.add(ENTRY_ALIVE) = 1 };
+    let key_ptr = unsafe { entry_ptr.add(ENTRY_KEY) };
+    unsafe { std::ptr::copy_nonoverlapping(key, key_ptr, key_size) };
+    unsafe { retain_element(key_kind, key_ptr) };
+    if val_size > 0 {
+        let val_ptr = unsafe { entry_ptr.add(map_value_offset(obj)) };
+        unsafe { std::ptr::copy_nonoverlapping(value, val_ptr, val_size) };
+        unsafe { retain_element(val_kind, val_ptr) };
+    }
+    let len = unsafe { read_u64(obj, MAP_LEN) };
+    unsafe { write_u64(obj, MAP_LEN, len + 1) };
+    unsafe { map_reindex(obj) };
+    true
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn eris_map_set(obj: *mut u8, key: *const u8, value: *const u8) {
+    unsafe { map_put(obj, key, value) };
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn eris_set_add(obj: *mut u8, key: *const u8) -> u8 {
+    unsafe { map_put(obj, key, key) as u8 }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn eris_map_has(obj: *const u8, key: *const u8) -> u8 {
+    (unsafe { map_find(obj, key) } >= 0) as u8
+}
+
+/// Copy the value for `key` into `out` (value_size bytes). A heap value
+/// is retained, so the caller owns the copied reference. Returns 1 if
+/// present.
+#[no_mangle]
+pub unsafe extern "C" fn eris_map_get(obj: *const u8, key: *const u8, out: *mut u8) -> u8 {
+    let found = unsafe { map_find(obj, key) };
+    if found < 0 {
+        return 0;
+    }
+    let val_kind = unsafe { read_u64(obj, MAP_VAL_KIND) };
+    let val_size = unsafe { read_u64(obj, MAP_VAL_SIZE) } as usize;
+    let entry_ptr = unsafe { map_entry_ptr(obj, found as usize) };
+    let val_ptr = unsafe { entry_ptr.add(map_value_offset(obj)) };
+    if val_size > 0 {
+        unsafe { std::ptr::copy_nonoverlapping(val_ptr, out, val_size) };
+        unsafe { retain_element(val_kind, out) };
+    }
+    1
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn eris_map_delete(obj: *mut u8, key: *const u8) -> u8 {
+    let found = unsafe { map_find(obj, key) };
+    if found < 0 {
+        return 0;
+    }
+    let key_kind = unsafe { read_u64(obj, MAP_KEY_KIND) };
+    let val_kind = unsafe { read_u64(obj, MAP_VAL_KIND) };
+    let entry_ptr = unsafe { map_entry_ptr(obj, found as usize) };
+    unsafe { release_element(key_kind, entry_ptr.add(ENTRY_KEY)) };
+    unsafe { release_element(val_kind, entry_ptr.add(map_value_offset(obj))) };
+    unsafe { *entry_ptr.add(ENTRY_ALIVE) = 0 };
+    let len = unsafe { read_u64(obj, MAP_LEN) };
+    unsafe { write_u64(obj, MAP_LEN, len - 1) };
+    unsafe { map_reindex(obj) };
+    1
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn eris_map_clear(obj: *mut u8) {
+    let cap = unsafe { read_u64(obj, MAP_CAP) } as usize;
+    let key_kind = unsafe { read_u64(obj, MAP_KEY_KIND) };
+    let val_kind = unsafe { read_u64(obj, MAP_VAL_KIND) };
+    for i in 0..cap {
+        let entry_ptr = unsafe { map_entry_ptr(obj, i) };
+        if unsafe { *entry_ptr.add(ENTRY_ALIVE) } == 0 {
+            continue;
+        }
+        unsafe { release_element(key_kind, entry_ptr.add(ENTRY_KEY)) };
+        unsafe { release_element(val_kind, entry_ptr.add(map_value_offset(obj))) };
+        unsafe { *entry_ptr.add(ENTRY_ALIVE) = 0 };
+        unsafe { write_u64(entry_ptr, ENTRY_HASH, 0) };
+    }
+    unsafe { write_u64(obj, MAP_LEN, 0) };
+    unsafe { map_reindex(obj) };
+}
+
+/// Copy the key (and value, for maps) of the `n`-th live entry in
+/// insertion order into the out slots, retaining heap keys/values.
+/// Returns 1 while `n` is in range.
+#[no_mangle]
+pub unsafe extern "C" fn eris_map_entry_at(
+    obj: *const u8,
+    n: u64,
+    key_out: *mut u8,
+    val_out: *mut u8,
+) -> u8 {
+    let cap = unsafe { read_u64(obj, MAP_CAP) } as usize;
+    let key_kind = unsafe { read_u64(obj, MAP_KEY_KIND) };
+    let key_size = unsafe { read_u64(obj, MAP_KEY_SIZE) } as usize;
+    let val_kind = unsafe { read_u64(obj, MAP_VAL_KIND) };
+    let val_size = unsafe { read_u64(obj, MAP_VAL_SIZE) } as usize;
+    let mut seen = 0u64;
+    for i in 0..cap {
+        let entry_ptr = unsafe { map_entry_ptr(obj, i) };
+        if unsafe { *entry_ptr.add(ENTRY_ALIVE) } == 0 {
+            continue;
+        }
+        if seen == n {
+            unsafe { std::ptr::copy_nonoverlapping(entry_ptr.add(ENTRY_KEY), key_out, key_size) };
+            unsafe { retain_element(key_kind, key_out) };
+            if val_size > 0 && !val_out.is_null() {
+                let val_ptr = unsafe { entry_ptr.add(map_value_offset(obj)) };
+                unsafe { std::ptr::copy_nonoverlapping(val_ptr, val_out, val_size) };
+                unsafe { retain_element(val_kind, val_out) };
+            }
+            return 1;
+        }
+        seen += 1;
+    }
+    0
+}
+
+unsafe fn map_for_each_child(obj: *mut u8, f: &mut impl FnMut(*mut u8)) {
+    let cap = unsafe { read_u64(obj, MAP_CAP) } as usize;
+    let key_kind = unsafe { read_u64(obj, MAP_KEY_KIND) };
+    let val_kind = unsafe { read_u64(obj, MAP_VAL_KIND) };
+    for i in 0..cap {
+        let entry_ptr = unsafe { map_entry_ptr(obj, i) };
+        if unsafe { *entry_ptr.add(ENTRY_ALIVE) } == 0 {
+            continue;
+        }
+        for (kind, slot) in [
+            (key_kind, unsafe { entry_ptr.add(ENTRY_KEY) }),
+            (val_kind, unsafe { entry_ptr.add(map_value_offset(obj)) }),
+        ] {
+            if kind & EK_NULLABLE != 0 {
+                if unsafe { *slot } != 0 && kind_is_heap(kind) {
+                    let child = unsafe { read_ptr(slot, 8) };
+                    if !child.is_null() {
+                        f(child);
+                    }
+                }
+            } else if kind_is_heap(kind) {
+                let child = unsafe { read_ptr(slot, 0) };
+                if !child.is_null() {
+                    f(child);
+                }
+            }
+        }
+    }
+}
+
+unsafe fn map_free_storage(obj: *mut u8, release_children: bool) {
+    if release_children {
+        unsafe { eris_map_clear(obj) };
+    }
+    let entries = unsafe { read_ptr(obj, MAP_ENTRIES) };
+    let cap = unsafe { read_u64(obj, MAP_CAP) } as usize;
+    if !entries.is_null() && cap > 0 {
+        let stride = map_entry_stride(obj);
+        let entries_layout =
+            std::alloc::Layout::from_size_align(stride * cap, 8).unwrap();
+        unsafe { std::alloc::dealloc(entries, entries_layout) };
+    }
+    let index = unsafe { read_ptr(obj, MAP_INDEX) };
+    let icap = unsafe { read_u64(obj, MAP_ICAP) } as usize;
+    if !index.is_null() && icap > 0 {
+        let index_layout = std::alloc::Layout::from_size_align(icap * 8, 8).unwrap();
+        unsafe { std::alloc::dealloc(index, index_layout) };
+    }
+    unsafe { std::alloc::dealloc(obj, layout(MAP_OBJ_SIZE)) };
+}
+
+// =====================================================================
 // Tests
 // =====================================================================
 
@@ -1325,6 +1973,136 @@ mod tests {
             eris_collect_cycles();
             assert_eq!(live(), base + 2);
             eris_release(a); // now the cycle is unrooted
+            eris_collect_cycles();
+            assert_eq!(live(), base);
+        }
+    }
+
+    #[test]
+    fn struct_releases_children_via_descriptor() {
+        unsafe {
+            let base = live();
+            // Descriptor: total 72, class 0, one child at offset 56.
+            let desc: [u64; 4] = [72, 0, 1, 56];
+            let obj = eris_struct_new(desc.as_ptr());
+            let s = eris_str_new(b"hi".as_ptr(), 2);
+            write_ptr(obj, 56, s); // the struct owns the string now
+            assert_eq!(live(), base + 2);
+            eris_release(obj);
+            assert_eq!(live(), base);
+        }
+    }
+
+    #[test]
+    fn periodic_collection_during_struct_allocation() {
+        // Regression: the periodic collector runs inside `alloc_obj`,
+        // before `eris_struct_new` stores the descriptor, and used to
+        // dereference the null descriptor of the just-allocated
+        // struct. Churn enough structs to cross the 4096-allocation
+        // collection boundary repeatedly, then keep a large live set
+        // across further collections.
+        unsafe {
+            let base = live();
+            let desc: [u64; 3] = [72, 0, 0];
+            for _ in 0..20_000 {
+                let obj = eris_struct_new(desc.as_ptr());
+                eris_release(obj);
+            }
+            assert_eq!(live(), base);
+            let mut keep = Vec::new();
+            for _ in 0..5_000 {
+                keep.push(eris_struct_new(desc.as_ptr()));
+            }
+            for _ in 0..5_000 {
+                let obj = eris_struct_new(desc.as_ptr());
+                eris_release(obj);
+            }
+            assert_eq!(live(), base + 5_000);
+            for obj in keep {
+                eris_release(obj);
+            }
+            assert_eq!(live(), base);
+        }
+    }
+
+    #[test]
+    fn map_string_keys_lifecycle() {
+        unsafe {
+            let base = live();
+            let map = eris_map_new(EK_STRING, 8, EK_I64, 8);
+            let key = eris_str_new(b"one".as_ptr(), 3);
+            let key_slot: *const u8 = &key as *const *mut u8 as *const u8;
+            let value: i64 = 42;
+            eris_map_set(map, key_slot, &value as *const i64 as *const u8);
+            // The map retained its own reference to the key.
+            eris_release(key);
+            assert_eq!(live(), base + 2); // map + key string
+            let mut out: i64 = 0;
+            let key2 = eris_str_new(b"one".as_ptr(), 3);
+            let key2_slot: *const u8 = &key2 as *const *mut u8 as *const u8;
+            assert_eq!(eris_map_get(map, key2_slot, &mut out as *mut i64 as *mut u8), 1);
+            assert_eq!(out, 42);
+            assert_eq!(eris_map_has(map, key2_slot), 1);
+            assert_eq!(eris_map_delete(map, key2_slot), 1);
+            assert_eq!(eris_map_has(map, key2_slot), 0);
+            eris_release(key2);
+            eris_release(map);
+            assert_eq!(live(), base);
+        }
+    }
+
+    #[test]
+    fn map_iteration_is_insertion_ordered() {
+        unsafe {
+            let map = eris_map_new(EK_I64, 8, EK_STRING, 8);
+            for (k, v) in [(3i64, "c"), (1, "a"), (2, "b")] {
+                let s = eris_str_new(v.as_ptr(), v.len());
+                eris_map_set(
+                    map,
+                    &k as *const i64 as *const u8,
+                    &s as *const *mut u8 as *const u8,
+                );
+                // map_put retained the value; drop our reference.
+                eris_release(s);
+            }
+            let mut keys = Vec::new();
+            let mut i = 0u64;
+            loop {
+                let mut k: i64 = 0;
+                let mut v: *mut u8 = std::ptr::null_mut();
+                if eris_map_entry_at(
+                    map,
+                    i,
+                    &mut k as *mut i64 as *mut u8,
+                    &mut v as *mut *mut u8 as *mut u8,
+                ) == 0
+                {
+                    break;
+                }
+                keys.push(k);
+                eris_release(v); // entry_at retained the value for us
+                i += 1;
+            }
+            assert_eq!(keys, vec![3, 1, 2]);
+            eris_release(map);
+        }
+    }
+
+    #[test]
+    fn class_cycle_through_structs_is_collected() {
+        unsafe {
+            let base = live();
+            // Two structs referencing each other through offset 56.
+            let desc: [u64; 4] = [64, 7, 1, 56];
+            let a = eris_struct_new(desc.as_ptr());
+            let b = eris_struct_new(desc.as_ptr());
+            eris_retain(b);
+            write_ptr(a, 56, b);
+            eris_retain(a);
+            write_ptr(b, 56, a);
+            eris_release(a);
+            eris_release(b);
+            assert_eq!(live(), base + 2);
             eris_collect_cycles();
             assert_eq!(live(), base);
         }

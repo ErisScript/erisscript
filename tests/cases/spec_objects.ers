@@ -1,0 +1,15 @@
+// SPEC §3.4: fixed-shape typed objects (fields fixed by the type,
+// mutable values) and `Map` for runtime-keyed dictionaries,
+// including a Map received from an object literal via annotation.
+interface User { name: string, score: int64 }
+const user: User = { name: "Sofia", score: 100 };
+user.score += 10;
+console.log(user.name, user.score);
+const scores = new Map<string, int64>();
+scores.set("Sofia", 100);
+const s: int64? = scores.get("Sofia");
+console.log(s ?? -1);
+for (const [key, value] of scores) { console.log(key, value); }
+const m: Map<string, int64> = { "a": 1 };
+console.log(m.get("a") ?? -1);
+console.log(m.size);

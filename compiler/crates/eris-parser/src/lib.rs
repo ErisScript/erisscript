@@ -7,14 +7,21 @@
 //! precedence, literals (including array/object spread and shorthand),
 //! template literals, `new`, calls/member/index access, optional chaining,
 //! generic call/constructor type arguments, and type annotations (named,
-//! generic, array, nullable, union, tuple, object, and function types).
-//! Simplified ASI ends a statement at `;`, before `}`/EOF, or before a token
-//! preceded by a newline.
+//! generic, array, nullable, union, tuple, object, function, and literal
+//! types). Simplified ASI ends a statement at `;`, before `}`/EOF, or
+//! before a token preceded by a newline.
 //!
-//! Deferred: class/interface/import/export/type declarations, destructuring,
-//! labels as declarations, switch, generators, getters/setters, tagged
-//! templates, regular-expression literals, sequence expressions, and full
-//! multi-error recovery. Deferred declaration forms produce Phase 6 errors.
+//! Phase 6 adds: class declarations (fields, methods, `static`,
+//! `extends`/`implements`, generic type parameters), interface
+//! declarations, type aliases, `import`/`export` (recorded on
+//! `Program::imports`/`exports`; linking is the CLI's job), destructuring
+//! patterns in declarations/parameters/catch, `switch`, `super`, tuple
+//! index access (`pair.0`), and generic function declarations.
+//!
+//! Deferred: class expressions (rejected with a clear error), generic
+//! methods, namespace imports, labels, generators, getters/setters,
+//! tagged templates, regular-expression literals, sequence expressions,
+//! and full multi-error recovery.
 
 use eris_lexer::{tokenize, Span, Token, TokenKind};
 
@@ -28,6 +35,48 @@ pub struct ParseError {
 pub struct Program {
     pub body: Vec<Stmt>,
     pub span: Span,
+    /// `import` declarations, collected out of the statement stream
+    /// (the module linker in the CLI consumes them).
+    pub imports: Vec<Import>,
+    /// Exported names as (exported name, local name) pairs.
+    pub exports: Vec<(String, String)>,
+}
+
+/// One `import ... from "source"` declaration.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Import {
+    /// (imported name, local binding name); the imported name is
+    /// `"default"` for a default import.
+    pub names: Vec<(String, String)>,
+    pub source: String,
+    pub span: Span,
+}
+
+/// A binding pattern (declarations, parameters, catch parameters).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Pattern {
+    Identifier(Ident),
+    Array(Vec<PatternElem>),
+    Object(Vec<PatternProp>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PatternElem {
+    Pattern { pattern: Box<Pattern>, default: Option<Expr> },
+    Rest(Box<Pattern>),
+    /// An elision (`[a, , b]`): skips one position.
+    Hole,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PatternProp {
+    Field {
+        key: String,
+        key_span: Span,
+        pattern: Box<Pattern>,
+        default: Option<Expr>,
+    },
+    Rest(Ident),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -83,6 +132,80 @@ pub enum StmtKind {
         handler: Option<CatchClause>,
         finalizer: Option<Vec<Stmt>>,
     },
+    ClassDeclaration(ClassDecl),
+    InterfaceDeclaration(InterfaceDecl),
+    TypeAliasDeclaration(TypeAlias),
+    Switch {
+        discriminant: Expr,
+        cases: Vec<SwitchCase>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SwitchCase {
+    /// `None` is the `default` clause.
+    pub test: Option<Expr>,
+    pub body: Vec<Stmt>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClassDecl {
+    pub name: Ident,
+    pub type_params: Vec<Ident>,
+    pub extends: Option<TypeExpr>,
+    pub implements: Vec<TypeExpr>,
+    pub members: Vec<ClassMember>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ClassMember {
+    Field {
+        name: Ident,
+        ty: Option<TypeExpr>,
+        init: Option<Expr>,
+        optional: bool,
+        is_static: bool,
+        span: Span,
+    },
+    Method {
+        function: Function,
+        is_static: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct InterfaceDecl {
+    pub name: Ident,
+    pub type_params: Vec<Ident>,
+    pub extends: Vec<TypeExpr>,
+    pub members: Vec<InterfaceMember>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum InterfaceMember {
+    Field {
+        name: String,
+        ty: TypeExpr,
+        optional: bool,
+        span: Span,
+    },
+    Method {
+        name: Ident,
+        params: Vec<Param>,
+        return_type: Option<TypeExpr>,
+        span: Span,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypeAlias {
+    pub name: Ident,
+    pub type_params: Vec<Ident>,
+    pub target: TypeExpr,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -95,7 +218,7 @@ pub enum ForInit {
 pub enum ForEachHead {
     Declaration {
         kind: VariableKind,
-        name: Ident,
+        pattern: Pattern,
         ty: Option<TypeExpr>,
     },
     Expression(Expr),
@@ -109,7 +232,7 @@ pub enum ForEachKind {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CatchClause {
-    pub param: Option<Ident>,
+    pub param: Option<Pattern>,
     pub body: Vec<Stmt>,
     pub span: Span,
 }
@@ -129,7 +252,7 @@ pub struct VariableDeclaration {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct VariableDeclarator {
-    pub name: Ident,
+    pub pattern: Pattern,
     pub ty: Option<TypeExpr>,
     pub init: Option<Expr>,
     pub span: Span,
@@ -138,6 +261,9 @@ pub struct VariableDeclarator {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Function {
     pub name: Option<Ident>,
+    /// Generic type parameters (function declarations only in
+    /// Phase 6; generic methods and arrows are rejected).
+    pub type_params: Vec<Ident>,
     pub params: Vec<Param>,
     pub return_type: Option<TypeExpr>,
     pub body: Vec<Stmt>,
@@ -147,7 +273,7 @@ pub struct Function {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Param {
-    pub name: Ident,
+    pub pattern: Pattern,
     pub ty: Option<TypeExpr>,
     pub default: Option<Expr>,
     pub optional: bool,
@@ -166,6 +292,7 @@ pub enum ExprKind {
     Literal(Literal),
     Identifier(Ident),
     This,
+    Super,
     Array(Vec<ArrayElement>),
     Object(Vec<ObjectProperty>),
     Function(Box<Function>),
@@ -362,6 +489,8 @@ pub enum TypeExprKind {
         name: String,
         args: Vec<TypeExpr>,
     },
+    /// A literal type: `"text"`, `true`, `42`.
+    Literal(Literal),
     Array(Box<TypeExpr>),
     Nullable(Box<TypeExpr>),
     Union(Vec<TypeExpr>),
@@ -389,6 +518,57 @@ pub struct FunctionTypeParam {
 
 type PResult<T> = Result<T, ParseError>;
 
+/// The top-level name a statement declares, if any (used to record
+/// `export` entries).
+fn declared_name(stmt: &Stmt) -> Option<String> {
+    declared_names(stmt).into_iter().next()
+}
+
+/// All top-level names a statement binds (a destructuring declaration
+/// binds several).
+fn declared_names(stmt: &Stmt) -> Vec<String> {
+    fn pattern_names(pattern: &Pattern, out: &mut Vec<String>) {
+        match pattern {
+            Pattern::Identifier(ident) => out.push(ident.name.clone()),
+            Pattern::Array(elements) => {
+                for element in elements {
+                    match element {
+                        PatternElem::Pattern { pattern, .. } => pattern_names(pattern, out),
+                        PatternElem::Rest(inner) => pattern_names(inner, out),
+                        PatternElem::Hole => {}
+                    }
+                }
+            }
+            Pattern::Object(properties) => {
+                for property in properties {
+                    match property {
+                        PatternProp::Field { pattern, .. } => pattern_names(pattern, out),
+                        PatternProp::Rest(ident) => out.push(ident.name.clone()),
+                    }
+                }
+            }
+        }
+    }
+    match &stmt.kind {
+        StmtKind::FunctionDeclaration(function) => function
+            .name
+            .as_ref()
+            .map(|ident| vec![ident.name.clone()])
+            .unwrap_or_default(),
+        StmtKind::ClassDeclaration(class) => vec![class.name.name.clone()],
+        StmtKind::InterfaceDeclaration(interface) => vec![interface.name.name.clone()],
+        StmtKind::TypeAliasDeclaration(alias) => vec![alias.name.name.clone()],
+        StmtKind::VariableDeclaration(declaration) => {
+            let mut out = Vec::new();
+            for declarator in &declaration.declarations {
+                pattern_names(&declarator.pattern, &mut out);
+            }
+            out
+        }
+        _ => Vec::new(),
+    }
+}
+
 #[derive(Clone)]
 struct Checkpoint {
     pos: usize,
@@ -398,6 +578,8 @@ struct Checkpoint {
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    imports: Vec<Import>,
+    exports: Vec<(String, String)>,
 }
 
 pub fn parse(source: &str) -> Result<Program, Vec<ParseError>> {
@@ -409,7 +591,7 @@ pub fn parse(source: &str) -> Result<Program, Vec<ParseError>> {
             .collect());
     }
 
-    let mut parser = Parser { tokens, pos: 0 };
+    let mut parser = Parser { tokens, pos: 0, imports: Vec::new(), exports: Vec::new() };
     parser.parse_program().map_err(|error| vec![error])
 }
 
@@ -421,7 +603,12 @@ impl Parser {
             body.push(self.parse_statement()?);
         }
         let end = self.previous_span().unwrap_or(start);
-        Ok(Program { body, span: span_join(start, end) })
+        Ok(Program {
+            body,
+            span: span_join(start, end),
+            imports: std::mem::take(&mut self.imports),
+            exports: std::mem::take(&mut self.exports),
+        })
     }
 
     fn parse_block_statements(&mut self) -> PResult<(Vec<Stmt>, Span)> {
@@ -483,21 +670,38 @@ impl Parser {
                 Ok(Stmt { kind: StmtKind::Throw(value), span })
             }
             TokenKind::Try => self.parse_try(),
-            TokenKind::Class => Err(self.phase6_error("class declarations", start)),
-            TokenKind::Interface => Err(self.phase6_error("interface declarations", start)),
-            TokenKind::Import => Err(self.phase6_error("import declarations", start)),
-            TokenKind::Export => Err(self.phase6_error("export declarations", start)),
-            TokenKind::Type if self.type_alias_ahead() => {
-                Err(self.phase6_error("type alias declarations", start))
-            }
-            TokenKind::Switch => Err(ParseError {
-                message: "`switch` is not part of the ErisScript v0.1 parser subset yet"
-                    .to_string(),
-                span: start,
-            }),
+            TokenKind::Class => self.parse_class_declaration(),
+            TokenKind::Interface => self.parse_interface_declaration(),
+            TokenKind::Import => self.parse_import(),
+            TokenKind::Export => self.parse_export(),
+            TokenKind::Type if self.type_alias_ahead() => self.parse_type_alias(),
+            TokenKind::Switch => self.parse_switch(),
             _ => {
                 let expression = self.parse_expression()?;
                 let span = expression.span;
+                // `this.field: Type = ...` — a field declaration at
+                // the assignment site. Fields live in the class body;
+                // say so directly instead of a generic `;` error.
+                if self.at(&TokenKind::Colon) {
+                    if let ExprKind::Member {
+                        object,
+                        property: MemberProperty::Identifier(field),
+                        ..
+                    } = &expression.kind
+                    {
+                        if matches!(object.kind, ExprKind::This) {
+                            return Err(ParseError {
+                                message: format!(
+                                    "a field cannot be declared at the assignment site: \
+                                     declare `{}` in the class body (with its type \
+                                     annotation) and assign it here with `this.{} = ...`",
+                                    field.name, field.name
+                                ),
+                                span: self.current_span(),
+                            });
+                        }
+                    }
+                }
                 self.consume_statement_end()?;
                 Ok(Stmt { kind: StmtKind::Expression(expression), span })
             }
@@ -585,12 +789,9 @@ impl Parser {
         if self.eat(&TokenKind::Catch) {
             let catch_start = self.previous_span().unwrap_or(start);
             let param = if self.eat(&TokenKind::LParen) {
-                if self.at(&TokenKind::LBrace) || self.at(&TokenKind::LBracket) {
-                    return Err(self.phase6_error("destructuring catch parameters", self.current_span()));
-                }
-                let name = self.parse_binding_ident()?;
+                let pattern = self.parse_pattern()?;
                 self.expect(&TokenKind::RParen, "`)` after catch parameter")?;
-                Some(name)
+                Some(pattern)
             } else {
                 None
             };
@@ -610,6 +811,339 @@ impl Parser {
             return Err(self.error_here("`try` requires a `catch` or `finally` block"));
         }
         Ok(Stmt { kind: StmtKind::Try { block, handler, finalizer }, span: span_join(start, end) })
+    }
+
+    fn parse_class_declaration(&mut self) -> PResult<Stmt> {
+        let start = self.expect(&TokenKind::Class, "`class`")?.span;
+        let name = self.parse_binding_ident()?;
+        let type_params = if self.at(&TokenKind::Lt) { self.parse_type_params()? } else { Vec::new() };
+        let mut extends = None;
+        let mut implements = Vec::new();
+        if self.eat(&TokenKind::Extends) {
+            extends = Some(self.parse_type()?);
+        }
+        if self.eat_ident("implements") {
+            loop {
+                implements.push(self.parse_type()?);
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+        }
+        self.expect(&TokenKind::LBrace, "`{` before class body")?;
+        let mut members = Vec::new();
+        while !self.at(&TokenKind::RBrace) {
+            if self.at(&TokenKind::Eof) {
+                return Err(self.error_here("unterminated class body; expected `}`"));
+            }
+            if self.eat(&TokenKind::Semicolon) {
+                continue;
+            }
+            members.push(self.parse_class_member()?);
+        }
+        let end = self.bump().span;
+        let span = span_join(start, end);
+        Ok(Stmt {
+            kind: StmtKind::ClassDeclaration(ClassDecl {
+                name,
+                type_params,
+                extends,
+                implements,
+                members,
+                span,
+            }),
+            span,
+        })
+    }
+
+    fn parse_class_member(&mut self) -> PResult<ClassMember> {
+        let start = self.current_span();
+        let mut is_static = false;
+        if self.at(&TokenKind::Static) && !self.peek_kind_is(1, &TokenKind::LParen) {
+            self.bump();
+            is_static = true;
+        }
+        let mut is_async = false;
+        if self.at(&TokenKind::Async)
+            && matches!(self.peek_kind(1), Some(TokenKind::Ident(_)))
+        {
+            // `async name(...)` — the Async token precedes the member name.
+            self.bump();
+            is_async = true;
+        }
+        let member_name = self.parse_member_ident()?;
+        if self.at(&TokenKind::Lt) {
+            return Err(ParseError {
+                message: "generic methods are not supported in Phase 6; make the enclosing class generic instead".to_string(),
+                span: self.current_span(),
+            });
+        }
+        if self.at(&TokenKind::LParen) || is_async {
+            let params = self.parse_params()?;
+            let return_type = if self.eat(&TokenKind::Colon) {
+                Some(self.parse_type()?)
+            } else {
+                None
+            };
+            let (body, body_span) = self.parse_block_statements()?;
+            let function = Function {
+                name: Some(member_name.clone()),
+                type_params: Vec::new(),
+                params,
+                return_type,
+                body,
+                is_async,
+                span: span_join(start, body_span),
+            };
+            return Ok(ClassMember::Method { function, is_static });
+        }
+        // Field: `name?: type = init;` or `name: type;` or `name = init;`
+        let optional = self.eat(&TokenKind::Question);
+        let ty = if self.eat(&TokenKind::Colon) { Some(self.parse_type()?) } else { None };
+        let init = if self.eat(&TokenKind::Assign) {
+            Some(self.parse_assignment(false)?)
+        } else {
+            None
+        };
+        self.eat(&TokenKind::Semicolon);
+        Ok(ClassMember::Field {
+            name: member_name,
+            ty,
+            init,
+            optional,
+            is_static,
+            span: start,
+        })
+    }
+
+    fn parse_interface_declaration(&mut self) -> PResult<Stmt> {
+        let start = self.expect(&TokenKind::Interface, "`interface`")?.span;
+        let name = self.parse_binding_ident()?;
+        let type_params = if self.at(&TokenKind::Lt) { self.parse_type_params()? } else { Vec::new() };
+        let mut extends = Vec::new();
+        if self.eat(&TokenKind::Extends) {
+            loop {
+                extends.push(self.parse_type()?);
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+        }
+        self.expect(&TokenKind::LBrace, "`{` before interface body")?;
+        let mut members = Vec::new();
+        while !self.at(&TokenKind::RBrace) {
+            if self.at(&TokenKind::Eof) {
+                return Err(self.error_here("unterminated interface body; expected `}`"));
+            }
+            // Members are separated by `;`, `,` or newlines (TS
+            // accepts all three; SPEC §3 writes them with commas).
+            if self.eat(&TokenKind::Semicolon) || self.eat(&TokenKind::Comma) {
+                continue;
+            }
+            let member_start = self.current_span();
+            let member_name = self.parse_member_ident()?;
+            if self.at(&TokenKind::LParen) {
+                let params = self.parse_params()?;
+                let return_type = if self.eat(&TokenKind::Colon) {
+                    Some(self.parse_type()?)
+                } else {
+                    None
+                };
+                self.eat(&TokenKind::Semicolon);
+                self.eat(&TokenKind::Comma);
+                members.push(InterfaceMember::Method {
+                    name: member_name,
+                    params,
+                    return_type,
+                    span: member_start,
+                });
+            } else {
+                let optional = self.eat(&TokenKind::Question);
+                self.expect(&TokenKind::Colon, "`:` in interface field")?;
+                let ty = self.parse_type()?;
+                self.eat(&TokenKind::Semicolon);
+                self.eat(&TokenKind::Comma);
+                members.push(InterfaceMember::Field {
+                    name: member_name.name,
+                    ty,
+                    optional,
+                    span: member_start,
+                });
+            }
+        }
+        let end = self.bump().span;
+        let span = span_join(start, end);
+        Ok(Stmt {
+            kind: StmtKind::InterfaceDeclaration(InterfaceDecl {
+                name,
+                type_params,
+                extends,
+                members,
+                span,
+            }),
+            span,
+        })
+    }
+
+    fn parse_type_alias(&mut self) -> PResult<Stmt> {
+        let start = self.expect(&TokenKind::Type, "`type`")?.span;
+        let name = self.parse_binding_ident()?;
+        let type_params = if self.at(&TokenKind::Lt) { self.parse_type_params()? } else { Vec::new() };
+        self.expect(&TokenKind::Assign, "`=` in type alias")?;
+        let target = self.parse_type()?;
+        self.consume_statement_end()?;
+        let span = span_join(start, target.span);
+        Ok(Stmt {
+            kind: StmtKind::TypeAliasDeclaration(TypeAlias { name, type_params, target, span }),
+            span,
+        })
+    }
+
+    fn parse_import(&mut self) -> PResult<Stmt> {
+        let start = self.expect(&TokenKind::Import, "`import`")?.span;
+        let mut names: Vec<(String, String)> = Vec::new();
+        let source = if let TokenKind::StringLit(value) = self.current_kind().clone() {
+            self.bump();
+            value
+        } else {
+            if self.eat(&TokenKind::Star) {
+                return Err(ParseError {
+                    message: "namespace imports (`import * as ns`) are not supported; import named bindings".to_string(),
+                    span: self.current_span(),
+                });
+            }
+            if matches!(self.current_kind(), TokenKind::Ident(_)) {
+                let local = self.parse_ident()?;
+                names.push(("default".to_string(), local.name));
+                self.eat(&TokenKind::Comma);
+            }
+            if self.eat(&TokenKind::LBrace) {
+                while !self.at(&TokenKind::RBrace) {
+                    let imported = self.parse_ident()?;
+                    let local = if self.eat_ident("as") {
+                        self.parse_ident()?.name
+                    } else {
+                        imported.name.clone()
+                    };
+                    names.push((imported.name, local));
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                self.expect(&TokenKind::RBrace, "`}` after import list")?;
+            }
+            if !self.eat(&TokenKind::From) {
+                return Err(self.error_here("expected `from` in import declaration"));
+            }
+            match self.current_kind().clone() {
+                TokenKind::StringLit(value) => {
+                    self.bump();
+                    value
+                }
+                _ => return Err(self.error_here("expected a module path string in import")),
+            }
+        };
+        self.consume_statement_end()?;
+        let span = span_join(start, self.previous_span().unwrap_or(start));
+        self.imports.push(Import { names, source, span });
+        Ok(Stmt { kind: StmtKind::Empty, span })
+    }
+
+    fn parse_export(&mut self) -> PResult<Stmt> {
+        let start = self.expect(&TokenKind::Export, "`export`")?.span;
+        if self.eat(&TokenKind::Default) {
+            // `export default function/class ...` or `export default expr;`
+            if self.at(&TokenKind::Function)
+                || (self.at(&TokenKind::Async) && self.peek_is_function())
+                || self.at(&TokenKind::Class)
+            {
+                let stmt = self.parse_statement()?;
+                if let Some(name) = declared_name(&stmt) {
+                    self.exports.push(("default".to_string(), name));
+                }
+                return Ok(stmt);
+            }
+            let value = self.parse_expression()?;
+            self.consume_statement_end()?;
+            let local = "__eris_default".to_string();
+            self.exports.push(("default".to_string(), local.clone()));
+            let span = span_join(start, value.span);
+            return Ok(Stmt {
+                kind: StmtKind::VariableDeclaration(VariableDeclaration {
+                    kind: VariableKind::Const,
+                    declarations: vec![VariableDeclarator {
+                        pattern: Pattern::Identifier(Ident { name: local, span: start }),
+                        ty: None,
+                        init: Some(value),
+                        span,
+                    }],
+                    span,
+                }),
+                span,
+            });
+        }
+        if self.eat(&TokenKind::LBrace) {
+            while !self.at(&TokenKind::RBrace) {
+                let local = self.parse_ident()?;
+                let exported = if self.eat_ident("as") {
+                    self.parse_ident()?.name
+                } else {
+                    local.name.clone()
+                };
+                self.exports.push((exported, local.name));
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            self.expect(&TokenKind::RBrace, "`}` after export list")?;
+            self.consume_statement_end()?;
+            let span = span_join(start, self.previous_span().unwrap_or(start));
+            return Ok(Stmt { kind: StmtKind::Empty, span });
+        }
+        let stmt = self.parse_statement()?;
+        for name in declared_names(&stmt) {
+            self.exports.push((name.clone(), name));
+        }
+        Ok(stmt)
+    }
+
+    fn parse_switch(&mut self) -> PResult<Stmt> {
+        let start = self.expect(&TokenKind::Switch, "`switch`")?.span;
+        self.expect(&TokenKind::LParen, "`(` after `switch`")?;
+        let discriminant = self.parse_expression()?;
+        self.expect(&TokenKind::RParen, "`)` after switch discriminant")?;
+        self.expect(&TokenKind::LBrace, "`{` before switch body")?;
+        let mut cases = Vec::new();
+        while !self.at(&TokenKind::RBrace) {
+            if self.at(&TokenKind::Eof) {
+                return Err(self.error_here("unterminated switch body; expected `}`"));
+            }
+            let case_start = self.current_span();
+            let test = if self.eat(&TokenKind::Case) {
+                let expr = self.parse_expression()?;
+                self.expect(&TokenKind::Colon, "`:` after case expression")?;
+                Some(expr)
+            } else if self.eat(&TokenKind::Default) {
+                self.expect(&TokenKind::Colon, "`:` after `default`")?;
+                None
+            } else {
+                return Err(self.error_here("expected `case` or `default` in switch body"));
+            };
+            let mut body = Vec::new();
+            while !matches!(
+                self.current_kind(),
+                TokenKind::Case | TokenKind::Default | TokenKind::RBrace | TokenKind::Eof
+            ) {
+                body.push(self.parse_statement()?);
+            }
+            let case_end = body.last().map(|stmt| stmt.span).unwrap_or(case_start);
+            cases.push(SwitchCase { test, body, span: span_join(case_start, case_end) });
+        }
+        let end = self.bump().span;
+        Ok(Stmt {
+            kind: StmtKind::Switch { discriminant, cases },
+            span: span_join(start, end),
+        })
     }
 
     fn parse_for(&mut self) -> PResult<Stmt> {
@@ -640,10 +1174,8 @@ impl Parser {
 
         if matches!(self.current_kind(), TokenKind::Let | TokenKind::Const) {
             let kind = self.parse_variable_kind()?;
-            if self.at(&TokenKind::LBrace) || self.at(&TokenKind::LBracket) {
-                return Err(self.phase6_error("destructuring declarations", self.current_span()));
-            }
-            let name = self.parse_binding_ident()?;
+            let pattern_start = self.current_span();
+            let pattern = self.parse_pattern()?;
             let ty = if self.eat(&TokenKind::Colon) { Some(self.parse_type()?) } else { None };
 
             if let Some(each_kind) = self.for_each_kind() {
@@ -655,7 +1187,7 @@ impl Parser {
                 return Ok(Stmt {
                     kind: StmtKind::ForEach {
                         kind: each_kind,
-                        head: ForEachHead::Declaration { kind, name, ty },
+                        head: ForEachHead::Declaration { kind, pattern, ty },
                         iterable,
                         body: Box::new(body),
                     },
@@ -668,8 +1200,8 @@ impl Parser {
             } else {
                 None
             };
-            let first_span = span_join(name.span, init.as_ref().map(|expr| expr.span).unwrap_or(name.span));
-            let mut declarations = vec![VariableDeclarator { name, ty, init, span: first_span }];
+            let first_span = span_join(pattern_start, init.as_ref().map(|expr| expr.span).unwrap_or(pattern_start));
+            let mut declarations = vec![VariableDeclarator { pattern, ty, init, span: first_span }];
             while self.eat(&TokenKind::Comma) {
                 declarations.push(self.parse_variable_declarator()?);
             }
@@ -755,23 +1287,100 @@ impl Parser {
     }
 
     fn parse_variable_declarator(&mut self) -> PResult<VariableDeclarator> {
-        if self.at(&TokenKind::LBrace) || self.at(&TokenKind::LBracket) {
-            return Err(self.phase6_error("destructuring declarations", self.current_span()));
-        }
-        let name = self.parse_binding_ident()?;
+        let start = self.current_span();
+        let pattern = self.parse_pattern()?;
         let ty = if self.eat(&TokenKind::Colon) { Some(self.parse_type()?) } else { None };
         let init = if self.eat(&TokenKind::Assign) {
             Some(self.parse_assignment(false)?)
         } else {
             None
         };
-        let start = name.span;
         let end = init
             .as_ref()
             .map(|expr| expr.span)
             .or_else(|| ty.as_ref().map(|ty| ty.span))
-            .unwrap_or(name.span);
-        Ok(VariableDeclarator { name, ty, init, span: span_join(start, end) })
+            .unwrap_or(start);
+        Ok(VariableDeclarator { pattern, ty, init, span: span_join(start, end) })
+    }
+
+    /// Parse a binding pattern: an identifier, an array pattern or an
+    /// object pattern (with defaults and rest elements).
+    fn parse_pattern(&mut self) -> PResult<Pattern> {
+        match self.current_kind() {
+            TokenKind::LBracket => {
+                self.bump();
+                let mut elements = Vec::new();
+                while !self.at(&TokenKind::RBracket) {
+                    if self.eat(&TokenKind::Comma) {
+                        elements.push(PatternElem::Hole);
+                        continue;
+                    }
+                    if self.eat(&TokenKind::Spread) {
+                        let inner = self.parse_pattern()?;
+                        elements.push(PatternElem::Rest(Box::new(inner)));
+                    } else {
+                        let pattern = self.parse_pattern()?;
+                        let default = if self.eat(&TokenKind::Assign) {
+                            Some(self.parse_assignment(false)?)
+                        } else {
+                            None
+                        };
+                        elements.push(PatternElem::Pattern { pattern: Box::new(pattern), default });
+                    }
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                self.expect(&TokenKind::RBracket, "`]` after array pattern")?;
+                Ok(Pattern::Array(elements))
+            }
+            TokenKind::LBrace => {
+                self.bump();
+                let mut properties = Vec::new();
+                while !self.at(&TokenKind::RBrace) {
+                    if self.eat(&TokenKind::Spread) {
+                        let name = self.parse_binding_ident()?;
+                        properties.push(PatternProp::Rest(name));
+                    } else {
+                        let (key, key_span) = match self.current_kind().clone() {
+                            TokenKind::Ident(name) => {
+                                let span = self.current_span();
+                                self.bump();
+                                (name, span)
+                            }
+                            TokenKind::StringLit(value) => {
+                                let span = self.current_span();
+                                self.bump();
+                                (value, span)
+                            }
+                            _ => return Err(self.error_here("expected a property name in object pattern")),
+                        };
+                        let pattern = if self.eat(&TokenKind::Colon) {
+                            self.parse_pattern()?
+                        } else {
+                            Pattern::Identifier(Ident { name: key.clone(), span: key_span })
+                        };
+                        let default = if self.eat(&TokenKind::Assign) {
+                            Some(self.parse_assignment(false)?)
+                        } else {
+                            None
+                        };
+                        properties.push(PatternProp::Field {
+                            key,
+                            key_span,
+                            pattern: Box::new(pattern),
+                            default,
+                        });
+                    }
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                self.expect(&TokenKind::RBrace, "`}` after object pattern")?;
+                Ok(Pattern::Object(properties))
+            }
+            _ => Ok(Pattern::Identifier(self.parse_binding_ident()?)),
+        }
     }
 
     fn parse_variable_kind(&mut self) -> PResult<VariableKind> {
@@ -816,10 +1425,17 @@ impl Parser {
             None
         };
 
-        if self.at(&TokenKind::Lt) {
-            return Err(self.phase6_error("generic function declarations", self.current_span()));
-        }
-        let _ = is_declaration;
+        let type_params = if self.at(&TokenKind::Lt) {
+            if !is_declaration {
+                return Err(ParseError {
+                    message: "generic function expressions are not supported; declare a named generic function".to_string(),
+                    span: self.current_span(),
+                });
+            }
+            self.parse_type_params()?
+        } else {
+            Vec::new()
+        };
         let params = self.parse_params()?;
         let return_type = if self.eat(&TokenKind::Colon) {
             Some(self.parse_type()?)
@@ -829,12 +1445,27 @@ impl Parser {
         let (body, body_span) = self.parse_block_statements()?;
         Ok(Function {
             name,
+            type_params,
             params,
             return_type,
             body,
             is_async,
             span: span_join(start, body_span),
         })
+    }
+
+    /// `<T, U>` after a declaration name.
+    fn parse_type_params(&mut self) -> PResult<Vec<Ident>> {
+        self.expect(&TokenKind::Lt, "`<` before type parameters")?;
+        let mut params = Vec::new();
+        loop {
+            params.push(self.parse_binding_ident()?);
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect_gt()?;
+        Ok(params)
     }
 
     fn parse_params(&mut self) -> PResult<Vec<Param>> {
@@ -846,10 +1477,7 @@ impl Parser {
         loop {
             let start = self.current_span();
             let rest = self.eat(&TokenKind::Spread);
-            if self.at(&TokenKind::LBrace) || self.at(&TokenKind::LBracket) {
-                return Err(self.phase6_error("destructuring parameters", self.current_span()));
-            }
-            let name = self.parse_binding_ident()?;
+            let pattern = self.parse_pattern()?;
             let optional = self.eat(&TokenKind::Question);
             let ty = if self.eat(&TokenKind::Colon) { Some(self.parse_type()?) } else { None };
             let default = if self.eat(&TokenKind::Assign) {
@@ -861,8 +1489,8 @@ impl Parser {
                 .as_ref()
                 .map(|expr| expr.span)
                 .or_else(|| ty.as_ref().map(|ty| ty.span))
-                .unwrap_or(name.span);
-            params.push(Param { name, ty, default, optional, rest, span: span_join(start, end) });
+                .unwrap_or(start);
+            params.push(Param { pattern, ty, default, optional, rest, span: span_join(start, end) });
             if self.eat(&TokenKind::Comma) {
                 if self.eat(&TokenKind::RParen) {
                     break;
@@ -1142,6 +1770,18 @@ impl Parser {
     fn parse_member_target(&mut self, mut expr: Expr) -> PResult<(Expr, Vec<TypeExpr>)> {
         loop {
             if self.eat(&TokenKind::Dot) {
+                if let Some(index) = self.try_parse_tuple_index()? {
+                    let span = span_join(expr.span, index.span);
+                    expr = Expr {
+                        kind: ExprKind::Member {
+                            object: Box::new(expr),
+                            property: MemberProperty::Computed(Box::new(index)),
+                            optional: false,
+                        },
+                        span,
+                    };
+                    continue;
+                }
                 let property = self.parse_member_ident()?;
                 let span = span_join(expr.span, property.span);
                 expr = Expr {
@@ -1182,9 +1822,33 @@ impl Parser {
         }
     }
 
+    /// After a `.`, an integer literal is a tuple index (`pair.0`).
+    fn try_parse_tuple_index(&mut self) -> PResult<Option<Expr>> {
+        if let TokenKind::IntLit(text) = self.current_kind().clone() {
+            let token = self.bump();
+            return Ok(Some(Expr {
+                kind: ExprKind::Literal(Literal::Int(text)),
+                span: token.span,
+            }));
+        }
+        Ok(None)
+    }
+
     fn parse_suffixes(&mut self, mut expr: Expr, allow_calls: bool) -> PResult<Expr> {
         loop {
             if self.eat(&TokenKind::Dot) {
+                if let Some(index) = self.try_parse_tuple_index()? {
+                    let span = span_join(expr.span, index.span);
+                    expr = Expr {
+                        kind: ExprKind::Member {
+                            object: Box::new(expr),
+                            property: MemberProperty::Computed(Box::new(index)),
+                            optional: false,
+                        },
+                        span,
+                    };
+                    continue;
+                }
                 let property = self.parse_member_ident()?;
                 let span = span_join(expr.span, property.span);
                 expr = Expr {
@@ -1405,8 +2069,14 @@ impl Parser {
                 ))
             }
             TokenKind::TemplateHead(_) => self.parse_template_literal(),
-            TokenKind::Class => Err(self.phase6_error("class expressions", start)),
-            TokenKind::Super => Err(self.phase6_error("class expressions using `super`", start)),
+            TokenKind::Class => Err(ParseError {
+                message: "class expressions are not supported; declare a named class".to_string(),
+                span: start,
+            }),
+            TokenKind::Super => {
+                self.bump();
+                Ok(self.expr(ExprKind::Super, start))
+            }
             _ => Err(ParseError {
                 message: format!("expected an expression, found {}", describe_kind(self.current_kind())),
                 span: start,
@@ -1585,6 +2255,7 @@ impl Parser {
         let (body, body_span) = self.parse_block_statements()?;
         Ok(Function {
             name,
+            type_params: Vec::new(),
             params,
             return_type,
             body,
@@ -1704,6 +2375,9 @@ impl Parser {
     }
 
     fn parse_type(&mut self) -> PResult<TypeExpr> {
+        // A leading `|` is allowed in union types (the style TS uses
+        // for multi-line unions in aliases).
+        self.eat(&TokenKind::Pipe);
         let first = self.parse_type_postfix()?;
         if !self.at(&TokenKind::Pipe) {
             return Ok(first);
@@ -1747,6 +2421,28 @@ impl Parser {
         let token = self.current().clone();
         let start = token.span;
         match token.kind {
+            TokenKind::StringLit(value) => {
+                self.bump();
+                Ok(TypeExpr {
+                    kind: TypeExprKind::Literal(Literal::String(value)),
+                    span: start,
+                })
+            }
+            TokenKind::True | TokenKind::False => {
+                let value = matches!(token.kind, TokenKind::True);
+                self.bump();
+                Ok(TypeExpr {
+                    kind: TypeExprKind::Literal(Literal::Bool(value)),
+                    span: start,
+                })
+            }
+            TokenKind::IntLit(value) => {
+                self.bump();
+                Ok(TypeExpr {
+                    kind: TypeExprKind::Literal(Literal::Int(value)),
+                    span: start,
+                })
+            }
             TokenKind::LBracket => {
                 self.bump();
                 let mut types = Vec::new();
@@ -1986,6 +2682,21 @@ impl Parser {
         }
     }
 
+    /// Is the current token the plain identifier `name` (used for
+    /// contextual keywords such as `implements` and `as`)?
+    fn at_ident(&self, name: &str) -> bool {
+        matches!(self.current_kind(), TokenKind::Ident(word) if word == name)
+    }
+
+    fn eat_ident(&mut self, name: &str) -> bool {
+        if self.at_ident(name) {
+            self.bump();
+            true
+        } else {
+            false
+        }
+    }
+
     fn parse_member_ident(&mut self) -> PResult<Ident> {
         let token = self.current().clone();
         let Some(name) = token_property_name(&token.kind) else {
@@ -2022,13 +2733,6 @@ impl Parser {
 
     fn expr(&self, kind: ExprKind, span: Span) -> Expr {
         Expr { kind, span }
-    }
-
-    fn phase6_error(&self, what: &str, span: Span) -> ParseError {
-        ParseError {
-            message: format!("{what} are not part of the ErisScript v0.1 parser subset; they land in Phase 6"),
-            span,
-        }
     }
 
     fn error_here(&self, message: &str) -> ParseError {
@@ -2115,7 +2819,14 @@ enum BinaryOrLogical {
 
 fn param_from_ident(name: Ident) -> Param {
     let span = name.span;
-    Param { name, ty: None, default: None, optional: false, rest: false, span }
+    Param {
+        pattern: Pattern::Identifier(name),
+        ty: None,
+        default: None,
+        optional: false,
+        rest: false,
+        span,
+    }
 }
 
 fn span_join(start: Span, end: Span) -> Span {
@@ -2209,6 +2920,38 @@ mod tests {
             panic!("first statement is not a variable declaration: {:?}", program.body[0]);
         };
         declaration.declarations[0].ty.clone().expect("declaration has no type")
+    }
+
+    #[test]
+    fn field_declaration_at_assignment_site_guides_to_class_body() {
+        // `this.ccc: int = 6` inside a constructor is a declaration in
+        // the wrong place; the error must point at the class body and
+        // at the plain assignment form.
+        let errors = parse_err(
+            "class Xx { ccc: int; constructor() { this.ccc: int = 6; } }",
+        );
+        assert!(
+            errors.iter().any(|e| e
+                .message
+                .contains("a field cannot be declared at the assignment site")),
+            "unexpected errors: {errors:?}"
+        );
+        assert!(
+            errors.iter().any(|e| e.message.contains("this.ccc = ...")),
+            "unexpected errors: {errors:?}"
+        );
+        // The plain assignment form parses fine.
+        parse_ok("class Xx { ccc: int; constructor() { this.ccc = 6; } }");
+    }
+
+    #[test]
+    fn interface_members_accept_commas_and_semicolons() {
+        // SPEC §3 writes interface members comma-separated; TS also
+        // allows semicolons and newlines.
+        parse_ok("interface User { name: string, score: int }");
+        parse_ok("interface User { name: string; score: int; }");
+        parse_ok("interface Shape { area(): int, name: string }");
+        parse_ok("interface User {\n  name: string\n  score: int\n}");
     }
 
     #[test]
@@ -2332,7 +3075,10 @@ mod tests {
         let StmtKind::Try { handler, finalizer, .. } = &program.body[0].kind else {
             panic!("expected a try statement");
         };
-        assert_eq!(handler.as_ref().unwrap().param.as_ref().unwrap().name, "error");
+        let Some(Pattern::Identifier(param)) = &handler.as_ref().unwrap().param else {
+            panic!("expected an identifier catch parameter");
+        };
+        assert_eq!(param.name, "error");
         assert!(finalizer.is_some());
     }
 
@@ -2359,17 +3105,64 @@ mod tests {
     }
 
     #[test]
-    fn phase_six_declarations_are_rejected() {
-        for source in [
-            "class Player {}",
-            "interface User { name: string }",
-            "import { readFile } from \"std:fs\";",
-            "export function main() {}",
-            "type Point = { x: float, y: float };",
-        ] {
-            let errors = parse_err(source);
-            assert!(errors[0].message.contains("Phase 6"), "{source}: {errors:?}");
-        }
+    fn class_interface_and_alias_declarations_parse() {
+        let program = parse_ok(
+            "interface Shape { area(): float; name: string }
+             class Circle implements Shape {
+               radius: float = 0;
+               constructor(r: float) { this.radius = r; }
+               area(): float { return 3.25 * this.radius; }
+               name: string = \"circle\";
+               static origin(): Circle { return new Circle(0); }
+             }
+             type Point = { x: float, y: float };",
+        );
+        assert_eq!(program.body.len(), 3);
+        assert!(matches!(program.body[0].kind, StmtKind::InterfaceDeclaration(_)));
+        let StmtKind::ClassDeclaration(class) = &program.body[1].kind else {
+            panic!("expected a class declaration");
+        };
+        assert_eq!(class.name.name, "Circle");
+        assert_eq!(class.implements.len(), 1);
+        assert_eq!(class.members.len(), 5);
+        assert!(matches!(program.body[2].kind, StmtKind::TypeAliasDeclaration(_)));
+    }
+
+    #[test]
+    fn inheritance_generics_and_super_parse() {
+        let program = parse_ok(
+            "class Stack<T> { items: T[] = []; push(v: T): void { this.items.push(v); } }
+             class Animal { name: string = \"\"; constructor(n: string) { this.name = n; } }
+             class Dog extends Animal { constructor(n: string) { super(n); } }",
+        );
+        let StmtKind::ClassDeclaration(stack) = &program.body[0].kind else {
+            panic!("expected a class declaration");
+        };
+        assert_eq!(stack.type_params.len(), 1);
+        let StmtKind::ClassDeclaration(dog) = &program.body[2].kind else {
+            panic!("expected a class declaration");
+        };
+        assert!(dog.extends.is_some());
+    }
+
+    #[test]
+    fn destructuring_switch_and_modules_parse() {
+        let program = parse_ok(
+            "import { helper, other as alias } from \"./util.ers\";
+             import fallback from \"./fallback.ers\";
+             export const [a, , b = 2, ...rest] = values;
+             const { x, y: renamed, z = 3 } = point;
+             function pick({ id }: Item, [first]: int[]): int { return id + first; }
+             switch (a) { case 1: one(); break; case 2: two(); default: other(); }",
+        );
+        assert_eq!(program.imports.len(), 2);
+        assert_eq!(program.imports[0].names.len(), 2);
+        assert_eq!(program.imports[1].names[0].0, "default");
+        assert_eq!(program.exports.len(), 3); // a, b, rest
+        assert!(matches!(program.body[5].kind, StmtKind::Switch { .. }));
+        // Class expressions stay rejected with a clear message.
+        let errors = parse_err("const maker = class {};");
+        assert!(errors[0].message.contains("class expressions"), "{errors:?}");
     }
 
     #[test]

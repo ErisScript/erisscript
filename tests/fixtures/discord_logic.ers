@@ -1,0 +1,235 @@
+// Fixture extracted from EXAMPLE-DISCORD.md: the data definitions
+// and the App logic (state, channel opening, message sending,
+// server-event handling, key/click handling), without the network
+// or drawing parts. It is verified with `eris check` by
+// tests/run_tests.sh.
+//
+// Adaptations needed to make the example self-contained today:
+// - The `gpu` / `ui` / `std:net` imports are replaced by local stub
+//   declarations below (external modules arrive in Phase 7). The
+//   drawing method `draw()` and the startup `main()` are omitted:
+//   they only drive the stubs.
+// - `Event` is a discriminated union, as in the example's usage.
+// - `Date.now()` becomes the local stub `nowMillis()`, and
+//   `Math.floor` the local stub `floorInt(...)`; `Number(index)`
+//   becomes a direct index because `floorInt` already returns `int`.
+// - `fetch(...)` / `res.text()` become the local async stub
+//   `fetchText(url)`. Async methods annotate their inner return
+//   type, so `fetchHistory` is declared `: Message[]` where the
+//   example writes `Promise<Message[]>`.
+// - `JSON.parse<T>` / `JSON.stringify` are used as in the example.
+// - In `onServerEvent`, the current channel is bound to a local
+//   first (the same idiom the example's `sendMessage` uses), because
+//   null narrowing applies to local variables.
+
+// ---------- Stubs for the external libraries (Phase 7) ----------
+
+type Event =
+  | { kind: "char", char: string }
+  | { kind: "backspace" }
+  | { kind: "enter" }
+  | { kind: "click", x: number, y: number }
+  | { kind: "close" }
+
+class Window {
+  width: float64 = 1280
+  height: float64 = 800
+  isOpen: boolean = true
+  close(): void { this.isOpen = false }
+  pollEvents(): Event[] { return [] }
+}
+
+class Color {
+  r: number = 0
+  g: number = 0
+  b: number = 0
+  static rgb(r: number, g: number, b: number): Color {
+    const c = new Color()
+    c.r = r
+    c.g = g
+    c.b = b
+    return c
+  }
+  static white(): Color { return Color.rgb(1, 1, 1) }
+}
+
+class Rect {
+  x: number
+  y: number
+  w: number
+  h: number
+  constructor(x: number, y: number, w: number, h: number) {
+    this.x = x
+    this.y = y
+    this.w = w
+    this.h = h
+  }
+}
+
+class TextStyle {
+  size: number
+  color: Color
+  constructor(size: number, color: Color) {
+    this.size = size
+    this.color = color
+  }
+}
+
+class Ui {
+  window: Window
+  constructor(window: Window) { this.window = window }
+  rect(r: Rect, c: Color): void {}
+  text(s: string, x: number, y: number, style: TextStyle): void {}
+}
+
+class WebSocket {
+  onMessage: ((text: string) => void)? = null
+  send(text: string): void {}
+  close(): void {}
+}
+
+function nowMillis(): int64 { return 0 }
+
+function floorInt(x: number): int { return 0 }
+
+async function fetchText(url: string): string {
+  throw new Error("stub: no network in the fixture")
+}
+
+// ---------- データの形（全部型で決まる） ----------
+
+interface User {
+  id: int64
+  name: string
+  online: boolean
+}
+
+interface Channel {
+  id: int64
+  name: string
+  topic: string
+}
+
+interface Message {
+  id: int64
+  channelId: int64
+  author: User
+  text: string
+  sentAt: int64        // UNIX時刻（ミリ秒）
+}
+
+// サーバーから来るイベントは種類ごとに型が違う
+type ServerEvent =
+  | { kind: "message", message: Message }
+  | { kind: "userJoined", user: User }
+  | { kind: "userLeft", userId: int64 }
+
+// ---------- アプリ本体 ----------
+
+class App {
+  window: Window
+  ui: Ui
+  socket: WebSocket
+  me: User
+  channels: Channel[] = []
+  messages: Message[] = []
+  currentChannel: Channel? = null
+  input: string = ""
+  scrollY: number = 0     // number = float64、そのまま使える
+
+  constructor(window: Window, me: User, socket: WebSocket) {
+    this.window = window
+    this.ui = new Ui(window)
+    this.me = me
+    this.socket = socket
+  }
+
+  // チャンネルを開く: 履歴を取って、表示を切り替える
+  async openChannel(channel: Channel) {
+    this.currentChannel = channel
+    this.messages = await this.fetchHistory(channel.id)
+    this.scrollY = 0
+  }
+
+  async fetchHistory(channelId: int): Message[] {
+    const text = await fetchText(`https://api.example.com/channels/${channelId}/messages`)
+    return JSON.parse<Message[]>(text)   // 型を指定して読む。形が違えば例外
+  }
+
+  sendMessage() {
+    const channel = this.currentChannel
+    if (channel === null || this.input === "") return
+
+    const msg: Message = {
+      id: 0,
+      channelId: channel.id,
+      author: this.me,
+      text: this.input,
+      sentAt: nowMillis(),
+    }
+    this.socket.send(JSON.stringify(msg))
+    this.input = ""
+  }
+
+  onServerEvent(event: ServerEvent) {
+    switch (event.kind) {
+      case "message":
+        // 今開いているチャンネルの発言だけ一覧に足す
+        const current = this.currentChannel
+        if (current !== null && event.message.channelId === current.id) {
+          this.messages.push(event.message)
+        }
+        break
+      case "userJoined":
+        console.log(`${event.user.name} が参加しました`)
+        break
+      case "userLeft":
+        console.log(`user ${event.userId} が退出しました`)
+        break
+    }
+  }
+
+  onKey(event: Event) {
+    if (event.kind === "char") {
+      this.input += event.char
+    } else if (event.kind === "backspace") {
+      this.input = this.input.slice(0, -1)
+    } else if (event.kind === "enter") {
+      this.sendMessage()
+    }
+  }
+
+  onClick(x: number, y: number) {
+    // チャンネル一覧の行クリックで切り替え
+    const index = floorInt(y / 32)
+    if (x < 240 && index >= 0 && index < this.channels.length) {
+      const ch = this.channels[index]
+      this.openChannel(ch)   // async は待たずに走らせる（fire-and-forget）
+    }
+  }
+}
+
+// ---------- ロジックの exerciser（起動コードの代わり） ----------
+
+function demo(): void {
+  const window = new Window()
+  const me: User = { id: 1, name: "Sofia", online: true }
+  const app = new App(window, me, new WebSocket())
+
+  app.channels = [
+    { id: 10, name: "general", topic: "雑談" },
+    { id: 11, name: "dev", topic: "開発" },
+  ]
+  app.currentChannel = app.channels[0]
+  app.input = "こんにちは"
+  app.sendMessage()
+
+  app.onServerEvent({ kind: "message", message: { id: 2, channelId: 10, author: me, text: "hi", sentAt: 0 } })
+  app.onServerEvent({ kind: "userJoined", user: { id: 3, name: "Ren", online: true } })
+  app.onServerEvent({ kind: "userLeft", userId: 3 })
+  app.onKey({ kind: "char", char: "!" })
+  app.onKey({ kind: "backspace" })
+  app.onClick(16, 40)
+  console.log(app.messages.length)
+}
+demo()

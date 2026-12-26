@@ -1,0 +1,19 @@
+// Map and Set: construction with `new`, the method surface, and
+// for-of iteration in insertion order (entries for Map, keys for Set).
+const scores = new Map<string, int>();
+scores.set("a", 1);
+scores.set("b", 2);
+console.log(scores.get("a") ?? -1);
+console.log(scores.get("zz") ?? -1);
+console.log(scores.size);
+console.log(scores.has("b"));
+scores.delete("b");
+console.log(scores.size);
+scores.set("b", 5);
+for (const [k, v] of scores) { console.log(k, v); }
+const tags = new Set<string>();
+tags.add("x");
+tags.add("x");
+tags.add("y");
+console.log(tags.size);
+for (const t of tags) { console.log(t); }

@@ -1,0 +1,32 @@
+// Classes and interfaces: structural conformance, interface-typed
+// values with dynamic dispatch, single inheritance with `super`,
+// method overriding, `instanceof`, and tuples.
+interface Shape { area(): int; name: string; }
+class Square implements Shape {
+  name: string = "square";
+  side: int;
+  constructor(side: int) { this.side = side; }
+  area(): int { return this.side * this.side; }
+}
+class Animal {
+  name: string;
+  constructor(name: string) { this.name = name; }
+  speak(): string { return "..."; }
+}
+class Dog extends Animal {
+  constructor(name: string) { super(name); }
+  speak(): string { return "woof " + this.name; }
+}
+const s: Shape = new Square(5);
+console.log(s.area());
+console.log(s.name);
+const d = new Dog("rex");
+console.log(d.speak());
+const a: Animal = d;
+console.log(a.speak());
+console.log(d instanceof Animal);
+console.log(d instanceof Square);
+const pair: [string, int] = ["age", 7];
+console.log(pair[0], pair[1]);
+const [label, num] = pair;
+console.log(label, num);

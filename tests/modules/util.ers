@@ -1,0 +1,13 @@
+// Module fixture for the `modules` language test: imported by
+// tests/cases/modules.ers through a relative specifier. Its
+// top-level names are prefixed by the CLI module linker, so they
+// cannot collide with the entry module's names.
+export function greet(name: string): string {
+  return "hello, " + name;
+}
+export const answer: int = 42;
+export class Counter {
+  n: int = 0;
+  inc(): void { this.n += 1; }
+}
+export type Pair = [string, int];

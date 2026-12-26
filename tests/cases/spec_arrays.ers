@@ -1,0 +1,14 @@
+// SPEC §3.3: homogeneous arrays (`T[]` = `Array<T>`), safe access
+// with `at` (returns `T?`), and tuples for heterogeneous sequences
+// with destructuring.
+const nums = [1, 2, 3];
+console.log(nums[2]);
+const names: string[] = ["a", "b"];
+names.push("c");
+console.log(names[0]);
+console.log(names.length);
+console.log(names.at(1) ?? "?");
+console.log(names.at(9) ?? "?");
+const pair: [string, int64] = ["hp", 100];
+const [name, value] = pair;
+console.log(name, value);

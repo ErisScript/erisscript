@@ -1,0 +1,22 @@
+// Reference cycles: two objects referencing each other cannot be
+// freed by refcounting alone; the runtime's cycle collector must
+// reclaim them, so building many cycles keeps memory bounded (the
+// runtime test suite asserts the collector's accounting directly).
+class Node {
+  next: Node?;
+  value: int;
+  constructor(value: int) { this.value = value; this.next = null; }
+}
+const a = new Node(1);
+const b = new Node(2);
+a.next = b;
+b.next = a;
+console.log(a.next?.value ?? -1);
+console.log(b.next?.value ?? -1);
+for (let i = 0; i < 2000; i++) {
+  const x = new Node(i);
+  const y = new Node(i + 1);
+  x.next = y;
+  y.next = x;
+}
+console.log("cycles done");
