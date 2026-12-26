@@ -601,13 +601,14 @@ pub unsafe extern "C" fn eris_release(obj: *mut u8) {
 /// ------------------------------------------------------------------
 
 struct ReentrantMutex {
-    inner: Mutex<(Option<ThreadId>, usize)>,
+    inner: Mutex<(Option<ThreadId>, usize, usize)>,
     cond: Condvar,
 }
 
 impl ReentrantMutex {
     const fn new() -> Self {
-        ReentrantMutex { inner: Mutex::new((None, 0)), cond: Condvar::new() }
+        // (owner, hold count, waiter count)
+        ReentrantMutex { inner: Mutex::new((None, 0, 0)), cond: Condvar::new() }
     }
 
     fn lock(&self) {
@@ -625,7 +626,9 @@ impl ReentrantMutex {
                     return;
                 }
                 _ => {
+                    state.2 += 1;
                     state = self.cond.wait(state).unwrap();
+                    state.2 -= 1;
                 }
             }
         }
@@ -642,7 +645,14 @@ impl ReentrantMutex {
         state.1 -= 1;
         if state.1 == 0 {
             state.0 = None;
-            self.cond.notify_all();
+            // Only wake when someone is actually waiting: an
+            // unconditional `notify_all` issues a futex syscall on
+            // every unlock, which made uncontended guard traffic
+            // (an `atomic` region touches all 128 stripes) cost a
+            // syscall per stripe.
+            if state.2 > 0 {
+                self.cond.notify_all();
+            }
         }
     }
 }
@@ -652,9 +662,51 @@ const GUARD_STRIPES: usize = 128;
 static GUARDS: [ReentrantMutex; GUARD_STRIPES] =
     [const { ReentrantMutex::new() }; GUARD_STRIPES];
 
+/// One open guard on the per-thread guard stack.
+#[derive(Clone, Copy)]
+struct GuardEntry {
+    stripe: usize,
+    /// This entry actually locked `stripe` (vs a reentrant no-op).
+    locked: bool,
+    /// This entry participates in the `atomic` read-side count (see
+    /// `ATOMIC_RW` below).
+    read: bool,
+    /// This entry opens an `atomic` region; popping it closes the
+    /// region.
+    atomic: bool,
+}
+
+impl GuardEntry {
+    fn noop() -> Self {
+        GuardEntry { stripe: 0, locked: false, read: false, atomic: false }
+    }
+}
+
+/// The `atomic(fn)` exclusion lock (SPEC §7.2). A shared (guarded)
+/// operation outside any `atomic` region holds the READ side for
+/// the operation's duration; an `atomic` region holds the WRITE
+/// side. That makes a region mutually exclusive with other regions
+/// and with every single shared operation, while shared operations
+/// still run concurrently with each other. The guards themselves
+/// live in the thread-locals below, counted through the guard
+/// stack so exception unwinding (guard truncation) releases them
+/// exactly like stripe locks.
+static ATOMIC_RW: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
 thread_local! {
-    /// (stripe, actually locked) per open guard, innermost last.
-    static GUARD_STACK: RefCell<Vec<(usize, bool)>> = const { RefCell::new(Vec::new()) };
+    /// Open guards, innermost last.
+    static GUARD_STACK: RefCell<Vec<GuardEntry>> = const { RefCell::new(Vec::new()) };
+    /// Depth of nested `atomic` regions on this thread.
+    static ATOMIC_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The `ATOMIC_RW` write guard of this thread's outermost
+    /// fast-path `atomic` region, when one is open.
+    static ATOMIC_WRITE: RefCell<Option<std::sync::RwLockWriteGuard<'static, ()>>> =
+        const { RefCell::new(None) };
+    /// Open shared guards on this thread that participate in the
+    /// read side; the read guard is dropped when this reaches 0.
+    static ATOMIC_READ_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static ATOMIC_READ: RefCell<Option<std::sync::RwLockReadGuard<'static, ()>>> =
+        const { RefCell::new(None) };
 }
 
 fn guard_stripe_for(ptr: *const u8) -> usize {
@@ -662,25 +714,70 @@ fn guard_stripe_for(ptr: *const u8) -> usize {
 }
 
 fn guard_lock(stripe: usize, shared: bool) {
-    if !shared {
-        GUARD_STACK.with(|s| s.borrow_mut().push((stripe, false)));
-        return;
-    }
-    if GUARDS[stripe].held_by_me() {
+    let mut entry = GuardEntry::noop();
+    entry.stripe = stripe;
+    if shared {
+        if ATOMIC_DEPTH.with(|d| d.get()) == 0 {
+            // Outside an `atomic` region: take part in the read
+            // side so a region on another thread excludes this
+            // operation. (Inside a region, the region's write side
+            // already covers the operation.)
+            entry.read = true;
+            let first = ATOMIC_READ_COUNT.with(|c| {
+                let n = c.get();
+                c.set(n + 1);
+                n == 0
+            });
+            if first {
+                let guard = ATOMIC_RW.read().unwrap_or_else(|e| e.into_inner());
+                ATOMIC_READ.with(|r| *r.borrow_mut() = Some(guard));
+            }
+        }
+        if !GUARDS[stripe].held_by_me() {
+            GUARDS[stripe].lock();
+            entry.locked = true;
+        }
         // Reentrant (nested guard on an object in the same stripe):
-        // the outer guard's acquisition already covers this region.
-        GUARD_STACK.with(|s| s.borrow_mut().push((stripe, false)));
-        return;
+        // the outer guard's acquisition already covers this region,
+        // so `locked` stays false.
     }
-    GUARDS[stripe].lock();
-    GUARD_STACK.with(|s| s.borrow_mut().push((stripe, true)));
+    GUARD_STACK.with(|s| s.borrow_mut().push(entry));
+}
+
+/// Pop the innermost guard, releasing everything it held, and
+/// return it (callers that delimit regions inspect the entry).
+fn pop_guard() -> Option<GuardEntry> {
+    let entry = GUARD_STACK.with(|s| s.borrow_mut().pop());
+    if let Some(entry) = entry {
+        if entry.locked {
+            GUARDS[entry.stripe].unlock();
+        }
+        if entry.read {
+            let last = ATOMIC_READ_COUNT.with(|c| {
+                let n = c.get() - 1;
+                c.set(n);
+                n == 0
+            });
+            if last {
+                ATOMIC_READ.with(|r| *r.borrow_mut() = None);
+            }
+        }
+        if entry.atomic {
+            let depth = ATOMIC_DEPTH.with(|d| {
+                let n = d.get() - 1;
+                d.set(n);
+                n
+            });
+            if depth == 0 {
+                ATOMIC_WRITE.with(|w| *w.borrow_mut() = None);
+            }
+        }
+    }
+    entry
 }
 
 fn guard_unlock_top() {
-    let entry = GUARD_STACK.with(|s| s.borrow_mut().pop());
-    if let Some((stripe, true)) = entry {
-        GUARDS[stripe].unlock();
-    }
+    pop_guard();
 }
 
 fn guard_depth() -> usize {
@@ -699,7 +796,7 @@ fn truncate_guards(depth: usize) {
 #[no_mangle]
 pub unsafe extern "C" fn eris_op_lock(obj: *mut u8) {
     if obj.is_null() {
-        GUARD_STACK.with(|s| s.borrow_mut().push((0, false)));
+        GUARD_STACK.with(|s| s.borrow_mut().push(GuardEntry::noop()));
         return;
     }
     let shared = unsafe { is_shared(obj) };
@@ -719,6 +816,66 @@ pub extern "C" fn eris_area_lock(key: u64) {
 #[no_mangle]
 pub extern "C" fn eris_op_unlock() {
     guard_unlock_top();
+}
+
+/// Begin an `atomic(fn)` region (SPEC §7.2). The region must be
+/// mutually exclusive with other `atomic` regions and with every
+/// single guarded shared operation.
+///
+/// Fast path (the normal case — the region is entered with no
+/// shared operation in flight on this thread): hold the WRITE side
+/// of `ATOMIC_RW`; shared operations hold its read side (see
+/// `guard_lock`), so one lock acquisition excludes them all.
+/// Nested regions just deepen `ATOMIC_DEPTH` — never a
+/// self-deadlock.
+///
+/// Fallback (the region is entered from inside shared operations
+/// on this thread, which already hold the read side — the write
+/// side would wait on the caller itself): hold EVERY guard stripe
+/// for the region's duration instead; exclusion comes from the
+/// stripes themselves, exactly as between ordinary nested guards.
+///
+/// Either way a marker entry goes on the guard stack, and
+/// `eris_atomic_end` pops up to and including it. If the callback
+/// throws, the exception machinery's guard truncation (recorded at
+/// `eris_exc_push`) pops the marker and releases the region as the
+/// throw unwinds past it, so `eris_atomic_end` must not — and does
+/// not — run on that path.
+#[no_mangle]
+pub extern "C" fn eris_atomic_begin() {
+    let mut marker = GuardEntry::noop();
+    marker.atomic = true;
+    if ATOMIC_DEPTH.with(|d| d.get()) > 0 {
+        ATOMIC_DEPTH.with(|d| d.set(d.get() + 1));
+        GUARD_STACK.with(|s| s.borrow_mut().push(marker));
+        return;
+    }
+    if ATOMIC_READ_COUNT.with(|c| c.get()) > 0 {
+        ATOMIC_DEPTH.with(|d| d.set(1));
+        GUARD_STACK.with(|s| s.borrow_mut().push(marker));
+        for stripe in 0..GUARD_STRIPES {
+            guard_lock(stripe, true);
+        }
+        return;
+    }
+    let guard = ATOMIC_RW.write().unwrap_or_else(|e| e.into_inner());
+    ATOMIC_WRITE.with(|w| *w.borrow_mut() = Some(guard));
+    ATOMIC_DEPTH.with(|d| d.set(1));
+    GUARD_STACK.with(|s| s.borrow_mut().push(marker));
+}
+
+/// End an `atomic(fn)` region: pop the region's entries, up to and
+/// including its marker (the callback's own guards are balanced
+/// inside the region, so they are already gone).
+#[no_mangle]
+pub extern "C" fn eris_atomic_end() {
+    loop {
+        match pop_guard() {
+            Some(entry) if entry.atomic => break,
+            Some(_) => {}
+            None => break,
+        }
+    }
 }
 
 /// Lock `obj`'s stripe when it is shared (internal use by the

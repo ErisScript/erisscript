@@ -1,0 +1,3 @@
+atomic_async_callback.check.ers:1:18: error [E3000]: `atomic` callback must be synchronous: an `async` callback returns before its body runs, so the region would not cover it
+const p = atomic(async () => 1);
+                 ^^^^^^^^^^^^^

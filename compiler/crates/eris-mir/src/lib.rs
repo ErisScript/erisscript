@@ -562,6 +562,9 @@ pub enum MirOp {
     JsonCall { method: String, args: Vec<LocalId> },
     /// The global `parseInt` / `parseFloat`.
     ParseCall { name: String, args: Vec<LocalId> },
+    /// The global `atomic(fn)` (SPEC §7.2): call the `() => T`
+    /// closure with all guard stripes held.
+    AtomicCall { callee: LocalId },
     /// Call a closure/function value.
     CallValue { callee: LocalId, args: Vec<MirCallArg> },
     /// Call a non-generic named function (declaration index).
@@ -808,6 +811,7 @@ fn fmt_op(body: &MirBody, op: &MirOp) -> String {
         MirOp::StringCall { method, args } => format!("string.{method}({})", fmt_args(body, args)),
         MirOp::JsonCall { method, args } => format!("json.{method}({})", fmt_args(body, args)),
         MirOp::ParseCall { name, args } => format!("{name}({})", fmt_args(body, args)),
+        MirOp::AtomicCall { callee } => format!("atomic({})", l(callee)),
         MirOp::CallValue { callee, args } => {
             format!("call_value {}({})", l(callee), fmt_call_args(body, args))
         }

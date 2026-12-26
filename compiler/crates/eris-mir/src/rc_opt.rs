@@ -187,6 +187,7 @@ fn op_uses(op: &MirOp, out: &mut Vec<(LocalId, UseKind)>) {
             out.push((*callee, Consume));
             call_args_uses(args, out);
         }
+        MirOp::AtomicCall { callee } => out.push((*callee, Consume)),
         MirOp::CallPlain { args, .. }
         | MirOp::CallGeneric { args, .. }
         | MirOp::CallNative { args, .. }

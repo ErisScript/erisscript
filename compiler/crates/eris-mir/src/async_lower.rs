@@ -500,6 +500,7 @@ fn op_uses(op: &MirOp, out: &mut Vec<LocalId>) {
             out.push(*callee);
             args_uses(args, out);
         }
+        MirOp::AtomicCall { callee } => out.push(*callee),
         MirOp::CallPlain { args, .. }
         | MirOp::CallGeneric { args, .. }
         | MirOp::CallNative { args, .. }

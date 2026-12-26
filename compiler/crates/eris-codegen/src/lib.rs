@@ -14546,6 +14546,19 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                     args.iter().map(|id| MirCallArg::Value(*id)).collect();
                 self.gen_parse_call(name, &args, span)
             }
+            MirOp::AtomicCall { callee } => {
+                // Hold every guard stripe for the callback's duration
+                // (runtime `eris_atomic_begin`/`_end`). If the
+                // callback throws, the longjmp skips the `_end` call
+                // and the exception machinery's guard truncation
+                // releases the stripes while unwinding — the two
+                // paths are complementary, never both.
+                let callee = self.val_of(*callee, span)?;
+                self.call_runtime("eris_atomic_begin", None, &[], &[], span)?;
+                let result = self.gen_closure_call(callee, &[], span);
+                self.call_runtime("eris_atomic_end", None, &[], &[], span)?;
+                result
+            }
             MirOp::CallValue { callee, args } => {
                 let callee = self.val_of(*callee, span)?;
                 self.gen_closure_call(callee, args, span)

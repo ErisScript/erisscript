@@ -845,6 +845,16 @@ impl Checker {
         self.insert_builtin("JSON", Type::Named("::json".to_string(), Vec::new()));
         self.insert_builtin("Promise", Type::Named("::promise".to_string(), Vec::new()));
         self.insert_builtin(
+            "atomic",
+            Type::Function(
+                vec![Type::Function(
+                    Vec::new(),
+                    Box::new(Type::TypeVar("T".to_string())),
+                )],
+                Box::new(Type::TypeVar("T".to_string())),
+            ),
+        );
+        self.insert_builtin(
             "parseInt",
             Type::Function(
                 vec![Type::String],
@@ -7348,6 +7358,56 @@ impl Checker {
                     }
                 }
                 return Type::Error;
+            }
+        }
+        // `atomic(fn)` (SPEC §7.2): run `fn` with every shared-
+        // variable operation mutually exclusive with other `atomic`
+        // regions and with single shared operations. The callback
+        // must be a synchronous `() => T`; the call's type is `T`.
+        if let ExprKind::Identifier(ident) = &callee.kind {
+            if ident.name == "atomic"
+                && matches!(self.lookup("atomic"), Some(symbol) if symbol.kind == SymbolKind::Builtin)
+            {
+                self.check_expr(callee);
+                if arguments.len() != 1 {
+                    self.error(span, "`atomic` takes exactly one callback argument");
+                    for argument in arguments {
+                        if let CallArgument::Expression(expr) | CallArgument::Spread(expr) =
+                            argument
+                        {
+                            self.check_expr(expr);
+                        }
+                    }
+                    return Type::Never;
+                }
+                let CallArgument::Expression(arg_expr) = &arguments[0] else {
+                    self.check_expr(match &arguments[0] {
+                        CallArgument::Spread(expr) => expr,
+                        _ => unreachable!(),
+                    });
+                    self.error(span, "`atomic` does not take a spread argument");
+                    return Type::Never;
+                };
+                if let ExprKind::ArrowFunction { is_async: true, .. } = &arg_expr.kind {
+                    self.error(
+                        arg_expr.span,
+                        "`atomic` callback must be synchronous: an `async` callback \
+                         returns before its body runs, so the region would not \
+                         cover it",
+                    );
+                }
+                let arg_ty = self.check_expr(arg_expr);
+                return match arg_ty {
+                    Type::Function(params, ret) if params.is_empty() => *ret,
+                    Type::Never => Type::Never,
+                    other => {
+                        self.error(
+                            arg_expr.span,
+                            format!("`atomic` expects a `() => T` callback, found `{other}`"),
+                        );
+                        Type::Never
+                    }
+                };
             }
         }
         // `super(...)` and `super.method(...)` inside a derived class.

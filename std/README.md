@@ -139,6 +139,17 @@ invalid pattern throws a catchable `Error`.
   `Infinity` for `parseFloat`), `null` when there is no numeric
   prefix. `parseInt` saturates to the `int64` range on overflow
   (JS would return a float approximation).
+- `atomic<T>(fn: () => T): T`: runs `fn` as one indivisible unit
+  (SPEC §7.2). Single operations on shared (cross-task) variables
+  are already indivisible on their own; `atomic` extends that to a
+  whole check-then-act sequence: while the callback runs, its
+  shared-variable operations cannot interleave with another
+  `atomic` region or with a single shared operation from another
+  task. The callback must be synchronous (an `async` callback is a
+  compile error — it would return before its body ran). Regions
+  nest freely (reentrant, never self-deadlocking), the callback's
+  return value is the call's value, and a throw inside the
+  callback still releases the region as the exception unwinds.
 
 ## String / char additions in Phase 11 (gap A-1 / A-3)
 

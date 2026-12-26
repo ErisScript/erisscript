@@ -3124,6 +3124,10 @@ export class Checker {
     this.insertBuiltin("JSON", tyNamed("::json", []));
     this.insertBuiltin("Promise", tyNamed("::promise", []));
     this.insertBuiltin(
+      "atomic",
+      tyFunction([tyFunction([], tyTypeVar("T"))], tyTypeVar("T")),
+    );
+    this.insertBuiltin(
       "parseInt",
       tyFunction([tySimple(TY.String)], typeNullable(tySimple(TY.Int64))),
     );
@@ -8438,6 +8442,48 @@ export class Checker {
           }
         }
         return tySimple(TY.Error);
+      }
+    }
+    // `atomic(fn)` (SPEC §7.2): run `fn` with every shared-
+    // variable operation mutually exclusive with other `atomic`
+    // regions and with single shared operations. The callback
+    // must be a synchronous `() => T`; the call's type is `T`.
+    if (callee.kind === EK.Identifier && calleeIdent !== null && calleeIdent.name === "atomic") {
+      const symbol = this.lookup("atomic");
+      if (symbol !== null && symbol.kind === SK3.Builtin) {
+        this.checkExpr(callee);
+        if (args.length !== 1) {
+          this.error(span, "`atomic` takes exactly one callback argument");
+          for (const argument of args) {
+            this.checkExpr(argument.expr);
+          }
+          return tySimple(TY.Never);
+        }
+        const argument = args[0];
+        if (argument.kind !== 0) {
+          this.checkExpr(argument.expr);
+          this.error(span, "`atomic` does not take a spread argument");
+          return tySimple(TY.Never);
+        }
+        const argExpr = argument.expr;
+        if (argExpr.kind === EK.ArrowFunction && argExpr.isAsync) {
+          this.error(
+            argExpr.span,
+            "`atomic` callback must be synchronous: an `async` callback returns before its body runs, so the region would not cover it",
+          );
+        }
+        const argTy = this.checkExpr(argExpr);
+        if (argTy.kind === TY.Function && argTy.items.length === 0) {
+          return argTy.inner ?? tySimple(TY.Never);
+        }
+        if (argTy.kind === TY.Never) {
+          return tySimple(TY.Never);
+        }
+        this.error(
+          argExpr.span,
+          `\`atomic\` expects a \`() => T\` callback, found \`${typeToString(argTy)}\``,
+        );
+        return tySimple(TY.Never);
       }
     }
     // `super(...)` and `super.method(...)`.

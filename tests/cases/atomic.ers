@@ -1,0 +1,28 @@
+// `atomic(fn)` (SPEC §7.2): the callback runs with all shared-
+// variable operations mutually exclusive with other atomic regions
+// and single shared operations. It returns the callback's value.
+let x = 0;
+const r = atomic(() => { x = 41; return x + 1; });
+console.log(r);
+console.log(x);
+
+// Nested atomic regions are reentrant: no self-deadlock.
+console.log(atomic(() => atomic(() => 7)));
+
+// A throw inside the region propagates and releases the region:
+// later atomic regions still run (no leaked locks).
+try {
+  atomic(() => { throw new Error("boom"); });
+  console.log("unreached");
+} catch (e) {
+  console.log("caught");
+}
+console.log(atomic(() => 5));
+
+// The region composes with ordinary guarded operations and heap
+// values.
+let acc = "";
+for (let i = 0; i < 100; i++) {
+  acc = atomic(() => acc + "x");
+}
+console.log(acc.length);

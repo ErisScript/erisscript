@@ -6527,6 +6527,34 @@ impl<'a> Lowerer<'a> {
             );
             return Ok((out, result_ty));
         }
+        if ident.name == "atomic" {
+            if arguments.len() != 1 {
+                return Err(MirError::msg(
+                    span,
+                    "`atomic` takes exactly one argument".to_string(),
+                ));
+            }
+            let CallArgument::Expression(arg_expr) = &arguments[0] else {
+                return Err(MirError::unsupported(span, "spread arguments"));
+            };
+            let (v, vty) = self.expr(b, arg_expr)?;
+            let Type::Function(params, ret) = &vty else {
+                return Err(MirError::msg(
+                    span,
+                    format!("`atomic` expects a `() => T` callback, found `{vty}`"),
+                ));
+            };
+            if !params.is_empty() {
+                return Err(MirError::msg(
+                    span,
+                    "`atomic` expects a `() => T` callback".to_string(),
+                ));
+            }
+            let ret = (**ret).clone();
+            b.consume_temp(v);
+            let out = b.produce(&ret, MirOp::AtomicCall { callee: v }, span);
+            return Ok((out, ret));
+        }
         let Some(decl) = b.lookup_fn(&ident.name) else {
             return Err(MirError::msg(
                 span,
