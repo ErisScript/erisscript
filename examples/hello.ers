@@ -1,0 +1,2 @@
+// ErisScript example — will compile once Phase 4 (codegen v0.1) lands.
+console.log("Hello, ErisScript!")

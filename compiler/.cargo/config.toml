@@ -1,0 +1,4 @@
+[env]
+# LLVM 18 is pinned for ErisScript (see PLAN.md Phase 0).
+LLVM_SYS_180_PREFIX = "/usr/lib/llvm-18"
+LLVM_SYS_181_PREFIX = "/usr/lib/llvm-18"

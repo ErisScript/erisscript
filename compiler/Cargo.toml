@@ -1,0 +1,13 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/eris-lexer",
+    "crates/eris-parser",
+    "crates/eris-checker",
+    "crates/eris-codegen",
+    "crates/eris-cli",
+]
+
+[workspace.package]
+edition = "2021"
+license = "MIT"
