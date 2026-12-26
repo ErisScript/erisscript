@@ -4,9 +4,13 @@
 
 **JavaScriptの構文のまま、ネイティブへ。**
 
-書き方は JavaScript そのまま、実行は AOT コンパイルされた機械語。VM も JIT も JS エンジンも挟まない、静的型付けのネイティブ言語。
+[English](README.en.md) | 日本語
 
 </div>
+
+## 概要
+
+ErisScript（エリスクリプト、略称 Eris）は、構文と扱い方を JavaScript に統一し、型と内部の振る舞いをネイティブ向けに設計し直した静的型付け言語です。AOT コンパイルで機械語を直接実行し、VM・JIT・JS エンジンは挟みません。既存の JS ライブラリとの互換性は持ちません。その代わり、型は全部コンパイル時に確定し、`any` は存在せず、C のライブラリをヘッダから直接呼べます。
 
 ```ts
 function square(value: int): int {
@@ -15,49 +19,33 @@ function square(value: int): int {
 console.log(square(12))  // 144
 ```
 
-ErisScript（エリスクリプト、略称 Eris）は、構文と扱い方を JavaScript に統一し、型と内部の振る舞いをネイティブ向けに設計し直した言語です。既存の JS ライブラリとの互換性は持ちません。その代わり、型は全部コンパイル時に確定し、`any` は存在せず、C のライブラリを直接呼べます。
+## 目的
 
-```mermaid
-flowchart LR
-  ERS[.ers ソース] --> Lex[字句解析]
-  Lex --> Parse[構文解析]
-  Parse --> Check[型検査]
-  Check --> Codegen[LLVM コード生成]
-  Codegen --> Machine[ネイティブバイナリ]
-  Machine --> CABI[C ABI・OS API]
-```
+- JavaScript の書きやすさを、ブラウザと JS エンジンの外へ持ち出すこと。デスクトップアプリやツール、ゲームを「JS で書いて、単一のネイティブバイナリで配る」ための言語を目指します
+- JS の困るところ（暗黙の型変換、`undefined` と `null` の二重性、動的な型による最適化の阻害）は最初から捨て、速く・予測可能に動くこと
+- 最終的にはコンパイラ自身も ErisScript で書く（セルフホスト）こと。言語の完成度を、その事実で証明します
 
-## 設計の要点
+## 言語仕様
 
 | 項目 | ErisScript |
 | --- | --- |
-| 構文 | JavaScript そのまま（型注記は TS 風の `: 型`）。他言語の記法は持ち込まない |
-| 型 | 静的型付け。`any` / `unknown` は無い。型は精密名と JS 名の2つの名前を持つ（`number` ＝ `float64`、`int` ＝ `int64`） |
-| 型省略 | 推論で確定する。決めきれなければコンパイルエラー（動的型にはならない） |
-| 実行 | AOT で機械語へコンパイルし直接実行。VM・JIT・インタプリタなし。単一バイナリで配布 |
-| メモリ管理 | 参照カウント＋循環参照だけ小さな回収機構が自動回収。書く人は何も書かない |
-| 並列 | `async` / `await` のまま、ランタイムが複数コアで実行する。競合の守りは変数の仕組みに組み込み |
-| エラー | `throw` / `try-catch` と、無い場合の `T?`（nullable）のみ。Result 型は置かない |
-| 数値の細部 | JS には合わせない。低レベルの振る舞いは Rust / C を参照（整数除算の切り捨て、桁あふれはデバッグ時検出など） |
-| C 互換 | C ヘッダを直接 import。C ABI 双方向。ポインタ等の生操作は `unsafe {}` の中だけ |
-| null | `null` のみ（`undefined` は無い）。`?.` / `??` / `??=` は JS の形のまま、`T?` 型にだけ使える |
+| 構文 | JavaScript そのまま（型注記は TS 風の `: 型`）。セミコロンは省略可（区切りは JS の ASI 規則）。他言語の記法は持ち込まない |
+| 型 | 静的型付け。`any` / `unknown` は無い。推論で確定し、決めきれなければコンパイルエラー。型は精密名と JS 名の2つの名前を持つ（`number` ＝ `float64`、`int` ＝ `int64`） |
+| 数値 | 全整数幅（`int8`〜`int128` / `uint8`〜`uint128`）、`float32/64`、`char32`。整数除算は切り捨て、桁あふれはデバッグ時に検出・リリース時はラップ（Rust 方式） |
+| null | `null` のみ（`undefined` は無い）。無い場合は `T?` 型で表す。`?.` / `??` / `??=` は JS の形のまま、`T?` にだけ使える |
+| class | フィールド・メソッド・コンストラクタ、`static`、継承、interface（構造的適合）、確定代入検査（未代入フィールドはコンパイルエラー） |
+| struct | C レイアウト互換の値型。インライン格納・コピー意味論・参照カウントなし。C 構造体の import もこの形になる |
+| ジェネリクス | 関数・クラスの単相化（使う型ごとに実体化） |
+| 関数 | クロージャ（共有キャプチャ）、配列の高階メソッド（`map` / `filter` / `reduce` 他、コールバックは型付き） |
+| モジュール | `import` / `export`。標準ライブラリは `std:fs` のような `std:` 指定で引く |
+| エラー | `throw` / `try-catch` と `T?` のみ（Result 型は置かない）。例外は発生箇所と呼び出しスタックを持つ。コンパイルエラーはソース行＋ `^` 下線＋直し方の提示、言語切替可（`--lang ja`） |
+| メモリ管理 | 参照カウント（即時解放）＋循環参照だけ小さな回収機構が自動回収。書く人は何も書かない |
+| 並列 | `async` / `await` のまま、ランタイムが複数コアで実行する。タスクを跨ぐ変数だけ自動で競合から守られる |
+| C 互換 | C ヘッダを直接 import（libclang で解析）。ポインタ等の生操作は `unsafe {}` の中だけ。ErisScript の関数を C から呼ぶ export も可能 |
 
-## いま使える機能
+標準ライブラリ: `std:fs` `std:path` `std:io` `std:os` `std:process` `std:time` `std:json` `std:test` `std:regex` `std:channel`、型付きの `JSON.parse<T>`、完成した `Math`。
 
-Phase 6 まで＋エラー詳細化まで実装済みで、以下は全部コンパイルしてネイティブ実行できます。
-
-- **型**: 全整数幅（`int8`〜`int128` / `uint8`〜`uint128`）、`float32/64`、`bool`、`char32`（32ビット文字）、`string` / `str`（ビュー）、タプル、判別 union 型（タグでの絞り込み）
-- **class / interface**: フィールド・メソッド・コンストラクタ、`static`、継承と `super`、構造的適合の interface、確定代入検査（未代入フィールドはコンパイルエラー）
-- **ジェネリクス**: 関数・クラスの単相化（`Stack<int>` のように使う型ごとに実体化）
-- **クロージャ**: 変数を共有キャプチャするアロー関数（内側と外側で同じ値が見える、JS と同じ）
-- **配列メソッド**: `map` / `filter` / `reduce` / `forEach` / `find` / `some` / `every` / `sort`（比較関数可）など。コールバックの型は要素型から決まる
-- **Map / Set**: 型付きの連想配列と集合、`for-of` で走査可
-- **モジュール**: `import` / `export` でファイル分割（循環 import は明示エラー）
-- **例外**: `throw` / `try-catch-finally`。例外は発生箇所と呼び出しスタックを持ち、捕まえなければトレース全体を表示
-- **エラー表示**: ソース行＋ `^` 下線＋直し方の提示、安定したエラーコード（`E3001` 等）。文面は英語が既定で、`--lang ja` で日本語に切替可
-- **メモリ**: 参照カウントで即時解放。大量に作って捨てるループ（20万回）でもピーク RSS 約 8.5 MB で頭打ち
-
-## 実例
+## 例コード
 
 FizzBuzz:
 
@@ -75,29 +63,7 @@ for (let i = 1; i <= 100; i++) {
 }
 ```
 
-クラス（static、フィールド、コンストラクタ）:
-
-```js
-class Xx {
-  static aaa: int = 5;
-  bbb: string;
-  ccc: int = 6;
-
-  constructor() {
-    this.bbb = "hello";
-    console.log(this.plus());  // 11
-  }
-
-  plus(): int {
-    return Xx.aaa + this.ccc;
-  }
-}
-
-const x = new Xx();        // コンストラクタの中で 11 が表示される
-console.log(x.bbb);        // hello
-```
-
-ジェネリクス（単相化される `Stack<T>`）:
+クラスとジェネリクス:
 
 ```js
 class Stack<T> {
@@ -129,58 +95,35 @@ try {
 }
 ```
 
-## 使い方
+値型（struct）と並列（async）:
 
-```sh
-eris run hello.ers        # コンパイルしてそのまま実行
-eris build hello.ers -o hello   # 単一のネイティブバイナリを生成
-eris check hello.ers      # 型検査だけ行う
-eris check --lang ja hello.ers  # エラーを日本語で表示
+```js
+struct Vec3 { x: float64; y: float64; z: float64; }
+
+async function totalOf(n: int): int {
+  let sum = 0;
+  for (let i = 0; i < n; i++) { sum += i; }
+  return sum;
+}
+
+const parts = await Promise.all([totalOf(100000), totalOf(200000)]);
+console.log(parts[0] + parts[1]);
 ```
 
-## 開発状況
+C ライブラリの import（SDL）:
 
-設計は確定済み。実装はフェーズ制で進めています。
+```js
+import { SDL_Init, SDL_CreateWindow, SDL_DestroyWindow, SDL_Quit, SDL_INIT_VIDEO } from "c:SDL.h";
 
-| フェーズ | 内容 | 状態 |
-| --- | --- | --- |
-| Phase 0 | 土台（ワークスペース、LLVM 連携の実験、テストランナー） | ✅ 完了 |
-| Phase 1 | 字句解析 | ✅ 完了 |
-| Phase 2 | 構文解析 | ✅ 完了 |
-| Phase 3 | 型検査 | ✅ 完了 |
-| Phase 4 | コード生成 v0.1（FizzBuzz がネイティブで動く） | ✅ 完了（M1） |
-| Phase 5 | ランタイム基礎（参照カウント、例外） | ✅ 完了 |
-| Phase 6 | 言語機能の拡充 | ✅ 完了 |
-| Phase 7 | std 核 | ✅ 完了（M2） |
-| Phase 7.5 | MIR 導入（Phase 8 の前に追加） | ✅ 完了 |
-| Phase 8 | async ランタイム（本当の並列） | ✅ 完了（M3） |
-| Phase 9 | C 互換（ヘッダ直接 import） | ✅ 完了（M4） |
-| Phase 10 | 最適化と配布 | |
-| Phase 11 | セルフホスト（コンパイラを ErisScript で書き直す） | |
-| Phase 12 | 仕上げ | |
-
-コンパイラは最初 Rust で書き（ブートストラップ）、最終的に ErisScript 自身で書き直します。バックエンドは LLVM 18（C API 経由）。
-
-## リポジトリ構成
-
-```
-compiler/    初代コンパイラ（Rust、クレート: lexer / parser / checker / codegen / cli）
-runtime/     ランタイムライブラリ（生成バイナリへ静的リンク）
-std/         標準ライブラリ
-tests/       言語テスト（.ers と期待出力のペア）
-examples/    サンプル
-scripts/     開発用スクリプト（スモークテスト等）
+unsafe {
+  SDL_Init(SDL_INIT_VIDEO);
+  const win = SDL_CreateWindow("hello", 100, 100, 640, 480, 0);
+  // ...
+  SDL_DestroyWindow(win);
+  SDL_Quit();
+}
 ```
 
-## 開発環境
+## ベンチマーク
 
-- Rust（`cargo`）
-- LLVM 18（`/usr/lib/llvm-18`、`compiler/.cargo/config.toml` で固定）
-
-Phase 0 のスモークテスト（LLVM で生成したバイナリが文字を出すところまで）:
-
-```sh
-./scripts/smoke_llvm.sh
-```
-
-言語仕様のドキュメントは、整い次第ここで公開します。
+他言語（Rust / C / Node.js）との実行速度・コンパイル時間の実測は [BENCH.md](BENCH.md) にあります。
