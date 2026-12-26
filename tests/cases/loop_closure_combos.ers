@@ -1,0 +1,75 @@
+// Combination tests: loop x closure crossed with break, continue,
+// try-catch, async, nested loops, string and class values. All
+// expectations are JS per-iteration binding semantics.
+
+// break: only the iterations that ran produce closures.
+const bs: (() => int)[] = [];
+for (let i = 0; i < 10; i++) { if (i === 3) { break; } bs.push(() => i); }
+console.log(bs.map(f => f()));
+
+// continue: the skipped iteration produces no closure; the others
+// keep their own values.
+const cs: (() => int)[] = [];
+for (let i = 0; i < 5; i++) { if (i === 2) { continue; } cs.push(() => i); }
+console.log(cs.map(f => f()));
+
+// for-of with continue and break.
+const os: (() => int)[] = [];
+for (const v of [10, 20, 30, 40]) {
+  if (v === 20) { continue; }
+  if (v === 40) { break; }
+  os.push(() => v);
+}
+console.log(os.map(f => f()));
+
+// try-catch inside the loop: a throw in one iteration does not
+// disturb the other iterations' bindings.
+const ts: (() => int)[] = [];
+for (let i = 0; i < 4; i++) {
+  try {
+    if (i === 2) { throw new Error("x"); }
+    ts.push(() => i);
+  } catch (e) {
+    ts.push(() => 99);
+  }
+}
+console.log(ts.map(f => f()));
+
+// Nested loops: inner and outer bindings are independent per pair.
+const ns: (() => int)[] = [];
+for (let i = 0; i < 2; i++) {
+  for (let j = 0; j < 2; j++) { ns.push(() => i * 10 + j); }
+}
+console.log(ns.map(f => f()));
+
+// String values.
+const ss: (() => string)[] = [];
+for (const s of ["a", "bb", "ccc"]) { ss.push(() => s + s); }
+console.log(ss.map(f => f()));
+
+// Class instances as the iteration value.
+class Box { v: int = 0; }
+const boxes = [new Box(), new Box(), new Box()];
+boxes[0].v = 1;
+boxes[1].v = 2;
+boxes[2].v = 3;
+const ys: (() => int)[] = [];
+for (const b of boxes) { ys.push(() => b.v); }
+console.log(ys.map(f => f()));
+
+// for-in indices.
+const ks: (() => int)[] = [];
+for (const k in [5, 6, 7]) { ks.push(() => k); }
+console.log(ks.map(f => f()));
+
+// Destructuring head: each name is bound per iteration.
+const ps: (() => int)[] = [];
+for (const [a, b] of [[1, 2], [3, 4], [5, 6]]) { ps.push(() => a + b); }
+console.log(ps.map(f => f()));
+
+// Async closures created in a loop, awaited afterwards.
+const fs: (() => Promise<int>)[] = [];
+for (let i = 0; i < 3; i++) { fs.push(async () => i); }
+const vals: int[] = [];
+for (const f of fs) { vals.push(await f()); }
+console.log(vals);

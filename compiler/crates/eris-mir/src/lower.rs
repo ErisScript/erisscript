@@ -3063,6 +3063,28 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// JS per-iteration binding for a `for-of`/`for-in` declaration
+    /// head: when the iteration variable is boxed (captured by a
+    /// closure), each iteration gets a fresh cell — release the
+    /// previous iteration's cell (closures created in it hold their
+    /// own references to it) and declare a new one before the
+    /// element is stored. Pattern heads bind through `bind_pattern`,
+    /// which already declares fresh locals inside the body block,
+    /// so they need no rebind here.
+    fn rebind_each_var(
+        &mut self,
+        b: &mut BodyB<'a>,
+        pushed: bool,
+        var: LocalId,
+        pattern: Option<&Pattern>,
+        span: Span,
+    ) {
+        if pushed && pattern.is_none() && b.locals[var as usize].kind == LocalKind::Cell {
+            b.emit(MirStmtKind::Release(var), span);
+            b.emit(MirStmtKind::DeclareLocal(var), span);
+        }
+    }
+
     fn bind_loop_pattern(
         &mut self,
         b: &mut BodyB<'a>,
@@ -3121,6 +3143,7 @@ impl<'a> Lowerer<'a> {
         );
         b.set_term(MirTermKind::Branch { cond: has, then_b: body_bb, else_b: end_bb }, span);
         b.switch_to(body_bb);
+        self.rebind_each_var(b, pushed, var, pattern, span);
         let idx_v = b.produce_reg(&Type::Int64, MirOp::Copy(idx), span, false);
         let elem = b.produce_reg(
             &elem_ty,
@@ -3182,6 +3205,7 @@ impl<'a> Lowerer<'a> {
         );
         b.set_term(MirTermKind::Branch { cond: has, then_b: body_bb, else_b: end_bb }, span);
         b.switch_to(body_bb);
+        self.rebind_each_var(b, pushed, var, pattern, span);
         let idx_v = b.produce_reg(&Type::Int64, MirOp::Copy(idx), span, false);
         self.store_local(b, var, idx_v, span);
         self.bind_loop_pattern(b, pattern, var, span)?;
@@ -3238,6 +3262,7 @@ impl<'a> Lowerer<'a> {
         let has = b.produce_reg(&Type::Bool, MirOp::Copy(ok), span, false);
         b.set_term(MirTermKind::Branch { cond: has, then_b: body_bb, else_b: end_bb }, span);
         b.switch_to(body_bb);
+        self.rebind_each_var(b, pushed, var, pattern, span);
         let cp_v = b.produce_reg(&Type::Char32, MirOp::Copy(cp), span, false);
         self.store_local(b, var, cp_v, span);
         self.bind_loop_pattern(b, pattern, var, span)?;
@@ -3294,6 +3319,7 @@ impl<'a> Lowerer<'a> {
         );
         b.set_term(MirTermKind::Branch { cond: has, then_b: body_bb, else_b: end_bb }, span);
         b.switch_to(body_bb);
+        self.rebind_each_var(b, pushed, var, pattern, span);
         let idx_v = b.produce_reg(&Type::Int64, MirOp::Copy(idx), span, false);
         let item = b.produce_reg(
             &item_ty,

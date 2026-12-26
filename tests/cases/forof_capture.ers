@@ -1,0 +1,18 @@
+// Bug 2 repro (Claude handover): for-of must create a fresh binding
+// per iteration, so closures see their own iteration's value.
+const fs: (() => int)[] = [];
+for (const i of [0, 1, 2]) { fs.push(() => i); }
+console.log(fs.map(f => f()));
+
+// Same with `let`: a mutation after the push is visible to that
+// iteration's closure only.
+const gs: (() => int)[] = [];
+for (let x of [10, 20, 30]) { gs.push(() => x); x = x + 1; }
+console.log(gs.map(f => f()));
+
+// The while + outer-let shape keeps the single shared binding:
+// [3, 3, 3] is correct JS behavior there and must not change.
+const ws: (() => int)[] = [];
+let j = 0;
+while (j < 3) { ws.push(() => j); j = j + 1; }
+console.log(ws.map(f => f()));
