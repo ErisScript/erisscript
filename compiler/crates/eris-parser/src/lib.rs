@@ -303,6 +303,11 @@ pub struct Function {
     pub return_type: Option<TypeExpr>,
     pub body: Vec<Stmt>,
     pub is_async: bool,
+    /// A `declare function name(...): T;` declaration (no body): a
+    /// native binding. Only meaningful inside bundled std modules —
+    /// the checker rejects native declarations anywhere else, and
+    /// codegen binds them to runtime symbols by name.
+    pub is_native: bool,
     pub span: Span,
 }
 
@@ -668,6 +673,14 @@ impl Parser {
 
     fn parse_statement(&mut self) -> PResult<Stmt> {
         let start = self.current_span();
+        // `declare function name(...): T;` — a native binding
+        // declaration (no body). Only std modules may use it; the
+        // checker enforces that.
+        if self.at_ident("declare") && self.peek_kind_is(1, &TokenKind::Function) {
+            let function = self.parse_native_function()?;
+            let span = function.span;
+            return Ok(Stmt { kind: StmtKind::FunctionDeclaration(function), span });
+        }
         match self.current_kind().clone() {
             TokenKind::Semicolon => {
                 self.bump();
@@ -934,6 +947,7 @@ impl Parser {
                 return_type,
                 body,
                 is_async,
+                is_native: false,
                 span: span_join(start, body_span),
             };
             return Ok(ClassMember::Method { function, is_static });
@@ -1496,7 +1510,46 @@ impl Parser {
             return_type,
             body,
             is_async,
+            is_native: false,
             span: span_join(start, body_span),
+        })
+    }
+
+    /// `declare function name(...): T;` — the caller has verified the
+    /// leading `declare` identifier and the `function` keyword. The
+    /// signature is parsed exactly like a normal declaration's, but
+    /// the body is replaced by a semicolon.
+    fn parse_native_function(&mut self) -> PResult<Function> {
+        let start = self.current_span();
+        self.bump(); // `declare`
+        self.expect(&TokenKind::Function, "`function` after `declare`")?;
+        let name = if matches!(self.current_kind(), TokenKind::Ident(_)) {
+            Some(self.parse_ident()?)
+        } else {
+            return Err(self.error_here("native function declaration requires a name"));
+        };
+        let type_params = if self.at(&TokenKind::Lt) {
+            self.parse_type_params()?
+        } else {
+            Vec::new()
+        };
+        let params = self.parse_params()?;
+        let return_type = if self.eat(&TokenKind::Colon) {
+            Some(self.parse_type()?)
+        } else {
+            None
+        };
+        self.consume_statement_end()?;
+        let span = span_join(start, self.previous_span().unwrap_or(start));
+        Ok(Function {
+            name,
+            type_params,
+            params,
+            return_type,
+            body: Vec::new(),
+            is_async: false,
+            is_native: true,
+            span,
         })
     }
 
@@ -2303,6 +2356,7 @@ impl Parser {
             return_type,
             body,
             is_async,
+            is_native: false,
             span: span_join(start, body_span),
         })
     }

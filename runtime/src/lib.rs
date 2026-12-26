@@ -113,6 +113,25 @@ const TAG_SET: u64 = 6;
 const TAG_IFACE: u64 = 7; // interface box: (data ptr, vtable ptr)
 const TAG_UNION: u64 = 8; // discriminated-union box
 const TAG_CELL: u64 = 9; // closure capture cell
+const TAG_JSON: u64 = 10; // JSON DOM node (Phase 7)
+
+// JSON DOM node payload: kind at 48, payload at 56, source byte
+// offset at 64. Kinds: 0 null, 1 bool, 2 int, 3 float, 4 string,
+// 5 array, 6 object. The payload is a scalar (bool 0/1, i64 bits,
+// f64 bits) or an owned child object: a heap string (string kind),
+// an Eris array of child nodes (array kind, EK_HEAP elements), or an
+// Eris map string -> child node (object kind, EK_HEAP values).
+const JSON_KIND: usize = 48;
+const JSON_PAYLOAD: usize = 56;
+const JSON_POS: usize = 64;
+const JSON_OBJ_SIZE: usize = 72;
+const JSON_NULL: u64 = 0;
+const JSON_BOOL: u64 = 1;
+const JSON_INT: u64 = 2;
+const JSON_FLOAT: u64 = 3;
+const JSON_STRING: u64 = 4;
+const JSON_ARRAY: u64 = 5;
+const JSON_OBJECT: u64 = 6;
 
 // Struct payload: descriptor pointer at 48, fields from 56. The
 // descriptor is a static u64 array in the compiled binary:
@@ -442,6 +461,18 @@ unsafe fn free_payload_and_object(obj: *mut u8, release_children: bool) {
             }
             unsafe { std::alloc::dealloc(obj, layout(CELL_OBJ_SIZE)) };
         }
+        TAG_JSON => {
+            if release_children {
+                let kind = unsafe { read_u64(obj, JSON_KIND) };
+                if matches!(kind, JSON_STRING | JSON_ARRAY | JSON_OBJECT) {
+                    let child = unsafe { read_ptr(obj, JSON_PAYLOAD) };
+                    if !child.is_null() {
+                        unsafe { eris_release(child) };
+                    }
+                }
+            }
+            unsafe { std::alloc::dealloc(obj, layout(JSON_OBJ_SIZE)) };
+        }
         _ => {}
     }
 }
@@ -514,6 +545,15 @@ unsafe fn for_each_child(obj: *mut u8, mut f: impl FnMut(*mut u8)) {
             let child = unsafe { read_ptr(obj, CELL_CHILD) };
             if !child.is_null() {
                 f(child);
+            }
+        }
+        TAG_JSON => {
+            let kind = unsafe { read_u64(obj, JSON_KIND) };
+            if matches!(kind, JSON_STRING | JSON_ARRAY | JSON_OBJECT) {
+                let child = unsafe { read_ptr(obj, JSON_PAYLOAD) };
+                if !child.is_null() {
+                    f(child);
+                }
             }
         }
         _ => {}
@@ -2145,6 +2185,1555 @@ unsafe fn map_free_storage(obj: *mut u8, release_children: bool) {
         unsafe { std::alloc::dealloc(index, index_layout) };
     }
     unsafe { std::alloc::dealloc(obj, layout(MAP_OBJ_SIZE)) };
+}
+
+// =====================================================================
+// Phase 7: std primitives, parse helpers, Math helpers, JSON DOM
+//
+// These functions back the `std:` modules and the completed global
+// surface (see std/README.md). They are reached through
+// compiler-recognised native declarations inside the std sources —
+// they are not a user-facing FFI. Ownership follows the runtime
+// convention: heap arguments are borrowed (the callee leaves the
+// caller's reference alone; a callee that keeps a value retains it),
+// returned heap objects are owned (+1) by the caller. Failures throw
+// a catchable `Error` with a useful message; no Rust panic crosses
+// into generated code.
+// =====================================================================
+
+/// The text of a heap string object argument (borrowed).
+unsafe fn arg_str(obj: *const u8) -> String {
+    let (p, l) = unsafe { string_bytes(obj) };
+    unsafe { str_of(p, l) }.to_string()
+}
+
+/// Throw a catchable `Error` with `message`. Never returns.
+unsafe fn throw_message(message: &str) -> ! {
+    let obj = unsafe { eris_error_new(message.as_ptr(), message.len()) };
+    unsafe { eris_throw(obj) }
+}
+
+unsafe fn throw_io(context: &str, path: &str, e: &std::io::Error) -> ! {
+    unsafe { throw_message(&format!("{context} '{path}': {e}")) }
+}
+
+/// A new Eris array of strings built from `items` (owned +1).
+unsafe fn string_array(items: &[String]) -> *mut u8 {
+    let arr = unsafe { eris_array_new(8, EK_STRING) };
+    for item in items {
+        let obj = unsafe { string_from_str(item) };
+        unsafe { array_push_ptr(arr, obj) };
+    }
+    arr
+}
+
+/// A new Eris array of i64 built from `items` (owned +1).
+unsafe fn i64_array(items: &[i64]) -> *mut u8 {
+    let arr = unsafe { eris_array_new(8, EK_I64) };
+    for item in items {
+        unsafe { eris_array_push(arr, (item as *const i64) as *const u8) };
+    }
+    arr
+}
+
+// ---------------------------------------------------------------------
+// std:fs
+// ---------------------------------------------------------------------
+
+#[no_mangle]
+pub unsafe extern "C" fn eris_std_fs_read(path: *const u8) -> *mut u8 {
+    let path = unsafe { arg_str(path) };
+    match std::fs::read(&path) {
+        Ok(bytes) => match String::from_utf8(bytes) {
+            Ok(text) => unsafe { string_from_str(&text) },
+            Err(_) => unsafe {
+                throw_message(&format!(
+                    "failed to read file '{path}': file is not valid UTF-8"
+                ))
+            },
+        },
+        Err(e) => unsafe { throw_io("failed to read file", &path, &e) },
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn eris_std_fs_write(path: *const u8, data: *const u8) {
+    let path = unsafe { arg_str(path) };
+    let (p, l) = unsafe { string_bytes(data) };
+    let bytes = unsafe { bytes_of(p, l) };
+    if let Err(e) = std::fs::write(&path, bytes) {
+        unsafe { throw_io("failed to write file", &path, &e) }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn eris_std_fs_append(path: *const u8, data: *const u8) {
+    let path = unsafe { arg_str(path) };
+    let (p, l) = unsafe { string_bytes(data) };
+    let bytes = unsafe { bytes_of(p, l) };
+    let result = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, bytes));
+    if let Err(e) = result {
+        unsafe { throw_io("failed to append to file", &path, &e) }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn eris_std_fs_exists(path: *const u8) -> i64 {
+    let path = unsafe { arg_str(path) };
+    if std::path::Path::new(&path).exists() {
+        1
+    } else {
+        0
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn eris_std_fs_mkdir(path: *const u8) {
+    let path = unsafe { arg_str(path) };
+    if let Err(e) = std::fs::create_dir_all(&path) {
+        unsafe { throw_io("failed to create directory", &path, &e) }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn eris_std_fs_readdir(path: *const u8) -> *mut u8 {
+    let path = unsafe { arg_str(path) };
+    match std::fs::read_dir(&path) {
+        Ok(entries) => {
+            let mut names: Vec<String> = Vec::new();
+            for entry in entries {
+                match entry {
+                    Ok(entry) => names.push(entry.file_name().to_string_lossy().into_owned()),
+                    Err(e) => unsafe { throw_io("failed to read directory", &path, &e) },
+                }
+            }
+            names.sort();
+            unsafe { string_array(&names) }
+        }
+        Err(e) => unsafe { throw_io("failed to read directory", &path, &e) },
+    }
+}
+
+/// `[size, mtimeMs, kind]` with kind 1 = file, 2 = directory,
+/// 3 = other. The std:fs wrapper turns this into a `FileStat` record.
+#[no_mangle]
+pub unsafe extern "C" fn eris_std_fs_stat(path: *const u8) -> *mut u8 {
+    let path = unsafe { arg_str(path) };
+    match std::fs::metadata(&path) {
+        Ok(meta) => {
+            let kind: i64 = if meta.is_file() {
+                1
+            } else if meta.is_dir() {
+                2
+            } else {
+                3
+            };
+            let mtime_ms = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis().min(i64::MAX as u128) as i64)
+                .unwrap_or(0);
+            let size = meta.len().min(i64::MAX as u64) as i64;
+            unsafe { i64_array(&[size, mtime_ms, kind]) }
+        }
+        Err(e) => unsafe { throw_io("failed to stat", &path, &e) },
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn eris_std_fs_remove(path: *const u8) {
+    let path = unsafe { arg_str(path) };
+    if let Err(e) = std::fs::remove_file(&path) {
+        unsafe { throw_io("failed to remove file", &path, &e) }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn eris_std_fs_rmdir(path: *const u8) {
+    let path = unsafe { arg_str(path) };
+    if let Err(e) = std::fs::remove_dir_all(&path) {
+        unsafe { throw_io("failed to remove directory", &path, &e) }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn eris_std_fs_copy(from: *const u8, to: *const u8) {
+    let from = unsafe { arg_str(from) };
+    let to = unsafe { arg_str(to) };
+    if let Err(e) = std::fs::copy(&from, &to) {
+        unsafe { throw_message(&format!("failed to copy file '{from}' to '{to}': {e}")) }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn eris_std_fs_rename(from: *const u8, to: *const u8) {
+    let from = unsafe { arg_str(from) };
+    let to = unsafe { arg_str(to) };
+    if let Err(e) = std::fs::rename(&from, &to) {
+        unsafe { throw_message(&format!("failed to rename '{from}' to '{to}': {e}")) }
+    }
+}
+
+// ---------------------------------------------------------------------
+// std:io
+// ---------------------------------------------------------------------
+
+/// One line from stdin (without the trailing newline), or null at
+/// end of input.
+#[no_mangle]
+pub unsafe extern "C" fn eris_std_io_read_line() -> *mut u8 {
+    let stdin = std::io::stdin();
+    let mut line = String::new();
+    match stdin.read_line(&mut line) {
+        Ok(0) => std::ptr::null_mut(),
+        Ok(_) => {
+            while line.ends_with('\n') || line.ends_with('\r') {
+                line.pop();
+            }
+            unsafe { string_from_str(&line) }
+        }
+        Err(e) => unsafe { throw_message(&format!("failed to read from stdin: {e}")) },
+    }
+}
+
+/// All of stdin as one string.
+#[no_mangle]
+pub unsafe extern "C" fn eris_std_io_read_all() -> *mut u8 {
+    use std::io::Read;
+    let mut text = String::new();
+    match std::io::stdin().read_to_string(&mut text) {
+        Ok(_) => unsafe { string_from_str(&text) },
+        Err(e) => unsafe { throw_message(&format!("failed to read from stdin: {e}")) },
+    }
+}
+
+/// Write raw text (no added newline) to stdout (`which` = 0) or
+/// stderr (`which` = 1).
+#[no_mangle]
+pub unsafe extern "C" fn eris_std_io_write(which: i64, text: *const u8) {
+    let (p, l) = unsafe { string_bytes(text) };
+    let bytes = unsafe { bytes_of(p, l) };
+    if which == 1 {
+        let stdout = std::io::stdout();
+        let mut lock = stdout.lock();
+        let _ = lock.write_all(bytes);
+        let _ = lock.flush();
+    } else {
+        let stderr = std::io::stderr();
+        let mut lock = stderr.lock();
+        let _ = lock.write_all(bytes);
+        let _ = lock.flush();
+    }
+}
+
+// ---------------------------------------------------------------------
+// std:os
+// ---------------------------------------------------------------------
+
+#[no_mangle]
+pub unsafe extern "C" fn eris_std_os_platform() -> *mut u8 {
+    let name = match std::env::consts::OS {
+        "macos" => "darwin",
+        "windows" => "win32",
+        other => other,
+    };
+    unsafe { string_from_str(name) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn eris_std_os_arch() -> *mut u8 {
+    let name = match std::env::consts::ARCH {
+        "x86_64" => "x64",
+        "aarch64" => "arm64",
+        other => other,
+    };
+    unsafe { string_from_str(name) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn eris_std_os_home() -> *mut u8 {
+    match std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        Some(value) => unsafe { string_from_str(&value.to_string_lossy()) },
+        None => std::ptr::null_mut(),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn eris_std_os_tmp() -> *mut u8 {
+    unsafe { string_from_str(&std::env::temp_dir().to_string_lossy()) }
+}
+
+#[no_mangle]
+pub extern "C" fn eris_std_os_cpus() -> i64 {
+    std::thread::available_parallelism().map(|n| n.get() as i64).unwrap_or(1)
+}
+
+// ---------------------------------------------------------------------
+// std:process
+// ---------------------------------------------------------------------
+
+static PROCESS_ARGS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
+/// Called once by the generated `main` before any user code runs:
+/// captures the program's command-line arguments (excluding argv[0]).
+#[no_mangle]
+pub extern "C" fn eris_process_init_args(argc: i32, argv: *const *const u8) {
+    let mut args: Vec<String> = Vec::new();
+    if !argv.is_null() {
+        for i in 1..argc.max(0) as isize {
+            let p = unsafe { *argv.offset(i) };
+            if !p.is_null() {
+                let text = unsafe { std::ffi::CStr::from_ptr(p as *const std::ffi::c_char) };
+                args.push(text.to_string_lossy().into_owned());
+            }
+        }
+    }
+    let _ = PROCESS_ARGS.set(args);
+}
+
+/// The program's arguments (excluding the executable path), as a
+/// fresh `string[]` on every call.
+#[no_mangle]
+pub unsafe extern "C" fn eris_std_process_args() -> *mut u8 {
+    let empty: &[String] = &[];
+    let args = PROCESS_ARGS.get().map(|v| v.as_slice()).unwrap_or(empty);
+    unsafe { string_array(args) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn eris_std_process_env(name: *const u8) -> *mut u8 {
+    let name = unsafe { arg_str(name) };
+    match std::env::var_os(&name) {
+        Some(value) => unsafe { string_from_str(&value.to_string_lossy()) },
+        None => std::ptr::null_mut(),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn eris_std_process_cwd() -> *mut u8 {
+    match std::env::current_dir() {
+        Ok(dir) => unsafe { string_from_str(&dir.to_string_lossy()) },
+        Err(e) => unsafe { throw_message(&format!("failed to get the working directory: {e}")) },
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn eris_std_process_exit(code: i64) -> ! {
+    std::process::exit(code as i32)
+}
+
+#[no_mangle]
+pub extern "C" fn eris_std_process_pid() -> i64 {
+    std::process::id() as i64
+}
+
+// ---------------------------------------------------------------------
+// std:time
+// ---------------------------------------------------------------------
+
+#[no_mangle]
+pub extern "C" fn eris_std_time_now() -> i64 {
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    ms.min(i64::MAX as u128) as i64
+}
+
+#[no_mangle]
+pub extern "C" fn eris_std_time_sleep(ms: i64) {
+    if ms > 0 {
+        std::thread::sleep(std::time::Duration::from_millis(ms as u64));
+    }
+}
+
+/// Civil date from a day count (Howard Hinnant's algorithm):
+/// (year, month 1-12, day 1-31).
+fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097; // [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let d = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// `[year, month, day, hour, minute, second, millis, weekday]` in
+/// UTC for a Unix-milliseconds instant (weekday: 0 = Sunday).
+#[no_mangle]
+pub unsafe extern "C" fn eris_std_time_parts(ms: i64) -> *mut u8 {
+    let days = ms.div_euclid(86_400_000);
+    let rem = ms.rem_euclid(86_400_000);
+    let (year, month, day) = civil_from_days(days);
+    let hour = rem / 3_600_000;
+    let minute = (rem % 3_600_000) / 60_000;
+    let second = (rem % 60_000) / 1000;
+    let millis = rem % 1000;
+    let weekday = (days + 4).rem_euclid(7); // 1970-01-01 was a Thursday
+    unsafe {
+        i64_array(&[year, month, day, hour, minute, second, millis, weekday])
+    }
+}
+
+// ---------------------------------------------------------------------
+// parseInt / parseFloat (JS semantics: longest valid prefix)
+// ---------------------------------------------------------------------
+
+fn parse_int_js(s: &str) -> Option<i64> {
+    let t = s.trim_start();
+    let (sign, rest) = match t.strip_prefix('-') {
+        Some(r) => (-1i128, r),
+        None => (1i128, t.strip_prefix('+').unwrap_or(t)),
+    };
+    let (digits, radix) = match rest
+        .strip_prefix("0x")
+        .or_else(|| rest.strip_prefix("0X"))
+    {
+        Some(hex) => (hex, 16u32),
+        None => (rest, 10u32),
+    };
+    let mut value: i128 = 0;
+    let mut any = false;
+    for ch in digits.chars() {
+        match ch.to_digit(radix) {
+            Some(d) => {
+                value = value
+                    .saturating_mul(radix as i128)
+                    .saturating_add(d as i128);
+                any = true;
+            }
+            None => break,
+        }
+    }
+    if !any {
+        return None;
+    }
+    Some((sign * value).clamp(i64::MIN as i128, i64::MAX as i128) as i64)
+}
+
+fn parse_float_js(s: &str) -> Option<f64> {
+    let t = s.trim_start();
+    let bytes = t.as_bytes();
+    let mut i = 0usize;
+    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+        i += 1;
+    }
+    if t[i..].starts_with("Infinity") {
+        return Some(if t.starts_with('-') {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        });
+    }
+    let mut digits = false;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+        digits = true;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+            digits = true;
+        }
+    }
+    if !digits {
+        return None;
+    }
+    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+        let mut j = i + 1;
+        if j < bytes.len() && (bytes[j] == b'+' || bytes[j] == b'-') {
+            j += 1;
+        }
+        let mut exp_digits = false;
+        while j < bytes.len() && bytes[j].is_ascii_digit() {
+            j += 1;
+            exp_digits = true;
+        }
+        if exp_digits {
+            i = j;
+        }
+    }
+    t[..i].parse::<f64>().ok()
+}
+
+/// JS `parseInt`: writes the value to `out` and returns 1, or returns
+/// 0 when the text has no valid integer prefix.
+#[no_mangle]
+pub unsafe extern "C" fn eris_parse_int(ptr: *const u8, len: usize, out: *mut i64) -> i64 {
+    match parse_int_js(unsafe { str_of(ptr, len) }) {
+        Some(value) => {
+            unsafe { *out = value };
+            1
+        }
+        None => 0,
+    }
+}
+
+/// JS `parseFloat`: same contract as `eris_parse_int`.
+#[no_mangle]
+pub unsafe extern "C" fn eris_parse_float(ptr: *const u8, len: usize, out: *mut f64) -> i64 {
+    match parse_float_js(unsafe { str_of(ptr, len) }) {
+        Some(value) => {
+            unsafe { *out = value };
+            1
+        }
+        None => 0,
+    }
+}
+
+// ---------------------------------------------------------------------
+// Math helpers (the parts of JS `Math` that are not single LLVM
+// instructions; codegen calls these for round/sign/max/min/random)
+// ---------------------------------------------------------------------
+
+#[no_mangle]
+pub extern "C" fn eris_math_round(x: f64) -> f64 {
+    if x.is_nan() || x.is_infinite() || x == 0.0 {
+        return x;
+    }
+    let r = (x + 0.5).floor();
+    if r == 0.0 && x < 0.0 {
+        -0.0
+    } else {
+        r
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn eris_math_sign(x: f64) -> f64 {
+    if x.is_nan() {
+        x
+    } else if x > 0.0 {
+        1.0
+    } else if x < 0.0 {
+        -1.0
+    } else {
+        x // preserves -0
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn eris_math_max(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        return f64::NAN;
+    }
+    if a == b {
+        // JS: Math.max(-0, +0) is +0.
+        if a == 0.0 && a.is_sign_negative() && !b.is_sign_negative() {
+            return b;
+        }
+        return a;
+    }
+    if a > b {
+        a
+    } else {
+        b
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn eris_math_min(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        return f64::NAN;
+    }
+    if a == b {
+        // JS: Math.min(+0, -0) is -0.
+        if a == 0.0 && !a.is_sign_negative() && b.is_sign_negative() {
+            return b;
+        }
+        return a;
+    }
+    if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+static RNG_STATE: AtomicU64 = AtomicU64::new(0);
+
+/// JS `Math.random`: a uniform double in [0, 1). xorshift64* seeded
+/// once from the clock and the process id — fine for a bootstrap
+/// runtime (not cryptographic; std:crypto will own real randomness).
+#[no_mangle]
+pub extern "C" fn eris_math_random() -> f64 {
+    let mut current = RNG_STATE.load(Ordering::Relaxed);
+    loop {
+        let mut x = if current == 0 {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0x9E37_79B9_7F4A_7C15);
+            nanos ^ ((std::process::id() as u64) << 32) ^ 0x2545_F491_4F6C_DD1D
+        } else {
+            current
+        };
+        if x == 0 {
+            x = 0x9E37_79B9_7F4A_7C15;
+        }
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        match RNG_STATE.compare_exchange_weak(
+            current,
+            x,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => {
+                let v = x.wrapping_mul(0x2545_F491_4F6C_DD1D);
+                return ((v >> 11) as f64) / ((1u64 << 53) as f64);
+            }
+            Err(actual) => current = actual,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// JSON DOM (backs the global `JSON.parse<T>` / `JSON.stringify`)
+//
+// `eris_json_parse` parses text into a DOM of TAG_JSON nodes (owned
+// +1). Generated code walks the DOM with the accessors below and
+// converts it into the statically known target type, then releases
+// the root. Type mismatches throw through `eris_json_fail`, which
+// reports the value's line/column in the original source (kept in a
+// thread-local by the parse entry point). `JSON.stringify` is the
+// mirror image: generated code builds a DOM with the `eris_json_new_*`
+// / `eris_json_push` / `eris_json_set` constructors (containers retain
+// their children, like Map/Set insertion) and `eris_json_stringify`
+// renders it.
+// ---------------------------------------------------------------------
+
+thread_local! {
+    static JSON_SOURCE: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+fn json_node(kind: u64, payload: u64, pos: u64) -> *mut u8 {
+    let obj = unsafe { alloc_obj(JSON_OBJ_SIZE, TAG_JSON) };
+    unsafe { write_u64(obj, JSON_KIND, kind) };
+    unsafe { write_u64(obj, JSON_PAYLOAD, payload) };
+    unsafe { write_u64(obj, JSON_POS, pos) };
+    obj
+}
+
+fn json_kind_name(kind: u64) -> &'static str {
+    match kind {
+        JSON_NULL => "null",
+        JSON_BOOL => "boolean",
+        JSON_INT | JSON_FLOAT => "number",
+        JSON_STRING => "string",
+        JSON_ARRAY => "array",
+        JSON_OBJECT => "object",
+        _ => "value",
+    }
+}
+
+/// 1-based (line, column) of byte offset `pos` in `source`.
+fn json_line_col(source: &[u8], pos: usize) -> (usize, usize) {
+    let mut line = 1usize;
+    let mut col = 1usize;
+    for &b in source.iter().take(pos.min(source.len())) {
+        if b == b'\n' {
+            line += 1;
+            col = 1;
+        } else {
+            col += 1;
+        }
+    }
+    (line, col)
+}
+
+fn json_parse_fail(source: &[u8], pos: usize, detail: &str) -> ! {
+    let (line, col) = json_line_col(source, pos);
+    unsafe { throw_message(&format!("JSON parse error at line {line}, column {col}: {detail}")) }
+}
+
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    /// When false, validate only: no DOM is allocated (a sentinel is
+    /// threaded through instead) — used by `eris_json_is_valid`.
+    build: bool,
+}
+
+impl<'a> JsonParser<'a> {
+    fn fail(&self, detail: &str) -> ! {
+        json_parse_fail(self.bytes, self.pos, detail)
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn skip_ws(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            self.pos += 1;
+        }
+    }
+
+    fn value(&mut self) -> *mut u8 {
+        self.skip_ws();
+        let start = self.pos;
+        match self.peek() {
+            Some(b'{') => self.object(start),
+            Some(b'[') => self.array(start),
+            Some(b'"') => {
+                let text = self.string();
+                if self.build {
+                    let obj = unsafe { string_from_str(&text) };
+                    json_node(JSON_STRING, obj as u64, start as u64)
+                } else {
+                    1 as *mut u8
+                }
+            }
+            Some(b't') => {
+                self.keyword("true");
+                json_node(JSON_BOOL, 1, start as u64)
+            }
+            Some(b'f') => {
+                self.keyword("false");
+                json_node(JSON_BOOL, 0, start as u64)
+            }
+            Some(b'n') => {
+                self.keyword("null");
+                json_node(JSON_NULL, 0, start as u64)
+            }
+            Some(b'-' | b'0'..=b'9') => self.number(start),
+            Some(_) => self.fail("unexpected character"),
+            None => self.fail("unexpected end of input"),
+        }
+    }
+
+    fn keyword(&mut self, word: &str) {
+        if self.bytes[self.pos..].starts_with(word.as_bytes()) {
+            self.pos += word.len();
+        } else {
+            self.fail("invalid literal");
+        }
+    }
+
+    fn number(&mut self, start: usize) -> *mut u8 {
+        // Scan the JSON number grammar, then convert.
+        let bytes = self.bytes;
+        let mut i = self.pos;
+        if bytes.get(i) == Some(&b'-') {
+            i += 1;
+        }
+        match bytes.get(i) {
+            Some(b'0') => i += 1,
+            Some(b'1'..=b'9') => {
+                while matches!(bytes.get(i), Some(b'0'..=b'9')) {
+                    i += 1;
+                }
+            }
+            _ => self.fail("invalid number"),
+        }
+        let mut is_float = false;
+        if bytes.get(i) == Some(&b'.') {
+            is_float = true;
+            i += 1;
+            if !matches!(bytes.get(i), Some(b'0'..=b'9')) {
+                self.fail("invalid number: digit expected after '.'");
+            }
+            while matches!(bytes.get(i), Some(b'0'..=b'9')) {
+                i += 1;
+            }
+        }
+        if matches!(bytes.get(i), Some(b'e' | b'E')) {
+            is_float = true;
+            i += 1;
+            if matches!(bytes.get(i), Some(b'+' | b'-')) {
+                i += 1;
+            }
+            if !matches!(bytes.get(i), Some(b'0'..=b'9')) {
+                self.fail("invalid number: digit expected in exponent");
+            }
+            while matches!(bytes.get(i), Some(b'0'..=b'9')) {
+                i += 1;
+            }
+        }
+        let text = unsafe { str_of(bytes.as_ptr().add(start), i - start) };
+        self.pos = i;
+        if !self.build {
+            return 1 as *mut u8;
+        }
+        if !is_float {
+            if let Ok(v) = text.parse::<i64>() {
+                return json_node(JSON_INT, v as u64, start as u64);
+            }
+        }
+        match text.parse::<f64>() {
+            Ok(v) => json_node(JSON_FLOAT, v.to_bits(), start as u64),
+            Err(_) => self.fail("invalid number"),
+        }
+    }
+
+    /// Parse a string literal (the cursor is on the opening quote);
+    /// returns the decoded text.
+    fn string(&mut self) -> String {
+        self.pos += 1; // opening quote
+        let mut out = String::new();
+        loop {
+            match self.peek() {
+                None => self.fail("unterminated string"),
+                Some(b'"') => {
+                    self.pos += 1;
+                    return out;
+                }
+                Some(b'\\') => {
+                    self.pos += 1;
+                    self.escape(&mut out);
+                }
+                Some(b) if b < 0x20 => self.fail("unescaped control character in string"),
+                Some(_) => {
+                    // Copy one UTF-8 encoded character verbatim.
+                    let s = unsafe { str_of(self.bytes.as_ptr().add(self.pos), self.bytes.len() - self.pos) };
+                    let ch = s.chars().next().unwrap();
+                    out.push(ch);
+                    self.pos += ch.len_utf8();
+                }
+            }
+        }
+    }
+
+    fn escape(&mut self, out: &mut String) {
+        match self.peek() {
+            Some(b'"') => out.push('"'),
+            Some(b'\\') => out.push('\\'),
+            Some(b'/') => out.push('/'),
+            Some(b'b') => out.push('\u{8}'),
+            Some(b'f') => out.push('\u{c}'),
+            Some(b'n') => out.push('\n'),
+            Some(b'r') => out.push('\r'),
+            Some(b't') => out.push('\t'),
+            Some(b'u') => {
+                self.pos += 1;
+                let hi = self.hex4();
+                if (0xD800..0xDC00).contains(&hi) {
+                    // High surrogate: a low surrogate must follow.
+                    if self.peek() == Some(b'\\') && self.bytes.get(self.pos + 1) == Some(&b'u') {
+                        self.pos += 2;
+                        let lo = self.hex4();
+                        if !(0xDC00..0xE000).contains(&lo) {
+                            self.fail("invalid low surrogate in \\u escape");
+                        }
+                        let c = 0x1_0000 + ((hi - 0xD800) << 10) + (lo - 0xDC00);
+                        match char::from_u32(c) {
+                            Some(ch) => out.push(ch),
+                            None => self.fail("invalid unicode escape"),
+                        }
+                    } else {
+                        self.fail("unpaired surrogate in \\u escape");
+                    }
+                    return;
+                }
+                if (0xDC00..0xE000).contains(&hi) {
+                    self.fail("unpaired surrogate in \\u escape");
+                }
+                match char::from_u32(hi) {
+                    Some(ch) => out.push(ch),
+                    None => self.fail("invalid unicode escape"),
+                }
+                return;
+            }
+            _ => self.fail("invalid escape sequence"),
+        }
+        self.pos += 1;
+    }
+
+    fn hex4(&mut self) -> u32 {
+        let mut value: u32 = 0;
+        for _ in 0..4 {
+            let digit = match self.peek() {
+                Some(b @ b'0'..=b'9') => (b - b'0') as u32,
+                Some(b @ b'a'..=b'f') => (b - b'a' + 10) as u32,
+                Some(b @ b'A'..=b'F') => (b - b'A' + 10) as u32,
+                _ => self.fail("invalid \\u escape"),
+            };
+            value = value * 16 + digit;
+            self.pos += 1;
+        }
+        value
+    }
+
+    fn array(&mut self, start: usize) -> *mut u8 {
+        self.pos += 1; // '['
+        let node = if self.build {
+            let arr = unsafe { eris_array_new(8, EK_HEAP) };
+            json_node(JSON_ARRAY, arr as u64, start as u64)
+        } else {
+            1 as *mut u8
+        };
+        self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return node;
+        }
+        loop {
+            let child = self.value();
+            if self.build {
+                let arr = unsafe { read_ptr(node, JSON_PAYLOAD) };
+                unsafe { array_push_ptr(arr, child) };
+            }
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b']') => {
+                    self.pos += 1;
+                    return node;
+                }
+                _ => self.fail("expected ',' or ']' in array"),
+            }
+        }
+    }
+
+    fn object(&mut self, start: usize) -> *mut u8 {
+        self.pos += 1; // '{'
+        let node = if self.build {
+            let map = unsafe { eris_map_new(EK_STRING, 8, EK_HEAP, 8) };
+            json_node(JSON_OBJECT, map as u64, start as u64)
+        } else {
+            1 as *mut u8
+        };
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return node;
+        }
+        loop {
+            self.skip_ws();
+            if self.peek() != Some(b'"') {
+                self.fail("expected a string key in object");
+            }
+            let key = self.string();
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                self.fail("expected ':' in object");
+            }
+            self.pos += 1;
+            let child = self.value();
+            if self.build {
+                let map = unsafe { read_ptr(node, JSON_PAYLOAD) };
+                let key_obj = unsafe { string_from_str(&key) };
+                // `eris_map_set` retains its own references to the
+                // key and the value; ours are released after the call.
+                unsafe {
+                    eris_map_set(
+                        map,
+                        (&key_obj as *const *mut u8) as *const u8,
+                        (&child as *const *mut u8) as *const u8,
+                    )
+                };
+                unsafe { eris_release(key_obj) };
+                unsafe { eris_release(child) };
+            }
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    return node;
+                }
+                _ => self.fail("expected ',' or '}' in object"),
+            }
+        }
+    }
+}
+
+/// Parse JSON text into a DOM root (owned +1). Syntax errors throw
+/// a catchable `Error` naming the line and column.
+#[no_mangle]
+pub unsafe extern "C" fn eris_json_parse(ptr: *const u8, len: usize) -> *mut u8 {
+    let source = unsafe { bytes_of(ptr, len) }.to_vec();
+    JSON_SOURCE.with(|s| *s.borrow_mut() = source.clone());
+    let mut parser = JsonParser { bytes: &source, pos: 0, build: true };
+    let root = parser.value();
+    parser.skip_ws();
+    if parser.pos != source.len() {
+        json_parse_fail(&source, parser.pos, "unexpected trailing characters");
+    }
+    root
+}
+
+/// Whether the text is syntactically valid JSON. Uses a separate
+/// non-throwing walk (the DOM parser reports errors by throwing,
+/// which is a longjmp and cannot be caught in-process).
+#[no_mangle]
+pub unsafe extern "C" fn eris_json_is_valid(text: *const u8) -> i64 {
+    // Native-declaration calling convention: a heap string object,
+    // not raw bytes (unlike `eris_json_parse`, which codegen calls
+    // with an explicit (ptr, len) pair).
+    let (ptr, len) = unsafe { string_bytes(text) };
+    json_validate(unsafe { bytes_of(ptr, len) })
+}
+
+/// A non-throwing structural validation walk (mirrors the parser's
+/// grammar closely enough for a validity answer).
+fn json_validate(bytes: &[u8]) -> i64 {
+    fn ws(b: &[u8], mut i: usize) -> usize {
+        while matches!(b.get(i), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            i += 1;
+        }
+        i
+    }
+    fn string(b: &[u8], mut i: usize) -> Option<usize> {
+        i += 1;
+        loop {
+            match b.get(i) {
+                None => return None,
+                Some(b'"') => return Some(i + 1),
+                Some(b'\\') => {
+                    i += 1;
+                    match b.get(i) {
+                        Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') => i += 1,
+                        Some(b'u') => {
+                            for k in 1..=4 {
+                                match b.get(i + k) {
+                                    Some(c) if c.is_ascii_hexdigit() => {}
+                                    _ => return None,
+                                }
+                            }
+                            i += 5;
+                        }
+                        _ => return None,
+                    }
+                }
+                Some(c) if *c < 0x20 => return None,
+                Some(_) => i += 1,
+            }
+        }
+    }
+    fn number(b: &[u8], mut i: usize) -> Option<usize> {
+        if b.get(i) == Some(&b'-') {
+            i += 1;
+        }
+        match b.get(i) {
+            Some(b'0') => i += 1,
+            Some(b'1'..=b'9') => {
+                while matches!(b.get(i), Some(b'0'..=b'9')) {
+                    i += 1;
+                }
+            }
+            _ => return None,
+        }
+        if b.get(i) == Some(&b'.') {
+            i += 1;
+            if !matches!(b.get(i), Some(b'0'..=b'9')) {
+                return None;
+            }
+            while matches!(b.get(i), Some(b'0'..=b'9')) {
+                i += 1;
+            }
+        }
+        if matches!(b.get(i), Some(b'e' | b'E')) {
+            i += 1;
+            if matches!(b.get(i), Some(b'+' | b'-')) {
+                i += 1;
+            }
+            if !matches!(b.get(i), Some(b'0'..=b'9')) {
+                return None;
+            }
+            while matches!(b.get(i), Some(b'0'..=b'9')) {
+                i += 1;
+            }
+        }
+        Some(i)
+    }
+    fn value(b: &[u8], i: usize, depth: usize) -> Option<usize> {
+        if depth > 512 {
+            return None;
+        }
+        let i = ws(b, i);
+        match b.get(i) {
+            Some(b'{') => {
+                let mut i = ws(b, i + 1);
+                if b.get(i) == Some(&b'}') {
+                    return Some(i + 1);
+                }
+                loop {
+                    i = ws(b, i);
+                    if b.get(i) != Some(&b'"') {
+                        return None;
+                    }
+                    i = string(b, i)?;
+                    i = ws(b, i);
+                    if b.get(i) != Some(&b':') {
+                        return None;
+                    }
+                    i = value(b, i + 1, depth + 1)?;
+                    i = ws(b, i);
+                    match b.get(i) {
+                        Some(b',') => i += 1,
+                        Some(b'}') => return Some(i + 1),
+                        _ => return None,
+                    }
+                }
+            }
+            Some(b'[') => {
+                let mut i = ws(b, i + 1);
+                if b.get(i) == Some(&b']') {
+                    return Some(i + 1);
+                }
+                loop {
+                    i = value(b, i, depth + 1)?;
+                    i = ws(b, i);
+                    match b.get(i) {
+                        Some(b',') => i += 1,
+                        Some(b']') => return Some(i + 1),
+                        _ => return None,
+                    }
+                }
+            }
+            Some(b'"') => string(b, i),
+            Some(b't') => {
+                if b[i..].starts_with(b"true") {
+                    Some(i + 4)
+                } else {
+                    None
+                }
+            }
+            Some(b'f') => {
+                if b[i..].starts_with(b"false") {
+                    Some(i + 5)
+                } else {
+                    None
+                }
+            }
+            Some(b'n') => {
+                if b[i..].starts_with(b"null") {
+                    Some(i + 4)
+                } else {
+                    None
+                }
+            }
+            Some(b'-' | b'0'..=b'9') => number(b, i),
+            _ => None,
+        }
+    }
+    match value(bytes, 0, 0) {
+        Some(end) if ws(bytes, end) == bytes.len() => 1,
+        _ => 0,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn eris_json_kind(node: *const u8) -> i64 {
+    unsafe { read_u64(node, JSON_KIND) as i64 }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn eris_json_as_bool(node: *const u8) -> i64 {
+    unsafe { read_u64(node, JSON_PAYLOAD) as i64 }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn eris_json_as_int(node: *const u8) -> i64 {
+    unsafe { read_u64(node, JSON_PAYLOAD) as i64 }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn eris_json_as_float(node: *const u8) -> f64 {
+    let kind = unsafe { read_u64(node, JSON_KIND) };
+    let payload = unsafe { read_u64(node, JSON_PAYLOAD) };
+    if kind == JSON_INT {
+        payload as i64 as f64
+    } else {
+        f64::from_bits(payload)
+    }
+}
+
+/// The code point of a string node holding exactly one character,
+/// or -1 when it does not.
+#[no_mangle]
+pub unsafe extern "C" fn eris_json_as_char(node: *const u8) -> i64 {
+    let s = unsafe { read_ptr(node, JSON_PAYLOAD) };
+    let (p, l) = unsafe { string_bytes(s) };
+    let text = unsafe { str_of(p, l) };
+    let mut chars = text.chars();
+    match (chars.next(), chars.next()) {
+        (Some(ch), None) => ch as i64,
+        _ => -1,
+    }
+}
+
+/// The node's string value (retained +1 for the caller).
+#[no_mangle]
+pub unsafe extern "C" fn eris_json_as_string(node: *const u8) -> *mut u8 {
+    let s = unsafe { read_ptr(node, JSON_PAYLOAD) };
+    unsafe { eris_retain(s) };
+    s
+}
+
+/// Element count of an array node, entry count of an object node.
+#[no_mangle]
+pub unsafe extern "C" fn eris_json_len(node: *const u8) -> i64 {
+    let kind = unsafe { read_u64(node, JSON_KIND) };
+    let payload = unsafe { read_ptr(node, JSON_PAYLOAD) };
+    match kind {
+        JSON_ARRAY => unsafe { read_u64(payload, ARR_LEN) as i64 },
+        JSON_OBJECT => unsafe { read_u64(payload, MAP_LEN) as i64 },
+        _ => 0,
+    }
+}
+
+/// The child node at `index` in an array node (retained +1).
+#[no_mangle]
+pub unsafe extern "C" fn eris_json_at(node: *const u8, index: i64) -> *mut u8 {
+    let arr = unsafe { read_ptr(node, JSON_PAYLOAD) };
+    let data = unsafe { read_ptr(arr, ARR_DATA) };
+    let child = unsafe { read_ptr(data, (index as usize) * 8) };
+    unsafe { eris_retain(child) };
+    child
+}
+
+/// The child node stored under `key` in an object node (retained
+/// +1), or null when the key is absent.
+#[no_mangle]
+pub unsafe extern "C" fn eris_json_get(node: *const u8, key_ptr: *const u8, key_len: usize) -> *mut u8 {
+    let map = unsafe { read_ptr(node, JSON_PAYLOAD) };
+    let key_obj = unsafe { string_from_bytes(bytes_of(key_ptr, key_len)) };
+    let slot = (&key_obj as *const *mut u8) as *const u8;
+    let found = unsafe { map_find(map, slot) };
+    let result = if found < 0 {
+        std::ptr::null_mut()
+    } else {
+        let entry = unsafe { map_entry_ptr(map, found as usize) };
+        let child = unsafe { read_ptr(entry, map_value_offset(map)) };
+        unsafe { eris_retain(child) };
+        child
+    };
+    unsafe { eris_release(key_obj) };
+    result
+}
+
+/// The key of entry `index` in an object node (retained +1), in
+/// insertion order.
+#[no_mangle]
+pub unsafe extern "C" fn eris_json_key_at(node: *const u8, index: i64) -> *mut u8 {
+    let map = unsafe { read_ptr(node, JSON_PAYLOAD) };
+    let mut key_out: u64 = 0;
+    let found = unsafe {
+        eris_map_entry_at(map, index as u64, (&mut key_out as *mut u64) as *mut u8, std::ptr::null_mut())
+    };
+    if found == 0 {
+        return std::ptr::null_mut();
+    }
+    key_out as *mut u8 // entry_at already retained it for us
+}
+
+/// The value of entry `index` in an object node (retained +1), in
+/// insertion order.
+#[no_mangle]
+pub unsafe extern "C" fn eris_json_value_at(node: *const u8, index: i64) -> *mut u8 {
+    let map = unsafe { read_ptr(node, JSON_PAYLOAD) };
+    let mut key_out: u64 = 0;
+    let mut val_out: u64 = 0;
+    let found = unsafe {
+        eris_map_entry_at(
+            map,
+            index as u64,
+            (&mut key_out as *mut u64) as *mut u8,
+            (&mut val_out as *mut u64) as *mut u8,
+        )
+    };
+    if found == 0 {
+        return std::ptr::null_mut();
+    }
+    // The key half of the entry was retained for us too; only the
+    // value is wanted here.
+    unsafe { eris_release(key_out as *mut u8) };
+    val_out as *mut u8
+}
+
+/// Throw a type-mismatch `Error` for `node`, locating it in the
+/// source the current DOM was parsed from. Never returns.
+#[no_mangle]
+pub unsafe extern "C" fn eris_json_fail(node: *const u8, expected_ptr: *const u8, expected_len: usize) -> ! {
+    let expected = unsafe { str_of(expected_ptr, expected_len) };
+    let kind = unsafe { read_u64(node, JSON_KIND) };
+    let pos = unsafe { read_u64(node, JSON_POS) } as usize;
+    let (line, col) = JSON_SOURCE.with(|s| json_line_col(&s.borrow(), pos));
+    unsafe {
+        throw_message(&format!(
+            "JSON type mismatch at line {line}, column {col}: expected {expected}, found {}",
+            json_kind_name(kind)
+        ))
+    }
+}
+
+/// Throw for a required object field that is absent. Never returns.
+#[no_mangle]
+pub unsafe extern "C" fn eris_json_missing(node: *const u8, field_ptr: *const u8, field_len: usize) -> ! {
+    let field = unsafe { str_of(field_ptr, field_len) };
+    let pos = unsafe { read_u64(node, JSON_POS) } as usize;
+    let (line, col) = JSON_SOURCE.with(|s| json_line_col(&s.borrow(), pos));
+    unsafe {
+        throw_message(&format!(
+            "JSON object at line {line}, column {col} is missing required field '{field}'"
+        ))
+    }
+}
+
+// -- DOM construction (for JSON.stringify) ---------------------------
+
+#[no_mangle]
+pub unsafe extern "C" fn eris_json_new_null() -> *mut u8 {
+    json_node(JSON_NULL, 0, 0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn eris_json_new_bool(value: i64) -> *mut u8 {
+    json_node(JSON_BOOL, if value != 0 { 1 } else { 0 }, 0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn eris_json_new_int(value: i64) -> *mut u8 {
+    json_node(JSON_INT, value as u64, 0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn eris_json_new_float(value: f64) -> *mut u8 {
+    json_node(JSON_FLOAT, value.to_bits(), 0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn eris_json_new_string(ptr: *const u8, len: usize) -> *mut u8 {
+    let obj = unsafe { string_from_bytes(bytes_of(ptr, len)) };
+    json_node(JSON_STRING, obj as u64, 0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn eris_json_new_array() -> *mut u8 {
+    let arr = unsafe { eris_array_new(8, EK_HEAP) };
+    json_node(JSON_ARRAY, arr as u64, 0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn eris_json_new_object() -> *mut u8 {
+    let map = unsafe { eris_map_new(EK_STRING, 8, EK_HEAP, 8) };
+    json_node(JSON_OBJECT, map as u64, 0)
+}
+
+/// Append `child` to an array node; the array retains the child
+/// (the caller keeps and releases its own reference).
+#[no_mangle]
+pub unsafe extern "C" fn eris_json_push(node: *mut u8, child: *mut u8) {
+    let arr = unsafe { read_ptr(node, JSON_PAYLOAD) };
+    unsafe { eris_retain(child) };
+    unsafe { array_push_ptr(arr, child) };
+}
+
+/// Store `child` under a key in an object node; the object retains
+/// the child (the caller keeps and releases its own reference).
+#[no_mangle]
+pub unsafe extern "C" fn eris_json_set(node: *mut u8, key_ptr: *const u8, key_len: usize, child: *mut u8) {
+    let map = unsafe { read_ptr(node, JSON_PAYLOAD) };
+    let key_obj = unsafe { string_from_bytes(bytes_of(key_ptr, key_len)) };
+    unsafe {
+        eris_map_set(
+            map,
+            (&key_obj as *const *mut u8) as *const u8,
+            (&child as *const *mut u8) as *const u8,
+        )
+    };
+    unsafe { eris_release(key_obj) };
+}
+
+fn json_write(node: *const u8, out: &mut String) {
+    let kind = unsafe { read_u64(node, JSON_KIND) };
+    let payload = unsafe { read_u64(node, JSON_PAYLOAD) };
+    match kind {
+        JSON_NULL => out.push_str("null"),
+        JSON_BOOL => out.push_str(if payload != 0 { "true" } else { "false" }),
+        JSON_INT => out.push_str(&(payload as i64).to_string()),
+        JSON_FLOAT => {
+            let v = f64::from_bits(payload);
+            if v.is_finite() {
+                out.push_str(&format_f64(v));
+            } else {
+                out.push_str("null"); // JS stringifies NaN/Infinity as null
+            }
+        }
+        JSON_STRING => {
+            let (p, l) = unsafe { string_bytes(payload as *const u8) };
+            let text = unsafe { str_of(p, l) };
+            json_write_escaped(text, out);
+        }
+        JSON_ARRAY => {
+            let arr = payload as *const u8;
+            let len = unsafe { read_u64(arr, ARR_LEN) } as usize;
+            let data = unsafe { read_ptr(arr, ARR_DATA) };
+            out.push('[');
+            for i in 0..len {
+                if i > 0 {
+                    out.push(',');
+                }
+                let child = unsafe { read_ptr(data, i * 8) };
+                json_write(child, out);
+            }
+            out.push(']');
+        }
+        JSON_OBJECT => {
+            let map = payload as *const u8;
+            let len = unsafe { read_u64(map, MAP_LEN) } as usize;
+            out.push('{');
+            for i in 0..len {
+                if i > 0 {
+                    out.push(',');
+                }
+                let mut key_out: u64 = 0;
+                let mut val_out: u64 = 0;
+                let found = unsafe {
+                    eris_map_entry_at(
+                        map as *mut u8,
+                        i as u64,
+                        (&mut key_out as *mut u64) as *mut u8,
+                        (&mut val_out as *mut u64) as *mut u8,
+                    )
+                };
+                if found == 0 {
+                    break;
+                }
+                let (p, l) = unsafe { string_bytes(key_out as *const u8) };
+                let key = unsafe { str_of(p, l) };
+                json_write_escaped(key, out);
+                out.push(':');
+                json_write(val_out as *const u8, out);
+                unsafe { eris_release(key_out as *mut u8) };
+                unsafe { eris_release(val_out as *mut u8) };
+            }
+            out.push('}');
+        }
+        _ => out.push_str("null"),
+    }
+}
+
+fn json_write_escaped(text: &str, out: &mut String) {
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+/// Render a DOM tree as JSON text (owned +1 string).
+#[no_mangle]
+pub unsafe extern "C" fn eris_json_stringify(node: *const u8) -> *mut u8 {
+    let mut out = String::new();
+    json_write(node, &mut out);
+    unsafe { string_from_str(&out) }
+}
+
+// ---------------------------------------------------------------------
+// std:regex (backed by the `regex` crate; JS-flavoured surface)
+// ---------------------------------------------------------------------
+
+fn compile_regex(pattern: &str) -> regex::Regex {
+    match regex::Regex::new(pattern) {
+        Ok(re) => re,
+        Err(e) => unsafe {
+            throw_message(&format!("invalid regular expression '{pattern}': {e}"))
+        },
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn eris_std_regex_test(pattern: *const u8, text: *const u8) -> i64 {
+    let pattern = unsafe { arg_str(pattern) };
+    let text = unsafe { arg_str(text) };
+    let re = compile_regex(&pattern);
+    if re.is_match(&text) {
+        1
+    } else {
+        0
+    }
+}
+
+/// The first match's text (owned +1), or null when there is no match.
+#[no_mangle]
+pub unsafe extern "C" fn eris_std_regex_match(pattern: *const u8, text: *const u8) -> *mut u8 {
+    let pattern = unsafe { arg_str(pattern) };
+    let text = unsafe { arg_str(text) };
+    let re = compile_regex(&pattern);
+    match re.find(&text) {
+        Some(m) => unsafe { string_from_str(m.as_str()) },
+        None => std::ptr::null_mut(),
+    }
+}
+
+/// Capture groups of the first match as `(string?)[]`: element 0 is
+/// the whole match, then one element per group (null for a group
+/// that did not participate). An empty array when there is no match
+/// at all (the std declaration types the result as a plain array).
+#[no_mangle]
+pub unsafe extern "C" fn eris_std_regex_captures(pattern: *const u8, text: *const u8) -> *mut u8 {
+    let pattern = unsafe { arg_str(pattern) };
+    let text = unsafe { arg_str(text) };
+    let re = compile_regex(&pattern);
+    match re.captures(&text) {
+        None => unsafe { eris_array_new(16, EK_STRING + EK_NULLABLE) },
+        Some(caps) => {
+            let arr = unsafe { eris_array_new(16, EK_STRING + EK_NULLABLE) };
+            for i in 0..caps.len() {
+                let mut slot = [0u8; 16];
+                if let Some(m) = caps.get(i) {
+                    let obj = unsafe { string_from_str(m.as_str()) };
+                    slot[0] = 1;
+                    slot[8..16].copy_from_slice(&(obj as u64).to_le_bytes());
+                }
+                unsafe { eris_array_push(arr, slot.as_ptr()) };
+            }
+            arr
+        }
+    }
+}
+
+/// Replace every match (JS `replaceAll` with a regex): `$1`, `$name`
+/// and `$$` in the replacement expand as in JS.
+#[no_mangle]
+pub unsafe extern "C" fn eris_std_regex_replace(
+    pattern: *const u8,
+    text: *const u8,
+    replacement: *const u8,
+) -> *mut u8 {
+    let pattern = unsafe { arg_str(pattern) };
+    let text = unsafe { arg_str(text) };
+    let replacement = unsafe { arg_str(replacement) };
+    let re = compile_regex(&pattern);
+    let out = re.replace_all(&text, replacement.as_str());
+    unsafe { string_from_str(&out) }
+}
+
+/// Split on every match of the pattern.
+#[no_mangle]
+pub unsafe extern "C" fn eris_std_regex_split(pattern: *const u8, text: *const u8) -> *mut u8 {
+    let pattern = unsafe { arg_str(pattern) };
+    let text = unsafe { arg_str(text) };
+    let re = compile_regex(&pattern);
+    let parts: Vec<String> = re.split(&text).map(|s| s.to_string()).collect();
+    unsafe { string_array(&parts) }
 }
 
 // =====================================================================

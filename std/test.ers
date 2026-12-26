@@ -1,0 +1,64 @@
+// std:test — a tiny test helper usable from any program
+// (SPEC §8.2, first tier).
+//
+// Tests run immediately when `test` is called; failures are
+// reported to stdout as they happen and counted. Call `finish()`
+// at the end: it prints a summary and returns the number of
+// failed tests, so a program can end with
+// `exit(finish() === 0 ? 0 : 1)` (importing `exit` from
+// std:process).
+//
+// `assertEqual` compares with `!==`: numbers, strings, booleans
+// and chars compare by value; objects and arrays compare by
+// identity (same object), not by contents.
+
+let runCount = 0;
+let failCount = 0;
+const failedNames: string[] = [];
+
+export function test(name: string, body: () => void): void {
+  runCount += 1;
+  try {
+    body();
+    console.log("ok - " + name);
+  } catch (e) {
+    failCount += 1;
+    failedNames.push(name);
+    console.log("FAIL - " + name + ": " + e.message);
+  }
+}
+
+export function assertTrue(cond: bool): void {
+  if (!cond) {
+    throw new Error("assertTrue failed");
+  }
+}
+
+export function assertEqual<T>(actual: T, expected: T): void {
+  if (actual !== expected) {
+    throw new Error("assertEqual failed: expected a different value");
+  }
+}
+
+export function assertThrows(body: () => void): void {
+  let threw = false;
+  try {
+    body();
+  } catch (e) {
+    threw = true;
+  }
+  if (!threw) {
+    throw new Error("assertThrows failed: nothing was thrown");
+  }
+}
+
+// Print the summary line and return the number of failed tests.
+export function finish(): int {
+  console.log(
+    "" + (runCount - failCount) + "/" + runCount + " tests passed"
+  );
+  if (failCount > 0) {
+    console.log("failed: " + failedNames.join(", "));
+  }
+  return failCount;
+}

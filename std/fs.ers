@@ -1,0 +1,48 @@
+// std:fs — synchronous file system access (SPEC §8.2, first tier).
+//
+// Text-first API: files are read and written as UTF-8 strings.
+// Every failure (missing file, permission error, a directory where
+// a file was expected, non-UTF-8 content on read) throws a
+// catchable `Error` whose message names the path and the OS error.
+//
+// The `declare function` entries are the standard library's
+// internal native bindings (see std/README.md); they are not a
+// user-facing feature.
+
+export declare function readFileSync(path: string): string;
+export declare function writeFileSync(path: string, text: string): void;
+export declare function appendFileSync(path: string, text: string): void;
+export declare function existsSync(path: string): bool;
+// Creates the directory and any missing parents (like `mkdir -p`);
+// succeeds when the directory already exists.
+export declare function mkdirSync(path: string): void;
+// Entry names (not full paths), sorted.
+export declare function readdirSync(path: string): string[];
+// Removes a file (or a symlink); throws for directories —
+// use removeDirSync for those.
+export declare function removeSync(path: string): void;
+// Removes an empty directory.
+export declare function removeDirSync(path: string): void;
+export declare function copyFileSync(from: string, to: string): void;
+export declare function renameSync(from: string, to: string): void;
+
+declare function _statRaw(path: string): int[];
+
+export interface FileStat {
+  size: int;
+  // Last modification time, milliseconds since the Unix epoch.
+  mtimeMs: int;
+  isFile: bool;
+  isDirectory: bool;
+}
+
+// Throws when `path` does not exist.
+export function statSync(path: string): FileStat {
+  const raw = _statRaw(path);
+  return {
+    size: raw[0],
+    mtimeMs: raw[1],
+    isFile: raw[2] === 1,
+    isDirectory: raw[2] === 2,
+  };
+}

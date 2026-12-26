@@ -1,0 +1,10 @@
+// Global parseInt / parseFloat (Phase 7): JS prefix parsing,
+// `null` when the string has no numeric prefix.
+console.log(parseInt("42px"), parseInt("  -17"), parseInt("0x1F"), parseInt("+8"));
+console.log(parseInt("nope"), parseInt(""), parseInt("3.9"));
+console.log(parseFloat("3.5e2x"), parseFloat(".5"), parseFloat("-0.25"), parseFloat("10"));
+console.log(parseFloat("Infinity"), parseFloat("abc"), parseFloat("  "));
+const n = parseInt("123");
+console.log(n ?? -1, (parseInt("x") ?? -1));
+const f = parseFloat("2.5");
+console.log(f ?? -1, (parseFloat("x") ?? -1));

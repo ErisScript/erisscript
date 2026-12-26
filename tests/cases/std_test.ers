@@ -1,0 +1,14 @@
+// std:test (Phase 7): the tiny test helper, exercised on
+// passing tests (its own summary line is part of the output).
+import { test, assertEqual, assertTrue, assertThrows, finish } from "std:test";
+test("arithmetic", () => {
+  assertEqual(1 + 1, 2);
+  assertTrue(2 * 3 === 6);
+});
+test("strings", () => {
+  assertEqual("a" + "b", "ab");
+  assertThrows(() => {
+    throw new Error("boom");
+  });
+});
+console.log("failures:", finish());

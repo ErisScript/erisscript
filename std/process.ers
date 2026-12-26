@@ -1,0 +1,23 @@
+// std:process — the running program's interface to its invoker
+// (SPEC §8.2, first tier).
+
+declare function _args(): string[];
+
+// Command-line arguments after the program name: for
+// `eris run app.ers in.json out.json`, `args` is
+// ["in.json", "out.json"].
+export const args: string[] = _args();
+
+// The value of an environment variable, or `null` when unset.
+export declare function env(name: string): string?;
+// The current working directory.
+export declare function cwd(): string;
+// Terminate the process immediately with `code`.
+export declare function exit(code: int): void;
+// The process id.
+export declare function pid(): int;
+
+// `env(name)`, or `fallback` when the variable is unset.
+export function envOr(name: string, fallback: string): string {
+  return env(name) ?? fallback;
+}

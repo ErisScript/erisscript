@@ -1,0 +1,9 @@
+true false ^(\d+)-(\d+)$
+123-45 null
+3 123-45 123 45
+0
+[ a, b, c ]
+a[1]b[22]c
+host/user
+true false
+caught: true

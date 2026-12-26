@@ -1,0 +1,29 @@
+// std:io — standard input/output basics (SPEC §8.2, first tier).
+//
+// Reading is line- or whole-stream-oriented over stdin; writing
+// goes to stdout/stderr as raw text (no added newline). For
+// formatted one-value-per-line output, `console.log` remains the
+// usual tool.
+
+declare function _readLine(): string?;
+declare function _readAll(): string;
+declare function _write(which: int, text: string): void;
+
+// The next line of stdin without its terminator, or `null` at
+// end of input.
+export function readLineSync(): string? {
+  return _readLine();
+}
+
+// All of stdin, read to end of input.
+export function readStdinSync(): string {
+  return _readAll();
+}
+
+export function writeStdout(text: string): void {
+  _write(1, text);
+}
+
+export function writeStderr(text: string): void {
+  _write(2, text);
+}

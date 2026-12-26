@@ -1,0 +1,58 @@
+// JSON.parse<T> / JSON.stringify (Phase 7): typed conversion
+// between JSON text and records, arrays, primitives, Map/Set,
+// tuples and nullable fields, through the runtime DOM. Parse and
+// shape errors throw catchable Errors with position information.
+
+interface Sale { item: string, price: int, qty: int }
+interface SalesData { shop: string, sales: Sale[], note: string? }
+
+const data = JSON.parse<SalesData>("{\"shop\":\"eris\",\"sales\":[{\"item\":\"apple\",\"price\":120,\"qty\":3}],\"note\":null}");
+console.log(data.shop, data.sales[0].item, data.sales[0].price * data.sales[0].qty, data.note);
+console.log(JSON.stringify(data));
+
+const nums = JSON.parse<int[]>("[1, 2, 3]");
+console.log(nums, JSON.stringify(nums));
+const words = JSON.parse<string[]>("[\"a\", \"b\"]");
+console.log(words, JSON.stringify(words));
+
+const m = JSON.parse<Map<string, int>>("{\"a\": 1, \"b\": 2}");
+console.log(m.get("a"), m.get("b"), JSON.stringify(m));
+
+const st = JSON.parse<Set<int>>("[3, 1, 3, 2]");
+console.log(st.size, JSON.stringify(st));
+
+const tup = JSON.parse<[string, int]>("[\"hp\", 100]");
+console.log(tup[0], tup[1], JSON.stringify(tup));
+
+console.log(JSON.parse<string>("\"hi\""), JSON.parse<bool>("true"), JSON.parse<int>("7"), JSON.parse<number>("42.5"));
+console.log(JSON.parse<char>("\"é\""), JSON.stringify('x'));
+console.log(JSON.stringify({ a: 1, b: [true, false], c: 2.5 }));
+console.log(JSON.stringify({ s: "x", n: null }));
+
+const rec = JSON.parse<{ name: string, tags: string[], score: number, ok: bool }>("{\"name\":\"x\",\"tags\":[\"a\"],\"score\":2.5,\"ok\":true}");
+console.log(rec.name, rec.tags, rec.score, rec.ok);
+
+try {
+  const bad = JSON.parse<SalesData>("{\"shop\": 5, \"sales\": []}");
+  console.log("NO THROW", bad.shop);
+} catch (e) {
+  console.log("caught:", e.message);
+}
+try {
+  const bad = JSON.parse<int[]>("[1, ");
+  console.log("NO THROW", bad.length);
+} catch (e) {
+  console.log("caught:", e.message);
+}
+try {
+  const bad = JSON.parse<Sale>("{\"item\":\"x\",\"price\":1}");
+  console.log("NO THROW", bad.item);
+} catch (e) {
+  console.log("caught:", e.message);
+}
+try {
+  const bad = JSON.parse<int>("\"text\"");
+  console.log("NO THROW", bad);
+} catch (e) {
+  console.log("caught:", e.message);
+}

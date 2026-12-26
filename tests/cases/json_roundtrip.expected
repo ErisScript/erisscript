@@ -1,0 +1,16 @@
+eris apple 360 null
+{"shop":"eris","sales":[{"item":"apple","price":120,"qty":3}],"note":null}
+[ 1, 2, 3 ] [1,2,3]
+[ a, b ] ["a","b"]
+1 2 {"a":1,"b":2}
+3 [3,1,2]
+hp 100 ["hp",100]
+hi true 7 42.5
+é "x"
+{"a":1,"b":[true,false],"c":2.5}
+{"n":null,"s":"x"}
+x [ a ] 2.5 true
+caught: JSON type mismatch at line 1, column 10: expected string, found number
+caught: JSON parse error at line 1, column 5: unexpected end of input
+caught: JSON object at line 1, column 1 is missing required field 'qty'
+caught: JSON type mismatch at line 1, column 1: expected int64, found string

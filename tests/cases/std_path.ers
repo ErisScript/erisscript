@@ -1,0 +1,9 @@
+// std:path (Phase 7): pure-ErisScript POSIX path manipulation.
+import { join, basename, dirname, extname, normalize, isAbsolute, separator } from "std:path";
+console.log(separator, isAbsolute("/x"), isAbsolute("x/y"), isAbsolute(""));
+console.log(join("a", "b", "c.txt"), join("/a/", "/b"), join("a"), join());
+console.log(basename("/a/b/c.txt"), basename("a/b/"), basename("file"), basename("/"));
+console.log(dirname("/a/b/c.txt"), dirname("b.txt"), dirname("/b.txt"), dirname("a/b"));
+console.log(extname("a/b.txt"), extname("archive.tar.gz"), extname("noext"), extname(".gitignore"));
+console.log(normalize("/a/./b/../c//"), normalize("../a/../b"), normalize("a//b///c"), normalize("/"), normalize(""));
+console.log(join("a", "..", "b"), join("/", "x"));

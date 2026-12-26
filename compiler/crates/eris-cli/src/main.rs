@@ -163,9 +163,12 @@ fn frontend(path: &Path) -> Option<Frontend> {
 // top-level names are prefixed (`m{i}$name`) so modules cannot
 // collide, imported bindings are rewritten to the exporter's final
 // names, and the bodies are concatenated dependencies-first into a
-// single program for the checker and codegen. Only relative
-// specifiers (`./`, `../`) resolve; anything else (e.g. `std:...`)
-// is an error until Phase 7 provides external modules. Circular
+// single program for the checker and codegen. Relative
+// specifiers (`./`, `../`) resolve to files; `std:<name>`
+// specifiers (Phase 7) resolve to the bundled std modules, which
+// are prefixed `std$<name>$` instead of a numbered prefix — the
+// checker's native-declaration guard and codegen's symbol table
+// key on that prefix. Anything else is an error. Circular
 // imports are an error. Default exports/imports work through the
 // parser's `default` export entry.
 //
@@ -190,6 +193,10 @@ struct LoadedModule {
     prefix: String,
     /// exported name -> final (merged-program) name.
     export_finals: HashMap<String, String>,
+    /// `Some(name)` when this module is a bundled std module loaded
+    /// from a `std:<name>` specifier (Phase 7); std modules get the
+    /// `std$<name>$` prefix instead of a numbered one.
+    std_name: Option<String>,
 }
 
 struct Loader {
@@ -273,14 +280,44 @@ impl Loader {
             deps: Vec::new(),
             prefix: String::new(),
             export_finals: HashMap::new(),
+            std_name: None,
         });
         self.stack.push(idx);
         let mut deps: Vec<(usize, Import)> = Vec::new();
         for import in &imports {
+            if let Some(std_mod) = import.source.strip_prefix("std:") {
+                // Bundled std module (Phase 7): `std:fs` and friends
+                // resolve to `<std dir>/<name>.ers`. The name is a
+                // bare identifier, never a path.
+                let valid = !std_mod.is_empty()
+                    && std_mod
+                        .chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+                let file = if valid { find_std_file(std_mod) } else { None };
+                let Some(file) = file else {
+                    let args = vec![("source".to_string(), import.source.clone())];
+                    let message = format!(
+                        "cannot find std module `{}` (looked in the std directory next to the compiler)",
+                        import.source
+                    );
+                    report(display, import.span, &DiagView {
+                        code: "E4103",
+                        args: &args,
+                        message: &message,
+                        help: None,
+                        note: None,
+                    });
+                    return None;
+                };
+                let dep = self.load(&file, &file)?;
+                self.modules[dep].std_name = Some(std_mod.to_string());
+                deps.push((dep, import.clone()));
+                continue;
+            }
             if !import.source.starts_with('.') {
                 let args = vec![("source".to_string(), import.source.clone())];
                 let message = format!(
-                    "external modules are not available yet (Phase 7): `{}`",
+                    "external modules are not available yet: `{}` (only relative paths and `std:` modules resolve)",
                     import.source
                 );
                 report(display, import.span, &DiagView {
@@ -972,12 +1009,18 @@ fn link_modules(entry: &Path) -> Option<Program> {
         order: Vec::new(),
     };
     let entry_idx = loader.load(entry, entry)?;
-    // Prefixes: every module but the entry, numbered in load order.
+    // Prefixes: every module but the entry, numbered in load order;
+    // std modules instead carry the `std$<name>$` prefix that the
+    // checker/codegen native-declaration mechanism keys on.
     let mut counter = 0usize;
     for &idx in &loader.order {
         if idx != entry_idx {
-            loader.modules[idx].prefix = format!("m{counter}$");
-            counter += 1;
+            if let Some(name) = &loader.modules[idx].std_name {
+                loader.modules[idx].prefix = format!("std${name}$");
+            } else {
+                loader.modules[idx].prefix = format!("m{counter}$");
+                counter += 1;
+            }
         }
     }
     // Rename maps and export finals, dependencies first (the order
@@ -1050,6 +1093,32 @@ fn link_modules(entry: &Path) -> Option<Program> {
         imports: Vec::new(),
         exports: Vec::new(),
     })
+}
+
+/// Locate a bundled std module file (`<name>.ers`, Phase 7). The
+/// std directory is found the same robust way as the runtime
+/// library: an environment override, next to the executable, the
+/// repository layout relative to the executable, then the working
+/// directory.
+fn find_std_file(name: &str) -> Option<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(env_dir) = env::var("ERIS_STD_DIR") {
+        dirs.push(PathBuf::from(env_dir));
+    }
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            dirs.push(dir.join("std"));
+            dirs.push(dir.join("../../../std"));
+        }
+    }
+    dirs.push(PathBuf::from("std"));
+    for dir in dirs {
+        let file = dir.join(format!("{name}.ers"));
+        if file.exists() {
+            return Some(file);
+        }
+    }
+    None
 }
 
 fn find_runtime() -> Option<PathBuf> {
@@ -1217,7 +1286,9 @@ fn main() -> ExitCode {
             if !build_to(&file, &bin) {
                 return ExitCode::FAILURE;
             }
-            let status = Command::new(&bin).status();
+            // Arguments after the program file reach the program
+            // (std:process `args`), like `node run file.js a b`.
+            let status = Command::new(&bin).args(&args[2..]).status();
             let _ = std::fs::remove_file(&bin);
             match status {
                 Ok(status) => match status.code() {

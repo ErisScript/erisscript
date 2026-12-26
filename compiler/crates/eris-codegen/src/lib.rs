@@ -53,11 +53,11 @@
 //! slot pattern.
 //!
 //! Deferred — each produces a clear "not supported" codegen error
-//! rather than a panic: async/await (Phase 8), `Math.*` / `JSON.*`
-//! (Phase 7), methods in object literals (the checker still checks
-//! them), generic methods and generic arrow functions, generic
-//! functions used as values, string index assignment, member
-//! assignment / `++` on union-typed targets, the `in` operator.
+//! rather than a panic: async/await (Phase 8), methods in object
+//! literals (the checker still checks them), generic methods and
+//! generic arrow functions, generic functions used as values, string
+//! index assignment, member assignment / `++` on union-typed
+//! targets, the `in` operator.
 //!
 //! Phase 5 foundation (SPEC §7.1 / §7.3):
 //! - heap objects with a common header (refcount + type tag): owned
@@ -134,7 +134,9 @@ use inkwell::targets::{
     CodeModel, FileType, InitializationConfig, RelocMode, Target, TargetMachine,
 };
 use inkwell::types::{BasicTypeEnum, FunctionType, IntType};
-use inkwell::values::{BasicMetadataValueEnum, BasicValueEnum, FunctionValue, IntValue, PointerValue};
+use inkwell::values::{
+    BasicMetadataValueEnum, BasicValueEnum, FloatValue, FunctionValue, IntValue, PointerValue,
+};
 use inkwell::{AddressSpace, FloatPredicate, IntPredicate, OptimizationLevel};
 use std::collections::HashMap;
 use std::path::Path;
@@ -238,6 +240,70 @@ const EK_ERROR: u64 = 17;
 const EK_STRVIEW: u64 = 18;
 const EK_HEAP: u64 = 19;
 const EK_NULLABLE: u64 = 256;
+
+// JSON DOM node kinds (must match the runtime crate).
+const JSON_KIND_NULL: u64 = 0;
+const JSON_KIND_BOOL: u64 = 1;
+const JSON_KIND_INT: u64 = 2;
+const JSON_KIND_FLOAT: u64 = 3;
+const JSON_KIND_STRING: u64 = 4;
+const JSON_KIND_ARRAY: u64 = 5;
+const JSON_KIND_OBJECT: u64 = 6;
+
+/// The runtime symbol bound to a native declaration, keyed by the
+/// declaration's merged name: bundled std modules carry the
+/// `std$<module>$` prefix the CLI linker assigns them (see
+/// std/README.md). Returns (symbol, display name for stack traces).
+/// A std declaration with no entry here is a codegen error — the
+/// binding surface is deliberately explicit, never guessed.
+fn native_symbol(merged: &str) -> Option<(&'static str, String)> {
+    let rest = merged.strip_prefix("std$")?;
+    let (module, fname) = rest.split_once('$')?;
+    let symbol = match (module, fname) {
+        // std:fs
+        ("fs", "readFileSync") => "eris_std_fs_read",
+        ("fs", "writeFileSync") => "eris_std_fs_write",
+        ("fs", "appendFileSync") => "eris_std_fs_append",
+        ("fs", "existsSync") => "eris_std_fs_exists",
+        ("fs", "mkdirSync") => "eris_std_fs_mkdir",
+        ("fs", "readdirSync") => "eris_std_fs_readdir",
+        ("fs", "_statRaw") => "eris_std_fs_stat",
+        ("fs", "removeSync") => "eris_std_fs_remove",
+        ("fs", "removeDirSync") => "eris_std_fs_rmdir",
+        ("fs", "copyFileSync") => "eris_std_fs_copy",
+        ("fs", "renameSync") => "eris_std_fs_rename",
+        // std:io
+        ("io", "_readLine") => "eris_std_io_read_line",
+        ("io", "_readAll") => "eris_std_io_read_all",
+        ("io", "_write") => "eris_std_io_write",
+        // std:os
+        ("os", "platform") => "eris_std_os_platform",
+        ("os", "arch") => "eris_std_os_arch",
+        ("os", "homeDir") => "eris_std_os_home",
+        ("os", "tmpDir") => "eris_std_os_tmp",
+        ("os", "cpuCount") => "eris_std_os_cpus",
+        // std:process
+        ("process", "_args") => "eris_std_process_args",
+        ("process", "env") => "eris_std_process_env",
+        ("process", "cwd") => "eris_std_process_cwd",
+        ("process", "exit") => "eris_std_process_exit",
+        ("process", "pid") => "eris_std_process_pid",
+        // std:time
+        ("time", "now") => "eris_std_time_now",
+        ("time", "sleep") => "eris_std_time_sleep",
+        ("time", "_partsRaw") => "eris_std_time_parts",
+        // std:json
+        ("json", "_isValid") => "eris_json_is_valid",
+        // std:regex
+        ("regex", "_test") => "eris_std_regex_test",
+        ("regex", "_match") => "eris_std_regex_match",
+        ("regex", "_captures") => "eris_std_regex_captures",
+        ("regex", "_replace") => "eris_std_regex_replace",
+        ("regex", "_split") => "eris_std_regex_split",
+        _ => return None,
+    };
+    Some((symbol, fname.to_string()))
+}
 
 /// Compile a checked program to a native object file.
 pub fn compile_to_object(
@@ -2242,13 +2308,33 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
             }
         }
 
-        // The main function.
+        // The main function. It takes the C (argc, argv) pair so the
+        // runtime can offer the arguments to `std:process`.
         let i32t = self.context.i32_type();
-        let main_fn = self.module.add_function("main", i32t.fn_type(&[], false), None);
+        let pt_main: BasicTypeEnum<'ctx> = self.ptr_type().into();
+        let i32_main: BasicTypeEnum<'ctx> = i32t.into();
+        let main_fn = self.module.add_function(
+            "main",
+            i32t.fn_type(&[i32_main.into(), pt_main.into()], false),
+            None,
+        );
         let entry = self.context.append_basic_block(main_fn, "entry");
         self.builder.position_at_end(entry);
         self.current_fn = Some(main_fn);
         self.ret_ty = Type::Int32;
+        {
+            let argc = main_fn.get_nth_param(0).unwrap();
+            let argv = main_fn.get_nth_param(1).unwrap();
+            let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
+            let i32b: BasicTypeEnum<'ctx> = i32t.into();
+            self.call_runtime(
+                "eris_process_init_args",
+                None,
+                &[i32b, pt],
+                &[argc.into(), argv.into()],
+                program.span,
+            )?;
+        }
 
         // Static field initializers run before all other statements,
         // in class declaration order.
@@ -2261,7 +2347,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
             }
             match &stmt.kind {
                 StmtKind::FunctionDeclaration(f) => {
-                    if f.type_params.is_empty() {
+                    if f.type_params.is_empty() && !f.is_native {
                         self.gen_function_body(f)?;
                     }
                 }
@@ -2545,6 +2631,40 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
             return Ok(()); // anonymous; only reachable as a value (Phase 6)
         };
         let (param_names, param_tys, param_defaults, rest, ret) = self.fn_signature(f)?;
+        if f.is_native {
+            // A native declaration (std-internal, see std/README.md)
+            // binds directly to a runtime entry point: the LLVM
+            // function *is* the runtime symbol, and calls go through
+            // the ordinary plain-call path (frame push/pop included).
+            let Some((symbol, display)) = native_symbol(&name.name) else {
+                return err(
+                    f.span,
+                    format!(
+                        "no native implementation is bound to `{}` (internal std binding)",
+                        name.name
+                    ),
+                );
+            };
+            let ty = self.llvm_fn_type(&param_tys, &ret);
+            let llvm = match self.module.get_function(symbol) {
+                Some(existing) => existing,
+                None => self.module.add_function(symbol, ty, None),
+            };
+            let info = FnInfo {
+                llvm,
+                name: display.to_string(),
+                param_names,
+                param_tys,
+                param_defaults,
+                ret,
+                rest,
+            };
+            self.fn_scopes
+                .last_mut()
+                .unwrap()
+                .insert(name.name.clone(), info);
+            return Ok(());
+        }
         let llvm_name = format!("eris_fn_{}_{}", name.name, self.fn_counter);
         self.fn_counter += 1;
         let ty = self.llvm_fn_type(&param_tys, &ret);
@@ -2995,6 +3115,7 @@ fn arrow_to_function(expr: &Expr) -> Function {
         return_type: return_type.clone(),
         body,
         is_async: *is_async,
+        is_native: false,
         span: expr.span,
     }
 }
@@ -4318,7 +4439,10 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
             break_bb: end_bb,
             continue_bb: incr_bb,
             var_depth: self.var_scopes.len(),
-            temp_mark: self.temp_marks.last().copied().unwrap_or(0),
+            // Temps created so far include the iterable itself,
+            // which must live for the whole loop: break/continue
+            // release only what the body creates from here on.
+            temp_mark: self.temps.len(),
             is_switch: false,
         });
         let result = self.gen_stmt(body);
@@ -4367,7 +4491,10 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
             break_bb: end_bb,
             continue_bb: incr_bb,
             var_depth: self.var_scopes.len(),
-            temp_mark: self.temp_marks.last().copied().unwrap_or(0),
+            // Temps created so far include the iterable itself,
+            // which must live for the whole loop: break/continue
+            // release only what the body creates from here on.
+            temp_mark: self.temps.len(),
             is_switch: false,
         });
         let result = self.gen_stmt(body);
@@ -4431,7 +4558,10 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
             break_bb: end_bb,
             continue_bb: cond_bb,
             var_depth: self.var_scopes.len(),
-            temp_mark: self.temp_marks.last().copied().unwrap_or(0),
+            // Temps created so far include the iterable itself,
+            // which must live for the whole loop: break/continue
+            // release only what the body creates from here on.
+            temp_mark: self.temps.len(),
             is_switch: false,
         });
         let result = self.gen_stmt(body);
@@ -5738,6 +5868,23 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                 return unsupported(span, "this static member");
             }
         }
+        // `Math.PI` / `Math.E` are plain constants.
+        if let ExprKind::Identifier(ident) = &object.kind {
+            if ident.name == "Math" && self.lookup_var("Math").is_none() {
+                if let MemberProperty::Identifier(prop) = property {
+                    let value = match prop.name.as_str() {
+                        "PI" => Some(std::f64::consts::PI),
+                        "E" => Some(std::f64::consts::E),
+                        _ => None,
+                    };
+                    if let Some(value) = value {
+                        let v = self.context.f64_type().const_float(value);
+                        return Ok(TVal::plain(Type::Float64, Val::Scalar(v.into())));
+                    }
+                }
+                return unsupported(span, "`Math` members other than calls and the PI/E constants");
+            }
+        }
         let obj = self.gen_expr(object)?;
         if optional {
             let Type::Nullable(inner) = obj.ty.clone() else {
@@ -5929,9 +6076,8 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         if let ExprKind::Identifier(ns) = &object.kind {
             match ns.name.as_str() {
                 "console" => return Ok(Some(self.gen_console_call(method, arguments, span)?)),
-                "Math" | "JSON" => {
-                    return unsupported(span, &format!("`.{method}` (arrives with the std library, Phase 7)"));
-                }
+                "Math" => return Ok(Some(self.gen_math_call(method, arguments, span)?)),
+                "JSON" => return Ok(Some(self.gen_json_call(method, arguments, expr)?)),
                 _ => {}
             }
         }
@@ -8103,10 +8249,20 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                     be(self.builder.build_conditional_branch(li, end_bb, rhs_bb), span)?;
                 }
                 self.builder.position_at_end(rhs_bb);
+                // Temps created by the right-hand side live in this
+                // block, which does not dominate the merge block —
+                // release them here, before branching out (the same
+                // discipline the `??` arm uses per branch). Releasing
+                // them in the merge block produced LLVM that failed
+                // verification ("instruction does not dominate all
+                // uses") whenever the RHS built a heap temporary,
+                // e.g. `n > 0 && s.charAt(i) === "/"`.
+                let mark = self.temps.len();
                 let r = self.gen_expr(right)?;
                 let ri = self.expect_int(&r, span)?;
                 be(self.builder.build_store(slot, ri), span)?;
                 if !self.terminated() {
+                    self.release_temps_from(mark, span)?;
                     be(self.builder.build_unconditional_branch(end_bb), span)?;
                 }
                 self.builder.position_at_end(end_bb);
@@ -8432,6 +8588,10 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
             }
             return err(span, format!("`{}` is not a function", ident.name));
         }
+        // Checker builtins with no declared signature (Phase 7).
+        if ident.name == "parseInt" || ident.name == "parseFloat" {
+            return self.gen_parse_call(&ident.name, arguments, span);
+        }
         let Some(info) = self.lookup_fn(&ident.name) else {
             return err(span, format!("unknown function `{}` in codegen", ident.name));
         };
@@ -8469,6 +8629,1673 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         }
         self.call_runtime("eris_print_newline", None, &[], &[], span)?;
         Ok(TVal::plain(Type::Void, Val::None))
+    }
+
+    /// Convert a numeric value to f64 (for `Math.*` arguments).
+    fn to_f64(&mut self, value: TVal<'ctx>, span: Span) -> GResult<FloatValue<'ctx>> {
+        let Val::Scalar(v) = value.val else {
+            return err(span, format!("internal: `Math` argument is not numeric: `{}`", value.ty));
+        };
+        if v.is_float_value() {
+            let f = v.into_float_value();
+            if value.ty == Type::Float32 {
+                return Ok(be(
+                    self.builder.build_float_ext(f, self.context.f64_type(), "math.fext"),
+                    span,
+                )?);
+            }
+            return Ok(f);
+        }
+        let i = v.into_int_value();
+        if is_signed_int(&value.ty) || value.ty == Type::Char32 {
+            Ok(be(
+                self.builder.build_signed_int_to_float(i, self.context.f64_type(), "math.itof"),
+                span,
+            )?)
+        } else {
+            Ok(be(
+                self.builder.build_unsigned_int_to_float(i, self.context.f64_type(), "math.uitof"),
+                span,
+            )?)
+        }
+    }
+
+    /// Call a unary f64 LLVM intrinsic (llvm.floor and friends).
+    fn intrinsic_f64(
+        &mut self,
+        name: &str,
+        x: FloatValue<'ctx>,
+        span: Span,
+    ) -> GResult<FloatValue<'ctx>> {
+        let intrinsic = Intrinsic::find(name).ok_or_else(|| CodegenError {
+            code: "E4000", args: Vec::new(), help: None, note: None,
+            message: format!("intrinsic {name} not found"), span,
+        })?;
+        let f64t = self.context.f64_type();
+        let decl = intrinsic.get_declaration(self.module, &[f64t.into()]).ok_or_else(|| {
+            CodegenError {
+                code: "E4000", args: Vec::new(), help: None, note: None,
+                message: format!("intrinsic {name} declaration failed"), span,
+            }
+        })?;
+        let call = be(self.builder.build_call(decl, &[x.into()], "math.call"), span)?;
+        Ok(call
+            .try_as_basic_value()
+            .basic()
+            .ok_or_else(|| CodegenError {
+                code: "E4000", args: Vec::new(), help: None, note: None,
+                message: format!("intrinsic {name} returned no value"), span,
+            })?
+            .into_float_value())
+    }
+
+    /// `Math.*` (Phase 7): everything returns f64, as in JS. The
+    /// single-instruction functions use LLVM intrinsics; round/sign/
+    /// max/min (whose JS semantics differ from the raw instructions)
+    /// and random go through the runtime; the remaining
+    /// transcendental functions call libm directly.
+    fn gen_math_call(
+        &mut self,
+        method: &str,
+        arguments: &'ast [CallArgument],
+        span: Span,
+    ) -> GResult<TVal<'ctx>> {
+        let f64t: BasicTypeEnum<'ctx> = self.context.f64_type().into();
+        let mut args: Vec<FloatValue<'ctx>> = Vec::new();
+        for arg in arguments {
+            let CallArgument::Expression(e) = arg else {
+                return unsupported(span, "spread arguments to `Math`");
+            };
+            let v = self.gen_expr(e)?;
+            args.push(self.to_f64(v, span)?);
+        }
+        let unary_rt = |g: &mut Self, name: &str, x: FloatValue<'ctx>| -> GResult<FloatValue<'ctx>> {
+            Ok(g.call_runtime(name, Some(f64t), &[f64t], &[x.into()], span)?
+                .unwrap()
+                .into_float_value())
+        };
+        let result = match method {
+            "random" => self
+                .call_runtime("eris_math_random", Some(f64t), &[], &[], span)?
+                .unwrap()
+                .into_float_value(),
+            "floor" => self.intrinsic_f64("llvm.floor", args[0], span)?,
+            "ceil" => self.intrinsic_f64("llvm.ceil", args[0], span)?,
+            "trunc" => self.intrinsic_f64("llvm.trunc", args[0], span)?,
+            "abs" => self.intrinsic_f64("llvm.fabs", args[0], span)?,
+            "sqrt" => self.intrinsic_f64("llvm.sqrt", args[0], span)?,
+            "round" => unary_rt(self, "eris_math_round", args[0])?,
+            "sign" => unary_rt(self, "eris_math_sign", args[0])?,
+            "pow" => self
+                .call_runtime(
+                    "eris_pow_f64",
+                    Some(f64t),
+                    &[f64t, f64t],
+                    &[args[0].into(), args[1].into()],
+                    span,
+                )?
+                .unwrap()
+                .into_float_value(),
+            "max" | "min" => {
+                let name = if method == "max" { "eris_math_max" } else { "eris_math_min" };
+                let mut acc = args[0];
+                for arg in &args[1..] {
+                    acc = self
+                        .call_runtime(
+                            name,
+                            Some(f64t),
+                            &[f64t, f64t],
+                            &[acc.into(), (*arg).into()],
+                            span,
+                        )?
+                        .unwrap()
+                        .into_float_value();
+                }
+                acc
+            }
+            "exp" | "log" | "log2" | "log10" | "sin" | "cos" | "tan" | "asin"
+            | "acos" | "atan" | "sinh" | "cosh" | "tanh" | "cbrt" => {
+                unary_rt(self, method, args[0])?
+            }
+            "atan2" | "hypot" => self
+                .call_runtime(
+                    method,
+                    Some(f64t),
+                    &[f64t, f64t],
+                    &[args[0].into(), args[1].into()],
+                    span,
+                )?
+                .unwrap()
+                .into_float_value(),
+            _ => return unsupported(span, &format!("`Math.{method}`")),
+        };
+        Ok(TVal::plain(Type::Float64, Val::Scalar(result.into())))
+    }
+
+    /// The global `parseInt` / `parseFloat` (checker-builtin): JS
+    /// prefix parsing, `null` when there is no valid prefix. The
+    /// runtime writes through an out slot and reports presence.
+    fn gen_parse_call(
+        &mut self,
+        name: &str,
+        arguments: &'ast [CallArgument],
+        span: Span,
+    ) -> GResult<TVal<'ctx>> {
+        if arguments.len() != 1 {
+            return err(span, format!("`{name}` takes exactly one argument"));
+        }
+        let CallArgument::Expression(arg_expr) = &arguments[0] else {
+            return unsupported(span, "spread arguments");
+        };
+        let text = self.gen_expr(arg_expr)?;
+        let (ptr, len) = self.str_bytes(&text, span)?;
+        let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
+        let i64t: BasicTypeEnum<'ctx> = self.context.i64_type().into();
+        if name == "parseInt" {
+            let out = self.entry_alloca(i64t, "parse.out", span)?;
+            let present = self
+                .call_runtime(
+                    "eris_parse_int",
+                    Some(i64t),
+                    &[pt, i64t, pt],
+                    &[ptr.into(), len.into(), out.into()],
+                    span,
+                )?
+                .unwrap()
+                .into_int_value();
+            let present = be(
+                self.builder.build_int_compare(
+                    IntPredicate::NE,
+                    present,
+                    self.context.i64_type().const_zero(),
+                    "parse.present",
+                ),
+                span,
+            )?;
+            let value = be(self.builder.build_load(self.context.i64_type(), out, "parse.value"), span)?;
+            Ok(TVal::plain(
+                Type::nullable(Type::Int64),
+                Val::Nullable { present, inner: Box::new(Val::Scalar(value)) },
+            ))
+        } else {
+            let f64t = self.context.f64_type();
+            let out = self.entry_alloca(f64t.into(), "parse.out", span)?;
+            let present = self
+                .call_runtime(
+                    "eris_parse_float",
+                    Some(i64t),
+                    &[pt, i64t, pt],
+                    &[ptr.into(), len.into(), out.into()],
+                    span,
+                )?
+                .unwrap()
+                .into_int_value();
+            let present = be(
+                self.builder.build_int_compare(
+                    IntPredicate::NE,
+                    present,
+                    self.context.i64_type().const_zero(),
+                    "parse.present",
+                ),
+                span,
+            )?;
+            let value = be(self.builder.build_load(f64t, out, "parse.value"), span)?;
+            Ok(TVal::plain(
+                Type::nullable(Type::Float64),
+                Val::Nullable { present, inner: Box::new(Val::Scalar(value)) },
+            ))
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // JSON (Phase 7): parse into / stringify from the runtime DOM
+    // ------------------------------------------------------------------
+
+    fn json_kind(&mut self, node: PointerValue<'ctx>, span: Span) -> GResult<IntValue<'ctx>> {
+        let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
+        let i64t: BasicTypeEnum<'ctx> = self.context.i64_type().into();
+        Ok(self
+            .call_runtime("eris_json_kind", Some(i64t), &[pt], &[node.into()], span)?
+            .unwrap()
+            .into_int_value())
+    }
+
+    /// Throw the runtime's JSON type-mismatch error for `node`
+    /// (never returns at runtime; the block is terminated here).
+    fn json_fail(&mut self, node: PointerValue<'ctx>, expected: &str, span: Span) -> GResult<()> {
+        let (ptr, len) = self.string_literal_bytes(expected);
+        let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
+        let i64t: BasicTypeEnum<'ctx> = self.context.i64_type().into();
+        let f = self.runtime_fn("eris_json_fail", None, &[pt, pt, i64t]);
+        be(
+            self.builder.build_call(f, &[node.into(), ptr.into(), len.into()], ""),
+            span,
+        )?;
+        be(self.builder.build_unreachable(), span)?;
+        Ok(())
+    }
+
+    /// Branch to a fresh block when `cond` holds; otherwise throw
+    /// the JSON mismatch error for `node`.
+    fn json_unless(
+        &mut self,
+        cond: IntValue<'ctx>,
+        node: PointerValue<'ctx>,
+        expected: &str,
+        span: Span,
+    ) -> GResult<()> {
+        let ok_bb = self.append_block("json.ok");
+        let fail_bb = self.append_block("json.bad");
+        be(self.builder.build_conditional_branch(cond, ok_bb, fail_bb), span)?;
+        self.builder.position_at_end(fail_bb);
+        self.json_fail(node, expected, span)?;
+        self.builder.position_at_end(ok_bb);
+        Ok(())
+    }
+
+    fn gen_json_call(
+        &mut self,
+        method: &str,
+        arguments: &'ast [CallArgument],
+        expr: &'ast Expr,
+    ) -> GResult<TVal<'ctx>> {
+        let span = expr.span;
+        let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
+        let i64t: BasicTypeEnum<'ctx> = self.context.i64_type().into();
+        match method {
+            "parse" => {
+                let ExprKind::Call { type_args, .. } = &expr.kind else {
+                    return err(span, "internal: `JSON.parse` without a call node");
+                };
+                if type_args.len() != 1 || arguments.len() != 1 {
+                    return err(span, "`JSON.parse<T>` takes one type argument and one string argument");
+                }
+                let target = self.resolve_type(&type_args[0]);
+                self.check_supported_type(&target, span)?;
+                let CallArgument::Expression(text_expr) = &arguments[0] else {
+                    return unsupported(span, "spread arguments to `JSON.parse`");
+                };
+                let text = self.gen_expr(text_expr)?;
+                let (ptr, len) = self.str_bytes(&text, span)?;
+                let root = self
+                    .call_runtime(
+                        "eris_json_parse",
+                        Some(pt),
+                        &[pt, i64t],
+                        &[ptr.into(), len.into()],
+                        span,
+                    )?
+                    .unwrap()
+                    .into_pointer_value();
+                let mut result = self.json_from_dom(root, &target, span)?;
+                self.call_release(root, span)?;
+                if result.temp.is_none() && is_heap_owning(&result.ty) {
+                    self.register_temp(&mut result);
+                }
+                Ok(result)
+            }
+            "stringify" => {
+                if arguments.len() != 1 {
+                    return err(span, "`JSON.stringify` takes exactly one argument");
+                }
+                let CallArgument::Expression(value_expr) = &arguments[0] else {
+                    return unsupported(span, "spread arguments to `JSON.stringify`");
+                };
+                let value = self.gen_expr(value_expr)?;
+                let root = self.json_to_dom(&value, span)?;
+                let s = self
+                    .call_runtime("eris_json_stringify", Some(pt), &[pt], &[root.into()], span)?
+                    .unwrap()
+                    .into_pointer_value();
+                self.call_release(root, span)?;
+                Ok(self.reg_temp(TVal::plain(Type::String, Val::Heap(s))))
+            }
+            _ => unsupported(span, &format!("`JSON.{method}`")),
+        }
+    }
+
+    /// Convert a DOM node (borrowed) into a value of type `ty`. DOM
+    /// children obtained through the accessors are owned by this
+    /// conversion and released once converted; the produced value
+    /// follows the usual ownership rules (an owned reference or a
+    /// registered temporary).
+    fn json_from_dom(
+        &mut self,
+        node: PointerValue<'ctx>,
+        ty: &Type,
+        span: Span,
+    ) -> GResult<TVal<'ctx>> {
+        let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
+        let i64t: BasicTypeEnum<'ctx> = self.context.i64_type().into();
+        let i64ty = self.context.i64_type();
+        match ty {
+            Type::Nullable(inner) => {
+                let inner = (**inner).clone();
+                let kind = self.json_kind(node, span)?;
+                let is_null = be(
+                    self.builder.build_int_compare(
+                        IntPredicate::EQ,
+                        kind,
+                        i64ty.const_int(JSON_KIND_NULL, false),
+                        "json.isnull",
+                    ),
+                    span,
+                )?;
+                let slots = self.leaf_slots(ty, "json.null", span)?;
+                let some_bb = self.append_block("json.some");
+                let none_bb = self.append_block("json.none");
+                let end_bb = self.append_block("json.end");
+                be(self.builder.build_conditional_branch(is_null, none_bb, some_bb), span)?;
+                self.builder.position_at_end(none_bb);
+                let absent = self.zero_val(ty);
+                self.store_leaves(&slots, &absent.val, span)?;
+                be(self.builder.build_unconditional_branch(end_bb), span)?;
+                self.builder.position_at_end(some_bb);
+                let mark = self.temps.len();
+                let v = self.json_from_dom(node, &inner, span)?;
+                let v = self.convert(v, ty, span)?;
+                let plain_heap = v.temp.is_none() && is_heap_owning(&v.ty);
+                let v_clone = v.clone();
+                self.store_branch_result(&slots, ty, v, mark, span)?;
+                if plain_heap {
+                    self.release_val(&v_clone, span)?;
+                }
+                if !self.terminated() {
+                    be(self.builder.build_unconditional_branch(end_bb), span)?;
+                }
+                self.builder.position_at_end(end_bb);
+                self.load_result_slots_owned(&slots, ty, span)
+            }
+            Type::Bool => {
+                let kind = self.json_kind(node, span)?;
+                let is_bool = be(
+                    self.builder.build_int_compare(
+                        IntPredicate::EQ,
+                        kind,
+                        i64ty.const_int(JSON_KIND_BOOL, false),
+                        "json.isbool",
+                    ),
+                    span,
+                )?;
+                self.json_unless(is_bool, node, "bool", span)?;
+                let raw = self
+                    .call_runtime("eris_json_as_bool", Some(i64t), &[pt], &[node.into()], span)?
+                    .unwrap()
+                    .into_int_value();
+                let value = be(
+                    self.builder.build_int_truncate(raw, self.context.bool_type(), "json.bool"),
+                    span,
+                )?;
+                Ok(TVal::plain(Type::Bool, Val::Scalar(value.into())))
+            }
+            Type::BoolLit(want) => {
+                let v = self.json_from_dom(node, &Type::Bool, span)?;
+                let Val::Scalar(raw) = v.val else {
+                    return err(span, "internal: bad bool from JSON");
+                };
+                let matches = be(
+                    self.builder.build_int_compare(
+                        IntPredicate::EQ,
+                        raw.into_int_value(),
+                        self.context.bool_type().const_int(*want as u64, false),
+                        "json.boollit",
+                    ),
+                    span,
+                )?;
+                self.json_unless(matches, node, &want.to_string(), span)?;
+                Ok(TVal::plain(ty.clone(), Val::Scalar(raw)))
+            }
+            Type::Char32 => {
+                let kind = self.json_kind(node, span)?;
+                let is_str = be(
+                    self.builder.build_int_compare(
+                        IntPredicate::EQ,
+                        kind,
+                        i64ty.const_int(JSON_KIND_STRING, false),
+                        "json.isstr",
+                    ),
+                    span,
+                )?;
+                self.json_unless(is_str, node, "a single-character string", span)?;
+                let code = self
+                    .call_runtime("eris_json_as_char", Some(i64t), &[pt], &[node.into()], span)?
+                    .unwrap()
+                    .into_int_value();
+                let valid = be(
+                    self.builder.build_int_compare(
+                        IntPredicate::SGE,
+                        code,
+                        i64ty.const_zero(),
+                        "json.charok",
+                    ),
+                    span,
+                )?;
+                self.json_unless(valid, node, "a single-character string", span)?;
+                let value = be(
+                    self.builder.build_int_truncate(code, self.context.i32_type(), "json.char"),
+                    span,
+                )?;
+                Ok(TVal::plain(Type::Char32, Val::Scalar(value.into())))
+            }
+            t if is_int(t) || *t == Type::Usize => {
+                self.json_to_int(node, ty, span)
+            }
+            t if is_float(t) => {
+                let kind = self.json_kind(node, span)?;
+                let is_int = be(
+                    self.builder.build_int_compare(
+                        IntPredicate::EQ,
+                        kind,
+                        i64ty.const_int(JSON_KIND_INT, false),
+                        "json.isint",
+                    ),
+                    span,
+                )?;
+                let is_float = be(
+                    self.builder.build_int_compare(
+                        IntPredicate::EQ,
+                        kind,
+                        i64ty.const_int(JSON_KIND_FLOAT, false),
+                        "json.isfloat",
+                    ),
+                    span,
+                )?;
+                let ok = be(self.builder.build_or(is_int, is_float, "json.num"), span)?;
+                self.json_unless(ok, node, &ty.to_string(), span)?;
+                let as_int = self
+                    .call_runtime("eris_json_as_int", Some(i64t), &[pt], &[node.into()], span)?
+                    .unwrap()
+                    .into_int_value();
+                let from_int = be(
+                    self.builder.build_signed_int_to_float(as_int, self.context.f64_type(), "json.itof"),
+                    span,
+                )?;
+                let from_float = self
+                    .call_runtime(
+                        "eris_json_as_float",
+                        Some(self.context.f64_type().into()),
+                        &[pt],
+                        &[node.into()],
+                        span,
+                    )?
+                    .unwrap()
+                    .into_float_value();
+                let chosen = be(
+                    self.builder.build_select(is_int, from_int, from_float, "json.fsel"),
+                    span,
+                )?
+                .into_float_value();
+                let value = if *t == Type::Float32 {
+                    be(
+                        self.builder.build_float_trunc(chosen, self.context.f32_type(), "json.ftrunc"),
+                        span,
+                    )?
+                    .into()
+                } else {
+                    chosen.into()
+                };
+                Ok(TVal::plain(ty.clone(), Val::Scalar(value)))
+            }
+            Type::String => {
+                let kind = self.json_kind(node, span)?;
+                let is_str = be(
+                    self.builder.build_int_compare(
+                        IntPredicate::EQ,
+                        kind,
+                        i64ty.const_int(JSON_KIND_STRING, false),
+                        "json.isstr",
+                    ),
+                    span,
+                )?;
+                self.json_unless(is_str, node, "string", span)?;
+                let s = self
+                    .call_runtime("eris_json_as_string", Some(pt), &[pt], &[node.into()], span)?
+                    .unwrap()
+                    .into_pointer_value();
+                Ok(TVal::plain(Type::String, Val::Heap(s)))
+            }
+            Type::StrLit(want) => {
+                let v = self.json_from_dom(node, &Type::String, span)?;
+                let (ptr, len) = self.str_bytes(&v, span)?;
+                let (wptr, wlen) = self.string_literal_bytes(want);
+                let eq = self
+                    .call_runtime(
+                        "eris_str_eq",
+                        Some(i64t),
+                        &[pt, i64t, pt, i64t],
+                        &[ptr.into(), len.into(), wptr.into(), wlen.into()],
+                        span,
+                    )?
+                    .unwrap()
+                    .into_int_value();
+                let matches = be(
+                    self.builder.build_int_compare(
+                        IntPredicate::NE,
+                        eq,
+                        i64ty.const_zero(),
+                        "json.litmatch",
+                    ),
+                    span,
+                )?;
+                self.json_unless(matches, node, &format!("\"{want}\""), span)?;
+                Ok(TVal { ty: ty.clone(), val: v.val, temp: v.temp })
+            }
+            Type::StringView => {
+                // A view into a DOM string would dangle once the DOM
+                // is released; materialise an owned string instead.
+                let v = self.json_from_dom(node, &Type::String, span)?;
+                Ok(TVal { ty: Type::StringView, val: v.val, temp: v.temp })
+            }
+            Type::Array(elem) => {
+                let elem = (**elem).clone();
+                let kind = self.json_kind(node, span)?;
+                let is_arr = be(
+                    self.builder.build_int_compare(
+                        IntPredicate::EQ,
+                        kind,
+                        i64ty.const_int(JSON_KIND_ARRAY, false),
+                        "json.isarr",
+                    ),
+                    span,
+                )?;
+                self.json_unless(is_arr, node, "array", span)?;
+                let len = self
+                    .call_runtime("eris_json_len", Some(i64t), &[pt], &[node.into()], span)?
+                    .unwrap()
+                    .into_int_value();
+                let arr = self.new_array(&elem, span)?;
+                let idx_slot = self.entry_alloca(i64t, "json.i", span)?;
+                be(self.builder.build_store(idx_slot, i64ty.const_zero()), span)?;
+                let cond_bb = self.append_block("json.arr.cond");
+                let body_bb = self.append_block("json.arr.body");
+                let end_bb = self.append_block("json.arr.end");
+                be(self.builder.build_unconditional_branch(cond_bb), span)?;
+                self.builder.position_at_end(cond_bb);
+                let i = be(self.builder.build_load(i64ty, idx_slot, "i"), span)?.into_int_value();
+                let has = be(
+                    self.builder.build_int_compare(IntPredicate::SLT, i, len, "json.arr.has"),
+                    span,
+                )?;
+                be(self.builder.build_conditional_branch(has, body_bb, end_bb), span)?;
+                self.builder.position_at_end(body_bb);
+                let child = self
+                    .call_runtime(
+                        "eris_json_at",
+                        Some(pt),
+                        &[pt, i64t],
+                        &[node.into(), i.into()],
+                        span,
+                    )?
+                    .unwrap()
+                    .into_pointer_value();
+                let piece = self.json_from_dom(child, &elem, span)?;
+                self.call_release(child, span)?;
+                self.array_push_value(arr, &elem, &piece, span)?;
+                let next = be(self.builder.build_int_add(i, i64ty.const_int(1, false), "next"), span)?;
+                be(self.builder.build_store(idx_slot, next), span)?;
+                be(self.builder.build_unconditional_branch(cond_bb), span)?;
+                self.builder.position_at_end(end_bb);
+                Ok(self.reg_temp(TVal::plain(ty.clone(), Val::Heap(arr))))
+            }
+            Type::Tuple(items) => {
+                let items = items.clone();
+                let kind = self.json_kind(node, span)?;
+                let is_arr = be(
+                    self.builder.build_int_compare(
+                        IntPredicate::EQ,
+                        kind,
+                        i64ty.const_int(JSON_KIND_ARRAY, false),
+                        "json.isarr",
+                    ),
+                    span,
+                )?;
+                self.json_unless(is_arr, node, "array", span)?;
+                let len = self
+                    .call_runtime("eris_json_len", Some(i64t), &[pt], &[node.into()], span)?
+                    .unwrap()
+                    .into_int_value();
+                let len_ok = be(
+                    self.builder.build_int_compare(
+                        IntPredicate::EQ,
+                        len,
+                        i64ty.const_int(items.len() as u64, false),
+                        "json.tuplen",
+                    ),
+                    span,
+                )?;
+                self.json_unless(len_ok, node, &format!("an array of length {}", items.len()), span)?;
+                let mut fields: Vec<(String, TVal<'ctx>)> = Vec::new();
+                for (i, item_ty) in items.iter().enumerate() {
+                    let child = self
+                        .call_runtime(
+                            "eris_json_at",
+                            Some(pt),
+                            &[pt, i64t],
+                            &[node.into(), i64ty.const_int(i as u64, false).into()],
+                            span,
+                        )?
+                        .unwrap()
+                        .into_pointer_value();
+                    let piece = self.json_from_dom(child, item_ty, span)?;
+                    self.call_release(child, span)?;
+                    fields.push((i.to_string(), piece));
+                }
+                self.build_shape(ty, &fields, span)
+            }
+            Type::Object(fields) => {
+                let fields = fields.clone();
+                let converted = self.json_fields(node, &fields, span)?;
+                self.build_shape(ty, &converted, span)
+            }
+            Type::Named(name, args) if self.interface_decls.contains_key(name) => {
+                let layout = self.iface_layout(name, args, span)?;
+                let shape_ty = Type::object(layout.fields.clone());
+                let converted = self.json_fields(node, &layout.fields, span)?;
+                let shape = self.build_shape(&shape_ty, &converted, span)?;
+                self.convert(shape, ty, span)
+            }
+            Type::Named(name, _) if self.class_decls.contains_key(name) => err(
+                span,
+                format!(
+                    "JSON.parse cannot construct class `{name}` instances (their \
+                     constructors are not run); parse into an interface or object \
+                     type with the same fields instead"
+                ),
+            ),
+            Type::Map(key_ty, val_ty) => {
+                if **key_ty != Type::String {
+                    return err(
+                        span,
+                        "JSON.parse into a `Map` needs string keys (JSON object keys are strings)",
+                    );
+                }
+                let val_ty = (**val_ty).clone();
+                let kind = self.json_kind(node, span)?;
+                let is_obj = be(
+                    self.builder.build_int_compare(
+                        IntPredicate::EQ,
+                        kind,
+                        i64ty.const_int(JSON_KIND_OBJECT, false),
+                        "json.isobj",
+                    ),
+                    span,
+                )?;
+                self.json_unless(is_obj, node, "object", span)?;
+                let (val_size, val_kind) = elem_layout(&val_ty).unwrap_or((8, EK_HEAP));
+                let map = self
+                    .call_runtime(
+                        "eris_map_new",
+                        Some(pt),
+                        &[i64t, i64t, i64t, i64t],
+                        &[
+                            i64ty.const_int(EK_STRING, false).into(),
+                            i64ty.const_int(8, false).into(),
+                            i64ty.const_int(val_kind, false).into(),
+                            i64ty.const_int(val_size, false).into(),
+                        ],
+                        span,
+                    )?
+                    .unwrap()
+                    .into_pointer_value();
+                let value = self.reg_temp(TVal::plain(ty.clone(), Val::Heap(map)));
+                let len = self
+                    .call_runtime("eris_json_len", Some(i64t), &[pt], &[node.into()], span)?
+                    .unwrap()
+                    .into_int_value();
+                let idx_slot = self.entry_alloca(i64t, "json.mi", span)?;
+                be(self.builder.build_store(idx_slot, i64ty.const_zero()), span)?;
+                let cond_bb = self.append_block("json.map.cond");
+                let body_bb = self.append_block("json.map.body");
+                let end_bb = self.append_block("json.map.end");
+                be(self.builder.build_unconditional_branch(cond_bb), span)?;
+                self.builder.position_at_end(cond_bb);
+                let i = be(self.builder.build_load(i64ty, idx_slot, "i"), span)?.into_int_value();
+                let has = be(
+                    self.builder.build_int_compare(IntPredicate::SLT, i, len, "json.map.has"),
+                    span,
+                )?;
+                be(self.builder.build_conditional_branch(has, body_bb, end_bb), span)?;
+                self.builder.position_at_end(body_bb);
+                let key = self
+                    .call_runtime(
+                        "eris_json_key_at",
+                        Some(pt),
+                        &[pt, i64t],
+                        &[node.into(), i.into()],
+                        span,
+                    )?
+                    .unwrap()
+                    .into_pointer_value();
+                let child = self
+                    .call_runtime(
+                        "eris_json_value_at",
+                        Some(pt),
+                        &[pt, i64t],
+                        &[node.into(), i.into()],
+                        span,
+                    )?
+                    .unwrap()
+                    .into_pointer_value();
+                let piece = self.json_from_dom(child, &val_ty, span)?;
+                self.call_release(child, span)?;
+                let key_value = TVal::plain(Type::String, Val::Heap(key));
+                let key_buf = self.entry_alloca_bytes(8, "json.map.key", span)?;
+                self.store_element(&Type::String, key_buf, &key_value, false, span)?;
+                let val_buf =
+                    self.entry_alloca_bytes(val_size.max(1) as u32, "json.map.val", span)?;
+                self.store_element(&val_ty, val_buf, &piece, false, span)?;
+                // `eris_map_set` retains the key and the value for
+                // the map; our own references are released here.
+                self.call_runtime(
+                    "eris_map_set",
+                    None,
+                    &[pt, pt, pt],
+                    &[map.into(), key_buf.into(), val_buf.into()],
+                    span,
+                )?;
+                self.call_release(key, span)?;
+                self.consume_temp(&piece);
+                self.release_val(&piece, span)?;
+                let next = be(self.builder.build_int_add(i, i64ty.const_int(1, false), "next"), span)?;
+                be(self.builder.build_store(idx_slot, next), span)?;
+                be(self.builder.build_unconditional_branch(cond_bb), span)?;
+                self.builder.position_at_end(end_bb);
+                Ok(value)
+            }
+            Type::Set(elem) => {
+                let elem = (**elem).clone();
+                let kind = self.json_kind(node, span)?;
+                let is_arr = be(
+                    self.builder.build_int_compare(
+                        IntPredicate::EQ,
+                        kind,
+                        i64ty.const_int(JSON_KIND_ARRAY, false),
+                        "json.isarr",
+                    ),
+                    span,
+                )?;
+                self.json_unless(is_arr, node, "array", span)?;
+                let (elem_size, elem_kind) = elem_layout(&elem).unwrap_or((8, EK_HEAP));
+                let set = self
+                    .call_runtime(
+                        "eris_set_new",
+                        Some(pt),
+                        &[i64t, i64t],
+                        &[
+                            i64ty.const_int(elem_kind, false).into(),
+                            i64ty.const_int(elem_size, false).into(),
+                        ],
+                        span,
+                    )?
+                    .unwrap()
+                    .into_pointer_value();
+                let value = self.reg_temp(TVal::plain(ty.clone(), Val::Heap(set)));
+                let len = self
+                    .call_runtime("eris_json_len", Some(i64t), &[pt], &[node.into()], span)?
+                    .unwrap()
+                    .into_int_value();
+                let idx_slot = self.entry_alloca(i64t, "json.si", span)?;
+                be(self.builder.build_store(idx_slot, i64ty.const_zero()), span)?;
+                let cond_bb = self.append_block("json.set.cond");
+                let body_bb = self.append_block("json.set.body");
+                let end_bb = self.append_block("json.set.end");
+                be(self.builder.build_unconditional_branch(cond_bb), span)?;
+                self.builder.position_at_end(cond_bb);
+                let i = be(self.builder.build_load(i64ty, idx_slot, "i"), span)?.into_int_value();
+                let has = be(
+                    self.builder.build_int_compare(IntPredicate::SLT, i, len, "json.set.has"),
+                    span,
+                )?;
+                be(self.builder.build_conditional_branch(has, body_bb, end_bb), span)?;
+                self.builder.position_at_end(body_bb);
+                let child = self
+                    .call_runtime(
+                        "eris_json_at",
+                        Some(pt),
+                        &[pt, i64t],
+                        &[node.into(), i.into()],
+                        span,
+                    )?
+                    .unwrap()
+                    .into_pointer_value();
+                let piece = self.json_from_dom(child, &elem, span)?;
+                self.call_release(child, span)?;
+                let buf = self.entry_alloca_bytes(elem_size.max(1) as u32, "json.set.buf", span)?;
+                self.store_element(&elem, buf, &piece, false, span)?;
+                self.call_runtime(
+                    "eris_set_add",
+                    None,
+                    &[pt, pt],
+                    &[set.into(), buf.into()],
+                    span,
+                )?;
+                // `eris_set_add` retains its own reference.
+                self.consume_temp(&piece);
+                self.release_val(&piece, span)?;
+                let next = be(self.builder.build_int_add(i, i64ty.const_int(1, false), "next"), span)?;
+                be(self.builder.build_store(idx_slot, next), span)?;
+                be(self.builder.build_unconditional_branch(cond_bb), span)?;
+                self.builder.position_at_end(end_bb);
+                Ok(value)
+            }
+            Type::Union(_) => err(
+                span,
+                "JSON.parse does not support union target types; parse into a concrete member type instead",
+            ),
+            other => err(
+                span,
+                format!("JSON.parse does not support the target type `{other}`"),
+            ),
+        }
+    }
+
+    /// The fields of a record/interface target read from an object
+    /// node: every field is looked up by name; a missing field is an
+    /// error unless its type is nullable.
+    fn json_fields(
+        &mut self,
+        node: PointerValue<'ctx>,
+        fields: &[(String, Type)],
+        span: Span,
+    ) -> GResult<Vec<(String, TVal<'ctx>)>> {
+        let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
+        let i64t: BasicTypeEnum<'ctx> = self.context.i64_type().into();
+        let i64ty = self.context.i64_type();
+        let kind = self.json_kind(node, span)?;
+        let is_obj = be(
+            self.builder.build_int_compare(
+                IntPredicate::EQ,
+                kind,
+                i64ty.const_int(JSON_KIND_OBJECT, false),
+                "json.isobj",
+            ),
+            span,
+        )?;
+        self.json_unless(is_obj, node, "object", span)?;
+        let mut out: Vec<(String, TVal<'ctx>)> = Vec::new();
+        for (name, field_ty) in fields {
+            let (kptr, klen) = self.string_literal_bytes(name);
+            let child = self
+                .call_runtime(
+                    "eris_json_get",
+                    Some(pt),
+                    &[pt, pt, i64t],
+                    &[node.into(), kptr.into(), klen.into()],
+                    span,
+                )?
+                .unwrap()
+                .into_pointer_value();
+            let is_null = be(
+                self.builder.build_int_compare(
+                    IntPredicate::EQ,
+                    be(self.builder.build_ptr_to_int(child, i64ty, "json.child.p"), span)?,
+                    i64ty.const_zero(),
+                    "json.child.null",
+                ),
+                span,
+            )?;
+            if matches!(field_ty, Type::Nullable(_)) {
+                // Branch: absent -> zero of the field type; present
+                // -> converted child. Reuse the nullable machinery by
+                // synthesising the branch manually.
+                let slots = self.leaf_slots(field_ty, "json.field", span)?;
+                let some_bb = self.append_block("json.field.some");
+                let none_bb = self.append_block("json.field.none");
+                let end_bb = self.append_block("json.field.end");
+                be(self.builder.build_conditional_branch(is_null, none_bb, some_bb), span)?;
+                self.builder.position_at_end(none_bb);
+                let absent = self.zero_val(field_ty);
+                self.store_leaves(&slots, &absent.val, span)?;
+                be(self.builder.build_unconditional_branch(end_bb), span)?;
+                self.builder.position_at_end(some_bb);
+                let mark = self.temps.len();
+                let piece = self.json_from_dom(child, field_ty, span)?;
+                self.call_release(child, span)?;
+                let plain_heap = piece.temp.is_none() && is_heap_owning(&piece.ty);
+                let piece_clone = piece.clone();
+                self.store_branch_result(&slots, field_ty, piece, mark, span)?;
+                if plain_heap {
+                    self.release_val(&piece_clone, span)?;
+                }
+                if !self.terminated() {
+                    be(self.builder.build_unconditional_branch(end_bb), span)?;
+                }
+                self.builder.position_at_end(end_bb);
+                let v = self.load_result_slots_owned(&slots, field_ty, span)?;
+                out.push((name.clone(), v));
+            } else {
+                let present_bb = self.append_block("json.field.present");
+                let missing_bb = self.append_block("json.field.missing");
+                be(self.builder.build_conditional_branch(is_null, missing_bb, present_bb), span)?;
+                self.builder.position_at_end(missing_bb);
+                let (fptr, flen) = self.string_literal_bytes(name);
+                let f = self.runtime_fn("eris_json_missing", None, &[pt, pt, i64t]);
+                be(
+                    self.builder.build_call(f, &[node.into(), fptr.into(), flen.into()], ""),
+                    span,
+                )?;
+                be(self.builder.build_unreachable(), span)?;
+                self.builder.position_at_end(present_bb);
+                let piece = self.json_from_dom(child, field_ty, span)?;
+                self.call_release(child, span)?;
+                out.push((name.clone(), piece));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Integer targets of `JSON.parse`: DOM int nodes convert with a
+    /// range check; DOM float nodes must be integral and in range.
+    fn json_to_int(
+        &mut self,
+        node: PointerValue<'ctx>,
+        ty: &Type,
+        span: Span,
+    ) -> GResult<TVal<'ctx>> {
+        let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
+        let i64t: BasicTypeEnum<'ctx> = self.context.i64_type().into();
+        let i64ty = self.context.i64_type();
+        let kind = self.json_kind(node, span)?;
+        let raw_slot = self.entry_alloca(i64t, "json.int.v", span)?;
+        let is_int = be(
+            self.builder.build_int_compare(
+                IntPredicate::EQ,
+                kind,
+                i64ty.const_int(JSON_KIND_INT, false),
+                "json.isint",
+            ),
+            span,
+        )?;
+        let is_float = be(
+            self.builder.build_int_compare(
+                IntPredicate::EQ,
+                kind,
+                i64ty.const_int(JSON_KIND_FLOAT, false),
+                "json.isfloat",
+            ),
+            span,
+        )?;
+        let int_bb = self.append_block("json.int.i");
+        let not_int_bb = self.append_block("json.int.ni");
+        let float_bb = self.append_block("json.int.f");
+        let fail_bb = self.append_block("json.int.fail");
+        let check_bb = self.append_block("json.int.check");
+        be(self.builder.build_conditional_branch(is_int, int_bb, not_int_bb), span)?;
+        self.builder.position_at_end(not_int_bb);
+        be(self.builder.build_conditional_branch(is_float, float_bb, fail_bb), span)?;
+        self.builder.position_at_end(fail_bb);
+        self.json_fail(node, &ty.to_string(), span)?;
+        self.builder.position_at_end(int_bb);
+        let raw = self
+            .call_runtime("eris_json_as_int", Some(i64t), &[pt], &[node.into()], span)?
+            .unwrap()
+            .into_int_value();
+        be(self.builder.build_store(raw_slot, raw), span)?;
+        be(self.builder.build_unconditional_branch(check_bb), span)?;
+        self.builder.position_at_end(float_bb);
+        let f = self
+            .call_runtime(
+                "eris_json_as_float",
+                Some(self.context.f64_type().into()),
+                &[pt],
+                &[node.into()],
+                span,
+            )?
+            .unwrap()
+            .into_float_value();
+        let trunc = self.intrinsic_f64("llvm.trunc", f, span)?;
+        let integral = be(
+            self.builder.build_float_compare(FloatPredicate::OEQ, f, trunc, "json.integral"),
+            span,
+        )?;
+        let lo = be(
+            self.builder.build_float_compare(
+                FloatPredicate::OGE,
+                f,
+                self.context.f64_type().const_float(-9223372036854775808.0),
+                "json.flo",
+            ),
+            span,
+        )?;
+        let hi = be(
+            self.builder.build_float_compare(
+                FloatPredicate::OLT,
+                f,
+                self.context.f64_type().const_float(9223372036854775808.0),
+                "json.fhi",
+            ),
+            span,
+        )?;
+        let ok = be(self.builder.build_and(integral, lo, "json.fok1"), span)?;
+        let ok = be(self.builder.build_and(ok, hi, "json.fok"), span)?;
+        self.json_unless(ok, node, &ty.to_string(), span)?;
+        let raw = be(
+            self.builder.build_float_to_signed_int(f, i64ty, "json.ftoi"),
+            span,
+        )?;
+        be(self.builder.build_store(raw_slot, raw), span)?;
+        be(self.builder.build_unconditional_branch(check_bb), span)?;
+        self.builder.position_at_end(check_bb);
+        let raw = be(self.builder.build_load(i64ty, raw_slot, "json.raw"), span)?.into_int_value();
+        // Range check for the target width.
+        let range: Option<(i64, i64)> = if is_signed_int(ty) {
+            let w = int_width(ty);
+            if w < 64 {
+                Some((-(1i64 << (w - 1)), (1i64 << (w - 1)) - 1))
+            } else {
+                None // int64 and int128 accept every i64
+            }
+        } else {
+            let w = int_width(ty);
+            if w < 64 {
+                Some((0, (1i64 << w) - 1))
+            } else {
+                Some((0, i64::MAX)) // uint64 / usize / uint128: non-negative
+            }
+        };
+        if let Some((min, max)) = range {
+            let ge = be(
+                self.builder.build_int_compare(
+                    IntPredicate::SGE,
+                    raw,
+                    i64ty.const_int(min as u64, true),
+                    "json.ge",
+                ),
+                span,
+            )?;
+            let le = be(
+                self.builder.build_int_compare(
+                    IntPredicate::SLE,
+                    raw,
+                    i64ty.const_int(max as u64, true),
+                    "json.le",
+                ),
+                span,
+            )?;
+            let ok = be(self.builder.build_and(ge, le, "json.range"), span)?;
+            self.json_unless(ok, node, &ty.to_string(), span)?;
+        }
+        let target_ty = self.int_type(ty);
+        let value = match int_width(ty).cmp(&64) {
+            std::cmp::Ordering::Less => be(
+                self.builder.build_int_truncate(raw, target_ty, "json.trunc"),
+                span,
+            )?,
+            std::cmp::Ordering::Equal => raw,
+            std::cmp::Ordering::Greater => {
+                if is_signed_int(ty) {
+                    be(self.builder.build_int_s_extend(raw, target_ty, "json.sext"), span)?
+                } else {
+                    be(self.builder.build_int_z_extend(raw, target_ty, "json.zext"), span)?
+                }
+            }
+        };
+        Ok(TVal::plain(ty.clone(), Val::Scalar(value.into())))
+    }
+
+    /// Convert a typed value (borrowed) into a DOM tree; the
+    /// returned node is owned (+1) by the caller. The DOM containers
+    /// retain the children built for them, so each child node is
+    /// released again right after it is attached.
+    fn json_to_dom(&mut self, value: &TVal<'ctx>, span: Span) -> GResult<PointerValue<'ctx>> {
+        let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
+        let i64t: BasicTypeEnum<'ctx> = self.context.i64_type().into();
+        let i64ty = self.context.i64_type();
+        let new_node = |g: &mut Self, name: &str| -> GResult<PointerValue<'ctx>> {
+            Ok(g.call_runtime(name, Some(pt), &[], &[], span)?.unwrap().into_pointer_value())
+        };
+        match &value.ty {
+            Type::Null => new_node(self, "eris_json_new_null"),
+            Type::Bool | Type::BoolLit(_) => {
+                let v = self.expect_int(value, span)?;
+                let v = be(
+                    self.builder.build_int_z_extend(v, i64ty, "json.bool.zext"),
+                    span,
+                )?;
+                Ok(self
+                    .call_runtime(
+                        "eris_json_new_bool",
+                        Some(pt),
+                        &[i64t],
+                        &[v.into()],
+                        span,
+                    )?
+                    .unwrap()
+                    .into_pointer_value())
+            }
+            t if is_signed_int(t) => {
+                let v = self.expect_int(value, span)?;
+                if int_width(t) == 128 {
+                    let f = be(
+                        self.builder.build_signed_int_to_float(v, self.context.f64_type(), "json.i128f"),
+                        span,
+                    )?;
+                    return Ok(self
+                        .call_runtime(
+                            "eris_json_new_float",
+                            Some(pt),
+                            &[self.context.f64_type().into()],
+                            &[f.into()],
+                            span,
+                        )?
+                        .unwrap()
+                        .into_pointer_value());
+                }
+                let v = if int_width(t) < 64 {
+                    be(self.builder.build_int_s_extend(v, i64ty, "json.sext"), span)?
+                } else {
+                    v
+                };
+                Ok(self
+                    .call_runtime("eris_json_new_int", Some(pt), &[i64t], &[v.into()], span)?
+                    .unwrap()
+                    .into_pointer_value())
+            }
+            t if is_unsigned_int(t) || *t == Type::Usize => {
+                let v = self.expect_int(value, span)?;
+                if int_width(t) == 128 {
+                    let f = be(
+                        self.builder.build_unsigned_int_to_float(v, self.context.f64_type(), "json.u128f"),
+                        span,
+                    )?;
+                    return Ok(self
+                        .call_runtime(
+                            "eris_json_new_float",
+                            Some(pt),
+                            &[self.context.f64_type().into()],
+                            &[f.into()],
+                            span,
+                        )?
+                        .unwrap()
+                        .into_pointer_value());
+                }
+                let v = if int_width(t) < 64 {
+                    be(self.builder.build_int_z_extend(v, i64ty, "json.zext"), span)?
+                } else {
+                    v
+                };
+                if int_width(t) < 64 {
+                    return Ok(self
+                        .call_runtime("eris_json_new_int", Some(pt), &[i64t], &[v.into()], span)?
+                        .unwrap()
+                        .into_pointer_value());
+                }
+                // uint64 / usize: values above i64::MAX fall back to
+                // a float node (precision loss only beyond 2^53,
+                // the same cliff JS itself has).
+                let slot = self.entry_alloca(pt, "json.u64", span)?;
+                let fits = be(
+                    self.builder.build_int_compare(
+                        IntPredicate::ULE,
+                        v,
+                        i64ty.const_int(i64::MAX as u64, false),
+                        "json.u64fits",
+                    ),
+                    span,
+                )?;
+                let int_bb = self.append_block("json.u64.int");
+                let float_bb = self.append_block("json.u64.float");
+                let end_bb = self.append_block("json.u64.end");
+                be(self.builder.build_conditional_branch(fits, int_bb, float_bb), span)?;
+                self.builder.position_at_end(int_bb);
+                let n = self
+                    .call_runtime("eris_json_new_int", Some(pt), &[i64t], &[v.into()], span)?
+                    .unwrap()
+                    .into_pointer_value();
+                be(self.builder.build_store(slot, n), span)?;
+                be(self.builder.build_unconditional_branch(end_bb), span)?;
+                self.builder.position_at_end(float_bb);
+                let f = be(
+                    self.builder.build_unsigned_int_to_float(v, self.context.f64_type(), "json.u64f"),
+                    span,
+                )?;
+                let n = self
+                    .call_runtime(
+                        "eris_json_new_float",
+                        Some(pt),
+                        &[self.context.f64_type().into()],
+                        &[f.into()],
+                        span,
+                    )?
+                    .unwrap()
+                    .into_pointer_value();
+                be(self.builder.build_store(slot, n), span)?;
+                be(self.builder.build_unconditional_branch(end_bb), span)?;
+                self.builder.position_at_end(end_bb);
+                Ok(be(self.builder.build_load(self.ptr_type(), slot, "json.u64.node"), span)?
+                    .into_pointer_value())
+            }
+            t if is_float(t) => {
+                let Val::Scalar(v) = value.val else {
+                    return err(span, "internal: bad float for JSON");
+                };
+                let f = v.into_float_value();
+                let f = if *t == Type::Float32 {
+                    be(self.builder.build_float_ext(f, self.context.f64_type(), "json.fext"), span)?
+                } else {
+                    f
+                };
+                Ok(self
+                    .call_runtime(
+                        "eris_json_new_float",
+                        Some(pt),
+                        &[self.context.f64_type().into()],
+                        &[f.into()],
+                        span,
+                    )?
+                    .unwrap()
+                    .into_pointer_value())
+            }
+            Type::Char32 => {
+                let v = self.expect_int(value, span)?;
+                let i32t: BasicTypeEnum<'ctx> = self.context.i32_type().into();
+                let obj = self
+                    .call_runtime("eris_char_to_string", Some(pt), &[i32t], &[v.into()], span)?
+                    .unwrap()
+                    .into_pointer_value();
+                let len = self.load_u64_at(obj, STR_LEN_OFF, span)?;
+                let data = self.gep_bytes(obj, STR_BYTES_OFF, "json.char.bytes", span)?;
+                let node = self
+                    .call_runtime(
+                        "eris_json_new_string",
+                        Some(pt),
+                        &[pt, i64t],
+                        &[data.into(), len.into()],
+                        span,
+                    )?
+                    .unwrap()
+                    .into_pointer_value();
+                self.call_release(obj, span)?;
+                Ok(node)
+            }
+            t if is_stringy(t) || matches!(t, Type::StrLit(_)) => {
+                let (ptr, len) = self.str_bytes(value, span)?;
+                Ok(self
+                    .call_runtime(
+                        "eris_json_new_string",
+                        Some(pt),
+                        &[pt, i64t],
+                        &[ptr.into(), len.into()],
+                        span,
+                    )?
+                    .unwrap()
+                    .into_pointer_value())
+            }
+            Type::Error => {
+                let obj = self.expect_heap(value, span)?;
+                let node = new_node(self, "eris_json_new_object")?;
+                let msg = self.load_ptr_at(obj, ERR_MSG_OFF, span)?;
+                let len = self.load_u64_at(msg, STR_LEN_OFF, span)?;
+                let data = self.gep_bytes(msg, STR_BYTES_OFF, "json.err.bytes", span)?;
+                let child = self
+                    .call_runtime(
+                        "eris_json_new_string",
+                        Some(pt),
+                        &[pt, i64t],
+                        &[data.into(), len.into()],
+                        span,
+                    )?
+                    .unwrap()
+                    .into_pointer_value();
+                let (kptr, klen) = self.string_literal_bytes("message");
+                self.call_runtime(
+                    "eris_json_set",
+                    None,
+                    &[pt, pt, i64t, pt],
+                    &[node.into(), kptr.into(), klen.into(), child.into()],
+                    span,
+                )?;
+                self.call_release(child, span)?;
+                Ok(node)
+            }
+            Type::Array(elem) => {
+                let elem = (**elem).clone();
+                let node = new_node(self, "eris_json_new_array")?;
+                let arr = self.expect_heap(value, span)?;
+                let len = self.load_u64_at(arr, ARR_LEN_OFF, span)?;
+                let idx_slot = self.entry_alloca(i64t, "json.wi", span)?;
+                be(self.builder.build_store(idx_slot, i64ty.const_zero()), span)?;
+                let cond_bb = self.append_block("json.warr.cond");
+                let body_bb = self.append_block("json.warr.body");
+                let end_bb = self.append_block("json.warr.end");
+                be(self.builder.build_unconditional_branch(cond_bb), span)?;
+                self.builder.position_at_end(cond_bb);
+                let i = be(self.builder.build_load(i64ty, idx_slot, "i"), span)?.into_int_value();
+                let has = be(
+                    self.builder.build_int_compare(IntPredicate::SLT, i, len, "json.warr.has"),
+                    span,
+                )?;
+                be(self.builder.build_conditional_branch(has, body_bb, end_bb), span)?;
+                self.builder.position_at_end(body_bb);
+                let ep = self.array_elem_ptr(arr, i, &elem, span)?;
+                let piece = self.load_element(&elem, ep, true, span)?;
+                let child = self.json_to_dom(&piece, span)?;
+                self.release_val(&piece, span)?;
+                self.call_runtime(
+                    "eris_json_push",
+                    None,
+                    &[pt, pt],
+                    &[node.into(), child.into()],
+                    span,
+                )?;
+                self.call_release(child, span)?;
+                let next = be(self.builder.build_int_add(i, i64ty.const_int(1, false), "next"), span)?;
+                be(self.builder.build_store(idx_slot, next), span)?;
+                be(self.builder.build_unconditional_branch(cond_bb), span)?;
+                self.builder.position_at_end(end_bb);
+                Ok(node)
+            }
+            Type::Tuple(items) => {
+                let items = items.clone();
+                let node = new_node(self, "eris_json_new_array")?;
+                for (i, item_ty) in items.iter().enumerate() {
+                    let piece = self.load_named_field(value, &i.to_string(), span)?;
+                    let child = self.json_to_dom(&piece, span)?;
+                    self.consume_temp(&piece);
+                    self.release_val(&piece, span)?;
+                    self.call_runtime(
+                        "eris_json_push",
+                        None,
+                        &[pt, pt],
+                        &[node.into(), child.into()],
+                        span,
+                    )?;
+                    self.call_release(child, span)?;
+                    let _ = item_ty;
+                }
+                Ok(node)
+            }
+            Type::Object(fields) => {
+                let fields = fields.clone();
+                let node = new_node(self, "eris_json_new_object")?;
+                for (name, _) in &fields {
+                    let piece = self.load_named_field(value, name, span)?;
+                    let child = self.json_to_dom(&piece, span)?;
+                    self.consume_temp(&piece);
+                    self.release_val(&piece, span)?;
+                    let (kptr, klen) = self.string_literal_bytes(name);
+                    self.call_runtime(
+                        "eris_json_set",
+                        None,
+                        &[pt, pt, i64t, pt],
+                        &[node.into(), kptr.into(), klen.into(), child.into()],
+                        span,
+                    )?;
+                    self.call_release(child, span)?;
+                }
+                Ok(node)
+            }
+            Type::Named(name, args) if self.class_decls.contains_key(name) => {
+                let layout = self.class_layout(name, args, span)?;
+                let node = new_node(self, "eris_json_new_object")?;
+                for field in &layout.fields {
+                    let piece = self.load_named_field(value, &field.name, span)?;
+                    let child = self.json_to_dom(&piece, span)?;
+                    self.consume_temp(&piece);
+                    self.release_val(&piece, span)?;
+                    let (kptr, klen) = self.string_literal_bytes(&field.name);
+                    self.call_runtime(
+                        "eris_json_set",
+                        None,
+                        &[pt, pt, i64t, pt],
+                        &[node.into(), kptr.into(), klen.into(), child.into()],
+                        span,
+                    )?;
+                    self.call_release(child, span)?;
+                }
+                Ok(node)
+            }
+            Type::Named(name, args) if self.interface_decls.contains_key(name) => {
+                let layout = self.iface_layout(name, args, span)?;
+                let node = new_node(self, "eris_json_new_object")?;
+                for (field_name, _) in &layout.fields {
+                    let piece = self.load_named_field(value, field_name, span)?;
+                    let child = self.json_to_dom(&piece, span)?;
+                    self.consume_temp(&piece);
+                    self.release_val(&piece, span)?;
+                    let (kptr, klen) = self.string_literal_bytes(field_name);
+                    self.call_runtime(
+                        "eris_json_set",
+                        None,
+                        &[pt, pt, i64t, pt],
+                        &[node.into(), kptr.into(), klen.into(), child.into()],
+                        span,
+                    )?;
+                    self.call_release(child, span)?;
+                }
+                Ok(node)
+            }
+            Type::Map(key_ty, val_ty) => {
+                let (key_ty, val_ty) = ((**key_ty).clone(), (**val_ty).clone());
+                let key_as_string = key_ty == Type::String
+                    || is_int(&key_ty)
+                    || key_ty == Type::Usize
+                    || key_ty == Type::Char32
+                    || key_ty == Type::Bool;
+                if !key_as_string {
+                    return err(
+                        span,
+                        format!("JSON.stringify of a `Map` needs string or integer keys, found `{key_ty}`"),
+                    );
+                }
+                let node = new_node(self, "eris_json_new_object")?;
+                let map = self.expect_heap(value, span)?;
+                let (key_size, _) = elem_layout(&key_ty).unwrap_or((8, EK_HEAP));
+                let (val_size, _) = elem_layout(&val_ty).unwrap_or((8, EK_HEAP));
+                let key_buf = self.entry_alloca_bytes(key_size.max(1) as u32, "json.wm.key", span)?;
+                let val_buf = self.entry_alloca_bytes(val_size.max(1) as u32, "json.wm.val", span)?;
+                let idx_slot = self.entry_alloca(i64t, "json.wmi", span)?;
+                be(self.builder.build_store(idx_slot, i64ty.const_zero()), span)?;
+                let cond_bb = self.append_block("json.wm.cond");
+                let body_bb = self.append_block("json.wm.body");
+                let end_bb = self.append_block("json.wm.end");
+                be(self.builder.build_unconditional_branch(cond_bb), span)?;
+                self.builder.position_at_end(cond_bb);
+                let i = be(self.builder.build_load(i64ty, idx_slot, "i"), span)?.into_int_value();
+                let len = self.load_u64_at(map, MAP_LEN_OFF, span)?;
+                let has = be(
+                    self.builder.build_int_compare(IntPredicate::SLT, i, len, "json.wm.has"),
+                    span,
+                )?;
+                be(self.builder.build_conditional_branch(has, body_bb, end_bb), span)?;
+                self.builder.position_at_end(body_bb);
+                self.call_runtime(
+                    "eris_map_entry_at",
+                    Some(self.context.i8_type().into()),
+                    &[pt, i64t, pt, pt],
+                    &[map.into(), i.into(), key_buf.into(), val_buf.into()],
+                    span,
+                )?;
+                // entry_at retained both halves; the loads take
+                // those references over.
+                let key_piece = self.load_element(&key_ty, key_buf, false, span)?;
+                let val_piece = self.load_element(&val_ty, val_buf, false, span)?;
+                let child = self.json_to_dom(&val_piece, span)?;
+                self.release_val(&val_piece, span)?;
+                // The key as a string object (owned) + its bytes.
+                let (key_obj, key_owned) = if key_ty == Type::String {
+                    (self.expect_heap(&key_piece, span)?, false)
+                } else {
+                    (self.json_map_key_string(&key_piece, span)?, true)
+                };
+                let klen = self.load_u64_at(key_obj, STR_LEN_OFF, span)?;
+                let kdata = self.gep_bytes(key_obj, STR_BYTES_OFF, "json.wm.kbytes", span)?;
+                self.call_runtime(
+                    "eris_json_set",
+                    None,
+                    &[pt, pt, i64t, pt],
+                    &[node.into(), kdata.into(), klen.into(), child.into()],
+                    span,
+                )?;
+                self.call_release(child, span)?;
+                if key_owned {
+                    self.call_release(key_obj, span)?;
+                }
+                self.release_val(&key_piece, span)?;
+                let next = be(self.builder.build_int_add(i, i64ty.const_int(1, false), "next"), span)?;
+                be(self.builder.build_store(idx_slot, next), span)?;
+                be(self.builder.build_unconditional_branch(cond_bb), span)?;
+                self.builder.position_at_end(end_bb);
+                Ok(node)
+            }
+            Type::Set(elem) => {
+                let elem = (**elem).clone();
+                let node = new_node(self, "eris_json_new_array")?;
+                let set = self.expect_heap(value, span)?;
+                let (elem_size, _) = elem_layout(&elem).unwrap_or((8, EK_HEAP));
+                let key_buf = self.entry_alloca_bytes(elem_size.max(1) as u32, "json.ws.key", span)?;
+                let idx_slot = self.entry_alloca(i64t, "json.wsi", span)?;
+                be(self.builder.build_store(idx_slot, i64ty.const_zero()), span)?;
+                let cond_bb = self.append_block("json.ws.cond");
+                let body_bb = self.append_block("json.ws.body");
+                let end_bb = self.append_block("json.ws.end");
+                be(self.builder.build_unconditional_branch(cond_bb), span)?;
+                self.builder.position_at_end(cond_bb);
+                let i = be(self.builder.build_load(i64ty, idx_slot, "i"), span)?.into_int_value();
+                let len = self.load_u64_at(set, MAP_LEN_OFF, span)?;
+                let has = be(
+                    self.builder.build_int_compare(IntPredicate::SLT, i, len, "json.ws.has"),
+                    span,
+                )?;
+                be(self.builder.build_conditional_branch(has, body_bb, end_bb), span)?;
+                self.builder.position_at_end(body_bb);
+                self.call_runtime(
+                    "eris_map_entry_at",
+                    Some(self.context.i8_type().into()),
+                    &[pt, i64t, pt, pt],
+                    &[
+                        set.into(),
+                        i.into(),
+                        key_buf.into(),
+                        self.ptr_type().const_null().into(),
+                    ],
+                    span,
+                )?;
+                let piece = self.load_element(&elem, key_buf, false, span)?;
+                let child = self.json_to_dom(&piece, span)?;
+                self.release_val(&piece, span)?;
+                self.call_runtime(
+                    "eris_json_push",
+                    None,
+                    &[pt, pt],
+                    &[node.into(), child.into()],
+                    span,
+                )?;
+                self.call_release(child, span)?;
+                let next = be(self.builder.build_int_add(i, i64ty.const_int(1, false), "next"), span)?;
+                be(self.builder.build_store(idx_slot, next), span)?;
+                be(self.builder.build_unconditional_branch(cond_bb), span)?;
+                self.builder.position_at_end(end_bb);
+                Ok(node)
+            }
+            Type::Nullable(inner) => {
+                let inner = (**inner).clone();
+                let slot = self.entry_alloca(pt, "json.wnull", span)?;
+                let present = self.nullable_present(value, span)?;
+                let some_bb = self.append_block("json.wnull.some");
+                let none_bb = self.append_block("json.wnull.none");
+                let end_bb = self.append_block("json.wnull.end");
+                be(self.builder.build_conditional_branch(present, some_bb, none_bb), span)?;
+                self.builder.position_at_end(some_bb);
+                let unwrapped = self.unwrap_nullable(value.clone(), &inner);
+                let child = self.json_to_dom(&unwrapped, span)?;
+                be(self.builder.build_store(slot, child), span)?;
+                be(self.builder.build_unconditional_branch(end_bb), span)?;
+                self.builder.position_at_end(none_bb);
+                let node = new_node(self, "eris_json_new_null")?;
+                be(self.builder.build_store(slot, node), span)?;
+                be(self.builder.build_unconditional_branch(end_bb), span)?;
+                self.builder.position_at_end(end_bb);
+                Ok(be(self.builder.build_load(self.ptr_type(), slot, "json.wnull.node"), span)?
+                    .into_pointer_value())
+            }
+            Type::Union(members) => {
+                let members = members.clone();
+                let obj = self.expect_heap(value, span)?;
+                let tag = self.load_u64_at(obj, UNION_TAG_OFF, span)?;
+                let slot = self.entry_alloca(pt, "json.wunion", span)?;
+                let end_bb = self.append_block("json.wunion.end");
+                let bad_bb = self.append_block("json.wunion.bad");
+                for (i, member) in members.iter().enumerate() {
+                    let is_this = be(
+                        self.builder.build_int_compare(
+                            IntPredicate::EQ,
+                            tag,
+                            i64ty.const_int(i as u64, false),
+                            "json.wunion.tag",
+                        ),
+                        span,
+                    )?;
+                    let member_bb = self.append_block("json.wunion.member");
+                    let next_bb = if i + 1 == members.len() {
+                        bad_bb
+                    } else {
+                        self.append_block("json.wunion.next")
+                    };
+                    be(self.builder.build_conditional_branch(is_this, member_bb, next_bb), span)?;
+                    self.builder.position_at_end(member_bb);
+                    let piece_ptr = self.gep_bytes(obj, UNION_INLINE_OFF, "json.wunion.slot", span)?;
+                    let piece = self.load_element(member, piece_ptr, true, span)?;
+                    let child = self.json_to_dom(&piece, span)?;
+                    self.release_val(&piece, span)?;
+                    be(self.builder.build_store(slot, child), span)?;
+                    be(self.builder.build_unconditional_branch(end_bb), span)?;
+                    self.builder.position_at_end(next_bb);
+                }
+                self.builder.position_at_end(bad_bb);
+                self.call_panic_msg("union tag does not match the expected member", span)?;
+                self.builder.position_at_end(end_bb);
+                Ok(be(self.builder.build_load(self.ptr_type(), slot, "json.wunion.node"), span)?
+                    .into_pointer_value())
+            }
+            other => err(
+                span,
+                format!("values of type `{other}` cannot be converted to JSON"),
+            ),
+        }
+    }
+
+    /// Render a Map key as a fresh string object (owned +1): the
+    /// JS-style key conversion for non-string map keys in
+    /// `JSON.stringify`.
+    fn json_map_key_string(&mut self, key: &TVal<'ctx>, span: Span) -> GResult<PointerValue<'ctx>> {
+        let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
+        let v = self.expect_int(key, span)?;
+        let (name, arg_ty): (&str, BasicTypeEnum<'ctx>) = match &key.ty {
+            t if is_signed_int(t) => {
+                if int_width(t) == 128 {
+                    ("eris_i128_to_string", self.context.i128_type().into())
+                } else {
+                    ("eris_i64_to_string", self.context.i64_type().into())
+                }
+            }
+            t if is_unsigned_int(t) || *t == Type::Usize => {
+                if int_width(t) == 128 {
+                    ("eris_u128_to_string", self.context.i128_type().into())
+                } else {
+                    ("eris_u64_to_string", self.context.i64_type().into())
+                }
+            }
+            Type::Char32 => ("eris_char_to_string", self.context.i32_type().into()),
+            Type::Bool => ("eris_bool_to_string", self.context.i8_type().into()),
+            other => return err(span, format!("internal: bad JSON map key type `{other}`")),
+        };
+        let v = if int_width(&key.ty) < 64 && arg_ty.is_int_type() {
+            let target = arg_ty.into_int_type();
+            if is_signed_int(&key.ty) || key.ty == Type::Char32 {
+                be(self.builder.build_int_s_extend(v, target, "json.key.sext"), span)?
+            } else if is_unsigned_int(&key.ty) || key.ty == Type::Usize {
+                be(self.builder.build_int_z_extend(v, target, "json.key.zext"), span)?
+            } else {
+                v
+            }
+        } else {
+            v
+        };
+        Ok(self
+            .call_runtime(name, Some(pt), &[arg_ty], &[v.into()], span)?
+            .unwrap()
+            .into_pointer_value())
     }
 
     fn print_value(&mut self, value: TVal<'ctx>, span: Span) -> GResult<()> {
@@ -12642,7 +14469,10 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
             break_bb: end_bb,
             continue_bb: incr_bb,
             var_depth: self.var_scopes.len(),
-            temp_mark: self.temp_marks.last().copied().unwrap_or(0),
+            // Temps created so far include the iterable itself,
+            // which must live for the whole loop: break/continue
+            // release only what the body creates from here on.
+            temp_mark: self.temps.len(),
             is_switch: false,
         });
         let result = self.gen_stmt(body);

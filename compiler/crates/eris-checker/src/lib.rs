@@ -287,6 +287,26 @@ impl Type {
             )
     }
 
+    /// Whether a value of this type owns a heap reference (mirrors
+    /// the code generator's classification): strings, arrays, maps,
+    /// sets, shapes, classes, interfaces, unions, errors — and a
+    /// nullable wrapping one of those.
+    fn is_heap_owning(&self) -> bool {
+        match self {
+            Type::String
+            | Type::Array(_)
+            | Type::Map(..)
+            | Type::Set(_)
+            | Type::Tuple(_)
+            | Type::Object(_)
+            | Type::Named(..)
+            | Type::Union(_)
+            | Type::Error => true,
+            Type::Nullable(inner) => inner.is_heap_owning(),
+            _ => false,
+        }
+    }
+
 }
 
 fn push_union_member(flat: &mut Vec<Type>, member: Type) {
@@ -3120,7 +3140,99 @@ impl Checker {
             );
             return;
         }
+        if function.is_native {
+            self.check_native_declaration(function);
+            return;
+        }
         self.check_function(function, None, true);
+    }
+
+    /// A type a native (`declare function`) signature may use: the
+    /// generated calling convention flattens values to leaves, and a
+    /// runtime entry point can only consume/return single-leaf types
+    /// (scalars, heap pointers, nullable heap pointers) plus `void`
+    /// as a return. Multi-leaf types (tuples, `str` views, nullable
+    /// scalars), function types and unions are excluded.
+    fn native_type_ok(&self, ty: &Type) -> bool {
+        match ty {
+            t if t.is_numeric() => true,
+            Type::Bool | Type::Char32 | Type::String | Type::Error => true,
+            Type::Array(inner) => self.native_type_ok(inner),
+            Type::Map(key, value) => self.native_type_ok(key) && self.native_type_ok(value),
+            Type::Set(inner) => self.native_type_ok(inner),
+            Type::Object(fields) => fields.iter().all(|(_, t)| self.native_type_ok(t)),
+            Type::Named(name, args) => {
+                (self.class_decls.contains_key(name)
+                    || self.interface_decls.contains_key(name))
+                    && args.iter().all(|t| self.native_type_ok(t))
+            }
+            Type::Nullable(inner) => inner.is_heap_owning() && self.native_type_ok(inner),
+            _ => false,
+        }
+    }
+
+    /// Validate a native declaration (the internal std binding
+    /// mechanism, std/README.md): it must live in a bundled std
+    /// module (its merged name carries the `std$` prefix the CLI
+    /// linker assigns), be fully annotated, non-generic, and use
+    /// only native-safe types. The body is empty by construction;
+    /// the pre-registered signature (built from the annotations) is
+    /// the function's type.
+    fn check_native_declaration(&mut self, function: &Function) {
+        let name = function.name.as_ref().unwrap();
+        if !name.name.starts_with("std$") {
+            self.error(
+                function.span,
+                "`declare function` is reserved for the standard library's \
+                 internal native bindings and cannot be used in user code",
+            );
+            return;
+        }
+        if !function.type_params.is_empty() {
+            self.error(
+                function.span,
+                "native declarations cannot be generic; write a typed wrapper instead",
+            );
+        }
+        if function.return_type.is_none() {
+            self.error(
+                function.span,
+                "a native declaration must annotate its return type",
+            );
+        } else {
+            let ret = self.resolve_type(function.return_type.as_ref().unwrap());
+            if ret != Type::Void && !self.native_type_ok(&ret) {
+                self.error(
+                    function.span,
+                    format!("type `{ret}` cannot cross the native binding boundary"),
+                );
+            }
+        }
+        for param in &function.params {
+            if param.rest {
+                self.error(param.span, "native declarations cannot take rest parameters");
+            }
+            if param.default.is_some() {
+                self.error(param.span, "native declarations cannot have default values");
+            }
+            match &param.ty {
+                None => {
+                    self.error(param.span, "a native declaration must annotate every parameter");
+                }
+                Some(annotation) => {
+                    let mut ty = self.resolve_type(annotation);
+                    if param.optional {
+                        ty = Type::nullable(ty);
+                    }
+                    if !self.native_type_ok(&ty) {
+                        self.error(
+                            param.span,
+                            format!("type `{ty}` cannot cross the native binding boundary"),
+                        );
+                    }
+                }
+            }
+        }
     }
 
     /// Checks a function declaration or function expression and returns its
@@ -5097,9 +5209,12 @@ impl Checker {
                         }
                         _ => self.unknown_member(ty, name, span),
                     },
-                    "::math" => match math_signature(name) {
-                        Some(_) => math_member_type(name),
-                        None => self.unknown_member(ty, name, span),
+                    "::math" => match name {
+                        "PI" | "E" => Type::Float64,
+                        _ => match math_signature(name) {
+                            Some(_) => math_member_type(name),
+                            None => self.unknown_member(ty, name, span),
+                        },
                     },
                     "::json" => match name {
                         "parse" => Type::Function(vec![Type::String], Box::new(Type::Never)),
@@ -5542,10 +5657,10 @@ fn expr_has_optional_chain(expr: &Expr) -> bool {
 /// and every method returns `float64`.
 fn math_signature(name: &str) -> Option<(usize, Option<usize>)> {
     match name {
-        "floor" | "ceil" | "round" | "abs" | "sqrt" | "trunc" | "sign" => {
-            Some((1, Some(1)))
-        }
-        "pow" => Some((2, Some(2))),
+        "floor" | "ceil" | "round" | "abs" | "sqrt" | "trunc" | "sign" | "exp"
+        | "log" | "log2" | "log10" | "sin" | "cos" | "tan" | "asin" | "acos"
+        | "atan" | "sinh" | "cosh" | "tanh" | "cbrt" => Some((1, Some(1))),
+        "pow" | "atan2" | "hypot" => Some((2, Some(2))),
         "random" => Some((0, Some(0))),
         "max" | "min" => Some((1, None)),
         "PI" | "E" => None,
@@ -5556,7 +5671,7 @@ fn math_signature(name: &str) -> Option<(usize, Option<usize>)> {
 fn math_member_type(name: &str) -> Type {
     match name {
         "random" => Type::Function(Vec::new(), Box::new(Type::Float64)),
-        "pow" | "max" | "min" => Type::Function(
+        "pow" | "max" | "min" | "atan2" | "hypot" => Type::Function(
             vec![Type::Float64, Type::Float64],
             Box::new(Type::Float64),
         ),

@@ -1,0 +1,67 @@
+// std:time — wall-clock time (SPEC §8.2, first tier).
+//
+// Times are milliseconds since the Unix epoch (UTC). Calendar
+// decomposition is UTC-only in this version; there are no time
+// zones or locales.
+
+// The current time, milliseconds since the Unix epoch.
+export declare function now(): int;
+// Block the current task for `ms` milliseconds.
+export declare function sleep(ms: int): void;
+
+declare function _partsRaw(ms: int): int[];
+
+export interface TimeParts {
+  year: int;
+  month: int; // 1-12
+  day: int; // 1-31
+  hour: int; // 0-23
+  minute: int; // 0-59
+  second: int; // 0-59
+  millis: int; // 0-999
+  weekday: int; // 0 = Sunday .. 6 = Saturday
+}
+
+// Decompose a timestamp into its UTC calendar fields.
+export function parts(ms: int): TimeParts {
+  const raw = _partsRaw(ms);
+  return {
+    year: raw[0],
+    month: raw[1],
+    day: raw[2],
+    hour: raw[3],
+    minute: raw[4],
+    second: raw[5],
+    millis: raw[6],
+    weekday: raw[7],
+  };
+}
+
+export function partsNow(): TimeParts {
+  return parts(now());
+}
+
+function pad2(n: int): string {
+  return n < 10 ? "0" + n : "" + n;
+}
+
+function pad3(n: int): string {
+  if (n < 10) {
+    return "00" + n;
+  }
+  if (n < 100) {
+    return "0" + n;
+  }
+  return "" + n;
+}
+
+// Format a timestamp as an ISO 8601 UTC string, e.g.
+// "2026-12-26T00:00:00.000Z".
+export function toIsoString(ms: int): string {
+  const p = parts(ms);
+  return (
+    "" + p.year + "-" + pad2(p.month) + "-" + pad2(p.day) +
+    "T" + pad2(p.hour) + ":" + pad2(p.minute) + ":" + pad2(p.second) +
+    "." + pad3(p.millis) + "Z"
+  );
+}

@@ -1,0 +1,27 @@
+// std:fs (Phase 7): a hermetic round trip in a scratch directory
+// under the working directory; the case cleans up after itself.
+import { readFileSync, writeFileSync, appendFileSync, existsSync, mkdirSync, readdirSync, statSync, removeSync, removeDirSync, copyFileSync, renameSync } from "std:fs";
+const dir = "std_fs_case_tmp";
+mkdirSync(dir + "/sub");
+writeFileSync(dir + "/a.txt", "hello");
+appendFileSync(dir + "/a.txt", " world");
+console.log(readFileSync(dir + "/a.txt"));
+console.log(existsSync(dir + "/a.txt"), existsSync(dir + "/nope.txt"));
+console.log(readdirSync(dir));
+const st = statSync(dir + "/a.txt");
+console.log(st.size, st.isFile, st.isDirectory, st.mtimeMs > 0);
+console.log(statSync(dir).isDirectory);
+copyFileSync(dir + "/a.txt", dir + "/b.txt");
+renameSync(dir + "/b.txt", dir + "/sub/c.txt");
+console.log(readFileSync(dir + "/sub/c.txt"));
+try {
+  readFileSync(dir + "/missing.txt");
+  console.log("NO THROW");
+} catch (e) {
+  console.log("caught:", e.message.includes("missing.txt"));
+}
+removeSync(dir + "/a.txt");
+removeSync(dir + "/sub/c.txt");
+removeDirSync(dir + "/sub");
+removeDirSync(dir);
+console.log("cleaned:", !existsSync(dir));

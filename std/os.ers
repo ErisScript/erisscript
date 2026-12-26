@@ -1,0 +1,13 @@
+// std:os — operating system facts (SPEC §8.2, first tier).
+
+// "linux", "darwin" or "win32" (Node-style names).
+export declare function platform(): string;
+// "x64" or "arm64" (Node-style names).
+export declare function arch(): string;
+// The user's home directory, or `null` when the OS does not
+// provide one.
+export declare function homeDir(): string?;
+// The OS temporary directory.
+export declare function tmpDir(): string;
+// The number of logical CPUs.
+export declare function cpuCount(): int;

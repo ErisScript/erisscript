@@ -1,0 +1,11 @@
+// Math surface (Phase 7): the single-argument functions go
+// through LLVM intrinsics / libm, round/sign/max/min keep their
+// JS semantics through the runtime, PI/E are constants.
+console.log(Math.floor(3.7), Math.ceil(3.2), Math.trunc(-3.9), Math.abs(-4));
+console.log(Math.round(2.5), Math.round(-2.5), Math.round(0.4), Math.sign(-8), Math.sign(0), Math.sign(3));
+console.log(Math.sqrt(16), Math.pow(2, 10), Math.max(1, 9, 4), Math.min(1, -9, 4));
+console.log(Math.exp(0), Math.log(Math.E), Math.sin(0), Math.cos(0));
+console.log(Math.atan2(0, 1), Math.hypot(3, 4), Math.cbrt(27), Math.log2(8), Math.log10(1000));
+console.log(Math.floor(-2), Math.abs(2 - 5), Math.max(7), Math.min(7));
+const r = Math.random();
+console.log(r >= 0 && r < 1);

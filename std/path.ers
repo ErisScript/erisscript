@@ -1,0 +1,120 @@
+// std:path — path string manipulation (SPEC §8.2, first tier).
+//
+// Pure ErisScript, no OS access. POSIX semantics on every
+// platform in this version: "/" is the separator, a path is
+// absolute exactly when it starts with "/", and "." / ".." are
+// resolved lexically by `normalize` (symlinks are not consulted).
+
+export const separator: string = "/";
+
+export function isAbsolute(path: string): bool {
+  return path.startsWith("/");
+}
+
+// Index of the last "/" in `s`, or -1.
+function lastSlash(s: string): int {
+  let idx = -1;
+  for (let i = 0; i < s.length; i++) {
+    if (s.charAt(i) === "/") {
+      idx = i;
+    }
+  }
+  return idx;
+}
+
+// Remove trailing "/" characters (keeping a lone root "/").
+function stripTrailing(path: string): string {
+  let end = path.length;
+  while (end > 1 && path.charAt(end - 1) === "/") {
+    end -= 1;
+  }
+  return path.slice(0, end);
+}
+
+// Lexically resolve "." and ".." segments. ".." at the root of an
+// absolute path is dropped; in a relative path it is kept (it can
+// still be resolved by whoever interprets the path).
+export function normalize(path: string): string {
+  if (path.length === 0) {
+    return ".";
+  }
+  const absolute = isAbsolute(path);
+  const out: string[] = [];
+  for (const seg of path.split("/")) {
+    if (seg === "" || seg === ".") {
+      continue;
+    }
+    if (seg === "..") {
+      if (out.length > 0 && out[out.length - 1] !== "..") {
+        out.pop();
+      } else if (!absolute) {
+        out.push("..");
+      }
+      continue;
+    }
+    out.push(seg);
+  }
+  const joined = out.join("/");
+  if (absolute) {
+    return "/" + joined;
+  }
+  return joined === "" ? "." : joined;
+}
+
+// Join path segments with "/" and normalize the result.
+export function join(...parts: string[]): string {
+  const kept: string[] = [];
+  for (const part of parts) {
+    if (part.length > 0) {
+      kept.push(part);
+    }
+  }
+  if (kept.length === 0) {
+    return ".";
+  }
+  return normalize(kept.join("/"));
+}
+
+// The final component of `path` ("a/b.txt" -> "b.txt").
+export function basename(path: string): string {
+  const clean = stripTrailing(path);
+  if (clean === "/") {
+    return "/";
+  }
+  const idx = lastSlash(clean);
+  if (idx < 0) {
+    return clean;
+  }
+  return clean.slice(idx + 1);
+}
+
+// Everything before the final component ("a/b.txt" -> "a",
+// "b.txt" -> ".", "/b.txt" -> "/").
+export function dirname(path: string): string {
+  const clean = stripTrailing(path);
+  const idx = lastSlash(clean);
+  if (idx < 0) {
+    return ".";
+  }
+  if (idx === 0) {
+    return "/";
+  }
+  return clean.slice(0, idx);
+}
+
+// The extension of the final component, including the dot
+// ("a/b.txt" -> ".txt"); "" when there is none. A leading dot
+// (".gitignore") does not count as an extension.
+export function extname(path: string): string {
+  const base = basename(path);
+  let dot = -1;
+  for (let i = 0; i < base.length; i++) {
+    if (base.charAt(i) === ".") {
+      dot = i;
+    }
+  }
+  if (dot <= 0) {
+    return "";
+  }
+  return base.slice(dot);
+}

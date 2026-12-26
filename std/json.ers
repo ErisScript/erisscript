@@ -1,0 +1,26 @@
+// std:json — helpers around the global `JSON` (SPEC §8.2).
+//
+// The heavy lifting is the global `JSON.parse<T>` /
+// `JSON.stringify`, which convert between JSON text and typed
+// ErisScript values (records, interfaces, arrays, primitives,
+// Maps, Sets, tuples, unions). This module adds a validity check
+// and thin typed wrappers for code that prefers an import.
+
+declare function _isValid(text: string): bool;
+
+// True when `text` is syntactically valid JSON. Never throws.
+export function isValidJson(text: string): bool {
+  return _isValid(text);
+}
+
+// Same as the global `JSON.parse<T>`: parses `text` into the
+// typed shape `T`, throwing an `Error` with line/column position
+// information on malformed input or a shape mismatch.
+export function parse<T>(text: string): T {
+  return JSON.parse<T>(text);
+}
+
+// Same as the global `JSON.stringify`.
+export function stringify<T>(value: T): string {
+  return JSON.stringify(value);
+}

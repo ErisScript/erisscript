@@ -1,0 +1,8 @@
+// std:os and std:process (Phase 7). The language-test harness
+// runs on Linux and passes no program arguments.
+import { platform, arch, cpuCount, tmpDir, homeDir } from "std:os";
+import { args, cwd, pid, env, envOr } from "std:process";
+console.log(platform(), arch());
+console.log(cpuCount() > 0, tmpDir().length > 0, homeDir() !== null);
+console.log(args.length, cwd().length > 0, pid() > 0);
+console.log(env("ERIS_DEFINITELY_UNSET_VAR"), envOr("ERIS_DEFINITELY_UNSET_VAR", "fallback"));

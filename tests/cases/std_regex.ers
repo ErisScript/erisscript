@@ -1,0 +1,19 @@
+// std:regex (Phase 7): JS-ish API over the Rust regex crate.
+import { RegExp, testRegex } from "std:regex";
+const date = new RegExp("^(\\d+)-(\\d+)$");
+console.log(date.test("123-45"), date.test("abc"), date.pattern);
+console.log(date.match("123-45"), date.match("nope"));
+const caps = date.captures("123-45");
+console.log(caps.length, caps[0], caps[1], caps[2]);
+console.log(date.captures("nope").length);
+console.log(new RegExp("\\s+").split("a  b   c"));
+console.log(new RegExp("\\d+").replace("a1b22c", "[$0]"));
+console.log(new RegExp("(\\w+)@(\\w+)").replace("user@host", "$2/$1"));
+console.log(testRegex("colou?r", "color"), testRegex("colou?r", "colouur"));
+try {
+  const bad = new RegExp("([");
+  bad.test("x");
+  console.log("NO THROW");
+} catch (e) {
+  console.log("caught:", e.message.length > 0);
+}

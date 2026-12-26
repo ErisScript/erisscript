@@ -1,0 +1,70 @@
+// ErisScript example — JSON sales report: the Phase 7 milestone
+// program (M2). Reads a JSON file, parses it into a typed shape,
+// aggregates per-item totals, and writes a JSON report file.
+//
+//   eris run examples/json_stats.ers <input.json> <output.json>
+//
+// Input shape:
+//   { "shop": string, "sales": [{ "item": string, "price": int,
+//     "qty": int }] }
+// Output shape:
+//   { "shop": string, "totalAmount": int, "totalQty": int,
+//     "items": [{ "item": string, "amount": int }] }
+// with `items` sorted by amount, largest first.
+
+import { readFileSync, writeFileSync } from "std:fs";
+import { args } from "std:process";
+
+interface Sale {
+  item: string;
+  price: int;
+  qty: int;
+}
+
+interface SalesData {
+  shop: string;
+  sales: Sale[];
+}
+
+interface ItemTotal {
+  item: string;
+  amount: int;
+}
+
+interface Report {
+  shop: string;
+  totalAmount: int;
+  totalQty: int;
+  items: ItemTotal[];
+}
+
+if (args.length !== 2) {
+  console.log("usage: json_stats <input.json> <output.json>");
+} else {
+  const data = JSON.parse<SalesData>(readFileSync(args[0]));
+  const perItem = new Map<string, int>();
+  let totalAmount = 0;
+  let totalQty = 0;
+  for (const sale of data.sales) {
+    const amount = sale.price * sale.qty;
+    totalAmount += amount;
+    totalQty += sale.qty;
+    perItem.set(sale.item, (perItem.get(sale.item) ?? 0) + amount);
+  }
+  const items: ItemTotal[] = [];
+  for (const [item, amount] of perItem) {
+    items.push({ item: item, amount: amount });
+  }
+  items.sort((a, b) => b.amount - a.amount);
+  const report: Report = {
+    shop: data.shop,
+    totalAmount: totalAmount,
+    totalQty: totalQty,
+    items: items,
+  };
+  writeFileSync(args[1], JSON.stringify(report));
+  console.log("shop:", report.shop);
+  console.log("total amount:", report.totalAmount);
+  console.log("total qty:", report.totalQty);
+  console.log("wrote", args[1]);
+}

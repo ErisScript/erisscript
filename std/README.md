@@ -1,5 +1,170 @@
-# std
+# std — the ErisScript standard library
 
-Standard library (SPEC.md §8). Modules land in PLAN.md Phase 7+.
-This directory will hold the parts written in ErisScript itself;
-OS-facing foundations live in `runtime/`.
+Bundled modules, imported with `std:` specifiers:
+
+```ts
+import { readFileSync } from "std:fs";
+```
+
+The compiler finds this directory the same way it finds the
+runtime library: `$ERIS_STD_DIR`, then `std/` next to the `eris`
+executable, then the repository layout relative to the
+executable, then `./std`. Module names are bare identifiers
+(`std:fs`), never paths.
+
+## Modules
+
+### std:fs — synchronous file system (text-first)
+
+`readFileSync(path): string`, `writeFileSync(path, text)`,
+`appendFileSync(path, text)`, `existsSync(path): bool`,
+`mkdirSync(path)` (creates parents, succeeds if present),
+`readdirSync(path): string[]` (names only, sorted),
+`statSync(path): FileStat` (`{ size, mtimeMs, isFile,
+isDirectory }`), `removeSync(path)` (files), `removeDirSync(path)`
+(empty directories), `copyFileSync(from, to)`,
+`renameSync(from, to)`.
+
+Files are UTF-8 text; reading a file that is not valid UTF-8
+throws. Every failure throws a catchable `Error` whose message
+names the path and the OS error, e.g.
+`failed to read file '/x/y.txt': No such file or directory (os error 2)`.
+
+### std:path — POSIX path strings (pure ErisScript)
+
+`separator` (`"/"`), `isAbsolute`, `join(...parts)`, `normalize`,
+`basename`, `dirname`, `extname`. POSIX semantics on every
+platform in this version: `/` is the separator and `.` / `..`
+resolve lexically (no symlink awareness).
+
+### std:io — stdin/stdout basics
+
+`readLineSync(): string?` (next line without its terminator,
+`null` at end of input), `readStdinSync(): string`,
+`writeStdout(text)`, `writeStderr(text)` (raw text, no newline
+added).
+
+### std:os
+
+`platform(): string` (`"linux"` / `"darwin"` / `"win32"`),
+`arch(): string` (`"x64"` / `"arm64"`), `homeDir(): string?`,
+`tmpDir(): string`, `cpuCount(): int`.
+
+### std:process
+
+`args: string[]` (arguments after the program name —
+`eris run app.ers a b` gives `["a", "b"]`), `env(name): string?`,
+`envOr(name, fallback)`, `cwd(): string`, `exit(code)`,
+`pid(): int`.
+
+### std:time
+
+`now(): int` (Unix epoch milliseconds), `sleep(ms)`,
+`parts(ms): TimeParts` and `partsNow()` (UTC calendar fields:
+`year, month, day, hour, minute, second, millis, weekday` with
+weekday 0 = Sunday), `toIsoString(ms)` (ISO 8601 UTC). UTC only —
+no time zones in this version.
+
+### std:json
+
+`isValidJson(text): bool` (never throws), plus the typed wrappers
+`parse<T>(text)` / `stringify<T>(value)` — the same operations as
+the globals `JSON.parse<T>` / `JSON.stringify`.
+
+### std:test
+
+A tiny test helper usable from any program. `test(name, fn)` runs
+immediately and reports failures as they happen;
+`assertEqual` (compares with `!==` — value equality for
+primitives, identity for objects/arrays), `assertTrue`,
+`assertThrows`, and `finish(): int`, which prints a summary and
+returns the failure count.
+
+### std:regex
+
+`RegExp` class with `test`, `match` (first match or `null`),
+`captures` (`(string?)[]`: whole match first, then groups,
+`null` for non-participating groups, empty array for no match),
+`replace` (all matches; `$1` / `$name` expansion in the
+replacement), `split`; plus the one-shot `testRegex(pattern,
+text)`. Backed by the Rust `regex` crate: patterns use Rust regex
+syntax (no look-around, no backreferences), there are no flags,
+matching is case-sensitive and `.` does not match a newline. An
+invalid pattern throws a catchable `Error`.
+
+## Core globals completed in Phase 7
+
+- `Math`: `floor, ceil, round, trunc, abs, sign, sqrt, pow, exp,
+  log, log2, log10, sin, cos, tan, asin, acos, atan, atan2, sinh,
+  cosh, tanh, cbrt, hypot, max, min, random`, and the constants
+  `PI` / `E`. Everything returns `number`, as in JS; `round`,
+  `sign`, `max` / `min` keep the JS edge semantics (half rounds
+  toward +∞, `Math.max()` arguments fold pairwise so `NaN`
+  propagates).
+- `JSON.parse<T>(text)` / `JSON.stringify(value)`: typed
+  conversion for records, interfaces, arrays, tuples, primitives
+  (including `char` as a one-character string), `Map` with string
+  keys (integer/char/bool keys are stringified on write), `Set`
+  (as a JSON array), nullable values, and discriminated unions
+  (stringify only). Class instances cannot be produced by
+  `parse` (their constructors are not run) — parse into an
+  interface with the same fields. Malformed input and shape
+  mismatches throw an `Error` carrying line/column position,
+  e.g. `JSON type mismatch at line 1, column 10: expected string,
+  found number`, `JSON object at line 1, column 1 is missing
+  required field 'qty'`.
+- `parseInt(text): int?` / `parseFloat(text): number?`: JS prefix
+  parsing (leading whitespace, sign, `0x` hex for `parseInt`,
+  `Infinity` for `parseFloat`), `null` when there is no numeric
+  prefix. `parseInt` saturates to the `int64` range on overflow
+  (JS would return a float approximation).
+
+Known deviations in this version:
+
+- JSON object key order in `stringify` output follows the
+  runtime Map's deterministic hash order, not insertion order
+  (the same order `for-of` over a `Map` yields). Programs must
+  not depend on key order; the M2 verifier compares parsed
+  values, not text.
+- 128-bit integers cross JSON as floats (exact only up to 2^53,
+  the same cliff JS has).
+- `std:time` decomposes in UTC only.
+
+## The internal native-binding mechanism
+
+Most of std is written in ErisScript (all of std:path, most of
+std:time / std:test / std:process). Where a module needs the OS,
+its source declares bodyless functions:
+
+```ts
+declare function _statRaw(path: string): int[];
+```
+
+This is **not** a user-facing feature, and it is fenced off three
+ways:
+
+1. The parser accepts `declare function` anywhere, but the
+   checker rejects it unless the declaration's merged name starts
+   with `std$` — the prefix the CLI module linker assigns to
+   bundled std modules (`std$fs$readFileSync`). User code that
+   writes `declare function` gets an error.
+2. Declarations must be fully annotated, non-generic, without
+   rest/default parameters, and use only "native-safe" types
+   (scalars, strings, arrays/maps/sets/records of those, nullable
+   heap values) — the checker enforces this.
+3. Codegen binds each declaration to a runtime symbol through an
+   explicit table keyed by (module, declared name) in
+   `eris-codegen` (`native_symbol`). A declaration with no table
+   entry is a compile error; nothing is guessed from the name.
+
+The runtime side is a set of `eris_std_*` functions in the
+runtime crate. They follow the established ownership conventions
+(parameters are borrowed heap objects; produced values are owned
++1 references the caller releases), and every failure is raised
+as a catchable ErisScript `Error` via `eris_throw` — no Rust
+panic crosses into user code.
+
+`JSON.parse` / `JSON.stringify` do not use this mechanism: they
+are compiler builtins (like `console.log`) whose conversion code
+is generated per target type, walking a runtime DOM
+(`eris_json_*` in the runtime crate).

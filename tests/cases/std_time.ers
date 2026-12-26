@@ -1,0 +1,10 @@
+// std:time (Phase 7): UTC calendar decomposition and ISO
+// formatting for fixed timestamps (deterministic), plus now().
+import { parts, toIsoString, now } from "std:time";
+const p = parts(1766736000000);
+console.log(p.year, p.month, p.day, p.hour, p.minute, p.second, p.millis, p.weekday);
+console.log(toIsoString(1766736000000));
+console.log(toIsoString(0));
+const epoch = parts(0);
+console.log(epoch.year, epoch.month, epoch.day, epoch.weekday);
+console.log(now() > 1766736000000);

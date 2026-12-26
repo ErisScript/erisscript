@@ -6,3 +6,9 @@ license = "MIT"
 
 [lib]
 crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+# Backing for std:regex (Phase 7). The `regex` crate is a
+# bootstrap-stage implementation detail; std is rewritten in
+# ErisScript at self-hosting time (SPEC §8.5).
+regex = "1"
