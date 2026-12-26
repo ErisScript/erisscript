@@ -7073,5 +7073,7 @@ pub fn lower_program(
     // async body into its resumable (split-at-await) form.
     crate::async_lower::mark_shared(&mut program);
     crate::async_lower::transform_program(&mut program).map_err(|e| vec![e])?;
+    // Phase 10: retain/release elision over the finished MIR.
+    crate::rc_opt::optimize_program(&mut program);
     Ok(program)
 }

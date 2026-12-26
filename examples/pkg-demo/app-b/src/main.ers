@@ -1,0 +1,6 @@
+// Demo app B: the second project on the same `greeter` package.
+// It must reuse app A's store copy (no second copy of the sources)
+// and, because its program differs, gets its own cache entry.
+import { greetMany } from "greeter";
+
+console.log(greetMany(["app b", "store"]));

@@ -314,6 +314,48 @@ fn native_symbol(merged: &str) -> Option<(&'static str, String)> {
     Some((symbol, fname.to_string()))
 }
 
+/// Phase 10: compilation options (build modes).
+///
+/// - `checked`: Rust-style checked arithmetic (SPEC §5): when true,
+///   integer overflow and oversized shifts panic at runtime; when
+///   false they wrap (two's complement / masked shift amount).
+///   Division by zero panics in BOTH modes, as in Rust.
+/// - `opt_level`: 0..=3 — drives both the LLVM pass pipeline
+///   (`default<O0>` .. `default<O3>`) and the target machine's
+///   optimization level.
+/// - `target_triple`: cross-compile target; `None` = the host
+///   triple. Object emission only (linking is the caller's concern
+///   for foreign triples).
+#[derive(Debug, Clone)]
+pub struct CompileOptions {
+    pub checked: bool,
+    pub opt_level: u8,
+    pub target_triple: Option<String>,
+}
+
+impl Default for CompileOptions {
+    /// Debug mode: checked arithmetic, no optimization.
+    fn default() -> Self {
+        CompileOptions { checked: true, opt_level: 0, target_triple: None }
+    }
+}
+
+impl CompileOptions {
+    /// Release mode: wrapping arithmetic, full optimization.
+    pub fn release() -> Self {
+        CompileOptions { checked: false, opt_level: 3, target_triple: None }
+    }
+}
+
+/// The host's default LLVM target triple (e.g.
+/// `x86_64-unknown-linux-gnu`).
+pub fn host_triple() -> String {
+    TargetMachine::get_default_triple()
+        .as_str()
+        .to_string_lossy()
+        .into_owned()
+}
+
 /// Compile a MIR program to a native object file. The MIR is the
 /// only input: this crate no longer walks the checked AST (Phase
 /// 7.5). Ownership points (retain/release) arrive as explicit MIR
@@ -324,7 +366,16 @@ pub fn compile_to_object(
     module_name: &str,
     out: &Path,
 ) -> Result<(), Vec<CodegenError>> {
-    compile_impl(mir, module_name, out, Vec::new())
+    compile_impl(mir, module_name, out, Vec::new(), &CompileOptions::default())
+}
+
+pub fn compile_to_object_with_options(
+    mir: &MirProgram,
+    module_name: &str,
+    out: &Path,
+    options: &CompileOptions,
+) -> Result<(), Vec<CodegenError>> {
+    compile_impl(mir, module_name, out, Vec::new(), options)
 }
 
 /// Phase 9 (export direction): compile a program for a shared
@@ -336,7 +387,17 @@ pub fn compile_shared_object(
     out: &Path,
     exports: Vec<(String, String)>,
 ) -> Result<(), Vec<CodegenError>> {
-    compile_impl(mir, module_name, out, exports)
+    compile_impl(mir, module_name, out, exports, &CompileOptions::default())
+}
+
+pub fn compile_shared_object_with_options(
+    mir: &MirProgram,
+    module_name: &str,
+    out: &Path,
+    exports: Vec<(String, String)>,
+    options: &CompileOptions,
+) -> Result<(), Vec<CodegenError>> {
+    compile_impl(mir, module_name, out, exports, options)
 }
 
 fn compile_impl(
@@ -344,10 +405,55 @@ fn compile_impl(
     module_name: &str,
     out: &Path,
     shared_exports: Vec<(String, String)>,
+    options: &CompileOptions,
 ) -> Result<(), Vec<CodegenError>> {
     let context = Context::create();
     let module = context.create_module(module_name);
     let builder = context.create_builder();
+    // Phase 10: resolve the target up front so the module carries
+    // the right triple + data layout (also for cross-compilation),
+    // and so the pass pipeline below can use the machine.
+    let err4000 = |message: String| vec![CodegenError {
+        code: "E4000", args: Vec::new(), help: None, note: None, message, span: mir.span,
+    }];
+    let triple = match &options.target_triple {
+        Some(t) => inkwell::targets::TargetTriple::create(t),
+        None => TargetMachine::get_default_triple(),
+    };
+    if options.target_triple.is_some() {
+        Target::initialize_all(&InitializationConfig::default());
+    } else {
+        Target::initialize_native(&InitializationConfig::default())
+            .map_err(|e| err4000(format!("LLVM target init failed: {e}")))?;
+    }
+    let target = Target::from_triple(&triple)
+        .map_err(|e| err4000(format!("LLVM target lookup failed: {e}")))?;
+    // NOTE: the target machine level stays at Default except for
+    // O3. OptimizationLevel::None (FastISel) mis-lowers some IR
+    // shapes this codegen emits (observed: async trampoline calls
+    // passing a misaligned payload pointer) — the mode difference
+    // is carried by the IR pass pipeline below, which is where the
+    // optimization actually happens.
+    let opt_level = match options.opt_level {
+        0..=2 => OptimizationLevel::Default,
+        _ => OptimizationLevel::Aggressive,
+    };
+    let triple_str = triple.as_str().to_string_lossy().into_owned();
+    let reloc = if triple_str.contains("windows") || triple_str.contains("darwin") {
+        RelocMode::Default
+    } else {
+        RelocMode::PIC
+    };
+    let machine = target
+        .create_target_machine(&triple, "generic", "", opt_level, reloc, CodeModel::Default)
+        .ok_or_else(|| err4000("LLVM target machine creation failed".into()))?;
+    module.set_triple(&triple);
+    // NOTE: the module's data layout is deliberately NOT set from
+    // the machine: codegen computes its heap layouts manually and
+    // historically emitted against LLVM's default module layout;
+    // switching the layout changes GEP/alloca offsets the manual
+    // layout arithmetic does not expect (Phase 10 regression:
+    // async channel payload reads went misaligned).
     let mut gen = Gen {
         context: &context,
         module: &module,
@@ -363,7 +469,7 @@ fn compile_impl(
         str_counter: 0,
         fn_counter: 0,
         runtime_fns: HashMap::new(),
-        checked: true,
+        checked: options.checked,
         class_decls: HashMap::new(),
         interface_decls: HashMap::new(),
         aliases: HashMap::new(),
@@ -416,25 +522,24 @@ fn compile_impl(
         }]);
     }
 
-    Target::initialize_native(&InitializationConfig::default()).map_err(|e| {
-        vec![CodegenError { code: "E4000", args: Vec::new(), help: None, note: None, message: format!("LLVM target init failed: {e}"), span: mir.span }]
-    })?;
-    let triple = TargetMachine::get_default_triple();
-    let target = Target::from_triple(&triple).map_err(|e| {
-        vec![CodegenError { code: "E4000", args: Vec::new(), help: None, note: None, message: format!("LLVM target lookup failed: {e}"), span: mir.span }]
-    })?;
-    let machine = target
-        .create_target_machine(
-            &triple,
-            "generic",
-            "",
-            OptimizationLevel::Default,
-            RelocMode::PIC,
-            CodeModel::Default,
-        )
-        .ok_or_else(|| {
-            vec![CodegenError { code: "E4000", args: Vec::new(), help: None, note: None, message: "LLVM target machine creation failed".into(), span: mir.span }]
-        })?;
+    // Phase 10: run the LLVM pass pipeline for the requested
+    // optimization level (the new pass manager's `default<O*>`
+    // pipelines). O0 keeps code generation as fast as possible;
+    // O1..O3 increasingly trade compile time for speed.
+    if options.opt_level > 0 {
+        let passes = match options.opt_level {
+            1 => "default<O1>",
+            2 => "default<O2>",
+            _ => "default<O3>",
+        };
+        module
+            .run_passes(
+                passes,
+                &machine,
+                inkwell::passes::PassBuilderOptions::create(),
+            )
+            .map_err(|e| err4000(format!("LLVM pass pipeline failed: {}", e.to_string())))?;
+    }
     machine.write_to_file(&module, FileType::Object, out).map_err(|e| {
         vec![CodegenError { code: "E4000", args: Vec::new(), help: None, note: None, message: format!("writing object file failed: {e}"), span: mir.span }]
     })?;
@@ -4800,10 +4905,18 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                     self.builder.build_int_compare(IntPredicate::UGE, amount, self.context.i64_type().const_int(width as u64, false), "shamt.big"),
                     span,
                 )?;
-                let ok = be(self.builder.build_not(too_big, "shamt.ok"), span)?;
-                self.panic_unless(ok, |g| g.call_panic_msg("shift amount too large", span), span)?;
+                // Checked builds panic on an oversized shift amount;
+                // release builds mask it (Rust wrapping_shl/shr).
+                if self.checked {
+                    let ok = be(self.builder.build_not(too_big, "shamt.ok"), span)?;
+                    self.panic_unless(ok, |g| g.call_panic_msg("shift amount too large", span), span)?;
+                }
                 let ri = self.convert(r, &target, span)?;
-                let ri = self.expect_int(&ri, span)?;
+                let mut ri = self.expect_int(&ri, span)?;
+                if !self.checked {
+                    let mask = self.int_type(&target).const_int((width - 1) as u64, false);
+                    ri = be(self.builder.build_and(ri, mask, "shamt.mask"), span)?;
+                }
                 let v = match operator {
                     ShiftLeft => be(self.builder.build_left_shift(li, ri, "shl"), span)?,
                     ShiftRight => be(
@@ -4932,6 +5045,8 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                 }
             }
             Divide | Remainder => {
+                // Division by zero panics in BOTH build modes (Rust
+                // semantics); only overflow behaviour is mode-linked.
                 let zero = self.int_type(&ty).const_zero();
                 let is_zero = be(
                     self.builder.build_int_compare(IntPredicate::EQ, ri, zero, "div.zero"),
@@ -4939,8 +5054,13 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                 )?;
                 let not_zero = be(self.builder.build_not(is_zero, "div.nz"), span)?;
                 self.panic_unless(not_zero, |g| g.call_panic("eris_panic_div_zero", span), span)?;
+                // MIN / -1 overflows (and traps in hardware): panic
+                // in checked builds; in release builds divide by a
+                // substituted 1 and select the wrapped result
+                // (MIN for `/`, 0 for `%`).
+                let mut divisor = ri;
+                let mut ovf: Option<IntValue<'ctx>> = None;
                 if signed {
-                    // MIN / -1 overflows (and traps in hardware).
                     let min = self.int_type(&ty).const_int(int_min_bits(&ty), true);
                     let neg_one = self.int_type(&ty).const_all_ones();
                     let is_min = be(
@@ -4952,19 +5072,41 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                         span,
                     )?;
                     let both = be(self.builder.build_and(is_min, is_neg_one, "div.ovf"), span)?;
-                    let ok = be(self.builder.build_not(both, "div.ok"), span)?;
-                    self.panic_unless(ok, |g| g.call_panic("eris_panic_overflow", span), span)?;
-                }
-                if operator == Divide {
-                    if signed {
-                        be(self.builder.build_int_signed_div(li, ri, "sdiv"), span)?
+                    if self.checked {
+                        let ok = be(self.builder.build_not(both, "div.ok"), span)?;
+                        self.panic_unless(ok, |g| g.call_panic("eris_panic_overflow", span), span)?;
                     } else {
-                        be(self.builder.build_int_unsigned_div(li, ri, "udiv"), span)?
+                        let one = self.int_type(&ty).const_int(1, false);
+                        divisor = be(
+                            self.builder.build_select(both, one, ri, "div.safe"),
+                            span,
+                        )?
+                        .into_int_value();
+                        ovf = Some(both);
+                    }
+                }
+                let raw = if operator == Divide {
+                    if signed {
+                        be(self.builder.build_int_signed_div(li, divisor, "sdiv"), span)?
+                    } else {
+                        be(self.builder.build_int_unsigned_div(li, divisor, "udiv"), span)?
                     }
                 } else if signed {
-                    be(self.builder.build_int_signed_rem(li, ri, "srem"), span)?
+                    be(self.builder.build_int_signed_rem(li, divisor, "srem"), span)?
                 } else {
-                    be(self.builder.build_int_unsigned_rem(li, ri, "urem"), span)?
+                    be(self.builder.build_int_unsigned_rem(li, divisor, "urem"), span)?
+                };
+                match ovf {
+                    Some(both) => {
+                        let wrapped = if operator == Divide {
+                            self.int_type(&ty).const_int(int_min_bits(&ty), true)
+                        } else {
+                            self.int_type(&ty).const_zero()
+                        };
+                        be(self.builder.build_select(both, wrapped, raw, "div.wrap"), span)?
+                            .into_int_value()
+                    }
+                    None => raw,
                 }
             }
             Exponent => self.gen_int_pow(li, ri, &ty, span)?,
@@ -5209,10 +5351,18 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                     ),
                     span,
                 )?;
-                let ok = be(self.builder.build_not(too_big, "shamt.ok"), span)?;
-                self.panic_unless(ok, |g| g.call_panic_msg("shift amount too large", span), span)?;
+                if self.checked {
+                    let ok = be(self.builder.build_not(too_big, "shamt.ok"), span)?;
+                    self.panic_unless(ok, |g| g.call_panic_msg("shift amount too large", span), span)?;
+                }
                 let ri2 = self.convert(v, target_ty, span)?;
-                let ri2 = self.expect_int(&ri2, span)?;
+                let mut ri2 = self.expect_int(&ri2, span)?;
+                if !self.checked {
+                    let mask = self
+                        .int_type(target_ty)
+                        .const_int((int_width(target_ty) - 1) as u64, false);
+                    ri2 = be(self.builder.build_and(ri2, mask, "shamt.mask"), span)?;
+                }
                 let out = match binop {
                     BinaryOperator::ShiftLeft => be(self.builder.build_left_shift(li, ri2, "shl"), span)?,
                     BinaryOperator::ShiftRight => be(
@@ -13518,6 +13668,18 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                     span,
                 })?;
                 let v = self.load_var(&var, span)?;
+                Ok(self.reg_temp(v))
+            }
+            MirOp::RawLoadGlobal(name) => {
+                // Phase 10: like LoadGlobal but WITHOUT the retain
+                // (the RC elision pass proved the global's own
+                // reference covers every use of the result).
+                let var = self.globals.get(name).cloned().ok_or_else(|| CodegenError { code: "E4000", args: Vec::new(), help: None, note: None,
+                    message: format!("internal: unknown global `{name}`"),
+                    span,
+                })?;
+                let val = self.load_leaves(&var.ty, &var.slots, span)?;
+                let v = TVal::plain(var.ty.clone(), val);
                 Ok(self.reg_temp(v))
             }
             MirOp::RawLoad(id) => self.raw_load_local(*id, span),

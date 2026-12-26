@@ -96,7 +96,7 @@ pub fn mark_shared(program: &mut MirProgram) {
                         }
                     }
                 }
-                MirOp::LoadGlobal(name) => {
+                MirOp::LoadGlobal(name) | MirOp::RawLoadGlobal(name) => {
                     global_refs.insert(name.clone());
                 }
                 MirOp::LoadStaticField { class, field } => {
@@ -408,6 +408,7 @@ fn op_uses(op: &MirOp, out: &mut Vec<LocalId>) {
         | MirOp::ConstString(_)
         | MirOp::Zero
         | MirOp::LoadGlobal(_)
+        | MirOp::RawLoadGlobal(_)
         | MirOp::LoadStaticField { .. }
         | MirOp::ConsoleBegin { .. }
         | MirOp::ConsoleSpace

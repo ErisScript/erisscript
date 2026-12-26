@@ -5,7 +5,18 @@
 //!   and the exit code is non-zero. `--lang <code>` / `ERIS_LANG`
 //!   selects the diagnostic language (default `en`).
 //! - `eris build <file.ers> [-o <out>]` — full pipeline to a native
-//!   binary (LLVM object + the runtime staticlib, linked with `cc`).
+//!   binary (LLVM object + the runtime staticlib, linked with
+//!   LLVM's `ld.lld`; `cc` is only a fallback when lld or the C
+//!   runtime startup files are unavailable — Phase 10).
+//!
+//! Build modes (Phase 10): the default is debug mode — Rust-style
+//! checked arithmetic (overflow/shift panics) and no LLVM
+//! optimization, for fast compiles. `--release` switches to
+//! wrapping arithmetic and `default<O3>` passes. `-O0`..`-O3`
+//! override the optimization level of either mode without changing
+//! its arithmetic semantics. `--target <triple>` emits an object
+//! file for a foreign target instead of linking (linking needs the
+//! target platform's SDK libraries).
 //! - `eris run <file.ers>` — build into a temporary file, execute it and
 //!   forward its exit code.
 //!
@@ -17,6 +28,8 @@
 //! 4. `runtime/target/{debug,release}/` relative to the working directory.
 //! If a runtime crate directory is found (via 3 or 4) but the library is
 //! missing, the CLI builds it once with `cargo build` and retries.
+
+mod pkg;
 
 use eris_lexer::diag;
 use eris_lexer::Span;
@@ -31,7 +44,17 @@ fn usage() {
     eprintln!("  eris check <file.ers> [--lang <code>]");
     eprintln!("  eris build <file.ers> [-o <output>] [--lang <code>] [--shared]");
     eprintln!("  eris run <file.ers> [--lang <code>]");
+    eprintln!("  eris pkg resolve [<dir>]   resolve eris.toml dependencies into the shared store");
+    eprintln!("  eris cache status          show the shared build cache (size, entries, cap)");
+    eprintln!("  eris cache prune           evict least-recently-used cache entries over the cap");
     eprintln!("diagnostic language: --lang <code> or the ERIS_LANG env var (default: en)");
+    eprintln!("build modes (Phase 10): default is debug (checked arithmetic, -O0);");
+    eprintln!("  --release = wrapping arithmetic + -O3; -O0..-O3 override the");
+    eprintln!("  optimization level only; --debug selects debug mode explicitly");
+    eprintln!("  (the last of --release/--debug wins). Linking uses LLVM's ld.lld;");
+    eprintln!("  ERIS_LINKER=cc forces the cc fallback, ERIS_LLD points at ld.lld.");
+    eprintln!("cross-compile: --target <triple> emits an object file (.obj/.o) for");
+    eprintln!("  the target instead of linking (foreign links need the target SDK)");
     eprintln!("C interop (Phase 9): --c-include <dir> adds a header search path");
     eprintln!("  (or ERIS_C_INCLUDE, colon-separated); --link <lib> adds `-l<lib>`");
     eprintln!("  to the final link (e.g. --link SDL2); --shared builds a shared");
@@ -356,9 +379,19 @@ impl Loader {
                 continue;
             }
             if !import.source.starts_with('.') {
+                // Package import (Phase 10, SPEC §9): a bare
+                // specifier names a dependency of the enclosing
+                // eris.toml project, resolved into the shared store
+                // by `pkg::prepare_for_build` before linking.
+                if let Some(file) = pkg::resolve_bare(&import.source) {
+                    let dep = self.load(&file, &file)?;
+                    deps.push((dep, import.clone()));
+                    continue;
+                }
                 let args = vec![("source".to_string(), import.source.clone())];
                 let message = format!(
-                    "external modules are not available yet: `{}` (only relative paths and `std:` modules resolve)",
+                    "cannot resolve package `{}`: it is not a dependency of this project \
+                     (declare it in eris.toml, or use a relative path or a `std:` module)",
                     import.source
                 );
                 report(display, import.span, &DiagView {
@@ -488,6 +521,38 @@ static C_INCLUDE_DIRS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 /// Extra libraries for the final link, from `--link <name>`
 /// options (`-l<name>`), e.g. `--link SDL2` for the SDL demo.
 static LINK_LIBS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Phase 10 build configuration, from `--release` / `--debug` /
+/// `-O<n>` / `--target` / `--linker` options.
+#[derive(Debug, Clone, Default)]
+struct BuildCfg {
+    /// True after `--release` (the last of --release/--debug wins).
+    release: bool,
+    /// Explicit `-O<n>` level; overrides the mode's default level
+    /// but never its arithmetic semantics.
+    opt_level: Option<u8>,
+    /// `--target <triple>` for cross-compilation (object emission).
+    target: Option<String>,
+    /// `--linker <lld|cc>`; default: lld with cc fallback.
+    linker: Option<String>,
+}
+
+static BUILD_CFG: Mutex<BuildCfg> = Mutex::new(BuildCfg {
+    release: false,
+    opt_level: None,
+    target: None,
+    linker: None,
+});
+
+impl BuildCfg {
+    fn compile_options(&self) -> eris_codegen::CompileOptions {
+        eris_codegen::CompileOptions {
+            checked: !self.release,
+            opt_level: self.opt_level.unwrap_or(if self.release { 3 } else { 0 }),
+            target_triple: self.target.clone(),
+        }
+    }
+}
 
 fn c_include_dirs() -> Vec<PathBuf> {
     let mut dirs = C_INCLUDE_DIRS.lock().unwrap().clone();
@@ -1400,15 +1465,259 @@ fn lower(path: &Path, front: &Frontend) -> Option<eris_mir::MirProgram> {
     }
 }
 
+// ---------------------------------------------------------------------
+// Linking (Phase 10): LLVM's lld is the primary linker — `eris
+// build` needs only eris + LLVM on the machine, no gcc/cc. The C
+// runtime startup files (Scrt1.o/crti.o/crtn.o) and libc come from
+// the system library directories (they are data files shipped with
+// the C library, not the C compiler). `cc` remains as a documented
+// fallback for machines where lld or the startup files are missing
+// (ERIS_LINKER=cc forces it; ERIS_LINKER=lld forbids the fallback).
+// ---------------------------------------------------------------------
+
+/// Directories searched for C runtime startup files and libraries.
+const SYS_LIB_DIRS: &[&str] = &[
+    "/usr/lib/x86_64-linux-gnu",
+    "/lib/x86_64-linux-gnu",
+    "/usr/lib/aarch64-linux-gnu",
+    "/lib/aarch64-linux-gnu",
+    "/usr/lib64",
+    "/usr/lib",
+    "/lib",
+];
+
+fn find_sys_file(name: &str) -> Option<PathBuf> {
+    SYS_LIB_DIRS.iter().map(|d| Path::new(d).join(name)).find(|p| p.exists())
+}
+
+/// The gcc-private library directory (e.g.
+/// `/usr/lib/gcc/x86_64-linux-gnu/13`) holding `libgcc_s.so`,
+/// used only when the versioned runtime library is absent.
+fn find_gcc_lib_dir() -> Option<PathBuf> {
+    for base in ["/usr/lib/gcc/x86_64-linux-gnu", "/usr/lib/gcc/aarch64-linux-gnu"] {
+        let Ok(entries) = std::fs::read_dir(base) else { continue };
+        let mut versions: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.join("libgcc_s.so").exists())
+            .collect();
+        versions.sort();
+        if let Some(v) = versions.pop() {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn find_ld_lld() -> Option<PathBuf> {
+    if let Ok(p) = env::var("ERIS_LLD") {
+        let p = PathBuf::from(p);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    for cand in ["/usr/lib/llvm-18/bin/ld.lld", "/usr/local/bin/ld.lld"] {
+        let p = PathBuf::from(cand);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    // PATH lookup (a bare name is returned as-is; the spawn decides).
+    for name in ["ld.lld", "ld.lld-18", "lld"] {
+        if Command::new(name).arg("--version").output().is_ok_and(|o| o.status.success()) {
+            return Some(PathBuf::from(name));
+        }
+    }
+    None
+}
+
+fn dynamic_linker_path() -> Option<PathBuf> {
+    let triple = eris_codegen::host_triple();
+    let names: &[&str] = if triple.contains("aarch64") {
+        &["ld-linux-aarch64.so.1"]
+    } else if triple.contains("musl") {
+        &["ld-musl-x86_64.so.1"]
+    } else {
+        &["ld-linux-x86-64.so.2"]
+    };
+    for name in names {
+        for dir in ["/lib64", "/lib", "/usr/lib64", "/lib/x86_64-linux-gnu", "/lib/aarch64-linux-gnu"] {
+            let p = Path::new(dir).join(name);
+            if p.exists() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+/// Link with ld.lld directly. Returns Err(reason) when a required
+/// piece is missing so the caller can fall back to cc.
+fn link_with_lld(obj: &Path, runtime: &Path, out: &Path, shared: bool) -> Result<(), String> {
+    let lld = find_ld_lld().ok_or("ld.lld not found")?;
+    let mut cmd = Command::new(&lld);
+    if shared {
+        cmd.arg("-shared");
+    } else {
+        // PIE executable from the Scrt1 startup (our objects and the
+        // runtime are position-independent); fall back to the plain
+        // crt1 non-PIE form when Scrt1 is unavailable.
+        let pie = find_sys_file("Scrt1.o");
+        let crt1 = match (&pie, find_sys_file("crt1.o")) {
+            (Some(p), _) => {
+                cmd.arg("-pie");
+                Some(p.clone())
+            }
+            (None, Some(p)) => Some(p),
+            (None, None) => None,
+        }
+        .ok_or("crt1.o/Scrt1.o not found (C runtime startup files)")?;
+        let crti = find_sys_file("crti.o").ok_or("crti.o not found")?;
+        let crtn = find_sys_file("crtn.o").ok_or("crtn.o not found")?;
+        let dyn_linker = dynamic_linker_path().ok_or("dynamic linker (ld-linux) not found")?;
+        cmd.arg("--dynamic-linker").arg(&dyn_linker);
+        cmd.arg(&crt1).arg(&crti);
+        cmd.arg(obj).arg(runtime).arg(&crtn);
+    }
+    if shared {
+        cmd.arg(obj).arg(runtime);
+    }
+    cmd.arg("-o").arg(out);
+    for dir in SYS_LIB_DIRS {
+        cmd.arg(format!("-L{dir}"));
+    }
+    for lib in LINK_LIBS.lock().unwrap().iter() {
+        cmd.arg(format!("-l{lib}"));
+    }
+    cmd.arg("-lpthread").arg("-ldl").arg("-lm").arg("-lc");
+    // The Rust-built runtime references the _Unwind_* personality
+    // routines; `cc` supplies them implicitly from libgcc_s. With
+    // lld, pass the versioned runtime library (found in the system
+    // lib dir) as a direct input — its SONAME is what gets
+    // recorded. Fall back to the gcc-private dir's linker script.
+    if let Some(gcc_s) = find_sys_file("libgcc_s.so.1") {
+        cmd.arg(gcc_s);
+    } else if let Some(dir) = find_gcc_lib_dir() {
+        cmd.arg(format!("-L{}", dir.display())).arg("-lgcc_s");
+    }
+    match cmd.status() {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(format!("ld.lld exited with {status}")),
+        Err(e) => Err(format!("cannot run ld.lld: {e}")),
+    }
+}
+
+fn link_with_cc(obj: &Path, runtime: &Path, out: &Path, shared: bool) -> Result<(), String> {
+    let mut link = Command::new("cc");
+    if shared {
+        link.arg("-shared");
+    }
+    link.arg(obj).arg(runtime).arg("-o").arg(out);
+    for lib in LINK_LIBS.lock().unwrap().iter() {
+        link.arg(format!("-l{lib}"));
+    }
+    match link.arg("-lpthread").arg("-ldl").arg("-lm").status() {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(format!("cc exited with {status}")),
+        Err(e) => Err(format!("cannot run `cc`: {e}")),
+    }
+}
+
+/// Link the compiled object + runtime into `out`, preferring lld.
+fn link_binary(obj: &Path, runtime: &Path, out: &Path, shared: bool, linker: Option<&str>) -> bool {
+    let forced = linker.map(|s| s.to_string()).or_else(|| env::var("ERIS_LINKER").ok());
+    match forced.as_deref() {
+        Some("cc") => match link_with_cc(obj, runtime, out, shared) {
+            Ok(()) => true,
+            Err(e) => {
+                eprintln!("error: linking failed ({e})");
+                false
+            }
+        },
+        Some("lld") => match link_with_lld(obj, runtime, out, shared) {
+            Ok(()) => true,
+            Err(e) => {
+                eprintln!("error: linking failed ({e})");
+                false
+            }
+        },
+        _ => match link_with_lld(obj, runtime, out, shared) {
+            Ok(()) => true,
+            Err(e) => {
+                eprintln!("eris: lld link unavailable ({e}); falling back to cc");
+                match link_with_cc(obj, runtime, out, shared) {
+                    Ok(()) => true,
+                    Err(e2) => {
+                        eprintln!("error: linking failed ({e2})");
+                        false
+                    }
+                }
+            }
+        },
+    }
+}
+
 fn build_to(path: &Path, out: &Path, shared: bool) -> bool {
+    let cfg = BUILD_CFG.lock().unwrap().clone();
+    let options = cfg.compile_options();
+    // Phase 10 build cache: inside a project, a content-keyed hit
+    // skips the whole compile+link (the same program is built once
+    // and reused across projects). Foreign-target object emission
+    // is not cached.
+    let mode_tag = format!(
+        "checked={} opt={} shared={}",
+        options.checked, options.opt_level, shared
+    );
+    let cache_key = if cfg.target.is_none() {
+        pkg::current_cache_key(path, &mode_tag)
+    } else {
+        None
+    };
+    if let Some(key) = &cache_key {
+        if pkg::cache_fetch(key, out) {
+            return true;
+        }
+    }
     let Some(front) = frontend(path) else { return false };
+    let module_name = path.display().to_string();
+    let Some(mir) = lower(path, &front) else { return false };
+    let report_errors = |errors: &Vec<eris_codegen::CodegenError>| {
+        for error in errors {
+            report(path, error.span, &DiagView {
+                code: error.code,
+                args: &error.args,
+                message: &error.message,
+                help: error.help.as_deref(),
+                note: error.note.as_deref(),
+            });
+        }
+    };
+    // Phase 10: a foreign --target stops at object emission —
+    // linking for another platform needs that platform's SDK
+    // libraries, which eris does not bundle.
+    if let Some(triple) = &cfg.target {
+        if *triple != eris_codegen::host_triple() {
+            return match eris_codegen::compile_to_object_with_options(&mir, &module_name, out, &options) {
+                Ok(()) => {
+                    eprintln!(
+                        "eris: wrote object for target {triple} to {} \
+                         (not linked: cross-linking needs the target platform's SDK)",
+                        out.display()
+                    );
+                    true
+                }
+                Err(errors) => {
+                    report_errors(&errors);
+                    false
+                }
+            };
+        }
+    }
     let stem = path
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "eris_out".to_string());
     let obj = env::temp_dir().join(format!("eris-{}-{stem}.o", std::process::id()));
-    let module_name = path.display().to_string();
-    let Some(mir) = lower(path, &front) else { return false };
     // Phase 9: in --shared mode, the entry module's exported plain
     // functions get C-ABI wrappers under their exported names.
     let compiled = if shared {
@@ -1424,20 +1733,12 @@ fn build_to(path: &Path, out: &Path, shared: bool) -> bool {
             })
             .cloned()
             .collect();
-        eris_codegen::compile_shared_object(&mir, &module_name, &obj, exports)
+        eris_codegen::compile_shared_object_with_options(&mir, &module_name, &obj, exports, &options)
     } else {
-        eris_codegen::compile_to_object(&mir, &module_name, &obj)
+        eris_codegen::compile_to_object_with_options(&mir, &module_name, &obj, &options)
     };
     if let Err(errors) = compiled {
-        for error in &errors {
-            report(path, error.span, &DiagView {
-                code: error.code,
-                args: &error.args,
-                message: &error.message,
-                help: error.help.as_deref(),
-                note: error.note.as_deref(),
-            });
-        }
+        report_errors(&errors);
         return false;
     }
     let Some(runtime) = find_runtime() else {
@@ -1448,31 +1749,14 @@ fn build_to(path: &Path, out: &Path, shared: bool) -> bool {
         let _ = std::fs::remove_file(&obj);
         return false;
     };
-    let mut link = Command::new("cc");
-    if shared {
-        link.arg("-shared");
-    }
-    link.arg(&obj).arg(&runtime).arg("-o").arg(out);
-    for lib in LINK_LIBS.lock().unwrap().iter() {
-        link.arg(format!("-l{lib}"));
-    }
-    let status = link
-        .arg("-lpthread")
-        .arg("-ldl")
-        .arg("-lm")
-        .status();
+    let ok = link_binary(&obj, &runtime, out, shared, cfg.linker.as_deref());
     let _ = std::fs::remove_file(&obj);
-    match status {
-        Ok(status) if status.success() => true,
-        Ok(status) => {
-            eprintln!("error: linking failed (cc exited with {status})");
-            false
-        }
-        Err(e) => {
-            eprintln!("error: cannot run `cc`: {e}");
-            false
+    if ok {
+        if let Some(key) = &cache_key {
+            pkg::cache_store(key, out);
         }
     }
+    ok
 }
 
 fn main() -> ExitCode {
@@ -1492,6 +1776,29 @@ fn main() -> ExitCode {
             dump_mir = true;
         } else if arg == "--shared" {
             shared = true;
+        } else if arg == "--release" {
+            BUILD_CFG.lock().unwrap().release = true;
+        } else if arg == "--debug" {
+            BUILD_CFG.lock().unwrap().release = false;
+        } else if let Some(level) = arg.strip_prefix("-O") {
+            let level = if level.is_empty() {
+                raw.next().unwrap_or_default()
+            } else {
+                level.to_string()
+            };
+            if let Ok(n) = level.parse::<u8>() {
+                if n <= 3 {
+                    BUILD_CFG.lock().unwrap().opt_level = Some(n);
+                }
+            }
+        } else if arg == "--target" {
+            BUILD_CFG.lock().unwrap().target = raw.next();
+        } else if let Some(value) = arg.strip_prefix("--target=") {
+            BUILD_CFG.lock().unwrap().target = Some(value.to_string());
+        } else if arg == "--linker" {
+            BUILD_CFG.lock().unwrap().linker = raw.next();
+        } else if let Some(value) = arg.strip_prefix("--linker=") {
+            BUILD_CFG.lock().unwrap().linker = Some(value.to_string());
         } else if arg == "--c-include" {
             if let Some(dir) = raw.next() {
                 C_INCLUDE_DIRS.lock().unwrap().push(PathBuf::from(dir));
@@ -1512,12 +1819,36 @@ fn main() -> ExitCode {
         }
     }
     set_lang(lang_arg);
-    if args.len() < 2 {
+    if args.is_empty() {
         usage();
         return ExitCode::FAILURE;
     }
     let cmd = args[0].as_str();
-    let file = PathBuf::from(&args[1]);
+    // Phase 10 package tooling subcommands (no source file).
+    match cmd {
+        "pkg" => return pkg::cmd_pkg(&args[1..]),
+        "cache" => return pkg::cmd_cache(&args[1..]),
+        _ => {}
+    }
+    // `eris build` with no file builds the eris.toml project's
+    // entry point (resolving its dependencies first).
+    let file = if args.len() >= 2 {
+        PathBuf::from(&args[1])
+    } else if cmd == "build" {
+        match pkg::project_entry(Path::new(".")) {
+            Some(entry) => entry,
+            None => {
+                usage();
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        usage();
+        return ExitCode::FAILURE;
+    };
+    // Resolve the enclosing project's dependencies (if any) so the
+    // module linker can resolve bare package specifiers.
+    pkg::prepare_for_build(&file);
     match cmd {
         "check" => {
             if frontend(&file).is_some() {
@@ -1540,6 +1871,11 @@ fn main() -> ExitCode {
             }
             let out = if args.len() >= 4 && args[2] == "-o" {
                 PathBuf::from(&args[3])
+            } else if args.len() == 1 {
+                // Bare `eris build` in a project directory: output
+                // is <project root>/<package name>.
+                pkg::project_output(Path::new("."))
+                    .unwrap_or_else(|| file.with_extension(""))
             } else if args.len() == 2 {
                 file.with_extension("")
             } else {
@@ -1553,6 +1889,10 @@ fn main() -> ExitCode {
             }
         }
         "run" => {
+            if BUILD_CFG.lock().unwrap().target.is_some() {
+                eprintln!("error: --target cannot be used with `eris run` (the binary would not run on this machine)");
+                return ExitCode::FAILURE;
+            }
             let bin = env::temp_dir().join(format!("eris-run-{}", std::process::id()));
             if !build_to(&file, &bin, false) {
                 return ExitCode::FAILURE;

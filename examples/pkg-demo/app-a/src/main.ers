@@ -1,0 +1,5 @@
+// Demo app A: imports the shared `greeter` package by bare name;
+// `eris build` resolves it from the machine-wide store.
+import { greet } from "greeter";
+
+console.log(greet("app a"));

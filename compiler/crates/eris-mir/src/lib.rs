@@ -45,6 +45,7 @@ use std::fmt::Write as _;
 
 pub mod async_lower;
 pub mod lower;
+pub mod rc_opt;
 pub mod types;
 
 pub use lower::lower_program;
@@ -203,7 +204,7 @@ pub struct MirClass {
     pub implements: Vec<TypeExpr>,
     pub members: Vec<MirMember>,
     pub span: Span,
-    /// Phase 9: this declaration is a value type (`value class` or
+    /// Phase 9: this declaration is a value type (`struct` or
     /// an imported C struct): values are stored inline and copied,
     /// with no reference-count header and no identity.
     pub is_value: bool,
@@ -482,6 +483,10 @@ pub enum MirOp {
     Copy(LocalId),
     /// Like `Copy`, for a top-level global.
     LoadGlobal(String),
+    /// Like `RawLoad`, for a top-level global: load without
+    /// retaining (Phase 10 RC elision produces this when a global
+    /// load's only uses borrow the value inside one block).
+    RawLoadGlobal(String),
     /// Load a local's leaves *without* retaining: adopts a reference
     /// that was retained on its behalf (branch-result slots), or a
     /// borrowed read of machinery slots (switch discriminant).
@@ -705,6 +710,7 @@ fn fmt_op(body: &MirBody, op: &MirOp) -> String {
         MirOp::Zero => "zero".to_string(),
         MirOp::Copy(src) => format!("copy {}", l(src)),
         MirOp::LoadGlobal(name) => format!("load_global {name}"),
+        MirOp::RawLoadGlobal(name) => format!("raw_load_global {name}"),
         MirOp::RawLoad(src) => format!("raw_load {}", l(src)),
         MirOp::Convert { src, target } => format!("convert {} to {}", l(src), ty(target)),
         MirOp::AdjustStatic { src, target } => {
