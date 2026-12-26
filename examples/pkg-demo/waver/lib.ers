@@ -1,0 +1,7 @@
+// Second shared demo dependency (Phase 10 package tooling).
+// Unlike `greeter`, this one declares the SAME ErisScript version
+// as the current compiler, so resolving it must NOT print the
+// compatibility notice (see scripts/verify_pkg.sh step 7).
+export function wave(name: string): string {
+  return "wave, " + name + "~";
+}

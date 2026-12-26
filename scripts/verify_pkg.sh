@@ -10,7 +10,10 @@
 #      holds a copy of the dependency;
 #   4. rebuilding app A is served by the shared build cache (the
 #      cached artifact is reused, not recompiled);
-#   5. `eris cache status` reports the cache and its size cap.
+#   5. `eris cache status` reports the cache and its size cap;
+#   6. the ErisScript version compatibility notice fires for a
+#      dependency made for a different ErisScript (greeter) and
+#      stays silent for a matching one (waver).
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 ERIS="$ROOT/compiler/target/debug/eris"
@@ -65,5 +68,26 @@ echo "cache hit: stored artifact untouched (mtime $BEFORE), output identical"
 
 echo "== 6. cache status =="
 "$ERIS" cache status
+
+echo "== 7. ErisScript version compatibility notice =="
+# greeter declares eris = "0.2" while the compiler is 0.1, so
+# resolving a project that depends on it must print the notice
+# (and still succeed). waver declares eris = "0.1" — a match —
+# so resolving app-b (which depends on both) must stay silent
+# about waver.
+"$ERIS" pkg resolve "$DEMO/app-a" > "$WORK/resolve-a.out" 2> "$WORK/resolve-a.err" \
+  || fail "app-a resolve"
+grep -q 'notice: package "greeter" was made for ErisScript 0.2, you have 0.1' \
+  "$WORK/resolve-a.err" \
+  || fail "missing mismatch notice for greeter: $(cat "$WORK/resolve-a.err")"
+"$ERIS" pkg resolve "$DEMO/app-b" > "$WORK/resolve-b.out" 2> "$WORK/resolve-b.err" \
+  || fail "app-b resolve"
+grep -q 'notice: package "greeter" was made for ErisScript 0.2, you have 0.1' \
+  "$WORK/resolve-b.err" \
+  || fail "missing mismatch notice for greeter (app-b): $(cat "$WORK/resolve-b.err")"
+if grep -q 'notice: package "waver"' "$WORK/resolve-b.err"; then
+  fail "unexpected compatibility notice for matching package waver"
+fi
+echo "notice fires for mismatching greeter, stays silent for matching waver"
 
 echo "PKG OK"

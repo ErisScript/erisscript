@@ -45,6 +45,7 @@ use std::sync::{Mutex, OnceLock};
 fn usage() {
     eprintln!("eris — ErisScript compiler");
     eprintln!("usage:");
+    eprintln!("  eris --version             print the ErisScript version");
     eprintln!("  eris check <file.ers> [--lang <code>]");
     eprintln!("  eris build <file.ers> [-o <output>] [--lang <code>] [--shared]");
     eprintln!("  eris run <file.ers> [--lang <code>]");
@@ -1804,6 +1805,7 @@ fn main() -> ExitCode {
     let mut lang_arg: Option<String> = None;
     let mut dump_mir = false;
     let mut shared = false;
+    let mut version_flag = false;
     let mut args: Vec<String> = Vec::new();
     let mut raw = env::args().skip(1).peekable();
     while let Some(arg) = raw.next() {
@@ -1811,6 +1813,8 @@ fn main() -> ExitCode {
             lang_arg = raw.next();
         } else if let Some(value) = arg.strip_prefix("--lang=") {
             lang_arg = Some(value.to_string());
+        } else if arg == "--version" {
+            version_flag = true;
         } else if arg == "--dump-mir" {
             dump_mir = true;
         } else if arg == "--shared" {
@@ -1858,6 +1862,10 @@ fn main() -> ExitCode {
         }
     }
     set_lang(lang_arg);
+    if version_flag {
+        println!("eris {}", pkg::ERIS_VERSION);
+        return ExitCode::SUCCESS;
+    }
     if args.is_empty() {
         usage();
         return ExitCode::FAILURE;

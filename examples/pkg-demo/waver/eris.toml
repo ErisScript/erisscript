@@ -1,0 +1,5 @@
+[package]
+name = "waver"
+version = "0.1.0"
+eris = "0.1"
+main = "lib.ers"

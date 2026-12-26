@@ -70,6 +70,9 @@ A project is a directory with an `eris.toml`:
 [package]
 name = "app-a"
 version = "0.1.0"
+eris = "0.1"                   # optional; the ErisScript version
+                               # this package was made for (see the
+                               # compatibility notice below)
 main = "src/main.ers"          # optional; lib.ers / src/lib.ers /
                                # main.ers / src/main.ers are probed
 
@@ -80,6 +83,16 @@ widget  = { version = "1.2.0", git = "https://example.com/widget.git", rev = "v1
 
 - `import { greet } from "greeter"` resolves to the store copy.
   Projects never hold copies of their dependencies.
+- A package may declare the ErisScript version it was made for
+  with `eris = "0.1"` in its `[package]` table (version
+  definitions live only in `eris.toml` — there is no separate
+  version file). At resolve time, if a dependency's declared
+  version differs from the compiler's in major.minor, a notice
+  is printed — e.g. `notice: package "widget" was made for
+  ErisScript 0.2, you have 0.1 — check compatibility`. It is a
+  notice only: resolution and builds always proceed. Packages
+  that declare nothing stay silent, and patch-level differences
+  do not trigger the notice.
 - `eris pkg resolve` populates the store (a `path` source is
   copied once and refreshed only when its contents change; a
   `git` source is cloned once) and writes `eris.lock`.

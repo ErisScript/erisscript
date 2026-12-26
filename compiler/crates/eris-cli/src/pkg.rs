@@ -16,6 +16,11 @@
 //! [package]
 //! name = "app"
 //! version = "0.1.0"
+//! eris = "0.1"                 # optional: the ErisScript version
+//!                              # this package was made for; a
+//!                              # major.minor mismatch against the
+//!                              # compiler prints a notice at
+//!                              # resolve time (never an error)
 //! main = "src/main.ers"        # optional; defaults are probed
 //!
 //! [dependencies]
@@ -49,6 +54,48 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// (A Vec of pairs: dependency counts are tiny, and it keeps the
 /// static const-constructible.)
 pub static PKG_MODULES: Mutex<Vec<(String, PathBuf)>> = Mutex::new(Vec::new());
+
+/// The ErisScript version this compiler implements — the single
+/// source of truth for the `eris --version` output, the build
+/// cache key, and the package compatibility notice below. (In v1
+/// the eris-cli crate's version IS the language version.)
+pub const ERIS_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// (major, minor) of a version string like "0.2" or "0.2.3".
+/// Components compare numerically when both parse as numbers.
+fn major_minor(v: &str) -> (String, String) {
+    let mut parts = v.trim().split('.');
+    let major = parts.next().unwrap_or("0").to_string();
+    let minor = parts.next().unwrap_or("0").to_string();
+    (major, minor)
+}
+
+fn same_major_minor(a: &str, b: &str) -> bool {
+    let (a1, a2) = major_minor(a);
+    let (b1, b2) = major_minor(b);
+    let eq = |x: &str, y: &str| match (x.parse::<u64>(), y.parse::<u64>()) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => x == y,
+    };
+    eq(&a1, &b1) && eq(&a2, &b2)
+}
+
+/// SPEC §9: a package may declare the ErisScript version it was
+/// made for (`eris = "0.1"` in its `[package]` table). When that
+/// declaration's major.minor differs from this compiler's, print
+/// a compatibility notice at resolve time. Notice only — the
+/// resolution (and the build) proceeds regardless.
+fn notice_version_mismatch(rec: &ResolvedDep) {
+    let Some(declared) = &rec.eris else { return };
+    if same_major_minor(declared, ERIS_VERSION) {
+        return;
+    }
+    let (maj, min) = major_minor(ERIS_VERSION);
+    eprintln!(
+        "notice: package \"{}\" was made for ErisScript {}, you have {}.{} — check compatibility",
+        rec.name, declared, maj, min
+    );
+}
 
 pub fn resolve_bare(name: &str) -> Option<PathBuf> {
     PKG_MODULES.lock().unwrap().iter().find(|(n, _)| n == name).map(|(_, p)| p.clone())
@@ -172,6 +219,9 @@ fn copy_tree(src: &Path, dst: &Path) -> Result<(), String> {
 pub struct Manifest {
     pub name: String,
     pub version: String,
+    /// The ErisScript version this package was made for
+    /// (`eris = "0.1"` in `[package]`), if declared.
+    pub eris: Option<String>,
     pub main: Option<String>,
     pub deps: Vec<Dep>,
 }
@@ -217,6 +267,7 @@ fn parse_manifest(text: &str) -> Result<Manifest, String> {
                 "version" => {
                     m.version = unquote(&value).ok_or("eris.toml: package version must be a string")?
                 }
+                "eris" => m.eris = unquote(&value),
                 "main" => m.main = unquote(&value),
                 _ => {}
             },
@@ -289,6 +340,9 @@ fn package_entry(dir: &Path, manifest: &Manifest) -> Option<PathBuf> {
 struct ResolvedDep {
     name: String,
     version: String,
+    /// The ErisScript version the dependency declares in its own
+    /// `eris.toml` (`eris = "..."`), if any.
+    eris: Option<String>,
     source_desc: String,
     hash: String,
     store_dir: PathBuf,
@@ -322,6 +376,7 @@ fn ensure_in_store(dep: &Dep, project_dir: &Path) -> Result<ResolvedDep, String>
                 return Ok(ResolvedDep {
                     name: dep.name.clone(),
                     version: v.clone(),
+                    eris: manifest.eris.clone(),
                     source_desc: format!("git+{url}"),
                     hash,
                     store_dir: dest,
@@ -376,6 +431,7 @@ fn ensure_in_store(dep: &Dep, project_dir: &Path) -> Result<ResolvedDep, String>
     Ok(ResolvedDep {
         name: dep.name.clone(),
         version,
+        eris: manifest.eris.clone(),
         source_desc: src_desc,
         hash,
         store_dir: dest,
@@ -399,6 +455,7 @@ pub fn resolve_project(root: &Path) -> Result<Vec<ResolvedDep>, String> {
         }
         seen.push(dep.name.clone());
         let rec = ensure_in_store(&dep, &anchor)?;
+        notice_version_mismatch(&rec);
         // Transitive dependencies: read the dependency's own
         // manifest from its store copy; its relative path sources
         // anchor at the store copy only for git sources (whose
@@ -579,7 +636,7 @@ pub fn cache_evict() -> (usize, u64) {
 /// dependencies + the build mode + the compiler version.
 pub fn cache_key(root: &Path, entry: &Path, mode: &str, deps: &[ResolvedDep]) -> String {
     let mut h = Hasher::new();
-    h.write_part(env!("CARGO_PKG_VERSION").as_bytes());
+    h.write_part(ERIS_VERSION.as_bytes());
     h.write_part(mode.as_bytes());
     h.write_part(entry.to_string_lossy().as_bytes());
     for file in source_files(root) {
