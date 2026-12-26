@@ -33,6 +33,7 @@ dependencies = [
  "eris-checker",
  "eris-codegen",
  "eris-lexer",
+ "eris-mir",
  "eris-parser",
 ]
 
@@ -42,6 +43,7 @@ version = "0.1.0"
 dependencies = [
  "eris-checker",
  "eris-lexer",
+ "eris-mir",
  "eris-parser",
  "inkwell",
 ]
@@ -49,6 +51,15 @@ dependencies = [
 [[package]]
 name = "eris-lexer"
 version = "0.1.0"
+
+[[package]]
+name = "eris-mir"
+version = "0.1.0"
+dependencies = [
+ "eris-checker",
+ "eris-lexer",
+ "eris-parser",
+]
 
 [[package]]
 name = "eris-parser"

@@ -1183,6 +1183,27 @@ fn find_runtime() -> Option<PathBuf> {
 }
 
 /// Compile to a native binary at `out`. Returns true on success.
+/// Lower a checked program to MIR, reporting lowering errors in
+/// the same diagnostic form as codegen errors. Returns None (after
+/// reporting) when lowering fails.
+fn lower(path: &Path, front: &Frontend) -> Option<eris_mir::MirProgram> {
+    match eris_mir::lower_program(&front.program, &front.output) {
+        Ok(mir) => Some(mir),
+        Err(errors) => {
+            for error in &errors {
+                report(path, error.span, &DiagView {
+                    code: error.code,
+                    args: &error.args,
+                    message: &error.message,
+                    help: error.help.as_deref(),
+                    note: error.note.as_deref(),
+                });
+            }
+            None
+        }
+    }
+}
+
 fn build_to(path: &Path, out: &Path) -> bool {
     let Some(front) = frontend(path) else { return false };
     let stem = path
@@ -1191,8 +1212,9 @@ fn build_to(path: &Path, out: &Path) -> bool {
         .unwrap_or_else(|| "eris_out".to_string());
     let obj = env::temp_dir().join(format!("eris-{}-{stem}.o", std::process::id()));
     let module_name = path.display().to_string();
+    let Some(mir) = lower(path, &front) else { return false };
     if let Err(errors) =
-        eris_codegen::compile_to_object(&front.program, &front.output, &module_name, &obj)
+        eris_codegen::compile_to_object(&mir, &module_name, &obj)
     {
         for error in &errors {
             report(path, error.span, &DiagView {
@@ -1240,6 +1262,7 @@ fn main() -> ExitCode {
     // Extract the global `--lang <code>` / `--lang=<code>` option
     // wherever it appears; the rest keeps the positional layout.
     let mut lang_arg: Option<String> = None;
+    let mut dump_mir = false;
     let mut args: Vec<String> = Vec::new();
     let mut raw = env::args().skip(1).peekable();
     while let Some(arg) = raw.next() {
@@ -1247,6 +1270,8 @@ fn main() -> ExitCode {
             lang_arg = raw.next();
         } else if let Some(value) = arg.strip_prefix("--lang=") {
             lang_arg = Some(value.to_string());
+        } else if arg == "--dump-mir" {
+            dump_mir = true;
         } else {
             args.push(arg);
         }
@@ -1267,6 +1292,17 @@ fn main() -> ExitCode {
             }
         }
         "build" => {
+            if dump_mir {
+                // Print the MIR listing instead of building.
+                let Some(front) = frontend(&file) else {
+                    return ExitCode::FAILURE;
+                };
+                let Some(mir) = lower(&file, &front) else {
+                    return ExitCode::FAILURE;
+                };
+                print!("{}", mir.dump());
+                return ExitCode::SUCCESS;
+            }
             let out = if args.len() >= 4 && args[2] == "-o" {
                 PathBuf::from(&args[3])
             } else if args.len() == 2 {

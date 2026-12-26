@@ -114,15 +114,15 @@
 //! types the result as a plain `Array<T>` (there is no array-view type),
 //! so codegen materialises an independent array with retained elements.
 
-use eris_checker::{CheckOutput, Type};
+use eris_checker::Type;
 use eris_lexer::Span;
+use eris_mir::{
+    BodyId, LocalId, LocalKind, MirBody, MirCallArg, MirClass, MirFnDecl, MirGlobal, MirMember,
+    MirOp, MirProgram, MirProp, MirStmtKind, MirTermKind,
+};
 use eris_parser::{
-    ArrowBody, ArrayElement, AssignmentOperator, BinaryOperator, CallArgument, CatchClause,
-    ClassDecl,
-    ClassMember, Expr, ExprKind, ForEachHead, ForEachKind, ForInit, Function, Ident,
-    InterfaceDecl, Literal, LogicalOperator, MemberProperty, ObjectKey, ObjectProperty, Pattern,
-    PatternElem, PatternProp, Program, Stmt, StmtKind, TypeAlias, TypeExpr, TypeExprKind,
-    UnaryOperator, UpdateOperator, VariableDeclaration,
+    AssignmentOperator, BinaryOperator, InterfaceDecl, Literal, LogicalOperator, MemberProperty,
+    TypeAlias, TypeExpr, TypeExprKind, UnaryOperator, UpdateOperator,
 };
 use inkwell::attributes::{Attribute, AttributeLoc};
 use inkwell::basic_block::BasicBlock;
@@ -305,10 +305,13 @@ fn native_symbol(merged: &str) -> Option<(&'static str, String)> {
     Some((symbol, fname.to_string()))
 }
 
-/// Compile a checked program to a native object file.
+/// Compile a MIR program to a native object file. The MIR is the
+/// only input: this crate no longer walks the checked AST (Phase
+/// 7.5). Ownership points (retain/release) arrive as explicit MIR
+/// statements; the value-level emission helpers below work on
+/// `TVal`s exactly as before.
 pub fn compile_to_object(
-    program: &Program,
-    check: &CheckOutput,
+    mir: &MirProgram,
     module_name: &str,
     out: &Path,
 ) -> Result<(), Vec<CodegenError>> {
@@ -319,14 +322,9 @@ pub fn compile_to_object(
         context: &context,
         module: &module,
         builder: &builder,
-        expr_types: &check.expr_types,
-        var_scopes: Vec::new(),
-        fn_scopes: Vec::new(),
+        mir,
         globals: HashMap::new(),
-        loop_stack: Vec::new(),
-        try_stack: Vec::new(),
         temps: Vec::new(),
-        temp_marks: Vec::new(),
         current_fn: None,
         current_fn_name: "main".to_string(),
         source_name: module_name.to_string(),
@@ -336,8 +334,6 @@ pub fn compile_to_object(
         fn_counter: 0,
         runtime_fns: HashMap::new(),
         checked: true,
-        generic_calls: &check.generic_calls,
-        functions_by_span: HashMap::new(),
         class_decls: HashMap::new(),
         interface_decls: HashMap::new(),
         aliases: HashMap::new(),
@@ -355,7 +351,6 @@ pub fn compile_to_object(
         iface_vtables: HashMap::new(),
         type_subst: HashMap::new(),
         current_class: None,
-        boxed_vars: std::collections::HashSet::new(),
         closure_queue: Vec::new(),
         iface_layouts: HashMap::new(),
         class_methods: HashMap::new(),
@@ -363,22 +358,36 @@ pub fn compile_to_object(
         ctor_sigs: HashMap::new(),
         bodies_done: std::collections::HashSet::new(),
         declaring_phase: false,
+        fn_infos: HashMap::new(),
+        mir_bodies_done: std::collections::HashSet::new(),
+        w_locals: Vec::new(),
+        w_blocks: Vec::new(),
+        w_exc: HashMap::new(),
+        w_local_temps: HashMap::new(),
+        w_splice_result: None,
+        w_splice_cont: None,
+        w_this: None,
+        w_local_decl: HashMap::new(),
+        w_fn_infos: HashMap::new(),
+        w_body: 0,
+        w_in_splice: false,
+        w_main_preamble: false,
     };
-    gen.generate(program).map_err(|e| vec![e])?;
+    gen.generate().map_err(|e| vec![e])?;
 
     if let Err(message) = module.verify() {
         return Err(vec![CodegenError { code: "E4000", args: Vec::new(), help: None, note: None,
             message: format!("LLVM module verification failed: {}", message.to_string()),
-            span: program.span,
+            span: mir.span,
         }]);
     }
 
     Target::initialize_native(&InitializationConfig::default()).map_err(|e| {
-        vec![CodegenError { code: "E4000", args: Vec::new(), help: None, note: None, message: format!("LLVM target init failed: {e}"), span: program.span }]
+        vec![CodegenError { code: "E4000", args: Vec::new(), help: None, note: None, message: format!("LLVM target init failed: {e}"), span: mir.span }]
     })?;
     let triple = TargetMachine::get_default_triple();
     let target = Target::from_triple(&triple).map_err(|e| {
-        vec![CodegenError { code: "E4000", args: Vec::new(), help: None, note: None, message: format!("LLVM target lookup failed: {e}"), span: program.span }]
+        vec![CodegenError { code: "E4000", args: Vec::new(), help: None, note: None, message: format!("LLVM target lookup failed: {e}"), span: mir.span }]
     })?;
     let machine = target
         .create_target_machine(
@@ -390,10 +399,10 @@ pub fn compile_to_object(
             CodeModel::Default,
         )
         .ok_or_else(|| {
-            vec![CodegenError { code: "E4000", args: Vec::new(), help: None, note: None, message: "LLVM target machine creation failed".into(), span: program.span }]
+            vec![CodegenError { code: "E4000", args: Vec::new(), help: None, note: None, message: "LLVM target machine creation failed".into(), span: mir.span }]
         })?;
     machine.write_to_file(&module, FileType::Object, out).map_err(|e| {
-        vec![CodegenError { code: "E4000", args: Vec::new(), help: None, note: None, message: format!("writing object file failed: {e}"), span: program.span }]
+        vec![CodegenError { code: "E4000", args: Vec::new(), help: None, note: None, message: format!("writing object file failed: {e}"), span: mir.span }]
     })?;
     Ok(())
 }
@@ -842,47 +851,17 @@ impl<'ctx> Scope<'ctx> {
 }
 
 #[derive(Debug, Clone)]
-struct FnInfo<'ctx, 'ast> {
+struct FnInfo<'ctx> {
     llvm: FunctionValue<'ctx>,
     /// Source-level name, used in stack traces (SPEC §7.5).
     name: String,
     param_names: Vec<String>,
     param_tys: Vec<Type>,
-    param_defaults: Vec<Option<&'ast Expr>>,
+    param_defaults: Vec<Option<BodyId>>,
     ret: Type,
     /// Index of the rest parameter, if any (its type is `Array<T>` and
     /// call sites collect the trailing arguments into a fresh array).
     rest: Option<usize>,
-}
-
-struct LoopCtx<'ctx> {
-    break_bb: BasicBlock<'ctx>,
-    continue_bb: BasicBlock<'ctx>,
-    /// var_scopes length when the loop was entered; `break`/`continue`
-    /// release the scopes opened inside the loop (deeper than this).
-    var_depth: usize,
-    /// Temporary-table length when the loop was entered.
-    temp_mark: usize,
-    /// Switch statements push a context so `break` finds them;
-    /// `continue` skips over them to the enclosing loop.
-    is_switch: bool,
-}
-
-struct TryCtx<'ast> {
-    finally: Option<&'ast [Stmt]>,
-    loop_depth: usize,
-    var_depth: usize,
-    temp_mark: usize,
-    /// True once the runtime handler for this try is known to be popped
-    /// on the path currently being generated (the landing path).
-    handler_gone: bool,
-    /// True while this try's finally body is being generated (its exits
-    /// must not re-run it).
-    in_finally: bool,
-    /// True while this try's catch body is being generated (a throw
-    /// there propagates *past* this try, unlike a throw in the body,
-    /// which lands in this try's own handler).
-    in_catch: bool,
 }
 
 struct TempEntry<'ctx> {
@@ -904,14 +883,10 @@ struct Gen<'ctx, 'ast> {
     context: &'ctx Context,
     module: &'ast Module<'ctx>,
     builder: &'ast Builder<'ctx>,
-    expr_types: &'ast HashMap<usize, Type>,
-    var_scopes: Vec<Scope<'ctx>>,
-    fn_scopes: Vec<HashMap<String, FnInfo<'ctx, 'ast>>>,
+    /// The MIR program being compiled (Phase 7.5: the only input).
+    mir: &'ast MirProgram,
     globals: HashMap<String, VarInfo<'ctx>>,
-    loop_stack: Vec<LoopCtx<'ctx>>,
-    try_stack: Vec<TryCtx<'ast>>,
     temps: Vec<TempEntry<'ctx>>,
-    temp_marks: Vec<usize>,
     current_fn: Option<FunctionValue<'ctx>>,
     /// Source name of the function being generated (stack traces).
     current_fn_name: String,
@@ -926,14 +901,8 @@ struct Gen<'ctx, 'ast> {
     /// Debug-build arithmetic checks (SPEC: Rust-style checked arithmetic
     /// in debug builds). Phase 4+ always builds in debug mode.
     checked: bool,
-    // ---- Phase 6 state ----
-    /// Generic call instantiations recorded by the checker, keyed by
-    /// call-expression span start.
-    generic_calls: &'ast HashMap<usize, (usize, Vec<Type>)>,
-    /// Every function declaration in the program by span start (for
-    /// generic monomorphisation).
-    functions_by_span: HashMap<usize, &'ast Function>,
-    class_decls: HashMap<String, &'ast ClassDecl>,
+    // ---- declaration tables (built from MIR) ----
+    class_decls: HashMap<String, &'ast MirClass>,
     interface_decls: HashMap<String, &'ast InterfaceDecl>,
     aliases: HashMap<String, &'ast TypeAlias>,
     /// Class name -> class id (1-based; 0 means "not a class").
@@ -942,18 +911,18 @@ struct Gen<'ctx, 'ast> {
     class_id_sets: HashMap<String, Vec<u64>>,
     /// Struct layouts by key (object shapes, tuples, classes,
     /// interfaces' data shapes, closures).
-    layouts: HashMap<LayoutKey, StructLayout<'ctx, 'ast>>,
+    layouts: HashMap<LayoutKey, StructLayout<'ctx>>,
     desc_globals: HashMap<LayoutKey, PointerValue<'ctx>>,
     /// Compiled instance methods: (class, type-args key, method name).
-    method_fns: HashMap<(String, String, String), MethodInfo<'ctx, 'ast>>,
+    method_fns: HashMap<(String, String, String), MethodInfo<'ctx>>,
     /// Compiled constructors (`new` functions): (class, type-args key).
     ctor_fns: HashMap<(String, String), FunctionValue<'ctx>>,
     /// Static method functions: (class, type-args key, method name).
-    static_fns: HashMap<(String, String, String), FnInfo<'ctx, 'ast>>,
+    static_fns: HashMap<(String, String, String), FnInfo<'ctx>>,
     /// Static field globals: (class, field name) -> the global's slots.
     static_fields: HashMap<(String, String), VarInfo<'ctx>>,
     /// Generic function instantiations: (definition span, type-args key).
-    generic_fns: HashMap<(usize, String), FnInfo<'ctx, 'ast>>,
+    generic_fns: HashMap<(usize, String), FnInfo<'ctx>>,
     /// Trampolines wrapping plain functions as closure values.
     fn_wrappers: HashMap<String, FunctionValue<'ctx>>,
     /// Bound-method wrappers: (class, type-args key, method).
@@ -967,40 +936,78 @@ struct Gen<'ctx, 'ast> {
     /// The class whose method/constructor body is being generated
     /// (for `super`), with its type arguments.
     current_class: Option<(String, Vec<Type>)>,
-    /// Variable names boxed into cells in the function body currently
-    /// being generated (captured by a nested closure).
-    boxed_vars: std::collections::HashSet<String>,
-    /// Closure bodies waiting to be generated: (function, signature,
-    /// captures, llvm function). Generated after the enclosing body so
-    /// their generation cannot disturb it.
-    closure_queue: Vec<ClosureJob<'ctx, 'ast>>,
+    /// Closure bodies waiting to be generated. Generated after the
+    /// enclosing body so their generation cannot disturb it.
+    closure_queue: Vec<ClosureJob<'ctx>>,
     iface_layouts: HashMap<(String, String), IfaceLayout>,
     /// Per class instantiation: method name -> dispatch entry.
-    class_methods: HashMap<(String, String), HashMap<String, MethodEntry<'ast>>>,
+    class_methods: HashMap<(String, String), HashMap<String, MethodEntry>>,
     ctor_inits: HashMap<(String, String), FunctionValue<'ctx>>,
-    ctor_sigs: HashMap<(String, String), CtorSig<'ast>>,
+    ctor_sigs: HashMap<(String, String), CtorSig>,
     /// Method/constructor bodies already generated.
     bodies_done: std::collections::HashSet<(String, String, String)>,
     /// True during generate()'s up-front declaration phase: method
     /// bodies are only declared then, never generated.
     declaring_phase: bool,
+    /// FnInfo of every declared (non-generic) function declaration,
+    /// by MIR declaration index.
+    fn_infos: HashMap<usize, FnInfo<'ctx>>,
+    /// MIR bodies already generated.
+    mir_bodies_done: std::collections::HashSet<BodyId>,
+    // ---- MIR body walker state (valid while a body is generated) ----
+    w_locals: Vec<Option<LocalInfo<'ctx>>>,
+    w_blocks: Vec<BasicBlock<'ctx>>,
+    /// Landing block id -> exception slot for `catch` values.
+    w_exc: HashMap<usize, PointerValue<'ctx>>,
+    /// Temp-table entries owned by MIR locals (the local's produced
+    /// value), by local id.
+    w_local_temps: HashMap<LocalId, usize>,
+    /// The value captured by a `return` inside a spliced small body.
+    w_splice_result: Option<TVal<'ctx>>,
+    w_splice_cont: Option<BasicBlock<'ctx>>,
+    /// The current body's `this` local, if it has one.
+    w_this: Option<LocalId>,
+    /// The MIR body currently being walked.
+    w_body: BodyId,
+    /// True while a spliced small body is being walked.
+    w_in_splice: bool,
+    /// Emit the `eris_process_init_args` preamble (main only).
+    w_main_preamble: bool,
+    /// Function-declaration index of the value a local holds, for
+    /// locals produced by a function/closure value operation (used to
+    /// find callback parameter defaults).
+    w_local_decl: HashMap<LocalId, usize>,
+    /// FnInfos (re)declared under the current body's substitution
+    /// (functions nested inside generic bodies), shadowing `fn_infos`.
+    w_fn_infos: HashMap<usize, FnInfo<'ctx>>,
+}
+
+/// One MIR local's storage in the body being generated.
+#[derive(Clone)]
+enum LocalInfo<'ctx> {
+    /// A slot variable (leaf slots, like a plain `VarInfo`).
+    Slot(VarInfo<'ctx>),
+    /// A capture-cell variable: the cell pointer lives in a slot,
+    /// allocated by the local's `DeclareLocal` statement (or bound
+    /// from the environment for captures).
+    Cell { ty: Type, ptr_slot: PointerValue<'ctx> },
 }
 
 /// The effective constructor signature of a class instantiation (its
 /// own constructor, or the inherited one when it declares none).
 #[derive(Clone)]
-struct CtorSig<'ast> {
+struct CtorSig {
     param_names: Vec<String>,
     param_tys: Vec<Type>,
-    param_defaults: Vec<Option<&'ast Expr>>,
+    param_defaults: Vec<Option<BodyId>>,
     rest: Option<usize>,
-    /// The class's own constructor function, if it declares one.
-    function: Option<&'ast Function>,
+    /// The MIR declaration index of the class's own constructor
+    /// function, if it declares one.
+    decl: Option<usize>,
 }
-
 /// Dispatch information for one method of a class instantiation.
 #[derive(Clone)]
-struct MethodEntry<'ast> {
+struct MethodEntry {
     /// Slot in the class's method table.
     slot: usize,
     /// The class that declares the implementation.
@@ -1008,20 +1015,20 @@ struct MethodEntry<'ast> {
     /// The declaring class's type arguments (in terms of the receiver
     /// instantiation, fully substituted).
     declaring_args: Vec<Type>,
-    function: &'ast Function,
+    /// The MIR declaration index of the implementation.
+    decl: usize,
     param_names: Vec<String>,
     param_tys: Vec<Type>,
-    param_defaults: Vec<Option<&'ast Expr>>,
+    param_defaults: Vec<Option<BodyId>>,
     rest: Option<usize>,
     ret: Type,
 }
-
 /// A struct layout: field offsets in the runtime's slot layout.
 /// Fields start at STRUCT_FIELDS_OFF for plain structs and at
 /// CLASS_FIELDS_OFF for class instances (offset 56 then holds the
 /// method-table pointer).
 #[derive(Debug, Clone)]
-struct StructLayout<'ctx, 'ast> {
+struct StructLayout<'ctx> {
     fields: Vec<LayoutField>,
     /// Byte offsets of fields holding a heap pointer (descriptor
     /// children), in field order.
@@ -1030,7 +1037,7 @@ struct StructLayout<'ctx, 'ast> {
     class_id: u64,
     is_class: bool,
     /// For classes: (declaring class, function) per method slot.
-    method_slots: Vec<(String, &'ast Function)>,
+    method_slots: Vec<(String, usize)>,
     /// Method-table global (classes only), filled at declaration time.
     method_table: Option<PointerValue<'ctx>>,
 }
@@ -1100,8 +1107,8 @@ fn args_key(args: &[Type]) -> String {
 }
 
 #[derive(Clone)]
-struct MethodInfo<'ctx, 'ast> {
-    info: FnInfo<'ctx, 'ast>,
+struct MethodInfo<'ctx> {
+    info: FnInfo<'ctx>,
     /// The class that declares this implementation (for `super`).
     declaring: String,
     /// The declaring class's type arguments in terms of the receiver
@@ -1109,8 +1116,11 @@ struct MethodInfo<'ctx, 'ast> {
     declaring_args: Vec<Type>,
 }
 
-struct ClosureJob<'ctx, 'ast> {
-    function: &'ast Function,
+struct ClosureJob<'ctx> {
+    /// The MIR body of the closure.
+    body: BodyId,
+    /// The MIR declaration registered for the closure.
+    decl: usize,
     llvm: FunctionValue<'ctx>,
     param_tys: Vec<Type>,
     ret: Type,
@@ -1120,7 +1130,6 @@ struct ClosureJob<'ctx, 'ast> {
     /// closure captures `this`.
     class_ctx: Option<(String, Vec<Type>)>,
 }
-
 /// The blocks and slots of an index loop over an array, used by the
 /// higher-order array methods (`map`, `filter`, ...). The length is
 /// snapshotted before the loop starts (JS semantics: elements added
@@ -1133,10 +1142,6 @@ struct IndexLoop<'ctx> {
 }
 
 impl<'ctx, 'ast> Gen<'ctx, 'ast> {
-    fn expr_ty(&self, expr: &Expr) -> Type {
-        let raw = self.expr_types.get(&expr.span.start).cloned().unwrap_or(Type::Never);
-        self.subst_type(&raw)
-    }
 
     /// Apply the active generic substitution to a checker type.
     fn subst_type(&self, ty: &Type) -> Type {
@@ -1553,9 +1558,6 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         }
     }
 
-    fn begin_temp_frame(&mut self) {
-        self.temp_marks.push(self.temps.len());
-    }
 
     /// Release every unconsumed temporary at or above `mark`, and drop
     /// them from the table.
@@ -1573,16 +1575,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         Ok(())
     }
 
-    fn end_temp_frame(&mut self, span: Span) -> GResult<()> {
-        let mark = self.temp_marks.pop().unwrap_or(0);
-        self.release_temps_from(mark, span)
-    }
 
-    fn close_temp_frame_noemit(&mut self) {
-        let mark = self.temp_marks.pop().unwrap_or(0);
-        let mark = mark.min(self.temps.len());
-        self.temps.truncate(mark);
-    }
 
     fn call_retain(&mut self, obj: PointerValue<'ctx>, span: Span) -> GResult<()> {
         let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
@@ -1751,23 +1744,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
     // Variables
     // ------------------------------------------------------------------
 
-    fn lookup_var(&self, name: &str) -> Option<VarInfo<'ctx>> {
-        for scope in self.var_scopes.iter().rev() {
-            if let Some(v) = scope.vars.get(name) {
-                return Some(v.clone());
-            }
-        }
-        self.globals.get(name).cloned()
-    }
 
-    fn lookup_fn(&self, name: &str) -> Option<FnInfo<'ctx, 'ast>> {
-        for scope in self.fn_scopes.iter().rev() {
-            if let Some(f) = scope.get(name) {
-                return Some(f.clone());
-            }
-        }
-        None
-    }
 
     fn make_var_slots(
         &mut self,
@@ -1946,18 +1923,6 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         Ok(cell)
     }
 
-    /// Release every variable in scopes at index >= `depth`, innermost
-    /// scope first, reverse declaration order within a scope.
-    fn release_scopes_from(&mut self, depth: usize, span: Span) -> GResult<()> {
-        for i in (depth..self.var_scopes.len()).rev() {
-            let order = self.var_scopes[i].order.clone();
-            for name in order.iter().rev() {
-                let var = self.var_scopes[i].vars[name].clone();
-                self.release_var(&var, span)?;
-            }
-        }
-        Ok(())
-    }
 
     // ------------------------------------------------------------------
     // Conversions
@@ -2258,240 +2223,9 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
 // ======================================================================
 
 impl<'ctx, 'ast> Gen<'ctx, 'ast> {
-    fn generate(&mut self, program: &'ast Program) -> GResult<()> {
-        self.scan_program(program);
-        self.fn_scopes.push(HashMap::new());
-        self.var_scopes.push(Scope::default());
 
-        // Declare every top-level function up front (the checker allows
-        // calls regardless of declaration order). Generic functions are
-        // monomorphised on demand at their call sites.
-        let mut top_fns: HashMap<String, &'ast Function> = HashMap::new();
-        for stmt in &program.body {
-            if let StmtKind::FunctionDeclaration(f) = &stmt.kind {
-                if f.type_params.is_empty() {
-                    self.declare_function(f)?;
-                }
-                if let Some(name) = &f.name {
-                    top_fns.insert(name.name.clone(), f);
-                }
-            }
-        }
-        // Declare non-generic classes up front (layouts, method and
-        // constructor declarations, static fields) so code anywhere in
-        // the program can use them; bodies follow at the declaration
-        // statements below.
-        self.declaring_phase = true;
-        let class_names: Vec<String> = self.class_decls.keys().cloned().collect();
-        for name in &class_names {
-            let decl = self.class_decls[name];
-            if decl.type_params.is_empty() {
-                self.ensure_class_instance(name, &[], program.span)?;
-            }
-        }
-        self.declaring_phase = false;
-        // Pre-create top-level variables as globals so function bodies
-        // generated below can reference them; `main` fills in the
-        // initializers in statement order. (Destructuring declarations
-        // at top level bind main-local variables instead.)
-        for stmt in &program.body {
-            if let StmtKind::VariableDeclaration(decl) = &stmt.kind {
-                for declarator in &decl.declarations {
-                    let Pattern::Identifier(ident) = &declarator.pattern else {
-                        continue;
-                    };
-                    let ty = self.declared_var_type(decl, declarator)?;
-                    let gname = format!("eris_global_{}", ident.name);
-                    let var = self.make_var_slots(&ty, &ident.name, declarator.span, Some(&gname))?;
-                    self.globals.insert(ident.name.clone(), var);
-                }
-            }
-        }
 
-        // The main function. It takes the C (argc, argv) pair so the
-        // runtime can offer the arguments to `std:process`.
-        let i32t = self.context.i32_type();
-        let pt_main: BasicTypeEnum<'ctx> = self.ptr_type().into();
-        let i32_main: BasicTypeEnum<'ctx> = i32t.into();
-        let main_fn = self.module.add_function(
-            "main",
-            i32t.fn_type(&[i32_main.into(), pt_main.into()], false),
-            None,
-        );
-        let entry = self.context.append_basic_block(main_fn, "entry");
-        self.builder.position_at_end(entry);
-        self.current_fn = Some(main_fn);
-        self.ret_ty = Type::Int32;
-        {
-            let argc = main_fn.get_nth_param(0).unwrap();
-            let argv = main_fn.get_nth_param(1).unwrap();
-            let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
-            let i32b: BasicTypeEnum<'ctx> = i32t.into();
-            self.call_runtime(
-                "eris_process_init_args",
-                None,
-                &[i32b, pt],
-                &[argc.into(), argv.into()],
-                program.span,
-            )?;
-        }
 
-        // Static field initializers run before all other statements,
-        // in class declaration order.
-        self.gen_static_initializers(program)?;
-        self.boxed_vars = compute_boxed_stmts(&program.body);
-
-        for stmt in &program.body {
-            if self.terminated() {
-                break;
-            }
-            match &stmt.kind {
-                StmtKind::FunctionDeclaration(f) => {
-                    if f.type_params.is_empty() && !f.is_native {
-                        self.gen_function_body(f)?;
-                    }
-                }
-                StmtKind::ClassDeclaration(decl) => {
-                    if decl.type_params.is_empty() {
-                        self.gen_class_bodies(&decl.name.name, &[], stmt.span)?;
-                    }
-                }
-                StmtKind::VariableDeclaration(decl) => {
-                    for declarator in &decl.declarations {
-                        match &declarator.pattern {
-                            Pattern::Identifier(ident) => {
-                                if let Some(init) = &declarator.init {
-                                    self.begin_temp_frame();
-                                    let value = self.gen_expr(init)?;
-                                    let var = self.globals.get(&ident.name).unwrap().clone();
-                                    let r = self.store_var(&var, value, declarator.span);
-                                    if !self.terminated() {
-                                        self.end_temp_frame(declarator.span)?;
-                                    } else {
-                                        self.close_temp_frame_noemit();
-                                    }
-                                    r?;
-                                }
-                            }
-                            _ => {
-                                self.begin_temp_frame();
-                                let r = self.gen_var_declarator(decl, declarator);
-                                if !self.terminated() {
-                                    self.end_temp_frame(declarator.span)?;
-                                } else {
-                                    self.close_temp_frame_noemit();
-                                }
-                                r?;
-                            }
-                        }
-                    }
-                }
-                _ => self.gen_stmt(stmt)?,
-            }
-        }
-        self.drain_closures()?;
-        if !self.terminated() {
-            be(self.builder.build_return(Some(&i32t.const_zero())), program.span)?;
-        }
-        self.current_fn = None;
-        Ok(())
-    }
-
-    /// Run the static field initializers of every non-generic class in
-    /// declaration order (they are plain stores into the static
-    /// globals, evaluated in `main` before everything else).
-    fn gen_static_initializers(&mut self, program: &'ast Program) -> GResult<()> {
-        for stmt in &program.body {
-            let StmtKind::ClassDeclaration(decl) = &stmt.kind else {
-                continue;
-            };
-            if !decl.type_params.is_empty() {
-                continue;
-            }
-            for member in &decl.members {
-                let ClassMember::Field { name, init: Some(init), is_static: true, .. } = member
-                else {
-                    continue;
-                };
-                let key = (decl.name.name.clone(), name.name.clone());
-                let Some(var) = self.static_fields.get(&key).cloned() else {
-                    continue;
-                };
-                self.begin_temp_frame();
-                let value = self.gen_expr(init)?;
-                let r = self.store_var(&var, value, init.span);
-                if !self.terminated() {
-                    self.end_temp_frame(init.span)?;
-                } else {
-                    self.close_temp_frame_noemit();
-                }
-                r?;
-            }
-        }
-        Ok(())
-    }
-
-    /// The declared type of a variable: its annotation if present, else
-    /// the (checker-computed) type of its initializer.
-    fn declared_var_type(
-        &self,
-        _decl: &VariableDeclaration,
-        declarator: &'ast eris_parser::VariableDeclarator,
-    ) -> GResult<Type> {
-        if let Some(annotation) = &declarator.ty {
-            return Ok(self.resolve_type(annotation));
-        }
-        if let Some(init) = &declarator.init {
-            return Ok(self.expr_ty(init));
-        }
-        err(declarator.span, "cannot determine the variable's type")
-    }
-
-    /// (param names, param types, param defaults, return type)
-    /// (param names, param types, param defaults, rest index, return
-    /// type). Pattern parameters bind through a synthetic name; the
-    /// body prologue destructures them.
-    fn fn_signature(
-        &mut self,
-        f: &'ast Function,
-    ) -> GResult<(Vec<String>, Vec<Type>, Vec<Option<&'ast Expr>>, Option<usize>, Type)> {
-        if f.is_async {
-            return unsupported(f.span, "async functions");
-        }
-        let mut param_names = Vec::new();
-        let mut param_tys = Vec::new();
-        let mut param_defaults = Vec::new();
-        let mut rest = None;
-        for (i, param) in f.params.iter().enumerate() {
-            if param.rest {
-                rest = Some(i);
-            }
-            let ty = if let Some(annotation) = &param.ty {
-                self.resolve_type(annotation)
-            } else if let Some(default) = &param.default {
-                self.expr_ty(default)
-            } else {
-                return err(
-                    param.span,
-                    "cannot determine the type of this parameter".to_string(),
-                );
-            };
-            self.check_supported_type(&ty, param.span)?;
-            param_names.push(match &param.pattern {
-                Pattern::Identifier(ident) => ident.name.clone(),
-                _ => format!("\u{1}param{i}"),
-            });
-            param_tys.push(ty);
-            param_defaults.push(param.default.as_ref());
-        }
-        let ret = if let Some(annotation) = &f.return_type {
-            self.resolve_type(annotation)
-        } else {
-            self.infer_return_type(f)?
-        };
-        self.check_supported_type(&ret, f.span)?;
-        Ok((param_names, param_tys, param_defaults, rest, ret))
-    }
 
     fn check_supported_type(&self, ty: &Type, span: Span) -> GResult<()> {
         match ty {
@@ -2542,59 +2276,6 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         }
     }
 
-    /// Infer a function's return type from its `return` statements, the
-    /// same joins the checker performs (numeric promotion, null widening).
-    fn infer_return_type(&self, f: &Function) -> GResult<Type> {
-        fn collect<'a>(stmts: &'a [Stmt], out: &mut Vec<&'a Expr>) {
-            for stmt in stmts {
-                match &stmt.kind {
-                    StmtKind::Return(Some(expr)) => out.push(expr),
-                    StmtKind::Block(body) => collect(body, out),
-                    StmtKind::If { consequent, alternate, .. } => {
-                        collect(std::slice::from_ref(consequent.as_ref()), out);
-                        if let Some(alternate) = alternate {
-                            collect(std::slice::from_ref(alternate.as_ref()), out);
-                        }
-                    }
-                    StmtKind::While { body, .. }
-                    | StmtKind::DoWhile { body, .. }
-                    | StmtKind::For { body, .. }
-                    | StmtKind::ForEach { body, .. } => {
-                        collect(std::slice::from_ref(body.as_ref()), out)
-                    }
-                    StmtKind::Try { block, handler, finalizer } => {
-                        collect(block, out);
-                        if let Some(handler) = handler {
-                            collect(&handler.body, out);
-                        }
-                        if let Some(finalizer) = finalizer {
-                            collect(finalizer, out);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        let mut returns = Vec::new();
-        collect(&f.body, &mut returns);
-        let mut result: Option<Type> = None;
-        for expr in returns {
-            let ty = self.expr_ty(expr);
-            result = Some(match result {
-                None => ty,
-                Some(prev) => {
-                    if prev == ty {
-                        ty
-                    } else if let Some(joined) = join_types(&prev, &ty) {
-                        joined
-                    } else {
-                        return err(expr.span, "cannot infer one return type for this function");
-                    }
-                }
-            });
-        }
-        Ok(result.unwrap_or(Type::Void))
-    }
 
     /// LLVM function type for an ErisScript signature: parameters are
     /// flattened to their leaves; a return value with more than one
@@ -2626,370 +2307,49 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         }
     }
 
-    fn declare_function(&mut self, f: &'ast Function) -> GResult<()> {
-        let Some(name) = &f.name else {
-            return Ok(()); // anonymous; only reachable as a value (Phase 6)
-        };
-        let (param_names, param_tys, param_defaults, rest, ret) = self.fn_signature(f)?;
-        if f.is_native {
-            // A native declaration (std-internal, see std/README.md)
-            // binds directly to a runtime entry point: the LLVM
-            // function *is* the runtime symbol, and calls go through
-            // the ordinary plain-call path (frame push/pop included).
-            let Some((symbol, display)) = native_symbol(&name.name) else {
-                return err(
-                    f.span,
-                    format!(
-                        "no native implementation is bound to `{}` (internal std binding)",
-                        name.name
-                    ),
-                );
-            };
-            let ty = self.llvm_fn_type(&param_tys, &ret);
-            let llvm = match self.module.get_function(symbol) {
-                Some(existing) => existing,
-                None => self.module.add_function(symbol, ty, None),
-            };
-            let info = FnInfo {
-                llvm,
-                name: display.to_string(),
-                param_names,
-                param_tys,
-                param_defaults,
-                ret,
-                rest,
-            };
-            self.fn_scopes
-                .last_mut()
-                .unwrap()
-                .insert(name.name.clone(), info);
-            return Ok(());
-        }
-        let llvm_name = format!("eris_fn_{}_{}", name.name, self.fn_counter);
-        self.fn_counter += 1;
-        let ty = self.llvm_fn_type(&param_tys, &ret);
-        let info = FnInfo {
-            llvm: self.module.add_function(&llvm_name, ty, None),
-            name: name.name.clone(),
-            param_names,
-            param_tys,
-            param_defaults,
-            ret,
-            rest,
-        };
-        self.fn_scopes
-            .last_mut()
-            .unwrap()
-            .insert(name.name.clone(), info);
-        Ok(())
-    }
 
-    fn gen_function_body(&mut self, f: &'ast Function) -> GResult<()> {
-        let Some(name) = &f.name else { return Ok(()) };
-        let Some(info) = self.lookup_fn(&name.name) else {
-            return err(f.span, format!("internal: function `{}` was not declared", name.name));
-        };
-        self.gen_body(f, &info, BodyPrefix::None, HashMap::new(), None)?;
-        self.drain_closures()
-    }
 
-    /// Generate a method body: like a function body, but the first
-    /// LLVM parameter is the receiver and `super` resolves against
-    /// `class_ctx`.
-    fn gen_method_body(
-        &mut self,
-        f: &'ast Function,
-        info: &FnInfo<'ctx, 'ast>,
-        this_ty: &Type,
-        subst: HashMap<String, Type>,
-        class_ctx: (String, Vec<Type>),
-    ) -> GResult<()> {
-        self.gen_body(f, info, BodyPrefix::This(this_ty.clone()), subst, Some(class_ctx))?;
-        self.drain_closures()
-    }
 
-    /// Generate a closure body: the first LLVM parameter is the
-    /// closure object; the captures arrive as cells inside it.
-    fn gen_closure_body(&mut self, job: ClosureJob<'ctx, 'ast>) -> GResult<()> {
-        let info = FnInfo {
-            llvm: job.llvm,
-            name: "<anonymous>".to_string(),
-            param_names: job
-                .function
-                .params
-                .iter()
-                .enumerate()
-                .map(|(i, p)| match &p.pattern {
-                    Pattern::Identifier(ident) => ident.name.clone(),
-                    _ => format!("\u{1}param{i}"),
-                })
-                .collect(),
-            param_tys: job.param_tys.clone(),
-            param_defaults: job.function.params.iter().map(|p| p.default.as_ref()).collect(),
-            ret: job.ret.clone(),
-            rest: job
-                .function
-                .params
-                .iter()
-                .position(|p| p.rest),
-        };
-        self.gen_body(
-            job.function,
-            &info,
-            BodyPrefix::Env(job.captures.clone()),
-            job.subst.clone(),
-            job.class_ctx.clone(),
-        )
-    }
 
-    /// The shared body generator for plain functions, methods and
-    /// closures. The builder position and all generation state are
-    /// saved and restored around the body.
-    fn gen_body(
-        &mut self,
-        f: &'ast Function,
-        info: &FnInfo<'ctx, 'ast>,
-        prefix: BodyPrefix,
-        subst: HashMap<String, Type>,
-        class_ctx: Option<(String, Vec<Type>)>,
-    ) -> GResult<()> {
-        let saved_block = self.builder.get_insert_block();
-        let saved_fn = self.current_fn;
-        let saved_fn_name = self.current_fn_name.clone();
-        let saved_ret = std::mem::replace(&mut self.ret_ty, info.ret.clone());
-        let saved_out = self.ret_out.take();
-        let saved_vars = std::mem::take(&mut self.var_scopes);
-        let saved_loops = std::mem::take(&mut self.loop_stack);
-        let saved_trys = std::mem::take(&mut self.try_stack);
-        let saved_temps = std::mem::take(&mut self.temps);
-        let saved_marks = std::mem::take(&mut self.temp_marks);
-        let saved_subst = std::mem::replace(&mut self.type_subst, subst);
-        let saved_class = std::mem::replace(&mut self.current_class, class_ctx);
-        let bind_this = matches!(prefix, BodyPrefix::This(_));
-        let boxed = self.compute_boxed(f, bind_this);
-        let saved_boxed = std::mem::replace(&mut self.boxed_vars, boxed);
 
-        let func = info.llvm;
-        self.current_fn = Some(func);
-        self.current_fn_name = info.name.clone();
-        let entry = self.context.append_basic_block(func, "entry");
-        self.builder.position_at_end(entry);
-        self.var_scopes.push(Scope::default());
-
-        // Bind the prefix (receiver / environment), the out-parameters
-        // and the parameters, in LLVM parameter order.
-        let raw_params: Vec<BasicValueEnum<'ctx>> = func.get_param_iter().collect();
-        let mut idx = 0usize;
-        match &prefix {
-            BodyPrefix::This(this_ty) => {
-                let this_ptr = raw_params[idx].into_pointer_value();
-                idx += 1;
-                let value = TVal::plain(this_ty.clone(), Val::Heap(this_ptr));
-                self.bind_value_var("this", this_ty, value, f.span)?;
-            }
-            BodyPrefix::Env(captures) => {
-                let env = raw_params[idx].into_pointer_value();
-                idx += 1;
-                for (i, (name, ty)) in captures.iter().enumerate() {
-                    let cell = self.load_ptr_at(env, 64 + (i as u64) * 8, f.span)?;
-                    let var = VarInfo::boxed(ty.clone(), cell);
-                    self.var_scopes.last_mut().unwrap().insert(name.clone(), var);
-                }
-            }
-            BodyPrefix::None => {}
-        }
-        let ret_leaves = self.leaf_types(&info.ret).unwrap_or_default();
-        if ret_leaves.len() > 1 {
-            let mut outs = Vec::new();
-            for _ in &ret_leaves {
-                outs.push(raw_params[idx].into_pointer_value());
-                idx += 1;
-            }
-            self.ret_out = Some(outs);
-        }
-        for (pname, pty) in info.param_names.iter().zip(info.param_tys.iter()) {
-            let leaves = self.leaf_types(pty).unwrap_or_default();
-            let value = self.unflatten(pty, &raw_params[idx..idx + leaves.len()]);
-            idx += leaves.len();
-            let value = TVal::plain(pty.clone(), value);
-            self.bind_value_var(pname, pty, value, f.span)?;
-        }
-        // Destructuring parameters bind in the prologue.
-        for (param, pname) in f.params.iter().zip(info.param_names.iter()) {
-            if matches!(param.pattern, Pattern::Identifier(_)) {
-                continue;
-            }
-            let var = self.lookup_var(pname).unwrap();
-            let loaded = self.load_var(&var, param.span)?;
-            self.bind_pattern_value(&param.pattern, loaded, param.span)?;
-        }
-
-        self.gen_block(&f.body)?;
-
-        if !self.terminated() {
-            // Release the parameter scope (the body scope was released
-            // by gen_block).
-            let depth = self.var_scopes.len() - 1;
-            self.release_scopes_from(depth, f.span)?;
-            if info.ret == Type::Void {
-                be(self.builder.build_return(None), f.span)?;
-            } else {
-                // Fell off the end of a value-returning function.
-                self.call_panic_msg("function ended without returning a value", f.span)?;
-            }
-        }
-        self.var_scopes.pop();
-
-        // Restore the enclosing state.
-        self.var_scopes = saved_vars;
-        self.loop_stack = saved_loops;
-        self.try_stack = saved_trys;
-        self.temps = saved_temps;
-        self.temp_marks = saved_marks;
-        self.ret_ty = saved_ret;
-        self.ret_out = saved_out;
-        self.type_subst = saved_subst;
-        self.current_class = saved_class;
-        self.boxed_vars = saved_boxed;
-        self.current_fn = saved_fn;
-        self.current_fn_name = saved_fn_name.clone();
-        if let Some(block) = saved_block {
-            self.builder.position_at_end(block);
-        }
-        Ok(())
-    }
-
-    /// Bind a borrowed parameter/receiver value to a variable: the
-    /// value is retained so the variable owns a reference (released at
-    /// scope exit), or moved into a fresh capture cell when the
-    /// variable is boxed.
-    fn bind_value_var(
-        &mut self,
-        name: &str,
-        ty: &Type,
-        value: TVal<'ctx>,
-        span: Span,
-    ) -> GResult<()> {
-        self.retain_val(&value, span)?;
-        if self.boxed_vars.contains(name) {
-            let cell = self.new_cell(ty, &value, span)?;
-            // The cell took over the retained reference.
-            let var = VarInfo::boxed(ty.clone(), cell);
-            self.var_scopes.last_mut().unwrap().insert(name.to_string(), var);
-            return Ok(());
-        }
-        let var = self.make_var_slots(ty, name, span, None)?;
-        let zero = self.zero_val(ty);
-        self.store_raw(&var, &zero, span)?;
-        self.store_var(&var, value, span)?;
-        self.var_scopes.last_mut().unwrap().insert(name.to_string(), var);
-        Ok(())
-    }
 
     /// Generate any queued closure bodies (innermost generation last).
     fn drain_closures(&mut self) -> GResult<()> {
         while let Some(job) = self.closure_queue.pop() {
-            self.gen_closure_body(job)?;
+            let decl = &self.mir.fn_decls[job.decl];
+            let (param_names, param_defaults, rest) = {
+                let mut names = Vec::new();
+                let mut defaults = Vec::new();
+                let mut rest = None;
+                for (i, p) in decl.params.iter().enumerate() {
+                    if p.rest {
+                        rest = Some(i);
+                    }
+                    names.push(match &p.pattern {
+                        eris_parser::Pattern::Identifier(ident) => ident.name.clone(),
+                        _ => String::new(),
+                    });
+                    defaults.push(p.default);
+                }
+                (names, defaults, rest)
+            };
+            let info = FnInfo {
+                llvm: job.llvm,
+                name: decl.name.clone().unwrap_or_else(|| "<anonymous>".to_string()),
+                param_names,
+                param_tys: job.param_tys.clone(),
+                param_defaults,
+                ret: job.ret.clone(),
+                rest,
+            };
+            self.gen_mir_body(job.body, &info, job.subst.clone(), job.class_ctx.clone())?;
         }
         Ok(())
     }
 
-    /// The names declared in `f` that must live in capture cells
-    /// because a nested function value captures them.
-    fn compute_boxed(&self, f: &Function, bind_this: bool) -> std::collections::HashSet<String> {
-        let mut declared = std::collections::HashSet::new();
-        for param in &f.params {
-            collect_pattern_names(&param.pattern, &mut declared);
-        }
-        if bind_this {
-            declared.insert("this".to_string());
-        }
-        collect_declared_names(&f.body, &mut declared);
-        let mut boxed = std::collections::HashSet::new();
-        let mut nested: Vec<NestedFn<'_>> = Vec::new();
-        collect_nested_functions_stmts(&f.body, &mut nested);
-        for g in nested {
-            match g {
-                NestedFn::Decl(g) => {
-                    for name in free_vars_of(g, true) {
-                        if declared.contains(&name) {
-                            boxed.insert(name);
-                        }
-                    }
-                }
-                NestedFn::Arrow(e) => {
-                    // Arrows do not bind `this`: their free variables
-                    // (including `this`) are the enclosing ones.
-                    let owned = arrow_to_function(e);
-                    for name in free_vars_of(&owned, false) {
-                        if declared.contains(&name) {
-                            boxed.insert(name);
-                        }
-                    }
-                }
-            }
-        }
-        boxed
-    }
 
-    /// The captures a closure value for `f` needs from the *current*
-    /// scope chain: free variables that resolve to local variables
-    /// (globals and function declarations are reached directly).
-    fn captures_for(&self, f: &Function) -> Vec<(String, Type)> {
-        let mut out: Vec<(String, Type)> = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        for name in free_vars_of(f, false) {
-            if !seen.insert(name.clone()) {
-                continue;
-            }
-            // Only variables in the local scope chain are captured;
-            // globals are read directly and `this` comes along when a
-            // method is being generated.
-            let is_local = self
-                .var_scopes
-                .iter()
-                .rev()
-                .any(|scope| scope.vars.contains_key(&name));
-            if is_local {
-                if let Some(var) = self.lookup_var(&name) {
-                    out.push((name, var.ty.clone()));
-                }
-            }
-        }
-        out
-    }
 }
 
-/// Boxed-variable analysis for a bare statement list (the main
-/// body): variables captured by a nested function or arrow must live
-/// in heap cells.
-fn compute_boxed_stmts(stmts: &[Stmt]) -> std::collections::HashSet<String> {
-    let mut declared = std::collections::HashSet::new();
-    collect_declared_names(stmts, &mut declared);
-    let mut boxed = std::collections::HashSet::new();
-    let mut nested: Vec<NestedFn<'_>> = Vec::new();
-    collect_nested_functions_stmts(stmts, &mut nested);
-    for g in nested {
-        match g {
-            NestedFn::Decl(g) => {
-                for name in free_vars_of(g, true) {
-                    if declared.contains(&name) {
-                        boxed.insert(name);
-                    }
-                }
-            }
-            NestedFn::Arrow(e) => {
-                let owned = arrow_to_function(e);
-                for name in free_vars_of(&owned, false) {
-                    if declared.contains(&name) {
-                        boxed.insert(name);
-                    }
-                }
-            }
-        }
-    }
-    boxed
-}
 
 /// How a generated body's first LLVM parameter is used.
 enum BodyPrefix {
@@ -3000,1087 +2360,31 @@ enum BodyPrefix {
     Env(Vec<(String, Type)>),
 }
 
-/// All identifier names a pattern binds.
-fn collect_pattern_names(pattern: &Pattern, out: &mut std::collections::HashSet<String>) {
-    match pattern {
-        Pattern::Identifier(ident) => {
-            out.insert(ident.name.clone());
-        }
-        Pattern::Array(elements) => {
-            for element in elements {
-                match element {
-                    PatternElem::Pattern { pattern, .. } => collect_pattern_names(pattern, out),
-                    PatternElem::Rest(inner) => collect_pattern_names(inner, out),
-                    PatternElem::Hole => {}
-                }
-            }
-        }
-        Pattern::Object(properties) => {
-            for property in properties {
-                match property {
-                    PatternProp::Field { pattern, .. } => collect_pattern_names(pattern, out),
-                    PatternProp::Rest(ident) => {
-                        out.insert(ident.name.clone());
-                    }
-                }
-            }
-        }
-    }
-}
 
-/// Names declared anywhere in a statement list (not descending into
-/// nested function bodies or class declarations).
-fn collect_declared_names(stmts: &[Stmt], out: &mut std::collections::HashSet<String>) {
-    for stmt in stmts {
-        match &stmt.kind {
-            StmtKind::VariableDeclaration(decl) => {
-                for declarator in &decl.declarations {
-                    collect_pattern_names(&declarator.pattern, out);
-                }
-            }
-            StmtKind::Block(body) => collect_declared_names(body, out),
-            StmtKind::If { consequent, alternate, .. } => {
-                collect_declared_names(std::slice::from_ref(consequent.as_ref()), out);
-                if let Some(alternate) = alternate {
-                    collect_declared_names(std::slice::from_ref(alternate.as_ref()), out);
-                }
-            }
-            StmtKind::While { body, .. }
-            | StmtKind::DoWhile { body, .. }
-            | StmtKind::For { body, .. } => {
-                collect_declared_names(std::slice::from_ref(body.as_ref()), out)
-            }
-            StmtKind::ForEach { head, body, .. } => {
-                if let ForEachHead::Declaration { pattern, .. } = head {
-                    collect_pattern_names(pattern, out);
-                }
-                collect_declared_names(std::slice::from_ref(body.as_ref()), out);
-            }
-            StmtKind::For { init, body, .. } => {
-                if let Some(init) = init {
-                    if let ForInit::VariableDeclaration(decl) = &**init {
-                        for declarator in &decl.declarations {
-                            collect_pattern_names(&declarator.pattern, out);
-                        }
-                    }
-                }
-                collect_declared_names(std::slice::from_ref(body.as_ref()), out);
-            }
-            StmtKind::Try { block, handler, finalizer } => {
-                collect_declared_names(block, out);
-                if let Some(handler) = handler {
-                    if let Some(pattern) = &handler.param {
-                        collect_pattern_names(pattern, out);
-                    }
-                    collect_declared_names(&handler.body, out);
-                }
-                if let Some(finalizer) = finalizer {
-                    collect_declared_names(finalizer, out);
-                }
-            }
-            StmtKind::Switch { cases, .. } => {
-                for case in cases {
-                    collect_declared_names(&case.body, out);
-                }
-            }
-            _ => {}
-        }
-    }
-}
 
 /// A function value nested in a body: a declaration/expression with
 /// a `Function` node, or an arrow (which has its own AST shape).
-enum NestedFn<'a> {
-    Decl(&'a Function),
-    Arrow(&'a Expr),
-}
 
-/// Build a `Function` node from an arrow expression (an expression
-/// body becomes a single `return`).
-fn arrow_to_function(expr: &Expr) -> Function {
-    let ExprKind::ArrowFunction { params, return_type, body, is_async } = &expr.kind else {
-        unreachable!("arrow_to_function on a non-arrow")
-    };
-    let body = match body {
-        ArrowBody::Block(stmts) => stmts.clone(),
-        ArrowBody::Expression(e) => vec![Stmt {
-            kind: StmtKind::Return(Some((**e).clone())),
-            span: e.span,
-        }],
-    };
-    Function {
-        name: None,
-        type_params: Vec::new(),
-        params: params.clone(),
-        return_type: return_type.clone(),
-        body,
-        is_async: *is_async,
-        is_native: false,
-        span: expr.span,
-    }
-}
 
-/// Function values nested directly in a statement list (their own
-/// bodies are not descended into: their free variables already account
-/// for everything deeper).
-fn collect_nested_functions_stmts<'a>(stmts: &'a [Stmt], out: &mut Vec<NestedFn<'a>>) {
-    for stmt in stmts {
-        collect_nested_functions_stmt(stmt, out);
-    }
-}
 
-fn collect_nested_functions_stmt<'a>(stmt: &'a Stmt, out: &mut Vec<NestedFn<'a>>) {
-    match &stmt.kind {
-        StmtKind::FunctionDeclaration(f) => out.push(NestedFn::Decl(f)),
-        StmtKind::Expression(e) => collect_nested_functions_expr(e, out),
-        StmtKind::VariableDeclaration(decl) => {
-            for declarator in &decl.declarations {
-                if let Some(init) = &declarator.init {
-                    collect_nested_functions_expr(init, out);
-                }
-            }
-        }
-        StmtKind::Block(body) => collect_nested_functions_stmts(body, out),
-        StmtKind::Return(Some(e)) => collect_nested_functions_expr(e, out),
-        StmtKind::If { condition, consequent, alternate } => {
-            collect_nested_functions_expr(condition, out);
-            collect_nested_functions_stmt(consequent, out);
-            if let Some(alternate) = alternate {
-                collect_nested_functions_stmt(alternate, out);
-            }
-        }
-        StmtKind::While { condition, body } | StmtKind::DoWhile { body, condition } => {
-            collect_nested_functions_expr(condition, out);
-            collect_nested_functions_stmt(body, out);
-        }
-        StmtKind::For { init, condition, update, body } => {
-            if let Some(init) = init {
-                match &**init {
-                    ForInit::VariableDeclaration(decl) => {
-                        for declarator in &decl.declarations {
-                            if let Some(init) = &declarator.init {
-                                collect_nested_functions_expr(init, out);
-                            }
-                        }
-                    }
-                    ForInit::Expression(e) => collect_nested_functions_expr(e, out),
-                }
-            }
-            if let Some(condition) = condition {
-                collect_nested_functions_expr(condition, out);
-            }
-            if let Some(update) = update {
-                collect_nested_functions_expr(update, out);
-            }
-            collect_nested_functions_stmt(body, out);
-        }
-        StmtKind::ForEach { iterable, body, .. } => {
-            collect_nested_functions_expr(iterable, out);
-            collect_nested_functions_stmt(body, out);
-        }
-        StmtKind::Throw(e) => collect_nested_functions_expr(e, out),
-        StmtKind::Try { block, handler, finalizer } => {
-            collect_nested_functions_stmts(block, out);
-            if let Some(handler) = handler {
-                collect_nested_functions_stmts(&handler.body, out);
-            }
-            if let Some(finalizer) = finalizer {
-                collect_nested_functions_stmts(finalizer, out);
-            }
-        }
-        StmtKind::Switch { discriminant, cases } => {
-            collect_nested_functions_expr(discriminant, out);
-            for case in cases {
-                if let Some(test) = &case.test {
-                    collect_nested_functions_expr(test, out);
-                }
-                collect_nested_functions_stmts(&case.body, out);
-            }
-        }
-        _ => {}
-    }
-}
 
-fn collect_nested_functions_expr<'a>(expr: &'a Expr, out: &mut Vec<NestedFn<'a>>) {
-    match &expr.kind {
-        ExprKind::Function(f) => out.push(NestedFn::Decl(f)),
-        ExprKind::ArrowFunction { .. } => out.push(NestedFn::Arrow(expr)),
-        ExprKind::Array(elements) => {
-            for element in elements {
-                match element {
-                    ArrayElement::Expression(e) | ArrayElement::Spread(e) => {
-                        collect_nested_functions_expr(e, out)
-                    }
-                }
-            }
-        }
-        ExprKind::Object(properties) => {
-            for property in properties {
-                match property {
-                    ObjectProperty::KeyValue { key, value } => {
-                        if let ObjectKey::Computed(key_expr) = key {
-                            collect_nested_functions_expr(key_expr, out);
-                        }
-                        collect_nested_functions_expr(value, out);
-                    }
-                    ObjectProperty::Spread(e) => collect_nested_functions_expr(e, out),
-                    ObjectProperty::Method { function, .. } => out.push(NestedFn::Decl(function)),
-                    ObjectProperty::Shorthand(_) => {}
-                }
-            }
-        }
-        ExprKind::Template { expressions, .. } => {
-            for e in expressions {
-                collect_nested_functions_expr(e, out);
-            }
-        }
-        ExprKind::Unary { argument, .. } => collect_nested_functions_expr(argument, out),
-        ExprKind::Update { argument, .. } => collect_nested_functions_expr(argument, out),
-        ExprKind::Binary { left, right, .. } | ExprKind::Logical { left, right, .. } => {
-            collect_nested_functions_expr(left, out);
-            collect_nested_functions_expr(right, out);
-        }
-        ExprKind::Assignment { target, value, .. } => {
-            collect_nested_functions_expr(target, out);
-            collect_nested_functions_expr(value, out);
-        }
-        ExprKind::Conditional { condition, consequent, alternate } => {
-            collect_nested_functions_expr(condition, out);
-            collect_nested_functions_expr(consequent, out);
-            collect_nested_functions_expr(alternate, out);
-        }
-        ExprKind::Call { callee, arguments, .. } => {
-            collect_nested_functions_expr(callee, out);
-            for arg in arguments {
-                match arg {
-                    CallArgument::Expression(e) | CallArgument::Spread(e) => {
-                        collect_nested_functions_expr(e, out)
-                    }
-                }
-            }
-        }
-        ExprKind::Member { object, property, .. } => {
-            collect_nested_functions_expr(object, out);
-            if let MemberProperty::Computed(e) = property {
-                collect_nested_functions_expr(e, out);
-            }
-        }
-        ExprKind::New { callee, arguments, .. } => {
-            collect_nested_functions_expr(callee, out);
-            if let Some(arguments) = arguments {
-                for arg in arguments {
-                    match arg {
-                        CallArgument::Expression(e) | CallArgument::Spread(e) => {
-                            collect_nested_functions_expr(e, out)
-                        }
-                    }
-                }
-            }
-        }
-        _ => {}
-    }
-}
 
-/// The free variables of a function value: names it uses that are
-/// bound neither inside it nor at top level. When `bind_this` is set
-/// the function binds its own `this` (function declarations and
-/// expressions); arrows never do, so their `this` stays free and is
-/// captured from the enclosing method.
-fn free_vars_of(f: &Function, bind_this: bool) -> Vec<String> {
-    struct Analyzer {
-        scopes: Vec<std::collections::HashSet<String>>,
-        free: Vec<String>,
-        seen: std::collections::HashSet<String>,
-    }
-    impl Analyzer {
-        fn use_name(&mut self, name: &str) {
-            if self.scopes.iter().any(|scope| scope.contains(name)) {
-                return;
-            }
-            if self.seen.insert(name.to_string()) {
-                self.free.push(name.to_string());
-            }
-        }
-        fn declare(&mut self, name: &str) {
-            self.scopes.last_mut().unwrap().insert(name.to_string());
-        }
-        fn stmts(&mut self, stmts: &[Stmt]) {
-            // Function declarations are usable throughout the block.
-            for stmt in stmts {
-                if let StmtKind::FunctionDeclaration(f) = &stmt.kind {
-                    if let Some(name) = &f.name {
-                        self.declare(&name.name);
-                    }
-                }
-            }
-            for stmt in stmts {
-                self.stmt(stmt);
-            }
-        }
-        fn stmt(&mut self, stmt: &Stmt) {
-            match &stmt.kind {
-                StmtKind::Block(body) => {
-                    self.scopes.push(Default::default());
-                    self.stmts(body);
-                    self.scopes.pop();
-                }
-                StmtKind::Expression(e) => self.expr(e),
-                StmtKind::VariableDeclaration(decl) => {
-                    for declarator in &decl.declarations {
-                        if let Some(init) = &declarator.init {
-                            self.expr(init);
-                        }
-                        let mut names = std::collections::HashSet::new();
-                        collect_pattern_names(&declarator.pattern, &mut names);
-                        for name in names {
-                            self.declare(&name);
-                        }
-                    }
-                }
-                StmtKind::FunctionDeclaration(f) => {
-                    for name in free_vars_of(f, true) {
-                        self.use_name(&name);
-                    }
-                }
-                StmtKind::Return(Some(e)) => self.expr(e),
-                StmtKind::If { condition, consequent, alternate } => {
-                    self.expr(condition);
-                    self.stmt(consequent);
-                    if let Some(alternate) = alternate {
-                        self.stmt(alternate);
-                    }
-                }
-                StmtKind::While { condition, body } | StmtKind::DoWhile { body, condition } => {
-                    self.expr(condition);
-                    self.stmt(body);
-                }
-                StmtKind::For { init, condition, update, body } => {
-                    self.scopes.push(Default::default());
-                    if let Some(init) = init {
-                        match &**init {
-                            ForInit::VariableDeclaration(decl) => {
-                                for declarator in &decl.declarations {
-                                    if let Some(init) = &declarator.init {
-                                        self.expr(init);
-                                    }
-                                    let mut names = std::collections::HashSet::new();
-                                    collect_pattern_names(&declarator.pattern, &mut names);
-                                    for name in names {
-                                        self.declare(&name);
-                                    }
-                                }
-                            }
-                            ForInit::Expression(e) => self.expr(e),
-                        }
-                    }
-                    if let Some(condition) = condition {
-                        self.expr(condition);
-                    }
-                    self.stmt(body);
-                    if let Some(update) = update {
-                        self.expr(update);
-                    }
-                    self.scopes.pop();
-                }
-                StmtKind::ForEach { head, iterable, body, .. } => {
-                    self.expr(iterable);
-                    self.scopes.push(Default::default());
-                    if let ForEachHead::Declaration { pattern, .. } = head {
-                        let mut names = std::collections::HashSet::new();
-                        collect_pattern_names(pattern, &mut names);
-                        for name in names {
-                            self.declare(&name);
-                        }
-                    }
-                    self.stmt(body);
-                    self.scopes.pop();
-                }
-                StmtKind::Throw(e) => self.expr(e),
-                StmtKind::Try { block, handler, finalizer } => {
-                    self.scopes.push(Default::default());
-                    self.stmts(block);
-                    self.scopes.pop();
-                    if let Some(handler) = handler {
-                        self.scopes.push(Default::default());
-                        if let Some(pattern) = &handler.param {
-                            let mut names = std::collections::HashSet::new();
-                            collect_pattern_names(pattern, &mut names);
-                            for name in names {
-                                self.declare(&name);
-                            }
-                        }
-                        self.stmts(&handler.body);
-                        self.scopes.pop();
-                    }
-                    if let Some(finalizer) = finalizer {
-                        self.scopes.push(Default::default());
-                        self.stmts(finalizer);
-                        self.scopes.pop();
-                    }
-                }
-                StmtKind::Switch { discriminant, cases } => {
-                    self.expr(discriminant);
-                    self.scopes.push(Default::default());
-                    for case in cases {
-                        if let Some(test) = &case.test {
-                            self.expr(test);
-                        }
-                        self.stmts(&case.body);
-                    }
-                    self.scopes.pop();
-                }
-                _ => {}
-            }
-        }
-        fn expr(&mut self, expr: &Expr) {
-            match &expr.kind {
-                ExprKind::Identifier(ident) => self.use_name(&ident.name),
-                ExprKind::This | ExprKind::Super => self.use_name("this"),
-                ExprKind::Function(f) => {
-                    for name in free_vars_of(f, true) {
-                        self.use_name(&name);
-                    }
-                }
-                ExprKind::ArrowFunction { .. } => {
-                    let owned = arrow_to_function(expr);
-                    for name in free_vars_of(&owned, false) {
-                        self.use_name(&name);
-                    }
-                }
-                ExprKind::Array(elements) => {
-                    for element in elements {
-                        match element {
-                            ArrayElement::Expression(e) | ArrayElement::Spread(e) => {
-                                self.expr(e)
-                            }
-                        }
-                    }
-                }
-                ExprKind::Object(properties) => {
-                    for property in properties {
-                        match property {
-                            ObjectProperty::KeyValue { key, value } => {
-                                if let ObjectKey::Computed(key_expr) = key {
-                                    self.expr(key_expr);
-                                }
-                                self.expr(value);
-                            }
-                            ObjectProperty::Shorthand(ident) => self.use_name(&ident.name),
-                            ObjectProperty::Spread(e) => self.expr(e),
-                            ObjectProperty::Method { function, .. } => {
-                                for name in free_vars_of(function, false) {
-                                    self.use_name(&name);
-                                }
-                            }
-                        }
-                    }
-                }
-                ExprKind::Template { expressions, .. } => {
-                    for e in expressions {
-                        self.expr(e);
-                    }
-                }
-                ExprKind::Unary { argument, .. } => self.expr(argument),
-                ExprKind::Update { argument, .. } => self.expr(argument),
-                ExprKind::Binary { left, right, .. } | ExprKind::Logical { left, right, .. } => {
-                    self.expr(left);
-                    self.expr(right);
-                }
-                ExprKind::Assignment { target, value, .. } => {
-                    self.expr(target);
-                    self.expr(value);
-                }
-                ExprKind::Conditional { condition, consequent, alternate } => {
-                    self.expr(condition);
-                    self.expr(consequent);
-                    self.expr(alternate);
-                }
-                ExprKind::Call { callee, arguments, .. } => {
-                    self.expr(callee);
-                    for arg in arguments {
-                        match arg {
-                            CallArgument::Expression(e) | CallArgument::Spread(e) => {
-                                self.expr(e)
-                            }
-                        }
-                    }
-                }
-                ExprKind::Member { object, property, .. } => {
-                    self.expr(object);
-                    if let MemberProperty::Computed(e) = property {
-                        self.expr(e);
-                    }
-                }
-                ExprKind::New { callee, arguments, .. } => {
-                    self.expr(callee);
-                    if let Some(arguments) = arguments {
-                        for arg in arguments {
-                            match arg {
-                                CallArgument::Expression(e) | CallArgument::Spread(e) => {
-                                    self.expr(e)
-                                }
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    let mut analyzer = Analyzer {
-        scopes: vec![Default::default()],
-        free: Vec::new(),
-        seen: Default::default(),
-    };
-    for param in &f.params {
-        let mut names = std::collections::HashSet::new();
-        collect_pattern_names(&param.pattern, &mut names);
-        for name in names {
-            analyzer.declare(&name);
-        }
-    }
-    if bind_this {
-        analyzer.declare("this");
-    }
-    analyzer.stmts(&f.body);
-    analyzer.free
-}
+
 
 impl<'ctx, 'ast> Gen<'ctx, 'ast> {
-    fn gen_block(&mut self, stmts: &'ast [Stmt]) -> GResult<()> {
-        self.var_scopes.push(Scope::default());
-        self.fn_scopes.push(HashMap::new());
-        for stmt in stmts {
-            if let StmtKind::FunctionDeclaration(f) = &stmt.kind {
-                self.declare_function(f)?;
-            }
-        }
-        for stmt in stmts {
-            if self.terminated() {
-                break;
-            }
-            self.gen_stmt(stmt)?;
-        }
-        if !self.terminated() {
-            let depth = self.var_scopes.len() - 1;
-            self.release_scopes_from(depth, stmts.first().map(|s| s.span).unwrap_or(self.current_span()))?;
-        }
-        self.var_scopes.pop();
-        self.fn_scopes.pop();
-        Ok(())
-    }
 
-    fn current_span(&self) -> Span {
-        Span { start: 0, end: 0, line: 0, col: 0 }
-    }
 
-    /// Statement generation with a temporary frame: heap temporaries an
-    /// expression produces are released when the statement completes
-    /// (unless a sink consumed them, or an exit path already did).
-    fn gen_stmt(&mut self, stmt: &'ast Stmt) -> GResult<()> {
-        self.begin_temp_frame();
-        let result = self.gen_stmt_inner(stmt);
-        if self.terminated() {
-            self.close_temp_frame_noemit();
-        } else {
-            self.end_temp_frame(stmt.span)?;
-        }
-        result
-    }
 
-    fn gen_stmt_inner(&mut self, stmt: &'ast Stmt) -> GResult<()> {
-        match &stmt.kind {
-            StmtKind::Empty => Ok(()),
-            StmtKind::Block(stmts) => self.gen_block(stmts),
-            StmtKind::Expression(expr) => {
-                self.gen_expr(expr)?;
-                Ok(())
-            }
-            StmtKind::VariableDeclaration(decl) => self.gen_var_decl(decl),
-            StmtKind::FunctionDeclaration(f) => self.gen_function_body(f),
-            StmtKind::Return(value) => self.gen_return(value.as_ref(), stmt.span),
-            StmtKind::If { condition, consequent, alternate } => {
-                let mark = self.temps.len();
-                let cond = self.gen_expr(condition)?;
-                let cond = self.expect_int(&cond, condition.span)?;
-                self.release_temps_from(mark, condition.span)?;
-                let then_bb = self.append_block("if.then");
-                let else_bb = alternate.as_ref().map(|_| self.append_block("if.else"));
-                let end_bb = self.append_block("if.end");
-                be(
-                    self.builder.build_conditional_branch(cond, then_bb, else_bb.unwrap_or(end_bb)),
-                    stmt.span,
-                )?;
-                self.builder.position_at_end(then_bb);
-                self.gen_stmt(consequent)?;
-                if !self.terminated() {
-                    be(self.builder.build_unconditional_branch(end_bb), stmt.span)?;
-                }
-                if let (Some(alternate), Some(else_bb)) = (alternate, else_bb) {
-                    self.builder.position_at_end(else_bb);
-                    self.gen_stmt(alternate)?;
-                    if !self.terminated() {
-                        be(self.builder.build_unconditional_branch(end_bb), stmt.span)?;
-                    }
-                }
-                self.builder.position_at_end(end_bb);
-                Ok(())
-            }
-            StmtKind::While { condition, body } => {
-                let cond_bb = self.append_block("while.cond");
-                let body_bb = self.append_block("while.body");
-                let end_bb = self.append_block("while.end");
-                be(self.builder.build_unconditional_branch(cond_bb), stmt.span)?;
-                self.builder.position_at_end(cond_bb);
-                let mark = self.temps.len();
-                let cond = self.gen_expr(condition)?;
-                let cond = self.expect_int(&cond, condition.span)?;
-                self.release_temps_from(mark, condition.span)?;
-                be(self.builder.build_conditional_branch(cond, body_bb, end_bb), stmt.span)?;
-                self.builder.position_at_end(body_bb);
-                self.loop_stack.push(LoopCtx {
-                    break_bb: end_bb,
-                    continue_bb: cond_bb,
-                    var_depth: self.var_scopes.len(),
-                    temp_mark: self.temp_marks.last().copied().unwrap_or(0),
-                    is_switch: false,
-                });
-                let result = self.gen_stmt(body);
-                self.loop_stack.pop();
-                result?;
-                if !self.terminated() {
-                    be(self.builder.build_unconditional_branch(cond_bb), stmt.span)?;
-                }
-                self.builder.position_at_end(end_bb);
-                Ok(())
-            }
-            StmtKind::DoWhile { body, condition } => {
-                let body_bb = self.append_block("do.body");
-                let cond_bb = self.append_block("do.cond");
-                let end_bb = self.append_block("do.end");
-                be(self.builder.build_unconditional_branch(body_bb), stmt.span)?;
-                self.builder.position_at_end(body_bb);
-                self.loop_stack.push(LoopCtx {
-                    break_bb: end_bb,
-                    continue_bb: cond_bb,
-                    var_depth: self.var_scopes.len(),
-                    temp_mark: self.temp_marks.last().copied().unwrap_or(0),
-                    is_switch: false,
-                });
-                let result = self.gen_stmt(body);
-                self.loop_stack.pop();
-                result?;
-                if !self.terminated() {
-                    be(self.builder.build_unconditional_branch(cond_bb), stmt.span)?;
-                }
-                self.builder.position_at_end(cond_bb);
-                let mark = self.temps.len();
-                let cond = self.gen_expr(condition)?;
-                let cond = self.expect_int(&cond, condition.span)?;
-                self.release_temps_from(mark, condition.span)?;
-                be(self.builder.build_conditional_branch(cond, body_bb, end_bb), stmt.span)?;
-                self.builder.position_at_end(end_bb);
-                Ok(())
-            }
-            StmtKind::For { init, condition, update, body } => {
-                self.var_scopes.push(Scope::default());
-                self.fn_scopes.push(HashMap::new());
-                if let Some(init) = init {
-                    match &**init {
-                        ForInit::VariableDeclaration(decl) => self.gen_var_decl(decl)?,
-                        ForInit::Expression(expr) => {
-                            let mark = self.temps.len();
-                            self.gen_expr(expr)?;
-                            self.release_temps_from(mark, expr.span)?;
-                        }
-                    }
-                }
-                let cond_bb = self.append_block("for.cond");
-                let body_bb = self.append_block("for.body");
-                let update_bb = self.append_block("for.update");
-                let end_bb = self.append_block("for.end");
-                be(self.builder.build_unconditional_branch(cond_bb), stmt.span)?;
-                self.builder.position_at_end(cond_bb);
-                match condition {
-                    Some(condition) => {
-                        let mark = self.temps.len();
-                        let cond = self.gen_expr(condition)?;
-                        let cond = self.expect_int(&cond, condition.span)?;
-                        self.release_temps_from(mark, condition.span)?;
-                        be(self.builder.build_conditional_branch(cond, body_bb, end_bb), stmt.span)?;
-                    }
-                    None => {
-                        be(self.builder.build_unconditional_branch(body_bb), stmt.span)?;
-                    }
-                }
-                self.builder.position_at_end(body_bb);
-                self.loop_stack.push(LoopCtx {
-                    break_bb: end_bb,
-                    continue_bb: update_bb,
-                    var_depth: self.var_scopes.len(),
-                    temp_mark: self.temp_marks.last().copied().unwrap_or(0),
-                    is_switch: false,
-                });
-                let result = self.gen_stmt(body);
-                self.loop_stack.pop();
-                result?;
-                if !self.terminated() {
-                    be(self.builder.build_unconditional_branch(update_bb), stmt.span)?;
-                }
-                self.builder.position_at_end(update_bb);
-                if let Some(update) = update {
-                    let mark = self.temps.len();
-                    self.gen_expr(update)?;
-                    self.release_temps_from(mark, update.span)?;
-                }
-                if !self.terminated() {
-                    be(self.builder.build_unconditional_branch(cond_bb), stmt.span)?;
-                }
-                self.builder.position_at_end(end_bb);
-                if !self.terminated() {
-                    let depth = self.var_scopes.len() - 1;
-                    self.release_scopes_from(depth, stmt.span)?;
-                }
-                self.var_scopes.pop();
-                self.fn_scopes.pop();
-                Ok(())
-            }
-            StmtKind::ForEach { kind, head, iterable, body } => {
-                self.gen_for_each(*kind, head, iterable, body, stmt.span)
-            }
-            StmtKind::Break(_) => self.gen_break(stmt.span),
-            StmtKind::Continue(_) => self.gen_continue(stmt.span),
-            StmtKind::ClassDeclaration(decl) => {
-                if decl.type_params.is_empty() {
-                    self.ensure_class_instance(&decl.name.name, &[], stmt.span)?;
-                    self.gen_class_bodies(&decl.name.name, &[], stmt.span)
-                } else {
-                    unsupported(stmt.span, "nested generic classes")
-                }
-            }
-            StmtKind::InterfaceDeclaration(_) | StmtKind::TypeAliasDeclaration(_) => Ok(()),
-            StmtKind::Switch { discriminant, cases } => {
-                self.gen_switch(discriminant, cases, stmt.span)
-            }
-            StmtKind::Throw(value) => self.gen_throw(value, stmt.span),
-            StmtKind::Try { block, handler, finalizer } => {
-                self.gen_try(block, handler.as_ref(), finalizer.as_deref(), stmt.span)
-            }
-        }
-    }
 
     // ------------------------------------------------------------------
     // Exits and finally unwinding
     // ------------------------------------------------------------------
 
-    /// Generate the finally blocks of the try statements an exit path
-    /// crosses, innermost first, popping their runtime handlers as we
-    /// go. `mode` selects which trys are crossed: all of them (return /
-    /// throw) or only those entered inside the innermost loop (break /
-    /// continue). Returns true if a finally body itself exited (the
-    /// current block is terminated and the caller must stop).
-    fn unwind_finallys(&mut self, all: bool, span: Span) -> GResult<bool> {
-        let mut i = self.try_stack.len();
-        while i > 0 {
-            i -= 1;
-            if self.try_stack[i].in_finally {
-                continue;
-            }
-            if !all && self.try_stack[i].loop_depth != self.loop_stack.len() {
-                continue;
-            }
-            if !self.try_stack[i].handler_gone {
-                self.try_stack[i].handler_gone = true;
-                self.call_runtime("eris_exc_pop", None, &[], &[], span)?;
-            }
-            if let Some(finally) = self.try_stack[i].finally {
-                self.try_stack[i].in_finally = true;
-                let result = self.gen_block(finally);
-                // The context may have been disturbed by nested function
-                // generation only through save/restore, so index i is
-                // still ours.
-                if i < self.try_stack.len() {
-                    self.try_stack[i].in_finally = false;
-                }
-                result?;
-                if self.terminated() {
-                    return Ok(true);
-                }
-            }
-        }
-        Ok(false)
-    }
 
-    /// `switch`: the discriminant is evaluated once and compared
-    /// against each case test in source order; bodies then fall
-    /// through in source order. `break` leaves the switch, `continue`
-    /// reaches through to the enclosing loop.
-    fn gen_switch(
-        &mut self,
-        discriminant: &'ast Expr,
-        cases: &'ast [eris_parser::SwitchCase],
-        span: Span,
-    ) -> GResult<()> {
-        let disc = self.gen_expr(discriminant)?;
-        let disc_ty = disc.ty.clone();
-        let slots = self.leaf_slots(&disc_ty, "switch.disc", span)?;
-        self.store_result_slots(&slots, &disc_ty, disc, span)?;
-        let end_bb = self.append_block("switch.end");
-        let body_bbs: Vec<BasicBlock<'ctx>> =
-            cases.iter().map(|_| self.append_block("switch.case")).collect();
-        let check_bbs: Vec<Option<BasicBlock<'ctx>>> = cases
-            .iter()
-            .map(|c| c.test.as_ref().map(|_| self.append_block("switch.check")))
-            .collect();
-        let default_target = cases
-            .iter()
-            .position(|c| c.test.is_none())
-            .map(|i| body_bbs[i])
-            .unwrap_or(end_bb);
-        let first_check = check_bbs.iter().flatten().next().copied().unwrap_or(default_target);
-        be(self.builder.build_unconditional_branch(first_check), span)?;
-        // Dispatch checks, in source order.
-        let test_indices: Vec<usize> =
-            cases.iter().enumerate().filter(|(_, c)| c.test.is_some()).map(|(i, _)| i).collect();
-        for (order, &i) in test_indices.iter().enumerate() {
-            let check_bb = check_bbs[i].unwrap();
-            self.builder.position_at_end(check_bb);
-            // Borrowed from the discriminant slots for the
-            // comparison only (no retain, no temporary): the slots
-            // own the reference for the whole switch.
-            let disc_val = {
-                let val = self.load_leaves(&disc_ty, &slots, span)?;
-                TVal::plain(disc_ty.clone(), val)
-            };
-            let test = cases[i].test.as_ref().unwrap();
-            let test_val = self.gen_expr(test)?;
-            let disc_val = self.unwrap_literal_union(disc_val, &test_val.ty.clone(), span)?;
-            let test_val = self.unwrap_literal_union(test_val, &disc_val.ty.clone(), span)?;
-            let eq = self.values_equal(&disc_val, &test_val, span)?;
-            let next = test_indices
-                .get(order + 1)
-                .map(|&j| check_bbs[j].unwrap())
-                .unwrap_or(default_target);
-            be(self.builder.build_conditional_branch(eq, body_bbs[i], next), span)?;
-        }
-        // Bodies, with one shared scope for the whole switch.
-        self.var_scopes.push(Scope::default());
-        self.fn_scopes.push(HashMap::new());
-        let switch_depth = self.var_scopes.len() - 1;
-        let continue_target = self
-            .loop_stack
-            .iter()
-            .rev()
-            .find(|l| !l.is_switch)
-            .map(|l| (l.continue_bb, l.var_depth, l.temp_mark));
-        self.loop_stack.push(LoopCtx {
-            break_bb: end_bb,
-            continue_bb: continue_target.map(|t| t.0).unwrap_or(end_bb),
-            var_depth: switch_depth,
-            temp_mark: self.temp_marks.last().copied().unwrap_or(0),
-            is_switch: true,
-        });
-        let mut result: GResult<()> = Ok(());
-        for (i, case) in cases.iter().enumerate() {
-            self.builder.position_at_end(body_bbs[i]);
-            for stmt in &case.body {
-                if self.terminated() {
-                    break;
-                }
-                if let Err(e) = self.gen_stmt(stmt) {
-                    result = Err(e);
-                    break;
-                }
-            }
-            if result.is_err() {
-                break;
-            }
-            if !self.terminated() {
-                // Fall through to the next case body, or finish.
-                match body_bbs.get(i + 1) {
-                    Some(next) => {
-                        be(self.builder.build_unconditional_branch(*next), span)?;
-                    }
-                    None => {
-                        self.release_scopes_from(switch_depth, span)?;
-                        be(self.builder.build_unconditional_branch(end_bb), span)?;
-                    }
-                }
-            }
-        }
-        self.loop_stack.pop();
-        self.var_scopes.pop();
-        self.fn_scopes.pop();
-        self.builder.position_at_end(end_bb);
-        result
-    }
 
-    fn gen_return(&mut self, value: Option<&'ast Expr>, span: Span) -> GResult<()> {
-        let ret_ty = self.ret_ty.clone();
-        // Evaluate and convert the value first; it is consumed so the
-        // cleanups below cannot release it.
-        let value = match value {
-            Some(expr) if ret_ty != Type::Void => {
-                let v = self.gen_expr(expr)?;
-                let v = self.convert(v, &ret_ty, span)?;
-                self.consume_temp(&v);
-                Some(v)
-            }
-            Some(expr) => {
-                self.gen_expr(expr)?;
-                None
-            }
-            None => None,
-        };
-        // Finally blocks of every enclosing try run before locals are
-        // released (they may still read them).
-        if self.unwind_finallys(true, span)? {
-            return Ok(());
-        }
-        // Release remaining temporaries and all local variables.
-        self.release_temps_from(0, span)?;
-        self.release_scopes_from(0, span)?;
-        // Emit the return. A value-returning function whose `return`
-        // has no expression materialises a zero (the checker widened
-        // the return type to include null in that case).
-        let ret_leaves = self.leaf_types(&ret_ty).unwrap_or_default();
-        match ret_leaves.len() {
-            0 => {
-                be(self.builder.build_return(None), span)?;
-            }
-            1 => {
-                let leaf = match value {
-                    Some(v) => Self::flatten(&v.val)[0],
-                    None => Self::flatten(&self.zero_val(&ret_ty).val)[0],
-                };
-                be(self.builder.build_return(Some(&leaf)), span)?;
-            }
-            _ => {
-                let outs = self.ret_out.clone().unwrap();
-                match value {
-                    Some(v) => self.store_leaves(&outs, &v.val, span)?,
-                    None => {
-                        let zero = self.zero_val(&ret_ty);
-                        self.store_leaves(&outs, &zero.val, span)?;
-                    }
-                }
-                be(self.builder.build_return(None), span)?;
-            }
-        }
-        Ok(())
-    }
 
-    fn gen_break(&mut self, span: Span) -> GResult<()> {
-        let Some(target) = self.loop_stack.last().map(|l| (l.break_bb, l.var_depth, l.temp_mark)) else {
-            return err(span, "`break` outside of a loop");
-        };
-        if self.unwind_finallys(false, span)? {
-            return Ok(());
-        }
-        self.release_temps_from(target.2, span)?;
-        self.release_scopes_from(target.1, span)?;
-        be(self.builder.build_unconditional_branch(target.0), span)?;
-        Ok(())
-    }
 
-    fn gen_continue(&mut self, span: Span) -> GResult<()> {
-        let Some(target) = self
-            .loop_stack
-            .iter()
-            .rev()
-            .find(|l| !l.is_switch)
-            .map(|l| (l.continue_bb, l.var_depth, l.temp_mark))
-        else {
-            return err(span, "`continue` outside of a loop");
-        };
-        if self.unwind_finallys(false, span)? {
-            return Ok(());
-        }
-        self.release_temps_from(target.2, span)?;
-        self.release_scopes_from(target.1, span)?;
-        be(self.builder.build_unconditional_branch(target.0), span)?;
-        Ok(())
-    }
 
-    fn gen_throw(&mut self, value: &'ast Expr, span: Span) -> GResult<()> {
-        let v = self.gen_expr(value)?;
-        // Build the exception object (an Error; strings are wrapped).
-        let obj = match &v.ty {
-            Type::Error => {
-                let obj = self.expect_heap(&v, span)?;
-                self.consume_temp(&v);
-                obj
-            }
-            t if is_stringy(t) => {
-                let (ptr, len) = self.str_bytes(&v, span)?;
-                let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
-                let i64t: BasicTypeEnum<'ctx> = self.context.i64_type().into();
-                self.call_runtime(
-                    "eris_error_new",
-                    Some(pt),
-                    &[pt, i64t],
-                    &[ptr.into(), len.into()],
-                    span,
-                )?
-                .unwrap()
-                .into_pointer_value()
-            }
-            other => return err(span, format!("cannot throw a value of type `{other}`")),
-        };
-        // Deliver the exception to the innermost try *body* we are
-        // inside: that try's own runtime handler stays on the stack and
-        // `eris_throw` will pop it and longjmp to it. Trys whose catch
-        // or finally we are inside are propagated *past*: their handler
-        // is popped and their finally runs first (unless we are already
-        // inside it). Scopes and temporaries created inside the landing
-        // try die here; scopes enclosing it stay alive for its catch.
-        let mut i = self.try_stack.len();
-        loop {
-            if i == 0 {
-                break;
-            }
-            i -= 1;
-            let (in_catch, in_finally, handler_gone, finally, var_depth, temp_mark) = {
-                let c = &self.try_stack[i];
-                (c.in_catch, c.in_finally, c.handler_gone, c.finally, c.var_depth, c.temp_mark)
-            };
-            if in_catch || in_finally {
-                if !handler_gone {
-                    self.try_stack[i].handler_gone = true;
-                    self.call_runtime("eris_exc_pop", None, &[], &[], span)?;
-                }
-                if let Some(finally) = finally {
-                    if !in_finally {
-                        self.try_stack[i].in_finally = true;
-                        let result = self.gen_block(finally);
-                        if i < self.try_stack.len() {
-                            self.try_stack[i].in_finally = false;
-                        }
-                        result?;
-                        if self.terminated() {
-                            // The finally itself exited (a return, a
-                            // new throw, ...): it replaces this throw.
-                            return Ok(());
-                        }
-                    }
-                }
-                continue;
-            }
-            // Landing try: clean up only what was created inside it.
-            self.release_scopes_from(var_depth, span)?;
-            self.release_temps_from(temp_mark, span)?;
-            break;
-        }
-        let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
-        let i64t: BasicTypeEnum<'ctx> = self.context.i64_type().into();
-        let i32t: BasicTypeEnum<'ctx> = self.context.i32_type().into();
-        let f = self.runtime_fn("eris_throw_at", None, &[pt, pt, i64t, pt, i64t, i32t]);
-        let mut args: Vec<BasicMetadataValueEnum<'ctx>> = vec![obj.into()];
-        args.extend(self.trace_args(span));
-        be(self.builder.build_call(f, &args, ""), span)?;
-        be(self.builder.build_unreachable(), span)?;
-        Ok(())
-    }
 
     // ------------------------------------------------------------------
     // try / catch / finally (setjmp-based)
@@ -4105,765 +2409,26 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         f
     }
 
-    fn gen_try(
-        &mut self,
-        block: &'ast [Stmt],
-        handler: Option<&'ast CatchClause>,
-        finalizer: Option<&'ast [Stmt]>,
-        span: Span,
-    ) -> GResult<()> {
-        let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
-        // Handler bookkeeping lives in entry-block slots: the exception
-        // slot receives the thrown object from the runtime, and the
-        // jmp_buf must outlive the setjmp call.
-        let exc_slot = self.entry_alloca(pt, "try.exc", span)?;
-        be(self.builder.build_store(exc_slot, self.ptr_type().const_null()), span)?;
-        let buf = self.entry_alloca_bytes(256, "try.buf", span)?;
-        self.call_runtime(
-            "eris_exc_push",
-            None,
-            &[pt, pt],
-            &[buf.into(), exc_slot.into()],
-            span,
-        )?;
-        let setjmp = self.setjmp_fn();
-        let call = be(self.builder.build_call(setjmp, &[buf.into()], "setjmp"), span)?;
-        let landed = call
-            .try_as_basic_value()
-            .basic()
-            .ok_or_else(|| CodegenError { code: "E4000", args: Vec::new(), help: None, note: None, message: "setjmp returned no value".into(), span })?
-            .into_int_value();
-        let is_body = be(
-            self.builder.build_int_compare(
-                IntPredicate::EQ,
-                landed,
-                self.context.i32_type().const_zero(),
-                "try.body?",
-            ),
-            span,
-        )?;
-        let body_bb = self.append_block("try.body");
-        let landing_bb = self.append_block("try.landing");
-        let after_bb = self.append_block("try.after");
-        be(self.builder.build_conditional_branch(is_body, body_bb, landing_bb), span)?;
-
-        self.try_stack.push(TryCtx {
-            finally: finalizer,
-            loop_depth: self.loop_stack.len(),
-            var_depth: self.var_scopes.len(),
-            temp_mark: self.temp_marks.last().copied().unwrap_or(0),
-            handler_gone: false,
-            in_finally: false,
-            in_catch: false,
-        });
-
-        // ---- try body + normal exit ----
-        self.builder.position_at_end(body_bb);
-        self.gen_block(block)?;
-        if !self.terminated() {
-            // Pop our handler, run the finally (with this context marked
-            // so its own exits don't re-run it), and fall through.
-            let idx = self.try_stack.len() - 1;
-            self.try_stack[idx].handler_gone = true;
-            self.call_runtime("eris_exc_pop", None, &[], &[], span)?;
-            if let Some(finally) = finalizer {
-                self.try_stack[idx].in_finally = true;
-                let r = self.gen_block(finally);
-                if idx < self.try_stack.len() {
-                    self.try_stack[idx].in_finally = false;
-                }
-                r?;
-            }
-            if !self.terminated() {
-                be(self.builder.build_unconditional_branch(after_bb), span)?;
-            }
-        }
-
-        // ---- landing path: an exception arrived ----
-        // The runtime has already popped our handler.
-        if let Some(ctx) = self.try_stack.last_mut() {
-            ctx.handler_gone = true;
-        }
-        self.builder.position_at_end(landing_bb);
-        if let Some(catch) = handler {
-            // Bind the exception object to the catch parameter (and to
-            // an internal variable when there is no parameter, so the
-            // object is released on every non-throw exit).
-            self.var_scopes.push(Scope::default());
-            let exc_obj = be(self.builder.build_load(self.ptr_type(), exc_slot, "exc"), span)?
-                .into_pointer_value();
-            let var = self.make_var_slots(&Type::Error, "exc", span, None)?;
-            let value = TVal::plain(Type::Error, Val::Heap(exc_obj));
-            self.store_raw(&var, &value, span)?;
-            match &catch.param {
-                Some(Pattern::Identifier(ident)) => {
-                    self.var_scopes
-                        .last_mut()
-                        .unwrap()
-                        .insert(ident.name.clone(), var);
-                }
-                Some(pattern) => {
-                    self.var_scopes
-                        .last_mut()
-                        .unwrap()
-                        .insert("\u{1}exc".to_string(), var.clone());
-                    let loaded = self.load_var(&var, span)?;
-                    self.bind_pattern_value(pattern, loaded, span)?;
-                }
-                None => {
-                    self.var_scopes
-                        .last_mut()
-                        .unwrap()
-                        .insert("\u{1}exc".to_string(), var);
-                }
-            }
-            let idx = self.try_stack.len() - 1;
-            self.try_stack[idx].in_catch = true;
-            let catch_result = self.gen_block(&catch.body);
-            if idx < self.try_stack.len() {
-                self.try_stack[idx].in_catch = false;
-            }
-            catch_result?;
-            let catch_done = !self.terminated();
-            if catch_done {
-                let depth = self.var_scopes.len() - 1;
-                self.release_scopes_from(depth, span)?;
-            }
-            self.var_scopes.pop();
-            if catch_done {
-                if let Some(finally) = finalizer {
-                    let idx = self.try_stack.len() - 1;
-                    self.try_stack[idx].in_finally = true;
-                    let r = self.gen_block(finally);
-                    if idx < self.try_stack.len() {
-                        self.try_stack[idx].in_finally = false;
-                    }
-                    r?;
-                }
-                if !self.terminated() {
-                    be(self.builder.build_unconditional_branch(after_bb), span)?;
-                }
-            }
-        } else {
-            // No catch clause: run the finally, then propagate.
-            if let Some(finally) = finalizer {
-                let idx = self.try_stack.len() - 1;
-                self.try_stack[idx].in_finally = true;
-                let r = self.gen_block(finally);
-                if idx < self.try_stack.len() {
-                    self.try_stack[idx].in_finally = false;
-                }
-                r?;
-            }
-            if !self.terminated() {
-                let exc_obj = be(self.builder.build_load(self.ptr_type(), exc_slot, "exc"), span)?
-                    .into_pointer_value();
-                let f = self.runtime_fn("eris_throw", None, &[pt]);
-                be(self.builder.build_call(f, &[exc_obj.into()], ""), span)?;
-                be(self.builder.build_unreachable(), span)?;
-            }
-        }
-
-        self.try_stack.pop();
-        self.builder.position_at_end(after_bb);
-        Ok(())
-    }
 
     // ------------------------------------------------------------------
     // for-of / for-in
     // ------------------------------------------------------------------
 
-    fn gen_for_each(
-        &mut self,
-        kind: ForEachKind,
-        head: &'ast ForEachHead,
-        iterable: &'ast Expr,
-        body: &'ast Stmt,
-        span: Span,
-    ) -> GResult<()> {
-        let iter = self.gen_expr(iterable)?;
-        match (kind, &iter.ty) {
-            (ForEachKind::Of, Type::Array(elem)) => {
-                let elem = (**elem).clone();
-                let arr = self.expect_heap(&iter, span)?;
-                self.gen_for_each_array(arr, elem, None, head, body, span)
-            }
-            (ForEachKind::In, Type::Array(_)) => {
-                let arr = self.expect_heap(&iter, span)?;
-                let len = self.load_u64_at(arr, ARR_LEN_OFF, span)?;
-                self.gen_for_each_index(len, head, body, span)
-            }
-            (ForEachKind::Of, t) if is_stringy(t) => {
-                let (ptr, len) = self.str_bytes(&iter, span)?;
-                self.gen_for_each_string(ptr, len, head, body, span)
-            }
-            (ForEachKind::In, t) if is_stringy(t) => {
-                let (ptr, len) = self.str_bytes(&iter, span)?;
-                let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
-                let i64t: BasicTypeEnum<'ctx> = self.context.i64_type().into();
-                let count = self
-                    .call_runtime("eris_str_len_chars", Some(i64t), &[pt, i64t], &[ptr.into(), len.into()], span)?
-                    .unwrap()
-                    .into_int_value();
-                self.gen_for_each_index(count, head, body, span)
-            }
-            (ForEachKind::Of, Type::Map(key_ty, val_ty)) => {
-                let map = self.expect_heap(&iter, span)?;
-                let (key_ty, val_ty) = ((**key_ty).clone(), (**val_ty).clone());
-                self.gen_for_each_map(map, key_ty, Some(val_ty), false, head, body, span)
-            }
-            (ForEachKind::In, Type::Map(key_ty, _)) => {
-                let map = self.expect_heap(&iter, span)?;
-                let key_ty = (**key_ty).clone();
-                self.gen_for_each_map(map, key_ty, None, true, head, body, span)
-            }
-            (ForEachKind::Of, Type::Set(elem_ty))
-            | (ForEachKind::In, Type::Set(elem_ty)) => {
-                let set = self.expect_heap(&iter, span)?;
-                let elem_ty = (**elem_ty).clone();
-                self.gen_for_each_map(set, elem_ty, None, false, head, body, span)
-            }
-            _ => unsupported(span, "`for-of`/`for-in` over this type"),
-        }
-    }
 
-    /// Bind the loop variable for a for-each loop: either a fresh
-    /// variable in a new scope (declaration head) or an existing
-    /// variable (expression head). Returns (scope_pushed, target var).
-    /// Returns (scope pushed, iteration variable, pattern to bind
-    /// from the iteration variable each iteration). Destructuring
-    /// heads bind through a hidden variable of the element type.
-    fn for_each_target(
-        &mut self,
-        head: &'ast ForEachHead,
-        elem_ty: &Type,
-        span: Span,
-    ) -> GResult<(bool, VarInfo<'ctx>, Option<&'ast Pattern>)> {
-        match head {
-            ForEachHead::Declaration { pattern, ty, .. } => {
-                let declared = ty
-                    .as_ref()
-                    .map(|t| self.resolve_type(t))
-                    .unwrap_or_else(|| elem_ty.clone());
-                self.var_scopes.push(Scope::default());
-                match pattern {
-                    Pattern::Identifier(name) => {
-                        let var = self.declare_var(&name.name, &declared, span)?;
-                        self.var_scopes
-                            .last_mut()
-                            .unwrap()
-                            .insert(name.name.clone(), var.clone());
-                        Ok((true, var, None))
-                    }
-                    pattern => {
-                        let var = self.declare_var("\u{1}foreach", &declared, span)?;
-                        self.var_scopes
-                            .last_mut()
-                            .unwrap()
-                            .insert("\u{1}foreach".to_string(), var.clone());
-                        Ok((true, var, Some(pattern)))
-                    }
-                }
-            }
-            ForEachHead::Expression(target) => {
-                if let ExprKind::Identifier(ident) = &target.kind {
-                    if let Some(var) = self.lookup_var(&ident.name) {
-                        return Ok((false, var, None));
-                    }
-                }
-                unsupported(span, "this `for-of`/`for-in` loop head")
-            }
-        }
-    }
 
-    /// After storing an iteration value into the loop variable, bind
-    /// a destructuring head's pattern from it.
-    fn bind_loop_pattern(
-        &mut self,
-        pattern: Option<&'ast Pattern>,
-        var: &VarInfo<'ctx>,
-        span: Span,
-    ) -> GResult<()> {
-        if let Some(pattern) = pattern {
-            let value = self.load_var(var, span)?;
-            self.bind_pattern_value(pattern, value, span)?;
-        }
-        Ok(())
-    }
 
-    fn finish_for_each_scope(&mut self, pushed: bool, var: &VarInfo<'ctx>, span: Span) -> GResult<()> {
-        if pushed {
-            if !self.terminated() {
-                self.release_var(var, span)?;
-            }
-            self.var_scopes.pop();
-        }
-        Ok(())
-    }
 
-    fn gen_for_each_array(
-        &mut self,
-        arr: PointerValue<'ctx>,
-        elem_ty: Type,
-        _unused: Option<()>,
-        head: &'ast ForEachHead,
-        body: &'ast Stmt,
-        span: Span,
-    ) -> GResult<()> {
-        let i64t = self.context.i64_type();
-        let (pushed, var, pattern) = self.for_each_target(head, &elem_ty, span)?;
-        // Iteration state lives in a slot created here (executed once,
-        // before the loop) rather than the entry block, so nested loops
-        // never share it.
-        let idx_slot = self.entry_alloca(i64t.into(), "foreach.idx", span)?;
-        be(self.builder.build_store(idx_slot, i64t.const_zero()), span)?;
-        let cond_bb = self.append_block("foreach.cond");
-        let body_bb = self.append_block("foreach.body");
-        let incr_bb = self.append_block("foreach.incr");
-        let end_bb = self.append_block("foreach.end");
-        be(self.builder.build_unconditional_branch(cond_bb), span)?;
-        self.builder.position_at_end(cond_bb);
-        let idx = be(self.builder.build_load(i64t, idx_slot, "idx"), span)?.into_int_value();
-        let len = self.load_u64_at(arr, ARR_LEN_OFF, span)?;
-        let has = be(
-            self.builder.build_int_compare(IntPredicate::SLT, idx, len, "foreach.has"),
-            span,
-        )?;
-        be(self.builder.build_conditional_branch(has, body_bb, end_bb), span)?;
-        self.builder.position_at_end(body_bb);
-        let elem_ptr = self.array_elem_ptr(arr, idx, &elem_ty, span)?;
-        let elem = self.load_element(&elem_ty, elem_ptr, true, span)?;
-        self.store_var(&var, elem, span)?;
-        self.bind_loop_pattern(pattern, &var, span)?;
-        self.loop_stack.push(LoopCtx {
-            break_bb: end_bb,
-            continue_bb: incr_bb,
-            var_depth: self.var_scopes.len(),
-            // Temps created so far include the iterable itself,
-            // which must live for the whole loop: break/continue
-            // release only what the body creates from here on.
-            temp_mark: self.temps.len(),
-            is_switch: false,
-        });
-        let result = self.gen_stmt(body);
-        self.loop_stack.pop();
-        result?;
-        if !self.terminated() {
-            be(self.builder.build_unconditional_branch(incr_bb), span)?;
-        }
-        self.builder.position_at_end(incr_bb);
-        let idx = be(self.builder.build_load(i64t, idx_slot, "idx"), span)?.into_int_value();
-        let next = be(self.builder.build_int_add(idx, i64t.const_int(1, false), "next"), span)?;
-        be(self.builder.build_store(idx_slot, next), span)?;
-        be(self.builder.build_unconditional_branch(cond_bb), span)?;
-        self.builder.position_at_end(end_bb);
-        self.finish_for_each_scope(pushed, &var, span)
-    }
 
-    fn gen_for_each_index(
-        &mut self,
-        count: IntValue<'ctx>,
-        head: &'ast ForEachHead,
-        body: &'ast Stmt,
-        span: Span,
-    ) -> GResult<()> {
-        let i64t = self.context.i64_type();
-        let (pushed, var, pattern) = self.for_each_target(head, &Type::Int64, span)?;
-        let idx_slot = self.entry_alloca(i64t.into(), "forin.idx", span)?;
-        be(self.builder.build_store(idx_slot, i64t.const_zero()), span)?;
-        let cond_bb = self.append_block("forin.cond");
-        let body_bb = self.append_block("forin.body");
-        let incr_bb = self.append_block("forin.incr");
-        let end_bb = self.append_block("forin.end");
-        be(self.builder.build_unconditional_branch(cond_bb), span)?;
-        self.builder.position_at_end(cond_bb);
-        let idx = be(self.builder.build_load(i64t, idx_slot, "idx"), span)?.into_int_value();
-        let has = be(
-            self.builder.build_int_compare(IntPredicate::SLT, idx, count, "forin.has"),
-            span,
-        )?;
-        be(self.builder.build_conditional_branch(has, body_bb, end_bb), span)?;
-        self.builder.position_at_end(body_bb);
-        let value = TVal::plain(Type::Int64, Val::Scalar(idx.into()));
-        self.store_var(&var, value, span)?;
-        self.bind_loop_pattern(pattern, &var, span)?;
-        self.loop_stack.push(LoopCtx {
-            break_bb: end_bb,
-            continue_bb: incr_bb,
-            var_depth: self.var_scopes.len(),
-            // Temps created so far include the iterable itself,
-            // which must live for the whole loop: break/continue
-            // release only what the body creates from here on.
-            temp_mark: self.temps.len(),
-            is_switch: false,
-        });
-        let result = self.gen_stmt(body);
-        self.loop_stack.pop();
-        result?;
-        if !self.terminated() {
-            be(self.builder.build_unconditional_branch(incr_bb), span)?;
-        }
-        self.builder.position_at_end(incr_bb);
-        let idx = be(self.builder.build_load(i64t, idx_slot, "idx"), span)?.into_int_value();
-        let next = be(self.builder.build_int_add(idx, i64t.const_int(1, false), "next"), span)?;
-        be(self.builder.build_store(idx_slot, next), span)?;
-        be(self.builder.build_unconditional_branch(cond_bb), span)?;
-        self.builder.position_at_end(end_bb);
-        self.finish_for_each_scope(pushed, &var, span)
-    }
 
-    fn gen_for_each_string(
-        &mut self,
-        ptr: PointerValue<'ctx>,
-        len: IntValue<'ctx>,
-        head: &'ast ForEachHead,
-        body: &'ast Stmt,
-        span: Span,
-    ) -> GResult<()> {
-        let i64t = self.context.i64_type();
-        let (pushed, var, pattern) = self.for_each_target(head, &Type::Char32, span)?;
-        let pos_slot = self.entry_alloca(i64t.into(), "foreach.pos", span)?;
-        be(self.builder.build_store(pos_slot, i64t.const_zero()), span)?;
-        let cp_slot = self.entry_alloca(self.context.i32_type().into(), "foreach.cp", span)?;
-        let next_slot = self.entry_alloca(i64t.into(), "foreach.next", span)?;
-        let cond_bb = self.append_block("foreach.cond");
-        let body_bb = self.append_block("foreach.body");
-        let end_bb = self.append_block("foreach.end");
-        be(self.builder.build_unconditional_branch(cond_bb), span)?;
-        self.builder.position_at_end(cond_bb);
-        let pos = be(self.builder.build_load(i64t, pos_slot, "pos"), span)?.into_int_value();
-        let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
-        let i64bt: BasicTypeEnum<'ctx> = i64t.into();
-        let ok = self
-            .call_runtime(
-                "eris_str_char_iter",
-                Some(self.context.i8_type().into()),
-                &[pt, i64bt, i64bt, pt, pt],
-                &[ptr.into(), len.into(), pos.into(), cp_slot.into(), next_slot.into()],
-                span,
-            )?
-            .unwrap()
-            .into_int_value();
-        let has = be(
-            self.builder.build_int_compare(IntPredicate::NE, ok, self.context.i8_type().const_zero(), "foreach.has"),
-            span,
-        )?;
-        be(self.builder.build_conditional_branch(has, body_bb, end_bb), span)?;
-        self.builder.position_at_end(body_bb);
-        let cp = be(self.builder.build_load(self.context.i32_type(), cp_slot, "cp"), span)?.into_int_value();
-        let value = TVal::plain(Type::Char32, Val::Scalar(cp.into()));
-        self.store_var(&var, value, span)?;
-        self.bind_loop_pattern(pattern, &var, span)?;
-        self.loop_stack.push(LoopCtx {
-            break_bb: end_bb,
-            continue_bb: cond_bb,
-            var_depth: self.var_scopes.len(),
-            // Temps created so far include the iterable itself,
-            // which must live for the whole loop: break/continue
-            // release only what the body creates from here on.
-            temp_mark: self.temps.len(),
-            is_switch: false,
-        });
-        let result = self.gen_stmt(body);
-        self.loop_stack.pop();
-        result?;
-        if !self.terminated() {
-            let next = be(self.builder.build_load(i64t, next_slot, "next"), span)?.into_int_value();
-            be(self.builder.build_store(pos_slot, next), span)?;
-            be(self.builder.build_unconditional_branch(cond_bb), span)?;
-        }
-        self.builder.position_at_end(end_bb);
-        self.finish_for_each_scope(pushed, &var, span)
-    }
 
     // ------------------------------------------------------------------
     // Variable declarations
     // ------------------------------------------------------------------
 
-    fn gen_var_decl(&mut self, decl: &'ast VariableDeclaration) -> GResult<()> {
-        for declarator in &decl.declarations {
-            self.gen_var_declarator(decl, declarator)?;
-        }
-        Ok(())
-    }
 
-    fn gen_var_declarator(
-        &mut self,
-        decl: &'ast VariableDeclaration,
-        declarator: &'ast eris_parser::VariableDeclarator,
-    ) -> GResult<()> {
-        let ty = self.declared_var_type(decl, declarator)?;
-        self.check_supported_type(&ty, declarator.span)?;
-        match &declarator.pattern {
-            Pattern::Identifier(ident) => {
-                let var = self.declare_var(&ident.name, &ty, declarator.span)?;
-                if let Some(init) = &declarator.init {
-                    let value = self.gen_expr(init)?;
-                    self.store_var(&var, value, declarator.span)?;
-                }
-                self.var_scopes
-                    .last_mut()
-                    .unwrap()
-                    .insert(ident.name.clone(), var);
-                Ok(())
-            }
-            pattern => {
-                let value = match &declarator.init {
-                    Some(init) => self.gen_expr(init)?,
-                    None => self.zero_val(&ty),
-                };
-                let value = self.convert(value, &ty, declarator.span)?;
-                self.bind_pattern_value(pattern, value, declarator.span)
-            }
-        }
-    }
 
-    /// Create a fresh variable (zero-initialised), boxed into a
-    /// capture cell when the current function boxes it.
-    fn declare_var(
-        &mut self,
-        name: &str,
-        ty: &Type,
-        span: Span,
-    ) -> GResult<VarInfo<'ctx>> {
-        if self.boxed_vars.contains(name) {
-            let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
-            let cell = self
-                .call_runtime("eris_cell_new", Some(pt), &[], &[], span)?
-                .unwrap()
-                .into_pointer_value();
-            return Ok(VarInfo::boxed(ty.clone(), cell));
-        }
-        let var = self.make_var_slots(ty, name, span, None)?;
-        let zero = self.zero_val(ty);
-        self.store_raw(&var, &zero, span)?;
-        Ok(var)
-    }
 
-    /// Bind `value` (an owned temporary) to the variables of a
-    /// destructuring pattern, declaring them in the current scope.
-    fn bind_pattern_value(
-        &mut self,
-        pattern: &'ast Pattern,
-        value: TVal<'ctx>,
-        span: Span,
-    ) -> GResult<()> {
-        match pattern {
-            Pattern::Identifier(ident) => {
-                let var = self.declare_var(&ident.name, &value.ty, span)?;
-                self.store_var(&var, value, span)?;
-                self.var_scopes
-                    .last_mut()
-                    .unwrap()
-                    .insert(ident.name.clone(), var);
-                Ok(())
-            }
-            Pattern::Array(elements) => {
-                let source_ty = value.ty.clone();
-                match &source_ty {
-                    Type::Array(elem) => {
-                        let elem = (**elem).clone();
-                        let arr = self.expect_heap(&value, span)?;
-                        let len = self.load_u64_at(arr, ARR_LEN_OFF, span)?;
-                        for (i, element) in elements.iter().enumerate() {
-                            match element {
-                                PatternElem::Hole => {}
-                                PatternElem::Rest(inner) => {
-                                    let rest = self.array_rest(arr, len, i as i64, &elem, span)?;
-                                    self.bind_pattern_value(inner, rest, span)?;
-                                }
-                                PatternElem::Pattern { pattern, default } => {
-                                    let idx = self
-                                        .context
-                                        .i64_type()
-                                        .const_int(i as u64, false);
-                                    let piece = if matches!(&elem, Type::Nullable(_)) {
-                                        // Out-of-range reads null.
-                                        let in_range = be(
-                                            self.builder.build_int_compare(
-                                                IntPredicate::SLT,
-                                                idx,
-                                                len,
-                                                "destr.inrange",
-                                            ),
-                                            span,
-                                        )?;
-                                        let slots =
-                                            self.leaf_slots(&elem, "destr", span)?;
-                                        let some_bb = self.append_block("destr.some");
-                                        let none_bb = self.append_block("destr.none");
-                                        let end_bb = self.append_block("destr.end");
-                                        be(
-                                            self.builder
-                                                .build_conditional_branch(in_range, some_bb, none_bb),
-                                            span,
-                                        )?;
-                                        self.builder.position_at_end(some_bb);
-                                        let elem_ptr =
-                                            self.array_elem_ptr(arr, idx, &elem, span)?;
-                                        let v = self
-                                            .load_element(&elem, elem_ptr, true, span)?;
-                                        self.store_leaves(&slots, &v.val, span)?;
-                                        be(
-                                            self.builder.build_unconditional_branch(end_bb),
-                                            span,
-                                        )?;
-                                        self.builder.position_at_end(none_bb);
-                                        let zero = self.zero_val(&elem);
-                                        self.store_leaves(&slots, &zero.val, span)?;
-                                        be(
-                                            self.builder.build_unconditional_branch(end_bb),
-                                            span,
-                                        )?;
-                                        self.builder.position_at_end(end_bb);
-                                        self.load_result_slots(&slots, &elem, span)?
-                                    } else {
-                                        self.array_bounds_check(arr, idx, span)?;
-                                        let elem_ptr =
-                                            self.array_elem_ptr(arr, idx, &elem, span)?;
-                                        let v = self
-                                            .load_element(&elem, elem_ptr, true, span)?;
-                                        self.reg_temp(v)
-                                    };
-                                    self.bind_pattern_piece(pattern, piece, default.as_ref(), span)?;
-                                }
-                            }
-                        }
-                    }
-                    Type::Tuple(items) => {
-                        let items = items.clone();
-                        let obj = self.expect_heap(&value, span)?;
-                        let key = self.layout_key_for(&source_ty, span)?;
-                        let layout = self.layouts.get(&key).cloned().unwrap();
-                        for (i, element) in elements.iter().enumerate() {
-                            match element {
-                                PatternElem::Hole => {}
-                                PatternElem::Rest(inner) => {
-                                    let rest_ty =
-                                        Type::Tuple(items[i.min(items.len())..].to_vec());
-                                    let rest_key = self.layout_key_for(&rest_ty, span)?;
-                                    let rest_layout =
-                                        self.layouts.get(&rest_key).cloned().unwrap();
-                                    let rest_obj = self.struct_alloc(&rest_key, span)?;
-                                    for (j, field) in rest_layout.fields.iter().enumerate() {
-                                        let source_field = &layout.fields[i + j];
-                                        let piece =
-                                            self.load_field(obj, source_field, span)?;
-                                        self.store_field(rest_obj, field, piece, span)?;
-                                    }
-                                    let rest = TVal::plain(rest_ty, Val::Heap(rest_obj));
-                                    let rest = self.reg_temp(rest);
-                                    self.bind_pattern_value(inner, rest, span)?;
-                                }
-                                PatternElem::Pattern { pattern, default } => {
-                                    let field = &layout.fields[i];
-                                    let piece = self.load_field(obj, field, span)?;
-                                    self.bind_pattern_piece(pattern, piece, default.as_ref(), span)?;
-                                }
-                            }
-                        }
-                    }
-                    _ => return err(span, format!("cannot destructure a value of type `{source_ty}`")),
-                }
-                // The source value's own reference ends here; the
-                // pieces hold their own.
-                self.consume_temp(&value);
-                self.release_val(&value, span)
-            }
-            Pattern::Object(properties) => {
-                let source_ty = value.ty.clone();
-                let mut used: std::collections::HashSet<String> = Default::default();
-                for property in properties {
-                    match property {
-                        PatternProp::Field { key, pattern, default, .. } => {
-                            used.insert(key.clone());
-                            let piece = self.load_named_field(&value, key, span)?;
-                            self.bind_pattern_piece(pattern, piece, default.as_ref(), span)?;
-                        }
-                        PatternProp::Rest(ident) => {
-                            let Type::Object(fields) = &source_ty else {
-                                return unsupported(
-                                    span,
-                                    "object rest patterns on class/interface values",
-                                );
-                            };
-                            let rest_fields: Vec<(String, Type)> = fields
-                                .iter()
-                                .filter(|(name, _)| !used.contains(name))
-                                .cloned()
-                                .collect();
-                            let rest_ty = Type::object(rest_fields);
-                            let source_obj = self.expect_heap(&value, span)?;
-                            let source_key = self.layout_key_for(&source_ty, span)?;
-                            let source_layout =
-                                self.layouts.get(&source_key).cloned().unwrap();
-                            let rest_key = self.layout_key_for(&rest_ty, span)?;
-                            let rest_layout =
-                                self.layouts.get(&rest_key).cloned().unwrap();
-                            let rest_obj = self.struct_alloc(&rest_key, span)?;
-                            for field in &rest_layout.fields {
-                                let source_field = source_layout
-                                    .fields
-                                    .iter()
-                                    .find(|f| f.name == field.name)
-                                    .unwrap();
-                                let piece = self.load_field(source_obj, source_field, span)?;
-                                self.store_field(rest_obj, field, piece, span)?;
-                            }
-                            let rest = TVal::plain(rest_ty, Val::Heap(rest_obj));
-                            let rest = self.reg_temp(rest);
-                            let var = self.declare_var(&ident.name, &rest.ty, span)?;
-                            self.store_var(&var, rest, span)?;
-                            self.var_scopes
-                                .last_mut()
-                                .unwrap()
-                                .insert(ident.name.clone(), var);
-                        }
-                    }
-                }
-                self.consume_temp(&value);
-                self.release_val(&value, span)
-            }
-        }
-    }
 
-    /// Bind one destructured piece, applying its default when the
-    /// piece is absent (a null nullable).
-    fn bind_pattern_piece(
-        &mut self,
-        pattern: &'ast Pattern,
-        piece: TVal<'ctx>,
-        default: Option<&'ast Expr>,
-        span: Span,
-    ) -> GResult<()> {
-        let Some(default) = default else {
-            return self.bind_pattern_value(pattern, piece, span);
-        };
-        if !matches!(piece.ty, Type::Nullable(_)) {
-            return self.bind_pattern_value(pattern, piece, span);
-        }
-        let inner_ty = unwrap_type(&piece.ty);
-        let present = self.nullable_present(&piece, span)?;
-        let slots = self.leaf_slots(&inner_ty, "destr.def", span)?;
-        let some_bb = self.append_block("destr.def.some");
-        let none_bb = self.append_block("destr.def.none");
-        let end_bb = self.append_block("destr.def.end");
-        be(self.builder.build_conditional_branch(present, some_bb, none_bb), span)?;
-        self.builder.position_at_end(some_bb);
-        let unwrapped = self.unwrap_nullable(piece.clone(), &inner_ty);
-        self.store_leaves(&slots, &unwrapped.val, span)?;
-        be(self.builder.build_unconditional_branch(end_bb), span)?;
-        self.builder.position_at_end(none_bb);
-        let fallback = self.gen_expr(default)?;
-        let fallback = self.convert(fallback, &inner_ty, span)?;
-        self.store_leaves(&slots, &fallback.val, span)?;
-        if !self.terminated() {
-            be(self.builder.build_unconditional_branch(end_bb), span)?;
-        }
-        self.builder.position_at_end(end_bb);
-        let value = self.load_result_slots(&slots, &inner_ty, span)?;
-        self.bind_pattern_value(pattern, value, span)
-    }
 
     /// Build the array of elements from index `from` on (rest
     /// destructuring).
@@ -5153,156 +2718,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
 // ======================================================================
 
 impl<'ctx, 'ast> Gen<'ctx, 'ast> {
-    fn gen_expr(&mut self, expr: &'ast Expr) -> GResult<TVal<'ctx>> {
-        match &expr.kind {
-            ExprKind::Literal(lit) => self.gen_literal(lit, expr),
-            ExprKind::Identifier(ident) => {
-                if let Some(var) = self.lookup_var(&ident.name) {
-                    let v = self.load_var(&var, expr.span)?;
-                    let v = self.reg_temp(v);
-                    let static_ty = self.expr_ty(expr);
-                    return self.adjust_static(v, &static_ty, expr.span);
-                }
-                if let Some(info) = self.lookup_fn(&ident.name) {
-                    return self.gen_fn_value(&info, expr.span);
-                }
-                err(expr.span, format!("unknown identifier `{}`", ident.name))
-            }
-            ExprKind::This => {
-                let Some(var) = self.lookup_var("this") else {
-                    return err(expr.span, "`this` is not available here".to_string());
-                };
-                let v = self.load_var(&var, expr.span)?;
-                Ok(self.reg_temp(v))
-            }
-            ExprKind::Super => err(
-                expr.span,
-                "`super` is only meaningful as a call or member target".to_string(),
-            ),
-            ExprKind::Array(elements) => self.gen_array_literal(elements, expr),
-            ExprKind::Object(properties) => self.gen_object_literal(properties, expr),
-            ExprKind::Function(f) => self.gen_closure_value(f, expr),
-            ExprKind::ArrowFunction { .. } => {
-                let owned = Box::leak(Box::new(arrow_to_function(expr)));
-                self.gen_closure_value(owned, expr)
-            }
-            ExprKind::Template { parts, expressions } => {
-                let mut acc: Option<TVal<'ctx>> = None;
-                for (i, part) in parts.iter().enumerate() {
-                    let part_val = TVal::plain(
-                        Type::String,
-                        Val::Heap(self.string_literal(part)),
-                    );
-                    let part_val = self.reg_temp(part_val);
-                    acc = Some(match acc {
-                        None => part_val,
-                        Some(prev) => self.str_concat(prev, part_val, expr.span)?,
-                    });
-                    if i < expressions.len() {
-                        let value = self.gen_expr(&expressions[i])?;
-                        let text = self.to_string_val(value, expr.span)?;
-                        acc = Some(self.str_concat(acc.take().unwrap(), text, expr.span)?);
-                    }
-                }
-                match acc {
-                    Some(v) => Ok(v),
-                    None => {
-                        let v = TVal::plain(Type::String, Val::Heap(self.string_literal("")));
-                        Ok(self.reg_temp(v))
-                    }
-                }
-            }
-            ExprKind::Unary { operator, argument } => self.gen_unary(*operator, argument, expr.span),
-            ExprKind::Update { operator, argument, prefix } => {
-                self.gen_update(*operator, argument, *prefix, expr.span)
-            }
-            ExprKind::Binary { operator, left, right } => {
-                self.gen_binary(*operator, left, right, expr)
-            }
-            ExprKind::Logical { operator, left, right } => {
-                self.gen_logical(*operator, left, right, expr)
-            }
-            ExprKind::Assignment { operator, target, value } => {
-                self.gen_assignment(*operator, target, value, expr.span)
-            }
-            ExprKind::Conditional { condition: test, consequent, alternate } => {
-                let mark = self.temps.len();
-                let cond = self.gen_expr(test)?;
-                let cond = self.expect_int(&cond, test.span)?;
-                self.release_temps_from(mark, test.span)?;
-                let result_ty = self.expr_ty(expr);
-                let slots = self.leaf_slots(&result_ty, "cond", expr.span)?;
-                let then_bb = self.append_block("cond.then");
-                let else_bb = self.append_block("cond.else");
-                let end_bb = self.append_block("cond.end");
-                be(self.builder.build_conditional_branch(cond, then_bb, else_bb), expr.span)?;
-                self.builder.position_at_end(then_bb);
-                let mark = self.temps.len();
-                let v = self.gen_expr(consequent)?;
-                self.store_branch_result(&slots, &result_ty, v, mark, expr.span)?;
-                if !self.terminated() {
-                    be(self.builder.build_unconditional_branch(end_bb), expr.span)?;
-                }
-                self.builder.position_at_end(else_bb);
-                let mark = self.temps.len();
-                let v = self.gen_expr(alternate)?;
-                self.store_branch_result(&slots, &result_ty, v, mark, expr.span)?;
-                if !self.terminated() {
-                    be(self.builder.build_unconditional_branch(end_bb), expr.span)?;
-                }
-                self.builder.position_at_end(end_bb);
-                let v = self.load_result_slots_owned(&slots, &result_ty, expr.span)?;
-                Ok(v)
-            }
-            ExprKind::Call { callee, type_args: _, arguments, optional } => {
-                self.gen_call(callee, arguments, *optional, expr)
-            }
-            ExprKind::Member { object, property, optional } => {
-                let v = self.gen_member(object, property, *optional, expr)?;
-                let static_ty = self.expr_ty(expr);
-                self.adjust_static(v, &static_ty, expr.span)
-            }
-            ExprKind::New { callee, type_args, arguments } => {
-                self.gen_new(callee, type_args, arguments.as_deref(), expr)
-            }
-        }
-    }
 
-    fn gen_literal(&mut self, lit: &Literal, expr: &'ast Expr) -> GResult<TVal<'ctx>> {
-        // NOTE: literals generate at their natural type; the consuming
-        // construct converts to the context type the checker chose
-        // (the span-keyed expr_types map is unreliable for literals,
-        // which share their start offset with enclosing expressions).
-        match lit {
-            Literal::Int(raw) => {
-                let value = parse_int_literal(raw);
-                Ok(TVal::plain(
-                    Type::Int64,
-                    Val::Scalar(self.context.i64_type().const_int(value as u64, false).into()),
-                ))
-            }
-            Literal::Float(raw) => {
-                let cleaned: String = raw.chars().filter(|c| *c != '_').collect();
-                let value: f64 = cleaned.parse().unwrap_or(0.0);
-                Ok(TVal::plain(
-                    Type::Float64,
-                    Val::Scalar(self.context.f64_type().const_float(value).into()),
-                ))
-            }
-            Literal::String(raw) => {
-                let v = TVal::plain(Type::String, Val::Heap(self.string_literal(raw)));
-                Ok(self.reg_temp(v))
-            }
-            Literal::Bool(b) => Ok(TVal::plain(
-                Type::Bool,
-                Val::Scalar(self.context.bool_type().const_int(*b as u64, false).into()),
-            )),
-            Literal::Null => Ok(TVal::plain(
-                Type::Null,
-                Val::Scalar(self.context.i64_type().const_zero().into()),
-            )),
-        }
-    }
 
     // ------------------------------------------------------------------
     // String helpers
@@ -5554,145 +2970,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
     // Unary / update
     // ------------------------------------------------------------------
 
-    fn gen_unary(&mut self, operator: UnaryOperator, argument: &'ast Expr, span: Span) -> GResult<TVal<'ctx>> {
-        match operator {
-            UnaryOperator::TypeOf => {
-                let v = self.gen_expr(argument)?;
-                let name = match &v.ty {
-                    t if is_int(t) || matches!(t, Type::Float32 | Type::Float64) => "number",
-                    Type::Bool => "boolean",
-                    t if is_stringy(t) => "string",
-                    Type::Null => "object",
-                    Type::Array(_) | Type::Error => "object",
-                    Type::Nullable(inner) => {
-                        // Runtime-dependent: null -> "object", a present
-                        // value -> the inner type's name.
-                        let inner_ref: &Type = inner;
-                        let inner_name = match inner_ref {
-                            t if is_int(t) || matches!(t, Type::Float32 | Type::Float64) => "number",
-                            Type::Bool => "boolean",
-                            t if is_stringy(t) => "string",
-                            _ => "object",
-                        };
-                        let present = self.nullable_present(&v, span)?;
-                        let slots = self.leaf_slots(&Type::String, "typeof", span)?;
-                        let some_bb = self.append_block("typeof.some");
-                        let none_bb = self.append_block("typeof.none");
-                        let end_bb = self.append_block("typeof.end");
-                        be(self.builder.build_conditional_branch(present, some_bb, none_bb), span)?;
-                        self.builder.position_at_end(some_bb);
-                        let s = self.string_literal(inner_name);
-                        self.store_leaves(&slots, &Val::Heap(s), span)?;
-                        be(self.builder.build_unconditional_branch(end_bb), span)?;
-                        self.builder.position_at_end(none_bb);
-                        let s = self.string_literal("object");
-                        self.store_leaves(&slots, &Val::Heap(s), span)?;
-                        be(self.builder.build_unconditional_branch(end_bb), span)?;
-                        self.builder.position_at_end(end_bb);
-                        let obj = be(self.builder.build_load(self.ptr_type(), slots[0], "typeof.out"), span)?
-                            .into_pointer_value();
-                        self.call_retain(obj, span)?;
-                        let out = TVal::plain(Type::String, Val::Heap(obj));
-                        return Ok(self.reg_temp(out));
-                    }
-                    _ => "undefined",
-                };
-                let out = TVal::plain(Type::String, Val::Heap(self.string_literal(name)));
-                Ok(self.reg_temp(out))
-            }
-            UnaryOperator::Delete => unsupported(span, "`delete`"),
-            UnaryOperator::Void => unsupported(span, "`void`"),
-            UnaryOperator::Await => unsupported(span, "`await` (Phase 8)"),
-            UnaryOperator::Not => {
-                let v = self.gen_expr(argument)?;
-                let b = self.expect_int(&v, span)?;
-                let zero = b.get_type().const_zero();
-                let r = be(self.builder.build_int_compare(IntPredicate::EQ, b, zero, "not"), span)?;
-                Ok(TVal::plain(Type::Bool, Val::Scalar(r.into())))
-            }
-            UnaryOperator::BitNot => {
-                let v = self.gen_expr(argument)?;
-                let x = self.expect_scalar(&v, span)?.into_int_value();
-                let r = be(self.builder.build_not(x, "bitnot"), span)?;
-                Ok(TVal::plain(v.ty.clone(), Val::Scalar(r.into())))
-            }
-            UnaryOperator::Positive => {
-                let v = self.gen_expr(argument)?;
-                if !is_numeric(&v.ty) {
-                    return err(span, "unary `+` needs a number");
-                }
-                Ok(v)
-            }
-            UnaryOperator::Negate => {
-                let v = self.gen_expr(argument)?;
-                match v.val.clone() {
-                    Val::Scalar(BasicValueEnum::IntValue(x)) => {
-                        let r = be(self.builder.build_int_neg(x, "neg"), span)?;
-                        Ok(TVal::plain(v.ty.clone(), Val::Scalar(r.into())))
-                    }
-                    Val::Scalar(BasicValueEnum::FloatValue(x)) => {
-                        let r = be(self.builder.build_float_neg(x, "neg"), span)?;
-                        Ok(TVal::plain(v.ty.clone(), Val::Scalar(r.into())))
-                    }
-                    _ => err(span, "unary `-` needs a number"),
-                }
-            }
-        }
-    }
 
-    fn gen_update(
-        &mut self,
-        operator: UpdateOperator,
-        argument: &'ast Expr,
-        prefix: bool,
-        span: Span,
-    ) -> GResult<TVal<'ctx>> {
-        let delta = match operator {
-            UpdateOperator::Increment => 1i64,
-            UpdateOperator::Decrement => -1i64,
-        };
-        match &argument.kind {
-            ExprKind::Identifier(ident) => {
-                let Some(var) = self.lookup_var(&ident.name) else {
-                    return err(span, format!("unknown identifier `{}`", ident.name));
-                };
-                let ty = var.ty.clone();
-                let old = self.load_var(&var, span)?;
-                let new = self.bumped(&old, delta, span)?;
-                self.store_var(&var, new.clone(), span)?;
-                Ok(if prefix { new } else { old })
-            }
-            ExprKind::Member { object, property, optional: false } => {
-                if let MemberProperty::Computed(index_expr) = property {
-                    let obj = self.gen_expr(object)?;
-                    let Type::Array(elem) = obj.ty.clone() else {
-                        return unsupported(span, "`++`/`--` on this target");
-                    };
-                    let arr = self.expect_heap(&obj, span)?;
-                    let idx_v = self.gen_expr(index_expr)?;
-                    let idx = self.expect_scalar(&idx_v, span)?.into_int_value();
-                    let idx = self.to_i64(idx, &idx_v.ty, span)?;
-                    self.array_bounds_check(arr, idx, span)?;
-                    let elem_ptr = self.array_elem_ptr(arr, idx, &elem, span)?;
-                    let old = self.load_element(&elem, elem_ptr, false, span)?;
-                    let new = self.bumped(&old, delta, span)?;
-                    self.store_element(&elem, elem_ptr, &new, false, span)?;
-                    return Ok(if prefix { new } else { old });
-                }
-                if let MemberProperty::Identifier(name) = property {
-                    let obj = self.gen_expr(object)?;
-                    if matches!(obj.ty, Type::Object(_) | Type::Tuple(_) | Type::Named(..)) {
-                        let old = self.load_named_field(&obj, &name.name, span)?;
-                        let new = self.bumped(&old, delta, span)?;
-                        self.store_named_field(&obj, &name.name, new.clone(), span)?;
-                        return Ok(if prefix { new } else { old });
-                    }
-                }
-                unsupported(span, "`++`/`--` on this target")
-            }
-            _ => err(span, "`++`/`--` needs an assignable target"),
-        }
-    }
 
     /// `value + delta` for ++/-- (delta is +1 or -1).
     fn bumped(&mut self, value: &TVal<'ctx>, delta: i64, span: Span) -> GResult<TVal<'ctx>> {
@@ -5715,102 +2993,6 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
     // Array literals
     // ------------------------------------------------------------------
 
-    fn gen_array_literal(
-        &mut self,
-        elements: &'ast [ArrayElement],
-        expr: &'ast Expr,
-    ) -> GResult<TVal<'ctx>> {
-        let span = expr.span;
-        // A tuple literal when the checker typed the expression as a
-        // tuple: a fixed heterogeneous shape struct.
-        if let Type::Tuple(field_tys) = self.expr_ty(expr) {
-            let mut fields: Vec<(String, TVal<'ctx>)> = Vec::new();
-            for (i, element) in elements.iter().enumerate() {
-                let ArrayElement::Expression(e) = element else {
-                    return unsupported(span, "spread elements in a tuple literal");
-                };
-                let v = self.gen_expr(e)?;
-                let v = self.convert(v, &field_tys[i], span)?;
-                fields.push((i.to_string(), v));
-            }
-            let tuple_ty = Type::Tuple(field_tys);
-            return self.build_shape(&tuple_ty, &fields, span);
-        }
-        // Element type: the checker's type for the whole literal when
-        // available, else the type of the first element seen.
-        let mut elem_ty: Option<Type> = match self.expr_ty(expr) {
-            Type::Array(elem) => Some(*elem),
-            _ => None,
-        };
-        let mut arr: Option<PointerValue<'ctx>> = None;
-        for element in elements {
-            match element {
-                ArrayElement::Expression(e) => {
-                    let v = self.gen_expr(e)?;
-                    if elem_ty.is_none() {
-                        elem_ty = Some(v.ty.clone());
-                    }
-                    let elem_ty = elem_ty.clone().unwrap();
-                    if arr.is_none() {
-                        arr = Some(self.new_array(&elem_ty, span)?);
-                    }
-                    self.array_push_value(arr.unwrap(), &elem_ty, &v, span)?;
-                }
-                ArrayElement::Spread(source) => {
-                    let v = self.gen_expr(source)?;
-                    let Type::Array(source_elem) = v.ty.clone() else {
-                        return err(span, "a spread element must be an array".to_string());
-                    };
-                    let source_elem = (*source_elem).clone();
-                    if elem_ty.is_none() {
-                        elem_ty = Some(source_elem.clone());
-                    }
-                    let elem_ty = elem_ty.clone().unwrap();
-                    if arr.is_none() {
-                        arr = Some(self.new_array(&elem_ty, span)?);
-                    }
-                    let arr = arr.unwrap();
-                    let src_arr = self.expect_heap(&v, span)?;
-                    if source_elem == elem_ty {
-                        self.array_extend(arr, src_arr, &elem_ty, span)?;
-                    } else {
-                        // Element-wise copy with conversion.
-                        let len = self.load_u64_at(src_arr, ARR_LEN_OFF, span)?;
-                        let i64ty = self.context.i64_type();
-                        let idx_slot = self.entry_alloca(i64ty.into(), "litspread.i", span)?;
-                        be(self.builder.build_store(idx_slot, i64ty.const_zero()), span)?;
-                        let cond_bb = self.append_block("litspread.cond");
-                        let body_bb = self.append_block("litspread.body");
-                        let end_bb = self.append_block("litspread.end");
-                        be(self.builder.build_unconditional_branch(cond_bb), span)?;
-                        self.builder.position_at_end(cond_bb);
-                        let i = be(self.builder.build_load(i64ty, idx_slot, "i"), span)?.into_int_value();
-                        let has = be(self.builder.build_int_compare(IntPredicate::SLT, i, len, "litspread.has"), span)?;
-                        be(self.builder.build_conditional_branch(has, body_bb, end_bb), span)?;
-                        self.builder.position_at_end(body_bb);
-                        let ep = self.array_elem_ptr(src_arr, i, &source_elem, span)?;
-                        let piece = self.load_element(&source_elem, ep, true, span)?;
-                        self.array_push_value(arr, &elem_ty, &piece, span)?;
-                        self.release_val(&piece, span)?;
-                        let next = be(self.builder.build_int_add(i, i64ty.const_int(1, false), "next"), span)?;
-                        be(self.builder.build_store(idx_slot, next), span)?;
-                        be(self.builder.build_unconditional_branch(cond_bb), span)?;
-                        self.builder.position_at_end(end_bb);
-                    }
-                }
-            }
-        }
-        let Some(elem_ty) = elem_ty else {
-            return err(span, "cannot infer the element type of an empty array literal");
-        };
-        self.check_supported_type(&Type::Array(Box::new(elem_ty.clone())), span)?;
-        let arr = match arr {
-            Some(arr) => arr,
-            None => self.new_array(&elem_ty, span)?,
-        };
-        let value = TVal::plain(Type::Array(Box::new(elem_ty)), Val::Heap(arr));
-        Ok(self.reg_temp(value))
-    }
 }
 
 // ======================================================================
@@ -5840,332 +3022,25 @@ fn member_result_type(obj_ty: &Type, property: &MemberProperty) -> Option<Type> 
 }
 
 impl<'ctx, 'ast> Gen<'ctx, 'ast> {
-    fn gen_member(
-        &mut self,
-        object: &'ast Expr,
-        property: &'ast MemberProperty,
-        optional: bool,
-        expr: &'ast Expr,
-    ) -> GResult<TVal<'ctx>> {
-        let span = expr.span;
-        // Static member access through a class name (the class name
-        // is not a value): `Counter.count`, `Counter.bump` as a value.
-        if let ExprKind::Identifier(ident) = &object.kind {
-            if self.lookup_var(&ident.name).is_none()
-                && self.lookup_fn(&ident.name).is_none()
-                && self.class_decls.contains_key(&ident.name)
-            {
-                if let MemberProperty::Identifier(prop) = property {
-                    let key = (ident.name.clone(), prop.name.clone());
-                    if let Some(var) = self.static_fields.get(&key).cloned() {
-                        let v = self.load_var(&var, span)?;
-                        return Ok(self.reg_temp(v));
-                    }
-                    if let Some(info) = self.find_static_fn(&ident.name, &prop.name) {
-                        return self.gen_fn_value(&info, span);
-                    }
-                }
-                return unsupported(span, "this static member");
-            }
-        }
-        // `Math.PI` / `Math.E` are plain constants.
-        if let ExprKind::Identifier(ident) = &object.kind {
-            if ident.name == "Math" && self.lookup_var("Math").is_none() {
-                if let MemberProperty::Identifier(prop) = property {
-                    let value = match prop.name.as_str() {
-                        "PI" => Some(std::f64::consts::PI),
-                        "E" => Some(std::f64::consts::E),
-                        _ => None,
-                    };
-                    if let Some(value) = value {
-                        let v = self.context.f64_type().const_float(value);
-                        return Ok(TVal::plain(Type::Float64, Val::Scalar(v.into())));
-                    }
-                }
-                return unsupported(span, "`Math` members other than calls and the PI/E constants");
-            }
-        }
-        let obj = self.gen_expr(object)?;
-        if optional {
-            let Type::Nullable(inner) = obj.ty.clone() else {
-                // Not actually nullable: plain access.
-                return self.gen_member_on(obj, property, expr);
-            };
-            // The result of an optional chain is the member's type
-            // wrapped in Nullable. It is derived from the value the
-            // some-branch actually produces (result slots are entry
-            // allocas and can be created here): the checker's
-            // expr_ty for a member expression is unreliable, since
-            // the member shares its span start with enclosing
-            // expressions such as the `??` it feeds.
-            let present = self.nullable_present(&obj, expr.span)?;
-            let some_bb = self.append_block("opt.some");
-            let none_bb = self.append_block("opt.none");
-            let end_bb = self.append_block("opt.end");
-            be(self.builder.build_conditional_branch(present, some_bb, none_bb), expr.span)?;
-            self.builder.position_at_end(some_bb);
-            let mark = self.temps.len();
-            let unwrapped = self.unwrap_nullable(obj, &inner);
-            let v = self.gen_member_on(unwrapped, property, expr)?;
-            let result_ty = if matches!(v.ty, Type::Nullable(_)) {
-                v.ty.clone()
-            } else {
-                Type::nullable(v.ty.clone())
-            };
-            let slots = self.leaf_slots(&result_ty, "opt", expr.span)?;
-            self.store_branch_result(&slots, &result_ty, v, mark, expr.span)?;
-            if !self.terminated() {
-                be(self.builder.build_unconditional_branch(end_bb), expr.span)?;
-            }
-            self.builder.position_at_end(none_bb);
-            let absent = self.zero_val(&result_ty);
-            self.store_leaves(&slots, &absent.val, expr.span)?;
-            be(self.builder.build_unconditional_branch(end_bb), expr.span)?;
-            self.builder.position_at_end(end_bb);
-            let v = self.load_result_slots_owned(&slots, &result_ty, expr.span)?;
-            return Ok(v);
-        }
-        self.gen_member_on(obj, property, expr)
-    }
 
-    fn gen_member_on(
-        &mut self,
-        obj: TVal<'ctx>,
-        property: &'ast MemberProperty,
-        expr: &'ast Expr,
-    ) -> GResult<TVal<'ctx>> {
-        let span = expr.span;
-        match property {
-            MemberProperty::Identifier(name) => match (&obj.ty, name.name.as_str()) {
-                (t, "length") if is_stringy(t) => {
-                    let n = self.str_len_chars(&obj, span)?;
-                    Ok(TVal::plain(Type::Int64, Val::Scalar(n.into())))
-                }
-                (Type::Array(_), "length") => {
-                    let arr = self.expect_heap(&obj, span)?;
-                    let n = self.load_u64_at(arr, ARR_LEN_OFF, span)?;
-                    Ok(TVal::plain(Type::Int64, Val::Scalar(n.into())))
-                }
-                (Type::Error, "message") => {
-                    let err = self.expect_heap(&obj, span)?;
-                    let msg = self.load_ptr_at(err, ERR_MSG_OFF, span)?;
-                    self.call_retain(msg, span)?;
-                    let v = TVal::plain(Type::String, Val::Heap(msg));
-                    Ok(self.reg_temp(v))
-                }
-                (Type::Error, "stack") => {
-                    let err = self.expect_heap(&obj, span)?;
-                    let stack = self.load_ptr_at(err, ERR_STACK_OFF, span)?;
-                    self.call_retain(stack, span)?;
-                    let v = TVal::plain(Type::String, Val::Heap(stack));
-                    Ok(self.reg_temp(v))
-                }
-                (Type::Map(..), "size") | (Type::Set(_), "size") => {
-                    let map = self.expect_heap(&obj, span)?;
-                    let n = self.load_u64_at(map, MAP_LEN_OFF, span)?;
-                    Ok(TVal::plain(Type::Int64, Val::Scalar(n.into())))
-                }
-                (Type::Object(_), _) | (Type::Tuple(_), _) | (Type::Named(..), _) => {
-                    if self.shape_has_field(&obj.ty, &name.name, span) {
-                        self.load_named_field(&obj, &name.name, span)
-                    } else {
-                        self.gen_bound_method_value(obj, &name.name, span)
-                    }
-                }
-                (Type::Union(_), _) => {
-                    self.gen_union_member(&obj, &name.name, expr)
-                }
-                (Type::Nullable(_), _) => {
-                    let Type::Nullable(inner) = &obj.ty else { unreachable!() };
-                    let inner = (**inner).clone();
-                    let unwrapped = self.unwrap_nullable(obj, &inner);
-                    self.gen_member_on(unwrapped, property, expr)
-                }
-                _ => unsupported(span, &format!("property `.{}` as a value", name.name)),
-            },
-            MemberProperty::Computed(index) => {
-                if let Type::Nullable(inner) = &obj.ty {
-                    let inner = (**inner).clone();
-                    let unwrapped = self.unwrap_nullable(obj, &inner);
-                    return self.gen_member_on(unwrapped, property, expr);
-                }
-                if let Type::Tuple(_) = &obj.ty {
-                    if let ExprKind::Literal(Literal::Int(raw)) = &index.kind {
-                        let name = parse_int_literal(raw).to_string();
-                        return self.load_named_field(&obj, &name, span);
-                    }
-                    return unsupported(span, "tuple indexes must be integer literals");
-                }
-                let idx = self.gen_expr(index)?;
-                let idx_ty = idx.ty.clone();
-                let idx = self.expect_scalar(&idx, span)?.into_int_value();
-                let idx = self.to_i64(idx, &idx_ty, span)?;
-                match &obj.ty {
-                    Type::Array(elem) => {
-                        let elem = (**elem).clone();
-                        let arr = self.expect_heap(&obj, span)?;
-                        self.array_bounds_check(arr, idx, span)?;
-                        let elem_ptr = self.array_elem_ptr(arr, idx, &elem, span)?;
-                        let v = self.load_element(&elem, elem_ptr, true, span)?;
-                        Ok(self.reg_temp(v))
-                    }
-                    t if is_stringy(t) => {
-                        let (ptr, len) = self.str_bytes(&obj, span)?;
-                        let count = self.str_len_chars(&obj, span)?;
-                        let neg = be(
-                            self.builder.build_int_compare(
-                                IntPredicate::SLT,
-                                idx,
-                                self.context.i64_type().const_zero(),
-                                "sidx.neg",
-                            ),
-                            span,
-                        )?;
-                        let big = be(
-                            self.builder.build_int_compare(IntPredicate::SGE, idx, count, "sidx.big"),
-                            span,
-                        )?;
-                        let oob = be(self.builder.build_or(neg, big, "sidx.oob"), span)?;
-                        let ok_bb = self.append_block("sidx.ok");
-                        let bad_bb = self.append_block("sidx.bad");
-                        be(self.builder.build_conditional_branch(oob, bad_bb, ok_bb), span)?;
-                        self.builder.position_at_end(bad_bb);
-                        self.call_throw_error("string index out of bounds", span)?;
-                        self.builder.position_at_end(ok_bb);
-                        let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
-                        let i64t: BasicTypeEnum<'ctx> = self.context.i64_type().into();
-                        let ch = self
-                            .call_runtime(
-                                "eris_str_char_at",
-                                Some(pt),
-                                &[pt, i64t, i64t],
-                                &[ptr.into(), len.into(), idx.into()],
-                                span,
-                            )?
-                            .unwrap()
-                            .into_pointer_value();
-                        let v = TVal::plain(Type::String, Val::Heap(ch));
-                        Ok(self.reg_temp(v))
-                    }
-                    _ => unsupported(span, "indexing this type"),
-                }
-            }
-        }
-    }
 
     // ------------------------------------------------------------------
     // Method calls
     // ------------------------------------------------------------------
 
-    /// If `callee` is a method call on a string/array value (or a
-    /// builtin-object call like console.log), generate it.
-    fn gen_method_call(
-        &mut self,
-        object: &'ast Expr,
-        property: &'ast MemberProperty,
-        arguments: &'ast [CallArgument],
-        optional: bool,
-        expr: &'ast Expr,
-    ) -> GResult<Option<TVal<'ctx>>> {
-        let span = expr.span;
-        let MemberProperty::Identifier(method) = property else {
-            return Ok(None);
-        };
-        let method = method.name.as_str();
-        // Builtin objects first (their "receiver" is not a value).
-        if let ExprKind::Identifier(ns) = &object.kind {
-            match ns.name.as_str() {
-                "console" => return Ok(Some(self.gen_console_call(method, arguments, span)?)),
-                "Math" => return Ok(Some(self.gen_math_call(method, arguments, span)?)),
-                "JSON" => return Ok(Some(self.gen_json_call(method, arguments, expr)?)),
-                _ => {}
-            }
-        }
-        // `super.method(...)`: static dispatch to the parent impl.
-        if matches!(object.kind, ExprKind::Super) {
-            return Ok(Some(self.gen_super_method_call(method, arguments, span)?));
-        }
-        // Static method call through a class name: `Counter.bump()`.
-        if let ExprKind::Identifier(ns) = &object.kind {
-            if self.lookup_var(&ns.name).is_none()
-                && self.lookup_fn(&ns.name).is_none()
-                && self.class_decls.contains_key(&ns.name)
-            {
-                if let Some(info) = self.find_static_fn(&ns.name, method) {
-                    return Ok(Some(self.gen_plain_call(&info, arguments, span)?));
-                }
-                let key = (ns.name.clone(), method.to_string());
-                if let Some(var) = self.static_fields.get(&key).cloned() {
-                    let v = self.load_var(&var, span)?;
-                    let v = self.reg_temp(v);
-                    return Ok(Some(self.gen_closure_call(v, arguments, span)?));
-                }
-                return err(
-                    span,
-                    format!("class `{}` has no static method `{method}`", ns.name),
-                );
-            }
-        }
-        let obj = self.gen_expr(object)?;
-        if optional {
-            let Type::Nullable(inner) = obj.ty.clone() else {
-                return self.dispatch_method(obj, method, arguments, expr).map(Some);
-            };
-            // The result type comes from the dispatched value (see
-            // gen_member): an optional call yields the method's
-            // return type wrapped in Nullable.
-            let present = self.nullable_present(&obj, span)?;
-            let some_bb = self.append_block("optcall.some");
-            let none_bb = self.append_block("optcall.none");
-            let end_bb = self.append_block("optcall.end");
-            be(self.builder.build_conditional_branch(present, some_bb, none_bb), span)?;
-            self.builder.position_at_end(some_bb);
-            let mark = self.temps.len();
-            let unwrapped = self.unwrap_nullable(obj, &inner);
-            let v = self.dispatch_method(unwrapped, method, arguments, expr)?;
-            let result_ty = if matches!(v.ty, Type::Nullable(_)) {
-                v.ty.clone()
-            } else {
-                Type::nullable(v.ty.clone())
-            };
-            let slots = self.leaf_slots(&result_ty, "optcall", span)?;
-            self.store_branch_result(&slots, &result_ty, v, mark, span)?;
-            if !self.terminated() {
-                be(self.builder.build_unconditional_branch(end_bb), span)?;
-            }
-            self.builder.position_at_end(none_bb);
-            let absent = self.zero_val(&result_ty);
-            self.store_leaves(&slots, &absent.val, span)?;
-            be(self.builder.build_unconditional_branch(end_bb), span)?;
-            self.builder.position_at_end(end_bb);
-            let v = self.load_result_slots_owned(&slots, &result_ty, span)?;
-            return Ok(Some(v));
-        }
-        self.dispatch_method(obj, method, arguments, expr).map(Some)
-    }
 
-    fn gen_args(&mut self, arguments: &'ast [CallArgument]) -> GResult<Vec<TVal<'ctx>>> {
-        let mut out = Vec::new();
-        for arg in arguments {
-            match arg {
-                CallArgument::Expression(e) => out.push(self.gen_expr(e)?),
-                CallArgument::Spread(_) => return unsupported(arg_span(arg), "spread arguments"),
-            }
-        }
-        Ok(out)
-    }
 
     fn dispatch_method(
         &mut self,
         obj: TVal<'ctx>,
         method: &str,
-        arguments: &'ast [CallArgument],
-        expr: &'ast Expr,
+        arguments: &[MirCallArg],
+        span: Span,
+        result_ty: &Type,
     ) -> GResult<TVal<'ctx>> {
-        let span = expr.span;
         match &obj.ty {
-            t if is_stringy(t) => self.string_method(obj, method, arguments, expr),
-            Type::Array(_) => self.array_method(obj, method, arguments, expr),
+            t if is_stringy(t) => self.string_method(obj, method, arguments, span),
+            Type::Array(_) => self.array_method(obj, method, arguments, span, result_ty),
             Type::Nullable(inner) => {
                 // Present-guarded by the checker (narrowing); if the
                 // value is absent this is a runtime error.
@@ -6173,7 +3048,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                 self.panic_unless(present, |g| g.call_panic_msg("method call on null", span), span)?;
                 let inner = (**inner).clone();
                 let unwrapped = self.unwrap_nullable(obj, &inner);
-                self.dispatch_method(unwrapped, method, arguments, expr)
+                self.dispatch_method(unwrapped, method, arguments, span, result_ty)
             }
             Type::Union(members) => {
                 // A method every member provides: dispatch per
@@ -6225,7 +3100,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                     let slot = self.gep_bytes(obj_ptr, UNION_INLINE_OFF, "union.slot", span)?;
                     let piece = self.load_element(member, slot, true, span)?;
                     let piece = self.reg_temp(piece);
-                    let result = self.dispatch_method(piece, method, arguments, expr)?;
+                    let result = self.dispatch_method(piece, method, arguments, span, &result_ty)?;
                     self.store_branch_result(&slots, &result_ty, result, mark, span)?;
                     if !self.terminated() {
                         be(self.builder.build_unconditional_branch(end_bb), span)?;
@@ -6282,7 +3157,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                 let fn_ty = self.llvm_method_type(&m.param_tys, &m.ret);
                 let mut call_args: Vec<BasicMetadataValueEnum<'ctx>> = vec![data.into()];
                 let out_slots = self.prepare_out_args(&mut call_args, &m.ret, span)?;
-                let no_defaults: Vec<Option<&'ast Expr>> = vec![None; m.param_tys.len()];
+                let no_defaults: Vec<Option<BodyId>> = vec![None; m.param_tys.len()];
                 let gen_args =
                     self.gen_call_args(&m.param_tys, &no_defaults, None, arguments, span)?;
                 call_args.extend(gen_args.leaves);
@@ -6312,13 +3187,12 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         &mut self,
         obj: TVal<'ctx>,
         method: &str,
-        arguments: &'ast [CallArgument],
-        expr: &'ast Expr,
+        arguments: &[MirCallArg],
+        span: Span,
     ) -> GResult<TVal<'ctx>> {
-        let span = expr.span;
         let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
         let i64t: BasicTypeEnum<'ctx> = self.context.i64_type().into();
-        let args = self.gen_args(arguments)?;
+        let args = self.mir_args(arguments, span)?;
         let (ptr, len) = self.str_bytes(&obj, span)?;
         let arg_bytes = |me: &mut Self, i: usize| -> GResult<(PointerValue<'ctx>, IntValue<'ctx>)> {
             let a = args.get(i).ok_or_else(|| CodegenError { code: "E4000", args: Vec::new(), help: None, note: None,
@@ -6524,10 +3398,10 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         &mut self,
         obj: TVal<'ctx>,
         method: &str,
-        arguments: &'ast [CallArgument],
-        expr: &'ast Expr,
+        arguments: &[MirCallArg],
+        span: Span,
+        result_ty: &Type,
     ) -> GResult<TVal<'ctx>> {
-        let span = expr.span;
         let Type::Array(elem) = obj.ty.clone() else {
             return err(span, "internal: array method on a non-array");
         };
@@ -6537,7 +3411,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         let i64t: BasicTypeEnum<'ctx> = self.context.i64_type().into();
         match method {
             "push" => {
-                let args = self.gen_args(arguments)?;
+                let args = self.mir_args(arguments, span)?;
                 let value = args.into_iter().next().ok_or_else(|| CodegenError { code: "E4000", args: Vec::new(), help: None, note: None,
                     message: "missing argument for `.push`".into(),
                     span,
@@ -6586,7 +3460,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                 Ok(self.reg_temp(v))
             }
             "at" => {
-                let args = self.gen_args(arguments)?;
+                let args = self.mir_args(arguments, span)?;
                 let idx = self.arg_int(&args, 0, method, span)?;
                 let len = self.load_u64_at(arr, ARR_LEN_OFF, span)?;
                 let neg = be(
@@ -6638,7 +3512,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                 Ok(v)
             }
             "slice" => {
-                let args = self.gen_args(arguments)?;
+                let args = self.mir_args(arguments, span)?;
                 let (start, has_start) = self.optional_arg_int(&args, 0, span)?;
                 let (end, has_end) = self.optional_arg_int(&args, 1, span)?;
                 let i8t: BasicTypeEnum<'ctx> = self.context.i8_type().into();
@@ -6655,17 +3529,17 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                 let v = TVal::plain(Type::Array(Box::new(elem)), Val::Heap(out));
                 Ok(self.reg_temp(v))
             }
-            "indexOf" | "includes" => self.array_search(&obj, &elem, method, arguments, expr),
+            "indexOf" | "includes" => self.array_search(&obj, &elem, method, arguments, span),
             "map" | "filter" | "forEach" | "find" | "findIndex" | "some" | "every"
             | "reduce" | "sort" => {
-                self.array_callback_method(obj, &elem, method, arguments, expr)
+                self.array_callback_method(obj, &elem, method, arguments, span)
             }
-            "join" => self.array_join(&obj, &elem, arguments, expr),
+            "join" => self.array_join(&obj, &elem, arguments, span),
             "toString" => {
                 // JS renders arrays comma-joined inside brackets in our
                 // print helper; `toString` uses the same shape minus
                 // brackets via join(",").
-                self.array_join(&obj, &elem, arguments, expr)
+                self.array_join(&obj, &elem, arguments, span)
             }
             _ => unsupported(span, &format!("array method `.{method}`")),
         }
@@ -6682,23 +3556,23 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         obj: TVal<'ctx>,
         elem: &Type,
         method: &str,
-        arguments: &'ast [CallArgument],
-        expr: &'ast Expr,
+        arguments: &[MirCallArg],
+        span: Span,
     ) -> GResult<TVal<'ctx>> {
-        let span = expr.span;
         let elem = elem.clone();
         let arr = self.expect_heap(&obj, span)?;
-        let arg_expr = |i: usize| -> GResult<&'ast Expr> {
+        let arg_local = |i: usize| -> GResult<LocalId> {
             match arguments.get(i) {
-                Some(CallArgument::Expression(e)) => Ok(e),
+                Some(MirCallArg::Value(id)) => Ok(*id),
                 _ => err(span, format!("missing argument for `.{method}`")),
             }
         };
         let i64ty = self.context.i64_type();
         match method {
             "map" => {
-                let cb_expr = arg_expr(0)?;
-                let cb = self.gen_expr(cb_expr)?;
+                let cb_local = arg_local(0)?;
+                let cb = self.val_of(cb_local, span)?;
+                let cb_decl = self.w_local_decl.get(&cb_local).copied();
                 let Type::Function(_, cb_ret) = cb.ty.clone() else {
                     return err(span, "internal: `map` callback is not a function".to_string());
                 };
@@ -6710,15 +3584,16 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                 let elem_ptr = self.array_elem_ptr(arr, idx, &elem, span)?;
                 let elem_val = self.load_element(&elem, elem_ptr, false, span)?;
                 let idx_val = TVal::plain(Type::Int64, Val::Scalar(idx.into()));
-                let mapped = self.call_callback(cb, cb_expr, &[elem_val, idx_val], span)?;
+                let mapped = self.call_callback(cb, cb_decl, &[elem_val, idx_val], span)?;
                 self.array_push_value(result, &cb_ret, &mapped, span)?;
                 self.index_loop_step(&lp, span)?;
                 let v = TVal::plain(Type::Array(Box::new(cb_ret)), Val::Heap(result));
                 Ok(self.reg_temp(v))
             }
             "filter" => {
-                let cb_expr = arg_expr(0)?;
-                let cb = self.gen_expr(cb_expr)?;
+                let cb_local = arg_local(0)?;
+                let cb = self.val_of(cb_local, span)?;
+                let cb_decl = self.w_local_decl.get(&cb_local).copied();
                 let result = self.new_array(&elem, span)?;
                 let len = self.load_u64_at(arr, ARR_LEN_OFF, span)?;
                 let lp = self.begin_index_loop(len, 0, "filter", None, span)?;
@@ -6726,7 +3601,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                 let elem_ptr = self.array_elem_ptr(arr, idx, &elem, span)?;
                 let elem_val = self.load_element(&elem, elem_ptr, true, span)?;
                 let idx_val = TVal::plain(Type::Int64, Val::Scalar(idx.into()));
-                let pred = self.call_callback(cb, cb_expr, &[elem_val.clone(), idx_val], span)?;
+                let pred = self.call_callback(cb, cb_decl, &[elem_val.clone(), idx_val], span)?;
                 let keep = self.expect_scalar(&pred, span)?.into_int_value();
                 let push_bb = self.append_block("filter.keep");
                 let skip_bb = self.append_block("filter.skip");
@@ -6742,15 +3617,16 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                 Ok(self.reg_temp(v))
             }
             "forEach" => {
-                let cb_expr = arg_expr(0)?;
-                let cb = self.gen_expr(cb_expr)?;
+                let cb_local = arg_local(0)?;
+                let cb = self.val_of(cb_local, span)?;
+                let cb_decl = self.w_local_decl.get(&cb_local).copied();
                 let len = self.load_u64_at(arr, ARR_LEN_OFF, span)?;
                 let lp = self.begin_index_loop(len, 0, "forEach", None, span)?;
                 let idx = self.loop_index(&lp, span)?;
                 let elem_ptr = self.array_elem_ptr(arr, idx, &elem, span)?;
                 let elem_val = self.load_element(&elem, elem_ptr, false, span)?;
                 let idx_val = TVal::plain(Type::Int64, Val::Scalar(idx.into()));
-                let result = self.call_callback(cb, cb_expr, &[elem_val, idx_val], span)?;
+                let result = self.call_callback(cb, cb_decl, &[elem_val, idx_val], span)?;
                 // The return value is discarded: release it now if
                 // it is a heap temporary (releasing it at the
                 // enclosing frame's end would reference a value
@@ -6763,8 +3639,9 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                 Ok(TVal::plain(Type::Void, Val::None))
             }
             "find" => {
-                let cb_expr = arg_expr(0)?;
-                let cb = self.gen_expr(cb_expr)?;
+                let cb_local = arg_local(0)?;
+                let cb = self.val_of(cb_local, span)?;
+                let cb_decl = self.w_local_decl.get(&cb_local).copied();
                 let result_ty = Type::Nullable(Box::new(elem.clone()));
                 let slots = self.leaf_slots(&result_ty, "find", span)?;
                 let none_bb = self.append_block("find.none");
@@ -6775,7 +3652,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                 let elem_ptr = self.array_elem_ptr(arr, idx, &elem, span)?;
                 let elem_val = self.load_element(&elem, elem_ptr, true, span)?;
                 let idx_val = TVal::plain(Type::Int64, Val::Scalar(idx.into()));
-                let pred = self.call_callback(cb, cb_expr, &[elem_val.clone(), idx_val], span)?;
+                let pred = self.call_callback(cb, cb_decl, &[elem_val.clone(), idx_val], span)?;
                 let hit = self.expect_scalar(&pred, span)?.into_int_value();
                 let hit_bb = self.append_block("find.hit");
                 let miss_bb = self.append_block("find.miss");
@@ -6798,8 +3675,9 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                 self.load_result_slots_owned(&slots, &result_ty, span)
             }
             "findIndex" | "some" | "every" => {
-                let cb_expr = arg_expr(0)?;
-                let cb = self.gen_expr(cb_expr)?;
+                let cb_local = arg_local(0)?;
+                let cb = self.val_of(cb_local, span)?;
+                let cb_decl = self.w_local_decl.get(&cb_local).copied();
                 // `findIndex` records the matching index (-1 when
                 // none); `some` starts false and stops at the first
                 // match; `every` starts true and stops at the first
@@ -6821,7 +3699,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                 let elem_ptr = self.array_elem_ptr(arr, idx, &elem, span)?;
                 let elem_val = self.load_element(&elem, elem_ptr, false, span)?;
                 let idx_val = TVal::plain(Type::Int64, Val::Scalar(idx.into()));
-                let pred = self.call_callback(cb, cb_expr, &[elem_val, idx_val], span)?;
+                let pred = self.call_callback(cb, cb_decl, &[elem_val, idx_val], span)?;
                 let pred = self.expect_scalar(&pred, span)?.into_int_value();
                 let stop = match method {
                     "every" => be(
@@ -6850,13 +3728,14 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                 }
             }
             "reduce" => {
-                let cb_expr = arg_expr(0)?;
-                let cb = self.gen_expr(cb_expr)?;
+                let cb_local = arg_local(0)?;
+                let cb = self.val_of(cb_local, span)?;
+                let cb_decl = self.w_local_decl.get(&cb_local).copied();
                 let len = self.load_u64_at(arr, ARR_LEN_OFF, span)?;
                 // The accumulator lives in a variable slot so the
                 // store/load helpers handle its ownership.
                 let (acc_var, start) = if arguments.len() > 1 {
-                    let init = self.gen_expr(arg_expr(1)?)?;
+                    let init = self.val_of(arg_local(1)?, span)?;
                     let acc_ty = init.ty.clone();
                     let var = self.make_var_slots(&acc_ty, "reduce.acc", span, None)?;
                     let zero = self.zero_val(&acc_ty);
@@ -6898,7 +3777,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                 let elem_ptr = self.array_elem_ptr(arr, idx, &elem, span)?;
                 let elem_val = self.load_element(&elem, elem_ptr, false, span)?;
                 let idx_val = TVal::plain(Type::Int64, Val::Scalar(idx.into()));
-                let next = self.call_callback(cb, cb_expr, &[acc, elem_val, idx_val], span)?;
+                let next = self.call_callback(cb, cb_decl, &[acc, elem_val, idx_val], span)?;
                 self.store_var(&acc_var, next, span)?;
                 self.index_loop_step(&lp, span)?;
                 let result = self.load_var(&acc_var, span)?;
@@ -6916,15 +3795,15 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
     /// the ordering (negative = `a` first, positive = `b` first).
     fn sort_compare(
         &mut self,
-        comparator: Option<(&TVal<'ctx>, &'ast Expr)>,
+        comparator: Option<(&TVal<'ctx>, Option<usize>)>,
         elem: &Type,
         a: &TVal<'ctx>,
         b: &TVal<'ctx>,
         span: Span,
     ) -> GResult<IntValue<'ctx>> {
         let i64ty = self.context.i64_type();
-        if let Some((cb, cb_expr)) = comparator {
-            let r = self.call_callback(cb.clone(), cb_expr, &[a.clone(), b.clone()], span)?;
+        if let Some((cb, cb_decl)) = comparator {
+            let r = self.call_callback(cb.clone(), cb_decl, &[a.clone(), b.clone()], span)?;
             let v = self.expect_scalar(&r, span)?.into_int_value();
             return self.to_i64(v, &r.ty, span);
         }
@@ -6983,7 +3862,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         &mut self,
         obj: TVal<'ctx>,
         elem: &Type,
-        arguments: &'ast [CallArgument],
+        arguments: &[MirCallArg],
         span: Span,
     ) -> GResult<TVal<'ctx>> {
         let elem = elem.clone();
@@ -6991,12 +3870,13 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         let comparator = if arguments.is_empty() {
             None
         } else {
-            let cb_expr = match arguments.first() {
-                Some(CallArgument::Expression(e)) => e,
+            let cb_local = match arguments.first() {
+                Some(MirCallArg::Value(id)) => *id,
                 _ => return err(span, "missing argument for `.sort`".to_string()),
             };
-            let cb = self.gen_expr(cb_expr)?;
-            Some((cb, cb_expr))
+            let cb = self.val_of(cb_local, span)?;
+            let cb_decl = self.w_local_decl.get(&cb_local).copied();
+            Some((cb, cb_decl))
         };
         let i64ty = self.context.i64_type();
         let len = self.load_u64_at(arr, ARR_LEN_OFF, span)?;
@@ -7087,11 +3967,10 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         obj: &TVal<'ctx>,
         elem: &Type,
         method: &str,
-        arguments: &'ast [CallArgument],
-        expr: &'ast Expr,
+        arguments: &[MirCallArg],
+        span: Span,
     ) -> GResult<TVal<'ctx>> {
-        let span = expr.span;
-        let args = self.gen_args(arguments)?;
+        let args = self.mir_args(arguments, span)?;
         let needle = args.into_iter().next().ok_or_else(|| CodegenError { code: "E4000", args: Vec::new(), help: None, note: None,
             message: format!("missing argument for `.{method}`"),
             span,
@@ -7203,11 +4082,10 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         &mut self,
         obj: &TVal<'ctx>,
         elem: &Type,
-        arguments: &'ast [CallArgument],
-        expr: &'ast Expr,
+        arguments: &[MirCallArg],
+        span: Span,
     ) -> GResult<TVal<'ctx>> {
-        let span = expr.span;
-        let args = self.gen_args(arguments)?;
+        let args = self.mir_args(arguments, span)?;
         let sep: TVal<'ctx> = match args.into_iter().next() {
             Some(a) => match &a.ty {
                 Type::Nullable(_) => {
@@ -7303,338 +4181,8 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
     // `new`
     // ------------------------------------------------------------------
 
-    fn gen_new(
-        &mut self,
-        callee: &'ast Expr,
-        type_args: &[TypeExpr],
-        arguments: Option<&'ast [CallArgument]>,
-        expr: &'ast Expr,
-    ) -> GResult<TVal<'ctx>> {
-        let span = expr.span;
-        let ExprKind::Identifier(name) = &callee.kind else {
-            return unsupported(span, "this `new` expression");
-        };
-        match name.name.as_str() {
-            "Error" => {
-                let args = match arguments {
-                    Some(a) => self.gen_args(a)?,
-                    None => Vec::new(),
-                };
-                let (ptr, len) = match args.into_iter().next() {
-                    Some(msg) => self.str_bytes(&msg, span)?,
-                    None => {
-                        let empty = self.string_literal("");
-                        self.str_bytes(&TVal::plain(Type::String, Val::Heap(empty)), span)?
-                    }
-                };
-                let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
-                let i64t: BasicTypeEnum<'ctx> = self.context.i64_type().into();
-                let obj = self
-                    .call_runtime("eris_error_new", Some(pt), &[pt, i64t], &[ptr.into(), len.into()], span)?
-                    .unwrap()
-                    .into_pointer_value();
-                let v = TVal::plain(Type::Error, Val::Heap(obj));
-                Ok(self.reg_temp(v))
-            }
-            "Array" => {
-                let elem = match type_args.first() {
-                    Some(ann) => self.resolve_type(ann),
-                    None => match arguments {
-                        Some([CallArgument::Expression(first), ..]) => match self.expr_ty(first) {
-                            Type::Array(elem) => *elem,
-                            _ => return err(span, "cannot infer the element type for `new Array`"),
-                        },
-                        _ => return err(span, "cannot infer the element type for `new Array`"),
-                    },
-                };
-                let arr_ty = Type::Array(Box::new(elem.clone()));
-                self.check_supported_type(&arr_ty, span)?;
-                let (size, kind) = elem_layout(&elem).unwrap_or((8, 0));
-                let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
-                let i64t: BasicTypeEnum<'ctx> = self.context.i64_type().into();
-                let i64ty = self.context.i64_type();
-                let arr = self
-                    .call_runtime(
-                        "eris_array_new",
-                        Some(pt),
-                        &[i64t, i64t],
-                        &[i64ty.const_int(size, false).into(), i64ty.const_int(kind, false).into()],
-                        span,
-                    )?
-                    .unwrap()
-                    .into_pointer_value();
-                let v = self.reg_temp(TVal::plain(arr_ty, Val::Heap(arr)));
-                // An iterable argument fills the array element by
-                // element (checker: at most one, of Array<T> type).
-                if let Some([CallArgument::Expression(src)]) = arguments {
-                    let src_val = self.gen_expr(src)?;
-                    if let Type::Array(src_elem) = src_val.ty.clone() {
-                        if *src_elem != elem {
-                            return err(
-                                span,
-                                format!(
-                                    "internal: `new Array` source element type `{src_elem}` does not match `{elem}`"
-                                ),
-                            );
-                        }
-                        {
-                            let src_arr = self.expect_heap(&src_val, span)?;
-                            let n = self.load_u64_at(src_arr, ARR_LEN_OFF, span)?;
-                            let buf = self.entry_alloca_bytes(size.max(1) as u32, "newarr.buf", span)?;
-                            let i_slot = self.entry_alloca(i64ty.into(), "newarr.i", span)?;
-                            be(self.builder.build_store(i_slot, i64ty.const_zero()), span)?;
-                            let cond_bb = self.append_block("newarr.cond");
-                            let body_bb = self.append_block("newarr.body");
-                            let end_bb = self.append_block("newarr.end");
-                            be(self.builder.build_unconditional_branch(cond_bb), span)?;
-                            self.builder.position_at_end(cond_bb);
-                            let i = be(self.builder.build_load(i64ty, i_slot, "i"), span)?.into_int_value();
-                            let has = be(self.builder.build_int_compare(IntPredicate::SLT, i, n, "newarr.has"), span)?;
-                            be(self.builder.build_conditional_branch(has, body_bb, end_bb), span)?;
-                            self.builder.position_at_end(body_bb);
-                            let sp = self.array_elem_ptr(src_arr, i, &elem, span)?;
-                            let el = self.load_element(&elem, sp, true, span)?;
-                            self.store_element(&elem, buf, &el, false, span)?;
-                            self.call_runtime("eris_array_push", None, &[pt, pt], &[arr.into(), buf.into()], span)?;
-                            let next = be(self.builder.build_int_add(i, i64ty.const_int(1, false), "next"), span)?;
-                            be(self.builder.build_store(i_slot, next), span)?;
-                            be(self.builder.build_unconditional_branch(cond_bb), span)?;
-                            self.builder.position_at_end(end_bb);
-                        }
-                    } else {
-                        return err(span, "`new Array` expects an array argument".to_string());
-                    }
-                }
-                Ok(v)
-            }
-            "Map" | "Set" => {
-                let result_ty = self.expr_ty(expr);
-                let args: &[CallArgument] = arguments.unwrap_or(&[]);
-                match &result_ty {
-                    Type::Map(key_ty, val_ty) => {
-                        let (key_ty, val_ty) = ((**key_ty).clone(), (**val_ty).clone());
-                        let (key_size, key_kind) = elem_layout(&key_ty).unwrap_or((8, EK_HEAP));
-                        let (val_size, val_kind) = elem_layout(&val_ty).unwrap_or((8, EK_HEAP));
-                        let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
-                        let i64t: BasicTypeEnum<'ctx> = self.context.i64_type().into();
-                        let i64ty = self.context.i64_type();
-                        let map = self
-                            .call_runtime(
-                                "eris_map_new",
-                                Some(pt),
-                                &[i64t, i64t, i64t, i64t],
-                                &[
-                                    i64ty.const_int(key_kind, false).into(),
-                                    i64ty.const_int(key_size, false).into(),
-                                    i64ty.const_int(val_kind, false).into(),
-                                    i64ty.const_int(val_size, false).into(),
-                                ],
-                                span,
-                            )?
-                            .unwrap()
-                            .into_pointer_value();
-                        let value = self.reg_temp(TVal::plain(result_ty.clone(), Val::Heap(map)));
-                        // Optional iterable of [K, V] tuples. The
-                        // element type must be exactly the entry tuple:
-                        // striding over the source with a layout its
-                        // elements do not have corrupts memory (the
-                        // checker enforces this; keep the guard so a
-                        // checker hole can never become a segfault).
-                        if let [CallArgument::Expression(source)] = args {
-                            let source = self.gen_expr(source)?;
-                            let Type::Array(source_elem) = source.ty.clone() else {
-                                return err(span, "`new Map` expects an array of entries".to_string());
-                            };
-                            let entry_ty = Type::Tuple(vec![key_ty.clone(), val_ty.clone()]);
-                            if *source_elem != entry_ty {
-                                return err(
-                                    span,
-                                    format!(
-                                        "internal: `new Map` entries element type `{source_elem}` does not match `{entry_ty}`"
-                                    ),
-                                );
-                            }
-                            let src_arr = self.expect_heap(&source, span)?;
-                            let n = self.load_u64_at(src_arr, ARR_LEN_OFF, span)?;
-                            let idx_slot = self.entry_alloca(i64ty.into(), "newmap.i", span)?;
-                            be(self.builder.build_store(idx_slot, i64ty.const_zero()), span)?;
-                            let cond_bb = self.append_block("newmap.cond");
-                            let body_bb = self.append_block("newmap.body");
-                            let end_bb = self.append_block("newmap.end");
-                            be(self.builder.build_unconditional_branch(cond_bb), span)?;
-                            self.builder.position_at_end(cond_bb);
-                            let i = be(self.builder.build_load(i64ty, idx_slot, "i"), span)?.into_int_value();
-                            let has = be(self.builder.build_int_compare(IntPredicate::SLT, i, n, "newmap.has"), span)?;
-                            be(self.builder.build_conditional_branch(has, body_bb, end_bb), span)?;
-                            self.builder.position_at_end(body_bb);
-                            let elem_ty = entry_ty;
-                            let ep = self.array_elem_ptr(src_arr, i, &elem_ty, span)?;
-                            let entry = self.load_element(&elem_ty, ep, true, span)?;
-                            let key = self.load_named_field(&entry, "0", span)?;
-                            let val = self.load_named_field(&entry, "1", span)?;
-                            let key_buf = self.map_key_buf(&key_ty, key.clone(), span)?;
-                            let val_buf = self.entry_alloca_bytes(val_size.max(1) as u32, "newmap.val", span)?;
-                            let val = self.convert(val, &val_ty, span)?;
-                            self.store_element(&val_ty, val_buf, &val, false, span)?;
-                            self.consume_temp(&val);
-                            self.call_runtime("eris_map_set", None, &[pt, pt, pt], &[map.into(), key_buf.into(), val_buf.into()], span)?;
-                            // The map retained its own references to
-                            // the key and value; the loads' references
-                            // (and the entry tuple's) end here, inside
-                            // the loop — frame-end cleanup would only
-                            // run once for all iterations.
-                            self.release_val(&val, span)?;
-                            self.consume_temp(&key);
-                            self.release_val(&key, span)?;
-                            self.release_val(&entry, span)?;
-                            let next = be(self.builder.build_int_add(i, i64ty.const_int(1, false), "next"), span)?;
-                            be(self.builder.build_store(idx_slot, next), span)?;
-                            be(self.builder.build_unconditional_branch(cond_bb), span)?;
-                            self.builder.position_at_end(end_bb);
-                        }
-                        Ok(value)
-                    }
-                    Type::Set(elem_ty) => {
-                        let elem_ty = (**elem_ty).clone();
-                        let (elem_size, elem_kind) = elem_layout(&elem_ty).unwrap_or((8, EK_HEAP));
-                        let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
-                        let i64t: BasicTypeEnum<'ctx> = self.context.i64_type().into();
-                        let i64ty = self.context.i64_type();
-                        let set = self
-                            .call_runtime(
-                                "eris_set_new",
-                                Some(pt),
-                                &[i64t, i64t],
-                                &[
-                                    i64ty.const_int(elem_kind, false).into(),
-                                    i64ty.const_int(elem_size, false).into(),
-                                ],
-                                span,
-                            )?
-                            .unwrap()
-                            .into_pointer_value();
-                        let value = self.reg_temp(TVal::plain(result_ty.clone(), Val::Heap(set)));
-                        // Optional iterable of values. A set is a map
-                        // object, NOT an array: fill it element by
-                        // element through `eris_set_add` (the array
-                        // fill loop would write array headers over the
-                        // map header and corrupt the heap).
-                        if let [CallArgument::Expression(source)] = args {
-                            let source = self.gen_expr(source)?;
-                            let Type::Array(source_elem) = source.ty.clone() else {
-                                return err(span, "`new Set` expects an array of values".to_string());
-                            };
-                            if *source_elem != elem_ty {
-                                return err(
-                                    span,
-                                    format!(
-                                        "internal: `new Set` source element type `{source_elem}` does not match `{elem_ty}`"
-                                    ),
-                                );
-                            }
-                            let src_arr = self.expect_heap(&source, span)?;
-                            let n = self.load_u64_at(src_arr, ARR_LEN_OFF, span)?;
-                            let idx_slot = self.entry_alloca(i64ty.into(), "newset.i", span)?;
-                            be(self.builder.build_store(idx_slot, i64ty.const_zero()), span)?;
-                            let cond_bb = self.append_block("newset.cond");
-                            let body_bb = self.append_block("newset.body");
-                            let end_bb = self.append_block("newset.end");
-                            be(self.builder.build_unconditional_branch(cond_bb), span)?;
-                            self.builder.position_at_end(cond_bb);
-                            let i = be(self.builder.build_load(i64ty, idx_slot, "i"), span)?.into_int_value();
-                            let has = be(self.builder.build_int_compare(IntPredicate::SLT, i, n, "newset.has"), span)?;
-                            be(self.builder.build_conditional_branch(has, body_bb, end_bb), span)?;
-                            self.builder.position_at_end(body_bb);
-                            let ep = self.array_elem_ptr(src_arr, i, &elem_ty, span)?;
-                            let el = self.load_element(&elem_ty, ep, true, span)?;
-                            let key_buf = self.map_key_buf(&elem_ty, el.clone(), span)?;
-                            self.call_runtime(
-                                "eris_set_add",
-                                Some(self.context.i8_type().into()),
-                                &[pt, pt],
-                                &[set.into(), key_buf.into()],
-                                span,
-                            )?;
-                            // `eris_set_add` retains its own reference
-                            // to heap elements; the load's reference
-                            // ends here, inside the loop — frame-end
-                            // cleanup would only run once.
-                            self.release_val(&el, span)?;
-                            let next = be(self.builder.build_int_add(i, i64ty.const_int(1, false), "next"), span)?;
-                            be(self.builder.build_store(idx_slot, next), span)?;
-                            be(self.builder.build_unconditional_branch(cond_bb), span)?;
-                            self.builder.position_at_end(end_bb);
-                        }
-                        Ok(value)
-                    }
-                    _ => err(span, format!("cannot infer the type arguments for `new {}`", name.name)),
-                }
-            }
-            _ if self.class_decls.contains_key(&name.name) => {
-                // The checker's type for this `new` expression is
-                // trusted only when it names this class: an enclosing
-                // expression starting at the same offset (a member
-                // access on the result) overwrites the entry.
-                let result_ty = match self.expr_ty(expr) {
-                    Type::Named(n, a) if n == name.name => Type::Named(n, a),
-                    _ if !type_args.is_empty() => Type::Named(
-                        name.name.clone(),
-                        type_args.iter().map(|t| self.resolve_type(t)).collect(),
-                    ),
-                    _ if self
-                        .class_decls
-                        .get(&name.name)
-                        .map(|d| d.type_params.is_empty())
-                        .unwrap_or(false) =>
-                    {
-                        Type::Named(name.name.clone(), Vec::new())
-                    }
-                    other => {
-                        return err(span, format!("cannot infer the type arguments for `new {}` (checker recorded `{other}`)", name.name));
-                    }
-                };
-                let Type::Named(class_name, class_args) = &result_ty else {
-                    unreachable!()
-                };
-                let (class_name, class_args) = (class_name.clone(), class_args.clone());
-                self.ensure_class_instance(&class_name, &class_args, span)?;
-                let key = (class_name.clone(), args_key(&class_args));
-                let new_fn = self.ctor_fns[&key];
-                let sig = self.ctor_sigs.get(&key).cloned().unwrap();
-                let empty: &[CallArgument] = &[];
-                let call_args = self.gen_call_args(
-                    &sig.param_tys,
-                    &sig.param_defaults,
-                    sig.rest,
-                    arguments.unwrap_or(empty),
-                    span,
-                )?;
-                self.frame_push(&format!("new {class_name}"), span)?;
-                let call = be(self.builder.build_call(new_fn, &call_args.leaves, "new"), span)?;
-                self.frame_pop(span)?;
-                self.release_call_args(&call_args.releases, span)?;
-                let obj = call
-                    .try_as_basic_value()
-                    .basic()
-                    .ok_or_else(|| CodegenError { code: "E4000", args: Vec::new(), help: None, note: None,
-                        message: "internal: constructor returned no value".to_string(),
-                        span,
-                    })?
-                    .into_pointer_value();
-                let value = TVal::plain(result_ty, Val::Heap(obj));
-                Ok(self.reg_temp(value))
-            }
-            _ => unsupported(span, &format!("`new {}`", name.name)),
-        }
-    }
 }
 
-fn arg_span(arg: &CallArgument) -> Span {
-    match arg {
-        CallArgument::Expression(e) => e.span,
-        CallArgument::Spread(e) => e.span,
-    }
-}
 
 fn unwrap_type(ty: &Type) -> Type {
     match ty {
@@ -7703,28 +4251,19 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
     fn gen_binary(
         &mut self,
         operator: BinaryOperator,
-        left: &'ast Expr,
-        right: &'ast Expr,
-        expr: &'ast Expr,
+        l: TVal<'ctx>,
+        r: TVal<'ctx>,
+        span: Span,
     ) -> GResult<TVal<'ctx>> {
-        let span = expr.span;
-        // NOTE: the checker's expr_types entries are unreliable for any
-        // expression that shares its start offset with an enclosing one,
-        // so operand and result types here come from the generated
-        // values themselves.
+        // NOTE: operand and result types here come from the generated
+        // values themselves (the MIR locals' types), never from
+        // span-keyed checker tables.
         use BinaryOperator::*;
-        match operator {
-            InstanceOf => return self.gen_instanceof(left, right, span),
-            In => return unsupported(span, "`in`"),
-            _ => {}
-        }
-        let l = self.gen_expr(left)?;
-        let r = self.gen_expr(right)?;
 
         // String concatenation: a string plus any primitive.
         if operator == Add && (is_stringy(&l.ty) || is_stringy(&r.ty)) {
-            let ls = self.to_string_val(l, left.span)?;
-            let rs = self.to_string_val(r, right.span)?;
+            let ls = self.to_string_val(l, span)?;
+            let rs = self.to_string_val(r, span)?;
             return self.str_concat(ls, rs, span);
         }
         // Literal-union equality: a union of string (or bool)
@@ -8193,84 +4732,6 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         unsupported(span, &format!("comparison between `{}` and `{}`", l.ty, r.ty))
     }
 
-    fn gen_logical(
-        &mut self,
-        operator: LogicalOperator,
-        left: &'ast Expr,
-        right: &'ast Expr,
-        expr: &'ast Expr,
-    ) -> GResult<TVal<'ctx>> {
-        let span = expr.span;
-        match operator {
-            LogicalOperator::NullishCoalescing => {
-                let l = self.gen_expr(left)?;
-                let Type::Nullable(inner) = l.ty.clone() else {
-                    return err(span, "`??` needs a nullable value on its left");
-                };
-                let mut result_ty = self.expr_ty(expr);
-                if result_ty == Type::Never {
-                    result_ty = join_types(&inner, &self.expr_ty(right))
-                        .unwrap_or_else(|| (*inner).clone());
-                }
-                let present = self.nullable_present(&l, span)?;
-                let slots = self.leaf_slots(&result_ty, "nullish", span)?;
-                let some_bb = self.append_block("nullish.some");
-                let none_bb = self.append_block("nullish.none");
-                let end_bb = self.append_block("nullish.end");
-                be(self.builder.build_conditional_branch(present, some_bb, none_bb), span)?;
-                self.builder.position_at_end(some_bb);
-                let mark = self.temps.len();
-                let unwrapped = self.unwrap_nullable(l, &inner);
-                self.store_branch_result(&slots, &result_ty, unwrapped, mark, span)?;
-                if !self.terminated() {
-                    be(self.builder.build_unconditional_branch(end_bb), span)?;
-                }
-                self.builder.position_at_end(none_bb);
-                let mark = self.temps.len();
-                let r = self.gen_expr(right)?;
-                self.store_branch_result(&slots, &result_ty, r, mark, span)?;
-                if !self.terminated() {
-                    be(self.builder.build_unconditional_branch(end_bb), span)?;
-                }
-                self.builder.position_at_end(end_bb);
-                self.load_result_slots_owned(&slots, &result_ty, span)
-            }
-            LogicalOperator::And | LogicalOperator::Or => {
-                let is_and = operator == LogicalOperator::And;
-                let slot = self.entry_alloca(self.context.bool_type().into(), "logic", span)?;
-                let l = self.gen_expr(left)?;
-                let li = self.expect_int(&l, span)?;
-                be(self.builder.build_store(slot, li), span)?;
-                let rhs_bb = self.append_block("logic.rhs");
-                let end_bb = self.append_block("logic.end");
-                if is_and {
-                    be(self.builder.build_conditional_branch(li, rhs_bb, end_bb), span)?;
-                } else {
-                    be(self.builder.build_conditional_branch(li, end_bb, rhs_bb), span)?;
-                }
-                self.builder.position_at_end(rhs_bb);
-                // Temps created by the right-hand side live in this
-                // block, which does not dominate the merge block —
-                // release them here, before branching out (the same
-                // discipline the `??` arm uses per branch). Releasing
-                // them in the merge block produced LLVM that failed
-                // verification ("instruction does not dominate all
-                // uses") whenever the RHS built a heap temporary,
-                // e.g. `n > 0 && s.charAt(i) === "/"`.
-                let mark = self.temps.len();
-                let r = self.gen_expr(right)?;
-                let ri = self.expect_int(&r, span)?;
-                be(self.builder.build_store(slot, ri), span)?;
-                if !self.terminated() {
-                    self.release_temps_from(mark, span)?;
-                    be(self.builder.build_unconditional_branch(end_bb), span)?;
-                }
-                self.builder.position_at_end(end_bb);
-                let v = be(self.builder.build_load(self.context.bool_type(), slot, "logic.val"), span)?;
-                Ok(TVal::plain(Type::Bool, Val::Scalar(v)))
-            }
-        }
-    }
 
     // ------------------------------------------------------------------
     // Assignment
@@ -8366,272 +4827,13 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         }
     }
 
-    fn gen_assignment(
-        &mut self,
-        operator: AssignmentOperator,
-        target: &'ast Expr,
-        value: &'ast Expr,
-        span: Span,
-    ) -> GResult<TVal<'ctx>> {
-        use AssignmentOperator::*;
-        match &target.kind {
-            ExprKind::Identifier(ident) => {
-                let Some(var) = self.lookup_var(&ident.name) else {
-                    return err(span, format!("unknown variable `{}`", ident.name));
-                };
-                match operator {
-                    Assign => {
-                        let v = self.gen_expr(value)?;
-                        self.store_var(&var, v, span)?;
-                        let result = self.load_var(&var, span)?;
-                        Ok(self.reg_temp(result))
-                    }
-                    LogicalAndAssign | LogicalOrAssign => {
-                        let current = self.load_var(&var, span)?;
-                        let cur = self.expect_int(&current, span)?;
-                        let eval_bb = self.append_block("lassign.eval");
-                        let end_bb = self.append_block("lassign.end");
-                        if operator == LogicalAndAssign {
-                            be(self.builder.build_conditional_branch(cur, eval_bb, end_bb), span)?;
-                        } else {
-                            be(self.builder.build_conditional_branch(cur, end_bb, eval_bb), span)?;
-                        }
-                        self.builder.position_at_end(eval_bb);
-                        let v = self.gen_expr(value)?;
-                        self.store_var(&var, v, span)?;
-                        if !self.terminated() {
-                            be(self.builder.build_unconditional_branch(end_bb), span)?;
-                        }
-                        self.builder.position_at_end(end_bb);
-                        let result = self.load_var(&var, span)?;
-                        Ok(self.reg_temp(result))
-                    }
-                    NullishAssign => {
-                        let current = self.load_var(&var, span)?;
-                        let present = self.nullable_present(&current, span)?;
-                        // The variable keeps its own reference; drop
-                        // the load's (consuming the temp entry so the
-                        // frame end does not release it a second time).
-                        self.consume_temp(&current);
-                        self.release_val(&current, span)?;
-                        let eval_bb = self.append_block("nassign.eval");
-                        let end_bb = self.append_block("nassign.end");
-                        be(self.builder.build_conditional_branch(present, end_bb, eval_bb), span)?;
-                        self.builder.position_at_end(eval_bb);
-                        let v = self.gen_expr(value)?;
-                        self.store_var(&var, v, span)?;
-                        if !self.terminated() {
-                            be(self.builder.build_unconditional_branch(end_bb), span)?;
-                        }
-                        self.builder.position_at_end(end_bb);
-                        let result = self.load_var(&var, span)?;
-                        Ok(self.reg_temp(result))
-                    }
-                    AddAssign if is_stringy(&var.ty) => {
-                        let cur = self.load_var(&var, span)?;
-                        let v = self.gen_expr(value)?;
-                        let vs = self.to_string_val(v, value.span)?;
-                        let joined = self.str_concat(cur.clone(), vs, span)?;
-                        self.store_var(&var, joined, span)?;
-                        self.consume_temp(&cur);
-                        self.release_val(&cur, span)?;
-                        let result = self.load_var(&var, span)?;
-                        Ok(self.reg_temp(result))
-                    }
-                    _ => {
-                        let cur = self.load_var(&var, span)?;
-                        let v = self.gen_expr(value)?;
-                        let result = self.compound_apply(operator, cur.clone(), v, &var.ty.clone(), span)?;
-                        self.store_var(&var, result, span)?;
-                        self.consume_temp(&cur);
-                        self.release_val(&cur, span)?;
-                        let result = self.load_var(&var, span)?;
-                        Ok(self.reg_temp(result))
-                    }
-                }
-            }
-            ExprKind::Member { object, property, optional: false } => {
-                self.gen_member_assignment(operator, object, property, value, span)
-            }
-            _ => unsupported(span, "assignment to this target"),
-        }
-    }
 
-    fn gen_member_assignment(
-        &mut self,
-        operator: AssignmentOperator,
-        object: &'ast Expr,
-        property: &'ast MemberProperty,
-        value: &'ast Expr,
-        span: Span,
-    ) -> GResult<TVal<'ctx>> {
-        use AssignmentOperator::*;
-        match property {
-            MemberProperty::Computed(index) => {
-                let obj = self.gen_expr(object)?;
-                match obj.ty.clone() {
-                    Type::Array(elem) => {
-                        let arr = self.expect_heap(&obj, span)?;
-                        let idx_v = self.gen_expr(index)?;
-                        let idx = self.expect_scalar(&idx_v, span)?.into_int_value();
-                        let idx = self.to_i64(idx, &idx_v.ty, span)?;
-                        self.array_bounds_check(arr, idx, span)?;
-                        let elem_ptr = self.array_elem_ptr(arr, idx, &elem, span)?;
-                        match operator {
-                            Assign => {
-                                let v = self.gen_expr(value)?;
-                                let v = self.convert(v, &elem, span)?;
-                                self.store_element(&elem, elem_ptr, &v, true, span)?;
-                                self.consume_temp(&v);
-                                let result = self.load_element(&elem, elem_ptr, true, span)?;
-                                Ok(self.reg_temp(result))
-                            }
-                            AddAssign if is_stringy(&elem) => {
-                                let old = self.load_element(&elem, elem_ptr, true, span)?;
-                                let v = self.gen_expr(value)?;
-                                let vs = self.to_string_val(v, value.span)?;
-                                let joined = self.str_concat(old.clone(), vs, span)?;
-                                self.store_element(&elem, elem_ptr, &joined, true, span)?;
-                                self.consume_temp(&joined);
-                                self.release_val(&old, span)?;
-                                let result = self.load_element(&elem, elem_ptr, true, span)?;
-                                Ok(self.reg_temp(result))
-                            }
-                            _ => {
-                                let old = self.load_element(&elem, elem_ptr, true, span)?;
-                                let v = self.gen_expr(value)?;
-                                let result = self.compound_apply(operator, old.clone(), v, &elem, span)?;
-                                self.store_element(&elem, elem_ptr, &result, true, span)?;
-                                self.consume_temp(&result);
-                                self.release_val(&old, span)?;
-                                let result = self.load_element(&elem, elem_ptr, true, span)?;
-                                Ok(self.reg_temp(result))
-                            }
-                        }
-                    }
-                    t if is_stringy(&t) => unsupported(span, "string index assignment"),
-                    _ => unsupported(span, "index assignment on this type"),
-                }
-            }
-            MemberProperty::Identifier(name) if name.name == "message" => {
-                let obj = self.gen_expr(object)?;
-                if obj.ty != Type::Error {
-                    return unsupported(span, "assignment to this property");
-                }
-                let err_obj = self.expect_heap(&obj, span)?;
-                match operator {
-                    Assign => {
-                        let v = self.gen_expr(value)?;
-                        let v = self.convert(v, &Type::String, span)?;
-                        let new_msg = self.expect_heap(&v, span)?;
-                        let old_msg = self.load_ptr_at(err_obj, ERR_MSG_OFF, span)?;
-                        self.store_ptr_at(err_obj, ERR_MSG_OFF, new_msg, span)?;
-                        self.consume_temp(&v);
-                        self.call_release(old_msg, span)?;
-                        // The expression result borrows the stored
-                        // reference: give it its own retain so the
-                        // frame-end temp release balances out.
-                        self.call_retain(new_msg, span)?;
-                        let result = TVal::plain(Type::String, Val::Heap(new_msg));
-                        Ok(self.reg_temp(result))
-                    }
-                    _ => unsupported(span, "compound assignment to `.message`"),
-                }
-            }
-            MemberProperty::Identifier(name) => {
-                self.gen_named_assignment(operator, object, name, value, span)
-            }
-        }
-    }
 
     // ------------------------------------------------------------------
     // Calls
     // ------------------------------------------------------------------
 
-    fn gen_call(
-        &mut self,
-        callee: &'ast Expr,
-        arguments: &'ast [CallArgument],
-        optional: bool,
-        expr: &'ast Expr,
-    ) -> GResult<TVal<'ctx>> {
-        let span = expr.span;
-        if let ExprKind::Member { object, property, optional: member_optional } = &callee.kind {
-            if let Some(v) = self.gen_method_call(object, property, arguments, optional || *member_optional, expr)? {
-                return Ok(v);
-            }
-            return unsupported(span, "calls through members");
-        }
-        if matches!(callee.kind, ExprKind::Super) {
-            return err(
-                span,
-                "`super(...)` is only valid as the first statement of a derived                  class constructor"
-                    .to_string(),
-            );
-        }
-        // Generic function calls monomorphise on demand.
-        if let Some((def_span, type_args)) = self.generic_calls.get(&expr.span.start).cloned() {
-            return self.gen_generic_call(def_span, &type_args, arguments, span);
-        }
-        let ExprKind::Identifier(ident) = &callee.kind else {
-            let v = self.gen_expr(callee)?;
-            if matches!(v.ty, Type::Function(..)) {
-                return self.gen_closure_call(v, arguments, span);
-            }
-            return unsupported(span, "calls through values");
-        };
-        if let Some(var) = self.lookup_var(&ident.name) {
-            let v = self.load_var(&var, span)?;
-            let v = self.reg_temp(v);
-            if matches!(v.ty, Type::Function(..)) {
-                return self.gen_closure_call(v, arguments, span);
-            }
-            return err(span, format!("`{}` is not a function", ident.name));
-        }
-        // Checker builtins with no declared signature (Phase 7).
-        if ident.name == "parseInt" || ident.name == "parseFloat" {
-            return self.gen_parse_call(&ident.name, arguments, span);
-        }
-        let Some(info) = self.lookup_fn(&ident.name) else {
-            return err(span, format!("unknown function `{}` in codegen", ident.name));
-        };
-        self.gen_plain_call(&info, arguments, span)
-    }
 
-    fn gen_console_call(
-        &mut self,
-        method: &str,
-        arguments: &'ast [CallArgument],
-        span: Span,
-    ) -> GResult<TVal<'ctx>> {
-        let to_stderr = matches!(method, "error" | "warn");
-        if !matches!(method, "log" | "error" | "warn") {
-            return unsupported(span, &format!("`console.{method}`"));
-        }
-        let i8t: BasicTypeEnum<'ctx> = self.context.i8_type().into();
-        self.call_runtime(
-            "eris_print_set_stream",
-            None,
-            &[i8t],
-            &[self.context.i8_type().const_int(to_stderr as u64, false).into()],
-            span,
-        )?;
-        for (i, arg) in arguments.iter().enumerate() {
-            let expr = match arg {
-                CallArgument::Expression(e) => e,
-                CallArgument::Spread(_) => return unsupported(span, "spread call arguments"),
-            };
-            if i > 0 {
-                self.call_runtime("eris_print_space", None, &[], &[], span)?;
-            }
-            let value = self.gen_expr(expr)?;
-            self.print_value(value, span)?;
-        }
-        self.call_runtime("eris_print_newline", None, &[], &[], span)?;
-        Ok(TVal::plain(Type::Void, Val::None))
-    }
-
-    /// Convert a numeric value to f64 (for `Math.*` arguments).
     fn to_f64(&mut self, value: TVal<'ctx>, span: Span) -> GResult<FloatValue<'ctx>> {
         let Val::Scalar(v) = value.val else {
             return err(span, format!("internal: `Math` argument is not numeric: `{}`", value.ty));
@@ -8697,16 +4899,16 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
     fn gen_math_call(
         &mut self,
         method: &str,
-        arguments: &'ast [CallArgument],
+        arguments: &[MirCallArg],
         span: Span,
     ) -> GResult<TVal<'ctx>> {
         let f64t: BasicTypeEnum<'ctx> = self.context.f64_type().into();
         let mut args: Vec<FloatValue<'ctx>> = Vec::new();
         for arg in arguments {
-            let CallArgument::Expression(e) = arg else {
+            let MirCallArg::Value(id) = arg else {
                 return unsupported(span, "spread arguments to `Math`");
             };
-            let v = self.gen_expr(e)?;
+            let v = self.val_of(*id, span)?;
             args.push(self.to_f64(v, span)?);
         }
         let unary_rt = |g: &mut Self, name: &str, x: FloatValue<'ctx>| -> GResult<FloatValue<'ctx>> {
@@ -8778,16 +4980,16 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
     fn gen_parse_call(
         &mut self,
         name: &str,
-        arguments: &'ast [CallArgument],
+        arguments: &[MirCallArg],
         span: Span,
     ) -> GResult<TVal<'ctx>> {
         if arguments.len() != 1 {
             return err(span, format!("`{name}` takes exactly one argument"));
         }
-        let CallArgument::Expression(arg_expr) = &arguments[0] else {
+        let MirCallArg::Value(arg_id) = &arguments[0] else {
             return unsupported(span, "spread arguments");
         };
-        let text = self.gen_expr(arg_expr)?;
+        let text = self.val_of(*arg_id, span)?;
         let (ptr, len) = self.str_bytes(&text, span)?;
         let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
         let i64t: BasicTypeEnum<'ctx> = self.context.i64_type().into();
@@ -8896,26 +5098,25 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
     fn gen_json_call(
         &mut self,
         method: &str,
-        arguments: &'ast [CallArgument],
-        expr: &'ast Expr,
+        arguments: &[MirCallArg],
+        target: Option<&Type>,
+        span: Span,
     ) -> GResult<TVal<'ctx>> {
-        let span = expr.span;
         let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
         let i64t: BasicTypeEnum<'ctx> = self.context.i64_type().into();
         match method {
             "parse" => {
-                let ExprKind::Call { type_args, .. } = &expr.kind else {
-                    return err(span, "internal: `JSON.parse` without a call node");
+                let Some(target) = target.cloned() else {
+                    return err(span, "`JSON.parse<T>` takes one type argument and one string argument");
                 };
-                if type_args.len() != 1 || arguments.len() != 1 {
+                if arguments.len() != 1 {
                     return err(span, "`JSON.parse<T>` takes one type argument and one string argument");
                 }
-                let target = self.resolve_type(&type_args[0]);
                 self.check_supported_type(&target, span)?;
-                let CallArgument::Expression(text_expr) = &arguments[0] else {
+                let MirCallArg::Value(text_id) = &arguments[0] else {
                     return unsupported(span, "spread arguments to `JSON.parse`");
                 };
-                let text = self.gen_expr(text_expr)?;
+                let text = self.val_of(*text_id, span)?;
                 let (ptr, len) = self.str_bytes(&text, span)?;
                 let root = self
                     .call_runtime(
@@ -8938,10 +5139,10 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                 if arguments.len() != 1 {
                     return err(span, "`JSON.stringify` takes exactly one argument");
                 }
-                let CallArgument::Expression(value_expr) = &arguments[0] else {
+                let MirCallArg::Value(value_id) = &arguments[0] else {
                     return unsupported(span, "spread arguments to `JSON.stringify`");
                 };
-                let value = self.gen_expr(value_expr)?;
+                let value = self.val_of(*value_id, span)?;
                 let root = self.json_to_dom(&value, span)?;
                 let s = self
                     .call_runtime("eris_json_stringify", Some(pt), &[pt], &[root.into()], span)?
@@ -10678,7 +6879,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         self.ctor_fns.insert(key.clone(), new_fn);
         self.ctor_inits.insert(key.clone(), init_fn);
         // Method declarations for every dispatch entry.
-        let entries: Vec<MethodEntry<'ast>> = self
+        let entries: Vec<MethodEntry> = self
             .class_methods
             .get(&key)
             .map(|m| m.values().cloned().collect())
@@ -10690,13 +6891,14 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         let subst: HashMap<String, Type> = decl
             .type_params
             .iter()
-            .map(|p| p.name.clone())
+            .cloned()
             .zip(args.iter().cloned())
             .collect();
         for member in &decl.members {
             match member {
-                ClassMember::Method { function, is_static: true } => {
-                    let Some(mname) = function.name.as_ref().map(|n| n.name.clone()) else {
+                MirMember::Method { decl: fdecl, is_static: true } => {
+                    let fdecl = *fdecl;
+                    let Some(mname) = self.mir.fn_decls[fdecl].name.clone() else {
                         continue;
                     };
                     let skey = (name.to_string(), key.1.clone(), mname.clone());
@@ -10704,7 +6906,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                         continue;
                     }
                     let (param_names, param_tys, param_defaults, rest, ret) =
-                        self.signature_of(function, &subst, span)?;
+                        self.mir_fn_info(fdecl, &subst, span)?;
                     let llvm = self.module.add_function(
                         &format!("eris_s_{mangled}_{mname}"),
                         self.llvm_fn_type(&param_tys, &ret),
@@ -10715,8 +6917,8 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                         FnInfo { llvm, name: mname.clone(), param_names, param_tys, param_defaults, ret, rest },
                     );
                 }
-                ClassMember::Field { name: fname, ty, init, is_static: true, .. } => {
-                    let fkey = (name.to_string(), fname.name.clone());
+                MirMember::Field { name: fname, ty, init, is_static: true, .. } => {
+                    let fkey = (name.to_string(), fname.clone());
                     if self.static_fields.contains_key(&fkey) {
                         continue;
                     }
@@ -10725,12 +6927,16 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                             resolve_type_expr_as(annotation, &self.aliases, &subst)
                         }
                         None => match init {
-                            Some(init) => self.literal_type(init).unwrap_or(Type::Never),
+                            Some(init) => self.mir.bodies[*init]
+                                .result_ty
+                                .clone()
+                                .map(|t| subst_type_map(&t, &subst))
+                                .unwrap_or(Type::Never),
                             None => Type::Never,
                         },
                     };
-                    let gname = format!("eris_sf_{}_{}", name, fname.name);
-                    let var = self.make_var_slots(&field_ty, &fname.name, span, Some(&gname))?;
+                    let gname = format!("eris_sf_{}_{}", name, fname);
+                    let var = self.make_var_slots(&field_ty, fname, span, Some(&gname))?;
                     self.static_fields.insert(fkey, var);
                 }
                 _ => {}
@@ -10740,11 +6946,10 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         // slot of this instantiation.
         let mut table_values: Vec<PointerValue<'ctx>> = Vec::new();
         let methods = self.class_methods.get(&key).cloned().unwrap_or_default();
-        for (_, func) in &layout.method_slots {
-            let mname = func
+        for (_, fdecl) in &layout.method_slots {
+            let mname = self.mir.fn_decls[*fdecl]
                 .name
-                .as_ref()
-                .map(|n| n.name.clone())
+                .clone()
                 .unwrap_or_default();
             let entry = &methods[&mname];
             let impl_info = self.ensure_method_decl(entry)?;
@@ -10772,9 +6977,9 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
     /// Declare (once) a method implementation function.
     fn ensure_method_decl(
         &mut self,
-        entry: &MethodEntry<'ast>,
-    ) -> GResult<MethodInfo<'ctx, 'ast>> {
-        let mname = entry.function.name.as_ref().map(|n| n.name.clone()).unwrap_or_default();
+        entry: &MethodEntry,
+    ) -> GResult<MethodInfo<'ctx>> {
+        let mname = self.mir.fn_decls[entry.decl].name.clone().unwrap_or_default();
         let key = (entry.declaring.clone(), args_key(&entry.declaring_args), mname.clone());
         if let Some(info) = self.method_fns.get(&key) {
             return Ok(info.clone());
@@ -10823,7 +7028,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         // Method bodies: every dispatch entry whose implementation
         // belongs to some class in the hierarchy gets generated with
         // its declaring class's substitution.
-        let entries: Vec<MethodEntry<'ast>> = self
+        let entries: Vec<MethodEntry> = self
             .class_methods
             .get(&(name.to_string(), akey.clone()))
             .map(|m| m.values().cloned().collect())
@@ -10836,12 +7041,13 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         let subst: HashMap<String, Type> = decl
             .type_params
             .iter()
-            .map(|p| p.name.clone())
+            .cloned()
             .zip(args.iter().cloned())
             .collect();
         for member in &decl.members {
-            if let ClassMember::Method { function, is_static: true } = member {
-                let Some(mname) = function.name.as_ref().map(|n| n.name.clone()) else {
+            if let MirMember::Method { decl: fdecl, is_static: true } = member {
+                let fdecl = *fdecl;
+                let Some(mname) = self.mir.fn_decls[fdecl].name.clone() else {
                     continue;
                 };
                 let skey = (name.to_string(), akey.clone(), mname.clone());
@@ -10853,10 +7059,12 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                 let Some(info) = self.static_fns.get(&skey).cloned() else {
                     continue;
                 };
-                self.gen_body(
-                    function,
+                let Some(body) = self.mir.fn_decls[fdecl].body else {
+                    continue;
+                };
+                self.gen_mir_body(
+                    body,
                     &info,
-                    BodyPrefix::None,
                     subst.clone(),
                     Some((name.to_string(), args.to_vec())),
                 )?;
@@ -10866,8 +7074,8 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
     }
 
     /// Generate one method implementation body (once).
-    fn gen_method_impl(&mut self, entry: &MethodEntry<'ast>, span: Span) -> GResult<()> {
-        let mname = entry.function.name.as_ref().map(|n| n.name.clone()).unwrap_or_default();
+    fn gen_method_impl(&mut self, entry: &MethodEntry, span: Span) -> GResult<()> {
+        let mname = self.mir.fn_decls[entry.decl].name.clone().unwrap_or_default();
         let body_key = (
             entry.declaring.clone(),
             args_key(&entry.declaring_args),
@@ -10882,16 +7090,18 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         let subst: HashMap<String, Type> = decl
             .type_params
             .iter()
-            .map(|p| p.name.clone())
+            .cloned()
             .zip(entry.declaring_args.iter().cloned())
             .collect();
-        let this_ty = Type::Named(entry.declaring.clone(), entry.declaring_args.clone());
-        self.gen_method_body(
-            entry.function,
+        let body = self.mir.fn_decls[entry.decl].body.ok_or_else(|| CodegenError { code: "E4000", args: Vec::new(), help: None, note: None,
+            message: "internal: method without a body".to_string(),
+            span,
+        })?;
+        self.gen_mir_body(
+            body,
             &info.info,
-            &this_ty,
             subst,
-            (entry.declaring.clone(), entry.declaring_args.clone()),
+            Some((entry.declaring.clone(), entry.declaring_args.clone())),
         )?;
         let _ = span;
         Ok(())
@@ -10930,221 +7140,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         Ok(())
     }
 
-    /// The initializer body: parent initialization, then field
-    /// initializers in declaration order, then the constructor body
-    /// (without its `super(...)` statement).
-    fn gen_ctor_init(&mut self, name: &str, args: &[Type], span: Span) -> GResult<()> {
-        let key = (name.to_string(), args_key(args));
-        let init_fn = self.ctor_inits[&key];
-        let decl = self.class_decls[name];
-        let ctor_sig = self.ctor_sigs.get(&key).cloned().unwrap();
-        let subst: HashMap<String, Type> = decl
-            .type_params
-            .iter()
-            .map(|p| p.name.clone())
-            .zip(args.iter().cloned())
-            .collect();
-        // Save/restore generation state (like gen_body).
-        let saved_block = self.builder.get_insert_block();
-        let saved_fn = self.current_fn;
-        let saved_fn_name = self.current_fn_name.clone();
-        let saved_ret = std::mem::replace(&mut self.ret_ty, Type::Void);
-        let saved_out = self.ret_out.take();
-        let saved_vars = std::mem::take(&mut self.var_scopes);
-        let saved_loops = std::mem::take(&mut self.loop_stack);
-        let saved_trys = std::mem::take(&mut self.try_stack);
-        let saved_temps = std::mem::take(&mut self.temps);
-        let saved_marks = std::mem::take(&mut self.temp_marks);
-        let saved_subst = std::mem::replace(&mut self.type_subst, subst.clone());
-        let saved_class = std::mem::replace(
-            &mut self.current_class,
-            Some((name.to_string(), args.to_vec())),
-        );
-        // Boxed analysis over the constructor body and field inits.
-        let mut boxed = std::collections::HashSet::new();
-        if let Some(ctor) = ctor_sig.function {
-            boxed = self.compute_boxed(ctor, true);
-        } else {
-            boxed.insert("this".to_string());
-            boxed.remove("this");
-        }
-        let saved_boxed = std::mem::replace(&mut self.boxed_vars, boxed);
 
-        self.current_fn = Some(init_fn);
-        self.current_fn_name = format!("new {name}");
-        let entry = self.context.append_basic_block(init_fn, "entry");
-        self.builder.position_at_end(entry);
-        self.var_scopes.push(Scope::default());
-        let raw_params: Vec<BasicValueEnum<'ctx>> = init_fn.get_param_iter().collect();
-        let this_ptr = raw_params[0].into_pointer_value();
-        let this_ty = Type::Named(name.to_string(), args.to_vec());
-        let this_value = TVal::plain(this_ty.clone(), Val::Heap(this_ptr));
-        self.bind_value_var("this", &this_ty, this_value, span)?;
-        let mut idx = 1usize;
-        for (pname, pty) in ctor_sig.param_names.iter().zip(ctor_sig.param_tys.iter()) {
-            let leaves = self.leaf_types(pty).unwrap_or_default();
-            let value = self.unflatten(pty, &raw_params[idx..idx + leaves.len()]);
-            idx += leaves.len();
-            let value = TVal::plain(pty.clone(), value);
-            self.bind_value_var(pname, pty, value, span)?;
-        }
-
-        let layout_key = LayoutKey::Class(name.to_string(), key.1.clone());
-        let layout = self.layouts.get(&layout_key).cloned().unwrap();
-
-        // 1. Parent initialization.
-        if let Some(extends) = &decl.extends {
-            let parent_ty = resolve_type_expr_as(extends, &self.aliases, &subst);
-            if let Type::Named(parent_name, parent_args) = &parent_ty {
-                self.ensure_class_instance(parent_name, parent_args, span)?;
-                let parent_key = (parent_name.clone(), args_key(parent_args));
-                let parent_init = self.ctor_inits[&parent_key];
-                let parent_sig = self.ctor_sigs.get(&parent_key).cloned().unwrap();
-                let super_args: CallArgs<'ctx> =
-                    match self.super_call_args(ctor_sig.function, &parent_sig, &ctor_sig, span)? {
-                        Some(call_args) => call_args,
-                        None => {
-                            // No explicit constructor (or no super
-                            // call): forward our parameters when the
-                            // signature is the parent's own, else use
-                            // the parent's defaults.
-                            if ctor_sig.function.is_none() {
-                                let mut leaves = Vec::new();
-                                let mut releases = Vec::new();
-                                for (pname, pty) in
-                                    ctor_sig.param_names.iter().zip(ctor_sig.param_tys.iter())
-                                {
-                                    let var = self.lookup_var(pname).unwrap();
-                                    let value = self.load_var(&var, span)?;
-                                    let value = self.convert(value, pty, span)?;
-                                    if value.temp.is_some() {
-                                        self.consume_temp(&value);
-                                        releases.push(value.clone());
-                                    }
-                                    leaves.extend(
-                                        Self::flatten(&value.val).into_iter().map(
-                                            |v: BasicValueEnum<'ctx>| -> BasicMetadataValueEnum<'ctx> { v.into() },
-                                        ),
-                                    );
-                                }
-                                CallArgs { leaves, releases }
-                            } else {
-                                self.gen_call_args(
-                                    &parent_sig.param_tys,
-                                    &parent_sig.param_defaults,
-                                    parent_sig.rest,
-                                    &[],
-                                    span,
-                                )?
-                            }
-                        }
-                    };
-                let mut call_args: Vec<BasicMetadataValueEnum<'ctx>> = vec![this_ptr.into()];
-                call_args.extend(super_args.leaves);
-                be(self.builder.build_call(parent_init, &call_args, ""), span)?;
-                // The parent constructor borrowed the arguments;
-                // the loads/defaults above are ours to release (the
-                // parameter variables keep their own references).
-                self.release_call_args(&super_args.releases, span)?;
-            }
-        }
-
-        // 2. Field initializers (own fields, declaration order).
-        let this_var = self.lookup_var("this").unwrap();
-        let this_val = self.load_var(&this_var, span)?;
-        let this_obj = self.expect_heap(&this_val, span)?;
-        // Only the raw pointer is needed below; the load's own
-        // reference ends here. (The initializer's temporaries live
-        // in the swapped-in temp table, which is restored — not
-        // released — when this function returns, so a reference
-        // left registered here would leak once per construction.
-        // The object stays alive throughout initialization on the
-        // allocation's reference, held by the `new` wrapper.)
-        if this_val.temp.is_some() {
-            self.consume_temp(&this_val);
-            self.release_val(&this_val, span)?;
-        }
-        for member in &decl.members {
-            if let ClassMember::Field { name: fname, init: Some(init), is_static: false, .. } =
-                member
-            {
-                let field = layout
-                    .fields
-                    .iter()
-                    .find(|f| f.name == fname.name)
-                    .cloned()
-                    .unwrap();
-                let mark = self.temps.len();
-                let value = self.gen_expr(init)?;
-                self.store_field(this_obj, &field, value, span)?;
-                self.release_temps_from(mark, span)?;
-            }
-        }
-
-        // 3. Constructor body (minus the super() statement).
-        if let Some(ctor) = ctor_sig.function {
-            let body: &[Stmt] = &ctor.body;
-            let skip = if body.first().map(|s| is_super_call_stmt(s)).unwrap_or(false) {
-                1
-            } else {
-                0
-            };
-            self.gen_block(&body[skip..])?;
-        }
-
-        if !self.terminated() {
-            let depth = self.var_scopes.len() - 1;
-            self.release_scopes_from(depth, span)?;
-            be(self.builder.build_return(None), span)?;
-        }
-        self.var_scopes.pop();
-
-        self.var_scopes = saved_vars;
-        self.loop_stack = saved_loops;
-        self.try_stack = saved_trys;
-        self.temps = saved_temps;
-        self.temp_marks = saved_marks;
-        self.ret_ty = saved_ret;
-        self.ret_out = saved_out;
-        self.type_subst = saved_subst;
-        self.current_class = saved_class;
-        self.boxed_vars = saved_boxed;
-        self.current_fn = saved_fn;
-        self.current_fn_name = saved_fn_name.clone();
-        if let Some(block) = saved_block {
-            self.builder.position_at_end(block);
-        }
-        self.drain_closures()
-    }
-
-    /// Evaluate the arguments of a constructor's `super(...)` call
-    /// against the parent constructor's signature, if the constructor
-    /// has one.
-    fn super_call_args(
-        &mut self,
-        ctor: Option<&'ast Function>,
-        parent_sig: &CtorSig<'ast>,
-        _own_sig: &CtorSig<'ast>,
-        span: Span,
-    ) -> GResult<Option<CallArgs<'ctx>>> {
-        let Some(ctor) = ctor else { return Ok(None) };
-        let Some(first) = ctor.body.first() else { return Ok(None) };
-        let StmtKind::Expression(expr) = &first.kind else { return Ok(None) };
-        let ExprKind::Call { callee, arguments, .. } = &expr.kind else {
-            return Ok(None);
-        };
-        if !matches!(callee.kind, ExprKind::Super) {
-            return Ok(None);
-        }
-        let call_args = self.gen_call_args(
-            &parent_sig.param_tys,
-            &parent_sig.param_defaults,
-            parent_sig.rest,
-            arguments,
-            span,
-        )?;
-        Ok(Some(call_args))
-    }
 
     /// Call a method through the receiver's method table (dynamic
     /// dispatch). `obj` is the receiver value.
@@ -11154,10 +7150,10 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         obj: PointerValue<'ctx>,
         slot: usize,
         param_tys: &[Type],
-        param_defaults: &[Option<&'ast Expr>],
+        param_defaults: &[Option<BodyId>],
         rest: Option<usize>,
         ret: &Type,
-        arguments: &'ast [CallArgument],
+        arguments: &[MirCallArg],
         span: Span,
     ) -> GResult<TVal<'ctx>> {
         let table = self.load_ptr_at(obj, CLASS_VTABLE_OFF, span)?;
@@ -11179,8 +7175,8 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
     fn gen_direct_method_call(
         &mut self,
         obj: PointerValue<'ctx>,
-        info: &FnInfo<'ctx, 'ast>,
-        arguments: &'ast [CallArgument],
+        info: &FnInfo<'ctx>,
+        arguments: &[MirCallArg],
         span: Span,
     ) -> GResult<TVal<'ctx>> {
         let mut args: Vec<BasicMetadataValueEnum<'ctx>> = vec![obj.into()];
@@ -11259,12 +7255,12 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
     fn gen_call_args(
         &mut self,
         param_tys: &[Type],
-        param_defaults: &[Option<&'ast Expr>],
+        param_defaults: &[Option<BodyId>],
         rest: Option<usize>,
-        arguments: &'ast [CallArgument],
+        arguments: &[MirCallArg],
         span: Span,
     ) -> GResult<CallArgs<'ctx>> {
-        if arguments.iter().any(|a| matches!(a, CallArgument::Spread(_))) {
+        if arguments.iter().any(|a| matches!(a, MirCallArg::Spread(..))) {
             return self.gen_call_args_spread(param_tys, param_defaults, rest, arguments, span);
         }
         let fixed = rest.unwrap_or(param_tys.len());
@@ -11273,22 +7269,22 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         let mut spread_source: Option<(PointerValue<'ctx>, Type)> = None;
         for arg in arguments {
             match arg {
-                CallArgument::Expression(e) => {
-                    let v = self.gen_expr(e)?;
+                MirCallArg::Value(id) => {
+                    let v = self.val_of(*id, span)?;
                     if values.len() < fixed && spread_source.is_none() {
                         values.push(Some(v));
                     } else {
                         rest_values.push(v);
                     }
                 }
-                CallArgument::Spread(e) => {
+                MirCallArg::Spread(id, _) => {
                     if rest.is_none() && values.len() >= fixed {
                         return unsupported(span, "spread arguments without a rest parameter");
                     }
                     if values.len() < fixed {
                         return unsupported(span, "spread arguments into fixed parameters");
                     }
-                    let v = self.gen_expr(e)?;
+                    let v = self.val_of(*id, span)?;
                     let Type::Array(elem) = v.ty.clone() else {
                         return err(span, "spread argument must be an array".to_string());
                     };
@@ -11299,11 +7295,17 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         }
         let mut out: Vec<BasicMetadataValueEnum<'ctx>> = Vec::new();
         let mut releases: Vec<TVal<'ctx>> = Vec::new();
+        let mut converted: Vec<TVal<'ctx>> = Vec::new();
         for i in 0..fixed {
             let value = match values.get(i).and_then(|v| v.as_ref()) {
                 Some(v) => v.clone(),
                 None => match param_defaults.get(i).copied().flatten() {
-                    Some(default) => self.gen_expr(default)?,
+                    Some(default) => {
+                        let bindings: Vec<Option<TVal<'ctx>>> = (0..i)
+                            .map(|j| converted.get(j).cloned())
+                            .collect();
+                        self.gen_spliced_body(default, &bindings, span)?
+                    }
                     None => {
                         return err(span, "missing argument for a parameter".to_string());
                     }
@@ -11318,6 +7320,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                 self.consume_temp(&value);
                 releases.push(value.clone());
             }
+            converted.push(value.clone());
             for leaf in Self::flatten(&value.val) {
                 out.push(leaf.into());
             }
@@ -11379,9 +7382,9 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
     fn gen_call_args_spread(
         &mut self,
         param_tys: &[Type],
-        param_defaults: &[Option<&'ast Expr>],
+        param_defaults: &[Option<BodyId>],
         rest: Option<usize>,
-        arguments: &'ast [CallArgument],
+        arguments: &[MirCallArg],
         span: Span,
     ) -> GResult<CallArgs<'ctx>> {
         let Some(rest_index) = rest else {
@@ -11395,23 +7398,25 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         let rest_elem = (**rest_elem).clone();
         let first_spread = arguments
             .iter()
-            .position(|a| matches!(a, CallArgument::Spread(_)))
+            .position(|a| matches!(a, MirCallArg::Spread(..)))
             .unwrap_or(arguments.len());
         let static_count = first_spread.min(fixed);
         let i64ty = self.context.i64_type();
         let mut out: Vec<BasicMetadataValueEnum<'ctx>> = Vec::new();
         let mut releases: Vec<TVal<'ctx>> = Vec::new();
         // Static prefix: plain values for the first fixed params.
+        let mut prefix_converted: Vec<TVal<'ctx>> = Vec::new();
         for i in 0..static_count {
-            let CallArgument::Expression(e) = &arguments[i] else {
+            let MirCallArg::Value(id) = &arguments[i] else {
                 unreachable!()
             };
-            let v = self.gen_expr(e)?;
+            let v = self.val_of(*id, span)?;
             let v = self.convert(v, &param_tys[i], span)?;
             if v.temp.is_some() {
                 self.consume_temp(&v);
                 releases.push(v.clone());
             }
+            prefix_converted.push(v.clone());
             for leaf in Self::flatten(&v.val) {
                 out.push(leaf.into());
             }
@@ -11420,15 +7425,22 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         let tail = self.new_array(&rest_elem, span)?;
         for arg in &arguments[static_count..] {
             match arg {
-                CallArgument::Expression(e) => {
-                    let v = self.gen_expr(e)?;
+                MirCallArg::Value(id) => {
+                    let v = self.val_of(*id, span)?;
                     self.array_push_value(tail, &rest_elem, &v, span)?;
                 }
-                CallArgument::Spread(e) => {
-                    let v = self.gen_expr(e)?;
+                MirCallArg::Spread(id, _) => {
+                    let v = self.val_of(*id, span)?;
                     let Type::Array(elem) = v.ty.clone() else {
                         return err(span, "spread argument must be an array".to_string());
                     };
+                    // The tail copies the elements out (retaining
+                    // them); the source array temporary itself is
+                    // released after the call, like any argument.
+                    if v.temp.is_some() {
+                        self.consume_temp(&v);
+                        releases.push(v.clone());
+                    }
                     let src = self.expect_heap(&v, span)?;
                     if *elem == rest_elem {
                         self.array_extend(tail, src, &rest_elem, span)?;
@@ -11495,7 +7507,10 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
             match param_defaults.get(i).copied().flatten() {
                 Some(default) => {
                     let mark = self.temps.len();
-                    let v = self.gen_expr(default)?;
+                    let bindings: Vec<Option<TVal<'ctx>>> = (0..i)
+                        .map(|j| prefix_converted.get(j).cloned())
+                        .collect();
+                    let v = self.gen_spliced_body(default, &bindings, span)?;
                     self.store_branch_result(&slots, &param_ty, v, mark, span)?;
                 }
                 None => {
@@ -11670,15 +7685,6 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
     }
 }
 
-/// Whether a statement is a `super(...)` call statement.
-fn is_super_call_stmt(stmt: &Stmt) -> bool {
-    if let StmtKind::Expression(expr) = &stmt.kind {
-        if let ExprKind::Call { callee, .. } = &expr.kind {
-            return matches!(callee.kind, ExprKind::Super);
-        }
-    }
-    false
-}
 
 // ======================================================================
 // Phase 6: struct layouts, classes, interfaces
@@ -11709,115 +7715,6 @@ fn slot_align(size: u64) -> u64 {
 }
 
 impl<'ctx, 'ast> Gen<'ctx, 'ast> {
-    /// Collect the program's declarations (classes, interfaces,
-    /// aliases, all functions by span) and assign class ids.
-    fn scan_program(&mut self, program: &'ast Program) {
-        fn walk_stmts<'a>(
-            gen: &mut Gen<'_, 'a>,
-            stmts: &'a [Stmt],
-        ) {
-            for stmt in stmts {
-                walk_stmt(gen, stmt);
-            }
-        }
-        fn walk_stmt<'a>(gen: &mut Gen<'_, 'a>, stmt: &'a Stmt) {
-            match &stmt.kind {
-                StmtKind::FunctionDeclaration(f) => {
-                    gen.functions_by_span.insert(f.span.start, f);
-                    walk_stmts(gen, &f.body);
-                }
-                StmtKind::ClassDeclaration(decl) => {
-                    gen.class_decls.insert(decl.name.name.clone(), decl);
-                    for member in &decl.members {
-                        if let ClassMember::Method { function, .. } = member {
-                            gen.functions_by_span.insert(function.span.start, function);
-                            walk_stmts(gen, &function.body);
-                        }
-                    }
-                }
-                StmtKind::Block(body) => walk_stmts(gen, body),
-                StmtKind::If { consequent, alternate, .. } => {
-                    walk_stmt(gen, consequent);
-                    if let Some(alternate) = alternate {
-                        walk_stmt(gen, alternate);
-                    }
-                }
-                StmtKind::While { body, .. }
-                | StmtKind::DoWhile { body, .. }
-                | StmtKind::For { body, .. }
-                | StmtKind::ForEach { body, .. } => walk_stmt(gen, body),
-                StmtKind::Try { block, handler, finalizer } => {
-                    walk_stmts(gen, block);
-                    if let Some(handler) = handler {
-                        walk_stmts(gen, &handler.body);
-                    }
-                    if let Some(finalizer) = finalizer {
-                        walk_stmts(gen, finalizer);
-                    }
-                }
-                StmtKind::Switch { cases, .. } => {
-                    for case in cases {
-                        walk_stmts(gen, &case.body);
-                    }
-                }
-                _ => {}
-            }
-        }
-        for stmt in &program.body {
-            match &stmt.kind {
-                StmtKind::InterfaceDeclaration(decl) => {
-                    self.interface_decls.insert(decl.name.name.clone(), decl);
-                }
-                StmtKind::TypeAliasDeclaration(alias) => {
-                    self.aliases.insert(alias.name.name.clone(), alias);
-                }
-                _ => {}
-            }
-            walk_stmt(self, stmt);
-        }
-        // Class ids in declaration order, then the subclass sets used
-        // by `instanceof`.
-        let mut names: Vec<String> = self.class_decls.keys().cloned().collect();
-        names.sort();
-        for (i, name) in names.iter().enumerate() {
-            self.class_ids.insert(name.clone(), (i + 1) as u64);
-        }
-        let all: Vec<(String, Option<String>)> = self
-            .class_decls
-            .iter()
-            .map(|(name, decl)| {
-                let parent = decl.extends.as_ref().and_then(|e| match &e.kind {
-                    TypeExprKind::Named { name, .. } => Some(name.clone()),
-                    _ => None,
-                });
-                (name.clone(), parent)
-            })
-            .collect();
-        for (name, _) in &all {
-            let mut set = vec![self.class_ids[name]];
-            for (other, _) in &all {
-                if other == name {
-                    continue;
-                }
-                // Walk other's ancestry looking for `name`.
-                let mut current = other.clone();
-                let mut seen = std::collections::HashSet::new();
-                while seen.insert(current.clone()) {
-                    match all.iter().find(|(n, _)| n == &current).and_then(|(_, p)| p.clone()) {
-                        Some(parent) => {
-                            if parent == *name {
-                                set.push(self.class_ids[other]);
-                                break;
-                            }
-                            current = parent;
-                        }
-                        None => break,
-                    }
-                }
-            }
-            self.class_id_sets.insert(name.clone(), set);
-        }
-    }
 
     /// Lay out a list of fields starting at `base`, in order.
     fn compute_layout(
@@ -11825,7 +7722,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         base: u64,
         class_id: u64,
         is_class: bool,
-    ) -> StructLayout<'ctx, 'ast> {
+    ) -> StructLayout<'ctx> {
         let mut offset = base;
         let mut out: Vec<LayoutField> = Vec::new();
         let mut children = Vec::new();
@@ -11872,7 +7769,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         }
     }
 
-    fn object_layout(&mut self, ty: &Type, span: Span) -> GResult<StructLayout<'ctx, 'ast>> {
+    fn object_layout(&mut self, ty: &Type, span: Span) -> GResult<StructLayout<'ctx>> {
         let key = match ty {
             Type::Object(_) => LayoutKey::Object(format!("{ty}")),
             Type::Tuple(_) => LayoutKey::Tuple(format!("{ty}")),
@@ -11902,7 +7799,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         name: &str,
         args: &[Type],
         span: Span,
-    ) -> GResult<StructLayout<'ctx, 'ast>> {
+    ) -> GResult<StructLayout<'ctx>> {
         let key = LayoutKey::Class(name.to_string(), args_key(args));
         if let Some(layout) = self.layouts.get(&key) {
             return Ok(layout.clone());
@@ -11913,13 +7810,13 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         let subst: HashMap<String, Type> = decl
             .type_params
             .iter()
-            .map(|p| p.name.clone())
+            .cloned()
             .zip(args.iter().cloned())
             .collect();
         // Parent first (its fields are a prefix of ours).
         let mut fields: Vec<(String, Type)> = Vec::new();
-        let mut method_slots: Vec<(String, &'ast Function)> = Vec::new();
-        let mut methods: HashMap<String, MethodEntry<'ast>> = HashMap::new();
+        let mut method_slots: Vec<(String, usize)> = Vec::new();
+        let mut methods: HashMap<String, MethodEntry> = HashMap::new();
         if let Some(extends) = &decl.extends {
             let parent_ty = resolve_type_expr_as(extends, &self.aliases, &subst);
             if let Type::Named(parent_name, parent_args) = &parent_ty {
@@ -11941,46 +7838,52 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         }
         // Own fields.
         for member in &decl.members {
-            if let ClassMember::Field { name: fname, ty, init, optional, is_static, .. } = member {
+            if let MirMember::Field { name: fname, ty, init, optional, is_static, .. } = member {
                 if *is_static {
                     continue;
                 }
                 let mut field_ty = match ty {
                     Some(annotation) => resolve_type_expr_as(annotation, &self.aliases, &subst),
                     None => match init {
-                        Some(init) => self.literal_type(init).unwrap_or(Type::Never),
+                        Some(init) => self.mir.bodies[*init]
+                            .result_ty
+                            .clone()
+                            .map(|t| subst_type_map(&t, &subst))
+                            .unwrap_or(Type::Never),
                         None => Type::Never,
                     },
                 };
                 if *optional {
                     field_ty = Type::nullable(field_ty);
                 }
-                fields.push((fname.name.clone(), field_ty));
+                fields.push((fname.clone(), field_ty));
             }
         }
         let class_id = self.class_ids.get(name).copied().unwrap_or(0);
         let mut layout = Self::compute_layout(fields, CLASS_FIELDS_OFF, class_id, true);
         // Own methods: override in place or append a slot.
         for member in &decl.members {
-            if let ClassMember::Method { function, is_static } = member {
+            if let MirMember::Method { decl: fdecl, is_static } = member {
                 if *is_static {
                     continue;
                 }
-                let Some(mname) = function.name.as_ref().map(|n| n.name.clone()) else {
+                let fdecl = *fdecl;
+                let Some(mname) = self.mir.fn_decls[fdecl].name.clone() else {
                     continue;
                 };
                 if mname == "constructor" {
                     continue;
                 }
-                let entry = self.method_entry(decl, function, args, &subst, span)?;
-                if let Some(slot) = method_slots.iter().position(|(n, _)| *n == mname) {
-                    method_slots[slot] = (name.to_string(), function);
+                let entry = self.method_entry(decl, fdecl, args, &subst, span)?;
+                if let Some(existing) = methods.get(&mname) {
+                    let slot = existing.slot;
+                    method_slots[slot] = (name.to_string(), fdecl);
                     let mut entry = entry;
                     entry.slot = slot;
                     methods.insert(mname, entry);
                 } else {
                     let slot = method_slots.len();
-                    method_slots.push((name.to_string(), function));
+                    method_slots.push((name.to_string(), fdecl));
                     let mut entry = entry;
                     entry.slot = slot;
                     methods.insert(mname, entry);
@@ -11997,37 +7900,23 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         Ok(layout)
     }
 
-    /// The natural type of a literal expression (for unannotated class
-    /// fields, whose initialiser the checker requires to be a literal).
-    fn literal_type(&self, expr: &Expr) -> Option<Type> {
-        match &expr.kind {
-            ExprKind::Literal(lit) => Some(match lit {
-                Literal::Int(_) => Type::Int64,
-                Literal::Float(_) => Type::Float64,
-                Literal::String(_) => Type::String,
-                Literal::Bool(_) => Type::Bool,
-                Literal::Null => Type::Null,
-            }),
-            _ => None,
-        }
-    }
 
     /// Build the dispatch entry for a method declared by `decl`.
     fn method_entry(
         &mut self,
-        decl: &'ast ClassDecl,
-        function: &'ast Function,
+        decl: &MirClass,
+        decl_idx: usize,
         class_args: &[Type],
         subst: &HashMap<String, Type>,
         span: Span,
-    ) -> GResult<MethodEntry<'ast>> {
+    ) -> GResult<MethodEntry> {
         let (param_names, param_tys, param_defaults, rest, ret) =
-            self.signature_of(function, subst, span)?;
+            self.mir_fn_info(decl_idx, subst, span)?;
         Ok(MethodEntry {
             slot: 0,
-            declaring: decl.name.name.clone(),
+            declaring: decl.name.clone(),
             declaring_args: class_args.to_vec(),
-            function,
+            decl: decl_idx,
             param_names,
             param_tys,
             param_defaults,
@@ -12036,74 +7925,30 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         })
     }
 
-    /// (param names, param types, param defaults, return type) of a
-    /// function under a type substitution, mirroring `fn_signature`
-    /// for methods and constructors.
-    fn signature_of(
-        &mut self,
-        function: &'ast Function,
-        subst: &HashMap<String, Type>,
-        _span: Span,
-    ) -> GResult<(Vec<String>, Vec<Type>, Vec<Option<&'ast Expr>>, Option<usize>, Type)> {
-        let saved = std::mem::replace(&mut self.type_subst, subst.clone());
-        let result = (|| {
-            let mut param_names = Vec::new();
-            let mut param_tys = Vec::new();
-            let mut param_defaults = Vec::new();
-            let mut rest = None;
-            for (i, param) in function.params.iter().enumerate() {
-                if param.rest {
-                    rest = Some(i);
-                }
-                let ty = if let Some(annotation) = &param.ty {
-                    self.resolve_type(annotation)
-                } else if let Some(default) = &param.default {
-                    self.expr_ty(default)
-                } else {
-                    return err(
-                        param.span,
-                        "cannot determine the type of this parameter".to_string(),
-                    );
-                };
-                param_names.push(match &param.pattern {
-                    Pattern::Identifier(ident) => ident.name.clone(),
-                    _ => String::new(),
-                });
-                param_tys.push(ty);
-                param_defaults.push(param.default.as_ref());
-            }
-            let ret = if let Some(annotation) = &function.return_type {
-                self.resolve_type(annotation)
-            } else {
-                self.infer_return_type(function)?
-            };
-            Ok((param_names, param_tys, param_defaults, rest, ret))
-        })();
-        self.type_subst = saved;
-        result
-    }
 
     /// The effective constructor signature of a class instantiation:
     /// its own constructor, else the parent's (recursively), else the
     /// empty constructor.
     fn compute_ctor_sig(
         &mut self,
-        decl: &'ast ClassDecl,
+        decl: &MirClass,
         args: &[Type],
         subst: &HashMap<String, Type>,
         span: Span,
-    ) -> GResult<CtorSig<'ast>> {
+    ) -> GResult<CtorSig> {
+        let _ = args;
         for member in &decl.members {
-            if let ClassMember::Method { function, is_static: false } = member {
-                if function.name.as_ref().map(|n| n.name.as_str()) == Some("constructor") {
+            if let MirMember::Method { decl: fdecl, is_static: false } = member {
+                let fdecl = *fdecl;
+                if self.mir.fn_decls[fdecl].name.as_deref() == Some("constructor") {
                     let (param_names, param_tys, param_defaults, rest, _) =
-                        self.signature_of(function, subst, span)?;
+                        self.mir_fn_info(fdecl, subst, span)?;
                     return Ok(CtorSig {
                         param_names,
                         param_tys,
                         param_defaults,
                         rest,
-                        function: Some(function),
+                        decl: Some(fdecl),
                     });
                 }
             }
@@ -12116,12 +7961,12 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                     let parent_subst: HashMap<String, Type> = parent_decl
                         .type_params
                         .iter()
-                        .map(|p| p.name.clone())
+                        .cloned()
                         .zip(parent_args.iter().cloned())
                         .collect();
                     let mut sig =
                         self.compute_ctor_sig(parent_decl, parent_args, &parent_subst, span)?;
-                    sig.function = None;
+                    sig.decl = None;
                     return Ok(sig);
                 }
             }
@@ -12131,7 +7976,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
             param_tys: Vec::new(),
             param_defaults: Vec::new(),
             rest: None,
-            function: None,
+            decl: None,
         })
     }
 
@@ -12323,84 +8168,11 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         Ok(key)
     }
 
-    /// A function expression / arrow function as a value: a heap
-    /// closure object holding the code pointer and the capture cells
-    /// of the enclosing scope (captured variables are shared heap
-    /// cells, so mutation is visible on both sides, as in JS).
-    fn gen_closure_value(&mut self, f: &'ast Function, expr: &'ast Expr) -> GResult<TVal<'ctx>> {
-        let span = expr.span;
-        if !f.type_params.is_empty() {
-            return unsupported(span, "generic function values");
-        }
-        if f.is_async {
-            return unsupported(span, "async functions");
-        }
-        let captures = self.captures_for(f);
-        let (_names, param_tys, _defaults, _rest, ret) = match self.fn_signature(f) {
-            Ok(sig) => sig,
-            Err(e) => {
-                // A callback whose parameter types come from its
-                // context (an array higher-order method, an annotated
-                // variable, ...) has no annotations for `fn_signature`
-                // to read; the checker recorded the full function
-                // type for the expression, so use it.
-                match self.expr_ty(expr) {
-                    Type::Function(params, ret) => {
-                        (Vec::new(), params, Vec::new(), None, (*ret).clone())
-                    }
-                    _ => return Err(e),
-                }
-            }
-        };
-        let fn_ty = self.llvm_closure_type(&param_tys, &ret);
-        self.fn_counter += 1;
-        let llvm = self.module.add_function(
-            &format!("eris_cl_{}", self.fn_counter),
-            fn_ty,
-            None,
-        );
-        self.closure_queue.push(ClosureJob {
-            function: f,
-            llvm,
-            param_tys: param_tys.clone(),
-            ret: ret.clone(),
-            captures: captures.clone(),
-            subst: self.type_subst.clone(),
-            class_ctx: self.current_class.clone(),
-        });
-        let key = self.closure_layout(captures.len(), span)?;
-        let obj = self.struct_alloc(&key, span)?;
-        self.store_ptr_at(
-            obj,
-            STRUCT_FIELDS_OFF,
-            llvm.as_global_value().as_pointer_value(),
-            span,
-        )?;
-        for (i, (name, _ty)) in captures.iter().enumerate() {
-            let var = self.lookup_var(name).ok_or_else(|| CodegenError { code: "E4000", args: Vec::new(), help: None, note: None,
-                message: format!("internal: captured variable `{name}` is not in scope"),
-                span,
-            })?;
-            let Some(cell) = var.cell else {
-                return err(
-                    span,
-                    format!("internal: captured variable `{name}` is not boxed"),
-                );
-            };
-            self.call_retain(cell, span)?;
-            self.store_ptr_at(obj, 64 + (i as u64) * 8, cell, span)?;
-        }
-        let value = TVal::plain(
-            Type::Function(param_tys, Box::new(ret)),
-            Val::Heap(obj),
-        );
-        Ok(self.reg_temp(value))
-    }
 
     /// A plain function (or static method) used as a value: an
     /// environment-free closure object whose code is a wrapper that
     /// ignores the environment and forwards to the function.
-    fn gen_fn_value(&mut self, info: &FnInfo<'ctx, 'ast>, span: Span) -> GResult<TVal<'ctx>> {
+    fn gen_fn_value(&mut self, info: &FnInfo<'ctx>, span: Span) -> GResult<TVal<'ctx>> {
         let target = info.llvm;
         let wrapper = match self.fn_wrappers.get(&target.get_name().to_string_lossy().into_owned()) {
             Some(w) => *w,
@@ -12569,7 +8341,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
     fn call_callback(
         &mut self,
         callee: TVal<'ctx>,
-        callback_expr: &'ast Expr,
+        callback_decl: Option<usize>,
         values: &[TVal<'ctx>],
         span: Span,
     ) -> GResult<TVal<'ctx>> {
@@ -12586,17 +8358,19 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
             let value = match values.get(i) {
                 Some(v) => v.clone(),
                 None => {
-                    let default = match &callback_expr.kind {
-                        ExprKind::ArrowFunction { params, .. } => {
-                            params.get(i).and_then(|p| p.default.as_ref())
-                        }
-                        ExprKind::Function(f) => {
-                            f.params.get(i).and_then(|p| p.default.as_ref())
-                        }
-                        _ => None,
-                    };
+                    let default = callback_decl.and_then(|d| {
+                        self.mir.fn_decls[d]
+                            .params
+                            .get(i)
+                            .and_then(|p| p.default)
+                    });
                     match default {
-                        Some(d) => self.gen_expr(d)?,
+                        Some(d) => {
+                            let bindings: Vec<Option<TVal<'ctx>>> = (0..i)
+                                .map(|j| values.get(j).cloned())
+                                .collect();
+                            self.gen_spliced_body(d, &bindings, span)?
+                        }
                         None => {
                             return err(
                                 span,
@@ -12700,7 +8474,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
     fn gen_closure_call(
         &mut self,
         callee: TVal<'ctx>,
-        arguments: &'ast [CallArgument],
+        arguments: &[MirCallArg],
         span: Span,
     ) -> GResult<TVal<'ctx>> {
         let Type::Function(param_tys, ret) = callee.ty.clone() else {
@@ -12711,7 +8485,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         let fn_ty = self.llvm_closure_type(&param_tys, &ret);
         let mut args: Vec<BasicMetadataValueEnum<'ctx>> = vec![obj.into()];
         let out_slots = self.prepare_out_args(&mut args, &ret, span)?;
-        let no_defaults: Vec<Option<&'ast Expr>> = vec![None; param_tys.len()];
+        let no_defaults: Vec<Option<BodyId>> = vec![None; param_tys.len()];
         let call_args = self.gen_call_args(&param_tys, &no_defaults, None, arguments, span)?;
         args.extend(call_args.leaves);
         self.frame_push("<anonymous>", span)?;
@@ -12724,8 +8498,8 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
     /// Call a known plain function value.
     fn gen_plain_call(
         &mut self,
-        info: &FnInfo<'ctx, 'ast>,
-        arguments: &'ast [CallArgument],
+        info: &FnInfo<'ctx>,
+        arguments: &[MirCallArg],
         span: Span,
     ) -> GResult<TVal<'ctx>> {
         let mut args: Vec<BasicMetadataValueEnum<'ctx>> = Vec::new();
@@ -12748,31 +8522,28 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
     /// Instantiate (once) and call a generic function.
     fn gen_generic_call(
         &mut self,
-        def_span: usize,
+        decl_idx: usize,
         type_args: &[Type],
-        arguments: &'ast [CallArgument],
+        arguments: &[MirCallArg],
         span: Span,
     ) -> GResult<TVal<'ctx>> {
         let type_args: Vec<Type> =
             type_args.iter().map(|t| self.subst_type(t)).collect();
-        let key = (def_span, args_key(&type_args));
+        let key = (self.mir.fn_decls[decl_idx].span.start, args_key(&type_args));
         if let Some(info) = self.generic_fns.get(&key).cloned() {
             return self.gen_plain_call(&info, arguments, span);
         }
-        let f = *self.functions_by_span.get(&def_span).ok_or_else(|| CodegenError { code: "E4000", args: Vec::new(), help: None, note: None,
-            message: "internal: generic function definition not found".to_string(),
-            span,
-        })?;
-        let subst: HashMap<String, Type> = f
+        let decl = &self.mir.fn_decls[decl_idx];
+        let subst: HashMap<String, Type> = decl
             .type_params
             .iter()
-            .map(|p| p.name.clone())
+            .cloned()
             .zip(type_args.iter().cloned())
             .collect();
         let (param_names, param_tys, param_defaults, rest, ret) =
-            self.signature_of(f, &subst, span)?;
+            self.mir_fn_info(decl_idx, &subst, span)?;
         self.fn_counter += 1;
-        let fname = f.name.as_ref().map(|n| n.name.clone()).unwrap_or_default();
+        let fname = decl.name.clone().unwrap_or_default();
         let llvm = self.module.add_function(
             &format!("eris_g_{fname}_{}", self.fn_counter),
             self.llvm_fn_type(&param_tys, &ret),
@@ -12781,7 +8552,11 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         let info = FnInfo { llvm, name: fname, param_names, param_tys, param_defaults, ret, rest };
         self.generic_fns.insert(key, info.clone());
         let class_ctx = self.current_class.clone();
-        self.gen_body(f, &info, BodyPrefix::None, subst, class_ctx)?;
+        let body = decl.body.ok_or_else(|| CodegenError { code: "E4000", args: Vec::new(), help: None, note: None,
+            message: "internal: generic function definition not found".to_string(),
+            span,
+        })?;
+        self.gen_mir_body(body, &info, subst, class_ctx)?;
         self.drain_closures()?;
         self.gen_plain_call(&info, arguments, span)
     }
@@ -12800,9 +8575,8 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         &mut self,
         obj: &TVal<'ctx>,
         name: &str,
-        expr: &'ast Expr,
+        span: Span,
     ) -> GResult<TVal<'ctx>> {
-        let span = expr.span;
         let Type::Union(members) = &obj.ty else {
             return err(span, "internal: member access on a non-union".to_string());
         };
@@ -12890,208 +8664,8 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         self.load_result_slots_owned(&slots, &result_ty, span)
     }
 
-    /// An object literal. The target type (from the checker) decides
-    /// the representation: a shape struct for object/interface/union
-    /// targets, a hash map for `Map` targets.
-    fn gen_object_literal(
-        &mut self,
-        properties: &'ast [ObjectProperty],
-        expr: &'ast Expr,
-    ) -> GResult<TVal<'ctx>> {
-        let span = expr.span;
-        for property in properties {
-            if matches!(property, ObjectProperty::Method { .. }) {
-                return unsupported(span, "methods in object literals");
-            }
-            if let ObjectProperty::KeyValue { key: ObjectKey::Computed(_), .. } = property {
-                return err(span, "computed keys in object literals are not supported".to_string());
-            }
-        }
-        let target = self.expr_ty(expr);
-        match &target {
-            Type::Object(_) => {
-                let fields = self.collect_literal_fields(properties, span)?;
-                self.build_shape(&target, &fields, span)
-            }
-            Type::Named(name, args) if self.interface_decls.contains_key(name) => {
-                let layout = self.iface_layout(name, args, span)?;
-                let fields = self.collect_literal_fields(properties, span)?;
-                let shape_ty = Type::object(
-                    fields
-                        .iter()
-                        .map(|(field_name, _)| {
-                            let ty = layout
-                                .fields
-                                .iter()
-                                .find(|(n, _)| n == field_name)
-                                .map(|(_, t)| t.clone())
-                                .unwrap_or(Type::Never);
-                            (field_name.clone(), ty)
-                        })
-                        .collect(),
-                );
-                let shape = self.build_shape(&shape_ty, &fields, span)?;
-                self.convert(shape, &target, span)
-            }
-            Type::Map(key_ty, val_ty) => {
-                if **key_ty != Type::String {
-                    return err(span, "object literal keys must be strings".to_string());
-                }
-                let val_ty = (**val_ty).clone();
-                let (val_size, val_kind) = elem_layout(&val_ty).unwrap_or((8, EK_HEAP));
-                let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
-                let i64t: BasicTypeEnum<'ctx> = self.context.i64_type().into();
-                let i64ty = self.context.i64_type();
-                let map = self
-                    .call_runtime(
-                        "eris_map_new",
-                        Some(pt),
-                        &[i64t, i64t, i64t, i64t],
-                        &[
-                            i64ty.const_int(EK_STRING, false).into(),
-                            i64ty.const_int(8, false).into(),
-                            i64ty.const_int(val_kind, false).into(),
-                            i64ty.const_int(val_size, false).into(),
-                        ],
-                        span,
-                    )?
-                    .unwrap()
-                    .into_pointer_value();
-                let value = self.reg_temp(TVal::plain(target.clone(), Val::Heap(map)));
-                for property in properties {
-                    let (key_name, value_expr) = match property {
-                        ObjectProperty::KeyValue { key, value } => {
-                            (object_key_name(key), Some(value))
-                        }
-                        ObjectProperty::Shorthand(ident) => {
-                            (ident.name.clone(), None)
-                        }
-                        ObjectProperty::Spread(_) => {
-                            return unsupported(span, "spread into a `Map` literal");
-                        }
-                        ObjectProperty::Method { .. } => unreachable!(),
-                    };
-                    let key_value = TVal::plain(
-                        Type::String,
-                        Val::Heap(self.string_literal(&key_name)),
-                    );
-                    let key_buf = self.entry_alloca_bytes(8, "map.key", span)?;
-                    self.store_element(&Type::String, key_buf, &key_value, false, span)?;
-                    let item = match value_expr {
-                        Some(e) => self.gen_expr(e)?,
-                        None => self.gen_expr_shorthand(&key_name, span)?,
-                    };
-                    let item = self.convert(item, &val_ty, span)?;
-                    let val_buf =
-                        self.entry_alloca_bytes(val_size.max(1) as u32, "map.val", span)?;
-                    self.store_element(&val_ty, val_buf, &item, false, span)?;
-                    // `eris_map_set` retains the value for the map;
-                    // the item's temporary is released at frame end.
-                    self.call_runtime(
-                        "eris_map_set",
-                        None,
-                        &[pt, pt, pt],
-                        &[map.into(), key_buf.into(), val_buf.into()],
-                        span,
-                    )?;
-                }
-                Ok(value)
-            }
-            Type::Union(members) => {
-                let members = members.clone();
-                let fields = self.collect_literal_fields(properties, span)?;
-                for member in &members {
-                    let Type::Object(member_fields) = member else {
-                        continue;
-                    };
-                    if !literal_matches_member(&fields, member_fields) {
-                        continue;
-                    }
-                    let shape = self.build_shape(member, &fields, span)?;
-                    return self.convert(shape, &target, span);
-                }
-                err(span, "no union member matches this object literal".to_string())
-            }
-            _ => err(span, format!("an object literal cannot have type `{target}`")),
-        }
-    }
 
-    /// Generate an identifier expression by name (shorthand fields).
-    fn gen_expr_shorthand(&mut self, name: &str, span: Span) -> GResult<TVal<'ctx>> {
-        let var = self.lookup_var(name).ok_or_else(|| CodegenError { code: "E4000", args: Vec::new(), help: None, note: None,
-            message: format!("unknown identifier `{name}`"),
-            span,
-        })?;
-        let value = self.load_var(&var, span)?;
-        Ok(self.reg_temp(value))
-    }
 
-    /// Evaluate an object literal's properties into (name, value)
-    /// pairs, applying spreads in order (later properties win).
-    fn collect_literal_fields(
-        &mut self,
-        properties: &'ast [ObjectProperty],
-        span: Span,
-    ) -> GResult<Vec<(String, TVal<'ctx>)>> {
-        let mut fields: Vec<(String, TVal<'ctx>)> = Vec::new();
-        let mut set_field = |fields: &mut Vec<(String, TVal<'ctx>)>,
-                             name: String,
-                             value: TVal<'ctx>| {
-            if let Some(existing) = fields.iter_mut().find(|(n, _)| *n == name) {
-                existing.1 = value;
-            } else {
-                fields.push((name, value));
-            }
-        };
-        for property in properties {
-            match property {
-                ObjectProperty::KeyValue { key, value } => {
-                    let value = self.gen_expr(value)?;
-                    set_field(&mut fields, object_key_name(key), value);
-                }
-                ObjectProperty::Shorthand(ident) => {
-                    let value = self.gen_expr_shorthand(&ident.name, span)?;
-                    set_field(&mut fields, ident.name.clone(), value);
-                }
-                ObjectProperty::Spread(source) => {
-                    let source = self.gen_expr(source)?;
-                    let names: Vec<String> = match &source.ty {
-                        Type::Object(fields) => {
-                            fields.iter().map(|(n, _)| n.clone()).collect()
-                        }
-                        Type::Named(name, args) => {
-                            if self.class_decls.contains_key(name) {
-                                self.class_layout(name, args, span)?
-                                    .fields
-                                    .iter()
-                                    .map(|f| f.name.clone())
-                                    .collect()
-                            } else if self.interface_decls.contains_key(name) {
-                                self.iface_layout(name, args, span)?
-                                    .fields
-                                    .iter()
-                                    .map(|(n, _)| n.clone())
-                                    .collect()
-                            } else {
-                                return unsupported(span, "spread of this value");
-                            }
-                        }
-                        _ => return unsupported(span, "spread of this value"),
-                    };
-                    for name in names {
-                        let piece = self.load_named_field(&source, &name, span)?;
-                        set_field(&mut fields, name, piece);
-                    }
-                    self.consume_temp(&source);
-                    self.release_val(&source, span)?;
-                }
-                ObjectProperty::Method { .. } => {
-                    return unsupported(span, "methods in object literals");
-                }
-            }
-        }
-        Ok(fields)
-    }
 
     /// Allocate a shape struct of type `shape_ty` and store the given
     /// field values (missing fields stay zeroed).
@@ -13138,7 +8712,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
             let subst: HashMap<String, Type> = decl
                 .type_params
                 .iter()
-                .map(|p| p.name.clone())
+                .cloned()
                 .zip(args.iter().cloned())
                 .collect();
             current = resolve_type_expr_as(extends, &self.aliases, &subst);
@@ -13754,15 +9328,6 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
     }
 }
 
-/// The name of an object literal key.
-fn object_key_name(key: &ObjectKey) -> String {
-    match key {
-        ObjectKey::Identifier(name, _) | ObjectKey::String(name, _) => name.clone(),
-        ObjectKey::Number(raw, _) => raw.clone(),
-        ObjectKey::Computed(_) => String::new(),
-    }
-}
-
 /// Whether a literal's fields match a union member shape: every
 /// literal field exists on the member, and literal-typed member
 /// fields carry the same literal value in the literal.
@@ -13841,7 +9406,7 @@ fn union_child_rel(member: &Type) -> Option<u64> {
 impl<'ctx, 'ast> Gen<'ctx, 'ast> {
     /// Find a static method implementation by class and method name
     /// (any instantiation; the non-generic one is preferred).
-    fn find_static_fn(&self, class: &str, name: &str) -> Option<FnInfo<'ctx, 'ast>> {
+    fn find_static_fn(&self, class: &str, name: &str) -> Option<FnInfo<'ctx>> {
         let mut fallback = None;
         for ((c, akey, m), info) in &self.static_fns {
             if c == class && m == name {
@@ -13859,9 +9424,10 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
     fn gen_super_method_call(
         &mut self,
         method: &str,
-        arguments: &'ast [CallArgument],
+        arguments: &[MirCallArg],
         span: Span,
     ) -> GResult<TVal<'ctx>> {
+        // (MIR: `this` is read from the current body's locals.)
         let Some((cname, cargs)) = self.current_class.clone() else {
             return err(span, "`super` is only available inside a class method".to_string());
         };
@@ -13872,7 +9438,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         let subst: HashMap<String, Type> = decl
             .type_params
             .iter()
-            .map(|p| p.name.clone())
+            .cloned()
             .zip(cargs.iter().cloned())
             .collect();
         let parent_ty = resolve_type_expr_as(extends, &self.aliases, &subst);
@@ -13890,11 +9456,11 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                 span,
             })?;
         let info = self.ensure_method_decl(&entry)?;
-        let this_var = self.lookup_var("this").ok_or_else(|| CodegenError { code: "E4000", args: Vec::new(), help: None, note: None,
+        let this_local = self.w_this.ok_or_else(|| CodegenError { code: "E4000", args: Vec::new(), help: None, note: None,
             message: "`this` is not available here".to_string(),
             span,
         })?;
-        let this_val = self.load_var(&this_var, span)?;
+        let this_val = self.val_of(this_local, span)?;
         let this_ptr = self.expect_heap(&this_val, span)?;
         self.gen_direct_method_call(this_ptr, &info.info, arguments, span)
     }
@@ -14038,74 +9604,6 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         }
     }
 
-    /// Assignment (plain or compound) to a named member: a static
-    /// field through the class name, or a field of a shape/class/
-    /// interface value.
-    fn gen_named_assignment(
-        &mut self,
-        operator: AssignmentOperator,
-        object: &'ast Expr,
-        name: &'ast Ident,
-        value: &'ast Expr,
-        span: Span,
-    ) -> GResult<TVal<'ctx>> {
-        use AssignmentOperator::*;
-        // Static field through the class name.
-        if let ExprKind::Identifier(ns) = &object.kind {
-            if self.lookup_var(&ns.name).is_none()
-                && self.lookup_fn(&ns.name).is_none()
-                && self.class_decls.contains_key(&ns.name)
-            {
-                let key = (ns.name.clone(), name.name.clone());
-                if let Some(var) = self.static_fields.get(&key).cloned() {
-                    let field_ty = var.ty.clone();
-                    return match operator {
-                        Assign => {
-                            let v = self.gen_expr(value)?;
-                            self.store_var(&var, v, span)?;
-                            let result = self.load_var(&var, span)?;
-                            Ok(self.reg_temp(result))
-                        }
-                        _ => {
-                            let old = self.load_var(&var, span)?;
-                            let v = self.gen_expr(value)?;
-                            let result =
-                                self.compound_apply(operator, old.clone(), v, &field_ty, span)?;
-                            self.store_var(&var, result, span)?;
-                            let result = self.load_var(&var, span)?;
-                            Ok(self.reg_temp(result))
-                        }
-                    };
-                }
-                return unsupported(span, "assignment to this static member");
-            }
-        }
-        let obj = self.gen_expr(object)?;
-        match &obj.ty {
-            Type::Object(_) | Type::Tuple(_) | Type::Named(..) => {
-                let field_ty = self.member_field_ty(&obj, &name.name, span)?;
-                match operator {
-                    Assign => {
-                        let v = self.gen_expr(value)?;
-                        self.store_named_field(&obj, &name.name, v, span)?;
-                        let result = self.load_named_field(&obj, &name.name, span)?;
-                        Ok(self.reg_temp(result))
-                    }
-                    _ => {
-                        let old = self.load_named_field(&obj, &name.name, span)?;
-                        let v = self.gen_expr(value)?;
-                        let result =
-                            self.compound_apply(operator, old.clone(), v, &field_ty, span)?;
-                        self.store_named_field(&obj, &name.name, result, span)?;
-                        self.release_val(&old, span)?;
-                        let result = self.load_named_field(&obj, &name.name, span)?;
-                        Ok(self.reg_temp(result))
-                    }
-                }
-            }
-            _ => unsupported(span, "assignment to this property"),
-        }
-    }
 
     /// Store a key value into a fresh stack slot for a runtime
     /// Map/Set call. The key's temporary is NOT consumed: the
@@ -14183,14 +9681,14 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         &mut self,
         obj: TVal<'ctx>,
         method: &str,
-        arguments: &'ast [CallArgument],
+        arguments: &[MirCallArg],
         span: Span,
     ) -> GResult<TVal<'ctx>> {
         let ptr = self.expect_heap(&obj, span)?;
-        let arg = |me: &Self, i: usize| -> GResult<&'ast Expr> {
+        let arg = |me: &Self, i: usize| -> GResult<LocalId> {
             let _ = me;
             match arguments.get(i) {
-                Some(CallArgument::Expression(e)) => Ok(e),
+                Some(MirCallArg::Value(id)) => Ok(*id),
                 _ => err(span, format!("missing argument for `.{method}`")),
             }
         };
@@ -14211,14 +9709,14 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         match (&obj.ty, method) {
             (Type::Map(key_ty, val_ty), "get") => {
                 let (key_ty, val_ty) = ((**key_ty).clone(), (**val_ty).clone());
-                let key = self.gen_expr(arg(self, 0)?)?;
+                let key = self.val_of(arg(self, 0)?, span)?;
                 self.map_get(ptr, &key_ty, &val_ty, key, span)
             }
             (Type::Map(key_ty, val_ty), "set") => {
                 let (key_ty, val_ty) = ((**key_ty).clone(), (**val_ty).clone());
-                let key = self.gen_expr(arg(self, 0)?)?;
+                let key = self.val_of(arg(self, 0)?, span)?;
                 let key_buf = self.map_key_buf(&key_ty, key, span)?;
-                let value = self.gen_expr(arg(self, 1)?)?;
+                let value = self.val_of(arg(self, 1)?, span)?;
                 let value = self.convert(value, &val_ty, span)?;
                 let (val_size, _) = elem_layout(&val_ty).unwrap_or((8, EK_HEAP));
                 let val_buf = self.entry_alloca_bytes(val_size.max(1) as u32, "map.val", span)?;
@@ -14236,7 +9734,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
             }
             (Type::Map(key_ty, _), "has") | (Type::Set(key_ty), "has") => {
                 let key_ty = (**key_ty).clone();
-                let key = self.gen_expr(arg(self, 0)?)?;
+                let key = self.val_of(arg(self, 0)?, span)?;
                 let key_buf = self.map_key_buf(&key_ty, key, span)?;
                 let raw = self
                     .call_runtime(
@@ -14252,7 +9750,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
             }
             (Type::Map(key_ty, _), "delete") | (Type::Set(key_ty), "delete") => {
                 let key_ty = (**key_ty).clone();
-                let key = self.gen_expr(arg(self, 0)?)?;
+                let key = self.val_of(arg(self, 0)?, span)?;
                 let key_buf = self.map_key_buf(&key_ty, key, span)?;
                 let raw = self
                     .call_runtime(
@@ -14272,7 +9770,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
             }
             (Type::Set(elem_ty), "add") => {
                 let elem_ty = (**elem_ty).clone();
-                let value = self.gen_expr(arg(self, 0)?)?;
+                let value = self.val_of(arg(self, 0)?, span)?;
                 let key_buf = self.map_key_buf(&elem_ty, value, span)?;
                 let raw = self
                     .call_runtime(
@@ -14288,16 +9786,18 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
             }
             (Type::Map(key_ty, val_ty), "forEach") => {
                 let (key_ty, val_ty) = ((**key_ty).clone(), (**val_ty).clone());
-                let cb_expr = arg(self, 0)?;
-                let cb = self.gen_expr(cb_expr)?;
-                self.map_for_each(ptr, &key_ty, Some(&val_ty), &cb, cb_expr, span)?;
+                let cb_local = arg(self, 0)?;
+                let cb = self.val_of(cb_local, span)?;
+                let cb_decl = self.w_local_decl.get(&cb_local).copied();
+                self.map_for_each(ptr, &key_ty, Some(&val_ty), &cb, cb_decl, span)?;
                 Ok(TVal::plain(Type::Void, Val::None))
             }
             (Type::Set(elem_ty), "forEach") => {
                 let elem_ty = (**elem_ty).clone();
-                let cb_expr = arg(self, 0)?;
-                let cb = self.gen_expr(cb_expr)?;
-                self.map_for_each(ptr, &elem_ty, None, &cb, cb_expr, span)?;
+                let cb_local = arg(self, 0)?;
+                let cb = self.val_of(cb_local, span)?;
+                let cb_decl = self.w_local_decl.get(&cb_local).copied();
+                self.map_for_each(ptr, &elem_ty, None, &cb, cb_decl, span)?;
                 Ok(TVal::plain(Type::Void, Val::None))
             }
             _ => unsupported(span, &format!("method `.{method}` on this type")),
@@ -14314,7 +9814,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         key_ty: &Type,
         val_ty: Option<&Type>,
         cb: &TVal<'ctx>,
-        cb_expr: &'ast Expr,
+        cb_decl: Option<usize>,
         span: Span,
     ) -> GResult<()> {
         let i64ty = self.context.i64_type();
@@ -14363,10 +9863,10 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         let result = match val_ty {
             Some(v) => {
                 let val_value = self.load_element(v, val_buf.unwrap(), false, span)?;
-                self.call_callback(cb.clone(), cb_expr, &[val_value, key_value], span)?
+                self.call_callback(cb.clone(), cb_decl, &[val_value, key_value], span)?
             }
             None => {
-                self.call_callback(cb.clone(), cb_expr, &[key_value.clone(), key_value], span)?
+                self.call_callback(cb.clone(), cb_decl, &[key_value.clone(), key_value], span)?
             }
         };
         if result.temp.is_some() {
@@ -14385,110 +9885,6 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         Ok(())
     }
 
-    /// for-of / for-in over a Map or Set: an index loop over the
-    /// runtime's insertion-ordered entry buffer. Map entries yield a
-    /// `[K, V]` tuple; keys-only mode (Set values, Map keys) yields
-    /// the key itself.
-    fn gen_for_each_map(
-        &mut self,
-        map: PointerValue<'ctx>,
-        key_ty: Type,
-        val_ty: Option<Type>,
-        keys_only: bool,
-        head: &'ast ForEachHead,
-        body: &'ast Stmt,
-        span: Span,
-    ) -> GResult<()> {
-        let item_ty = match (&val_ty, keys_only) {
-            (Some(v), false) => Type::Tuple(vec![key_ty.clone(), v.clone()]),
-            _ => key_ty.clone(),
-        };
-        let (pushed, var, pattern) = self.for_each_target(head, &item_ty, span)?;
-        let i64ty = self.context.i64_type();
-        let idx_slot = self.entry_alloca(i64ty.into(), "foreach.idx", span)?;
-        be(self.builder.build_store(idx_slot, i64ty.const_zero()), span)?;
-        let (key_size, _) = elem_layout(&key_ty).unwrap_or((8, EK_HEAP));
-        let key_buf = self.entry_alloca_bytes(key_size.max(1) as u32, "foreach.key", span)?;
-        let val_buf = match &val_ty {
-            Some(v) if !keys_only => {
-                let (val_size, _) = elem_layout(v).unwrap_or((8, EK_HEAP));
-                Some(self.entry_alloca_bytes(val_size.max(1) as u32, "foreach.val", span)?)
-            }
-            _ => None,
-        };
-        let cond_bb = self.append_block("foreach.cond");
-        let body_bb = self.append_block("foreach.body");
-        let incr_bb = self.append_block("foreach.incr");
-        let end_bb = self.append_block("foreach.end");
-        be(self.builder.build_unconditional_branch(cond_bb), span)?;
-        self.builder.position_at_end(cond_bb);
-        let idx = be(self.builder.build_load(i64ty, idx_slot, "idx"), span)?.into_int_value();
-        let len = self.load_u64_at(map, MAP_LEN_OFF, span)?;
-        let has = be(
-            self.builder.build_int_compare(IntPredicate::SLT, idx, len, "foreach.has"),
-            span,
-        )?;
-        be(self.builder.build_conditional_branch(has, body_bb, end_bb), span)?;
-        self.builder.position_at_end(body_bb);
-        let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
-        let i64t: BasicTypeEnum<'ctx> = self.context.i64_type().into();
-        let val_arg: BasicMetadataValueEnum<'ctx> = match val_buf {
-            Some(buf) => buf.into(),
-            None => self.ptr_type().const_null().into(),
-        };
-        self.call_runtime(
-            "eris_map_entry_at",
-            Some(self.context.i8_type().into()),
-            &[pt, i64t, pt, pt],
-            &[map.into(), idx.into(), key_buf.into(), val_arg],
-            span,
-        )?;
-        // `eris_map_entry_at` retains the key (and value); the loads
-        // below take over those references.
-        let key_value = self.load_element(&key_ty, key_buf, false, span)?;
-        let item = match (&val_ty, keys_only) {
-            (Some(val_ty), false) => {
-                let val_buf = val_buf.unwrap();
-                let val_value = self.load_element(val_ty, val_buf, false, span)?;
-                let tuple_ty = Type::Tuple(vec![key_ty.clone(), val_ty.clone()]);
-                let key = self.layout_key_for(&tuple_ty, span)?;
-                let layout = self.layouts.get(&key).cloned().unwrap();
-                let tuple = self.struct_alloc(&key, span)?;
-                for (field, piece) in
-                    layout.fields.iter().zip([key_value, val_value].into_iter())
-                {
-                    self.store_field(tuple, field, piece, span)?;
-                }
-                TVal::plain(tuple_ty, Val::Heap(tuple))
-            }
-            _ => key_value,
-        };
-        self.store_var(&var, item, span)?;
-        self.bind_loop_pattern(pattern, &var, span)?;
-        self.loop_stack.push(LoopCtx {
-            break_bb: end_bb,
-            continue_bb: incr_bb,
-            var_depth: self.var_scopes.len(),
-            // Temps created so far include the iterable itself,
-            // which must live for the whole loop: break/continue
-            // release only what the body creates from here on.
-            temp_mark: self.temps.len(),
-            is_switch: false,
-        });
-        let result = self.gen_stmt(body);
-        self.loop_stack.pop();
-        result?;
-        if !self.terminated() {
-            be(self.builder.build_unconditional_branch(incr_bb), span)?;
-        }
-        self.builder.position_at_end(incr_bb);
-        let idx = be(self.builder.build_load(i64ty, idx_slot, "idx"), span)?.into_int_value();
-        let next = be(self.builder.build_int_add(idx, i64ty.const_int(1, false), "next"), span)?;
-        be(self.builder.build_store(idx_slot, next), span)?;
-        be(self.builder.build_unconditional_branch(cond_bb), span)?;
-        self.builder.position_at_end(end_bb);
-        self.finish_for_each_scope(pushed, &var, span)
-    }
 
     /// Whether class `class_name` (or an ancestor) declares
     /// `implements <iface>` (by interface name).
@@ -14521,33 +9917,2526 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         false
     }
 
-    /// `value instanceof Target`: the runtime class id of a struct
-    /// value is tested against the target class's id set (itself plus
-    /// subclasses), or, for an interface target, against the ids of
-    /// every class that declares conformance (plus subclasses).
-    fn gen_instanceof(
+}
+
+// ======================================================================
+// MIR-driven generation (Phase 7.5). Everything below consumes only
+// the MIR program: declaration tables, the body walker, and the
+// operation emitters. Ownership points arrive as explicit MIR
+// statements; the value-level helpers above (conversions, layouts,
+// runtime calls) are shared unchanged.
+// ======================================================================
+
+impl<'ctx, 'ast> Gen<'ctx, 'ast> {
+    /// Populate the declaration tables from the MIR program.
+    fn scan_program(&mut self) {
+        for class in &self.mir.classes {
+            self.class_decls.insert(class.name.clone(), class);
+        }
+        for iface in &self.mir.interfaces {
+            self.interface_decls.insert(iface.name.name.clone(), iface);
+        }
+        for alias in &self.mir.aliases {
+            self.aliases.insert(alias.name.name.clone(), alias);
+        }
+        // Class ids in declaration order, then the subclass sets used
+        // by `instanceof`.
+        let mut names: Vec<String> = self.class_decls.keys().cloned().collect();
+        names.sort();
+        for (i, name) in names.iter().enumerate() {
+            self.class_ids.insert(name.clone(), (i + 1) as u64);
+        }
+        let all: Vec<(String, Option<String>)> = self
+            .class_decls
+            .iter()
+            .map(|(name, decl)| {
+                let parent = decl.extends.as_ref().and_then(|e| match &e.kind {
+                    eris_parser::TypeExprKind::Named { name, .. } => Some(name.clone()),
+                    _ => None,
+                });
+                (name.clone(), parent)
+            })
+            .collect();
+        for (name, _) in &all {
+            let mut set = vec![self.class_ids[name]];
+            for (other, _) in &all {
+                if other == name {
+                    continue;
+                }
+                // Walk other's ancestry looking for `name`.
+                let mut current = other.clone();
+                let mut seen = std::collections::HashSet::new();
+                while seen.insert(current.clone()) {
+                    match all.iter().find(|(n, _)| n == &current).and_then(|(_, p)| p.clone()) {
+                        Some(parent) => {
+                            if parent == *name {
+                                set.push(self.class_ids[other]);
+                                break;
+                            }
+                            current = parent;
+                        }
+                        None => break,
+                    }
+                }
+            }
+            self.class_id_sets.insert(name.clone(), set);
+        }
+    }
+
+    /// (param names, param types, param defaults, rest index, return
+    /// type) of a MIR function declaration under a type substitution.
+    /// Mirrors the old `signature_of`/`fn_signature`: parameter types
+    /// come from annotations, else from the default expression's type
+    /// (the default body's recorded result type); the return type
+    /// comes from the annotation, else the body's recorded type.
+    fn mir_fn_info(
         &mut self,
-        left: &'ast Expr,
-        right: &'ast Expr,
+        decl_idx: usize,
+        subst: &HashMap<String, Type>,
+        span: Span,
+    ) -> GResult<(Vec<String>, Vec<Type>, Vec<Option<BodyId>>, Option<usize>, Type)> {
+        let saved = std::mem::replace(&mut self.type_subst, subst.clone());
+        let result = (|| {
+            let decl = &self.mir.fn_decls[decl_idx];
+            let mut param_names = Vec::new();
+            let mut param_tys = Vec::new();
+            let mut param_defaults = Vec::new();
+            let mut rest = None;
+            for (i, param) in decl.params.iter().enumerate() {
+                if param.rest {
+                    rest = Some(i);
+                }
+                let ty = if let Some(annotation) = &param.ty {
+                    self.resolve_type(annotation)
+                } else if let Some(default) = param.default {
+                    let raw = self
+                        .mir
+                        .bodies[default]
+                        .result_ty
+                        .clone()
+                        .unwrap_or(Type::Never);
+                    subst_type_map(&raw, subst)
+                } else {
+                    return err(
+                        param.span,
+                        "cannot determine the type of this parameter".to_string(),
+                    );
+                };
+                param_names.push(match &param.pattern {
+                    eris_parser::Pattern::Identifier(ident) => ident.name.clone(),
+                    _ => String::new(),
+                });
+                param_tys.push(ty);
+                param_defaults.push(param.default);
+            }
+            let ret = if let Some(annotation) = &decl.return_type {
+                self.resolve_type(annotation)
+            } else if let Some(body) = decl.body {
+                let raw = self.mir.bodies[body].ret_ty.clone();
+                subst_type_map(&raw, subst)
+            } else {
+                Type::Void
+            };
+            Ok((param_names, param_tys, param_defaults, rest, ret))
+        })();
+        self.type_subst = saved;
+        let _ = span;
+        result
+    }
+
+    /// Declare a plain function (or bind a native declaration to its
+    /// runtime symbol), mirroring the old `declare_function`.
+    fn declare_decl(&mut self, decl_idx: usize) -> GResult<()> {
+        let decl = &self.mir.fn_decls[decl_idx];
+        if decl.is_async {
+            return unsupported(decl.span, "async functions");
+        }
+        let Some(name) = decl.name.clone() else {
+            return Ok(()); // anonymous; only reachable as a value
+        };
+        let empty_subst: HashMap<String, Type> = HashMap::new();
+        let (param_names, param_tys, param_defaults, rest, ret) =
+            self.mir_fn_info(decl_idx, &empty_subst, decl.span)?;
+        if decl.is_native {
+            // A native declaration (std-internal, see std/README.md)
+            // binds directly to a runtime entry point: the LLVM
+            // function *is* the runtime symbol, and calls go through
+            // the ordinary plain-call path (frame push/pop included).
+            let Some((symbol, display)) = native_symbol(&name) else {
+                return err(
+                    decl.span,
+                    format!("no native implementation is bound to `{name}` (internal std binding)"),
+                );
+            };
+            let ty = self.llvm_fn_type(&param_tys, &ret);
+            let llvm = match self.module.get_function(symbol) {
+                Some(existing) => existing,
+                None => self.module.add_function(symbol, ty, None),
+            };
+            let info = FnInfo {
+                llvm,
+                name: display.to_string(),
+                param_names,
+                param_tys,
+                param_defaults,
+                ret,
+                rest,
+            };
+            self.fn_infos.insert(decl_idx, info);
+            return Ok(());
+        }
+        let llvm_name = format!("eris_fn_{name}_{}", self.fn_counter);
+        self.fn_counter += 1;
+        let ty = self.llvm_fn_type(&param_tys, &ret);
+        let info = FnInfo {
+            llvm: self.module.add_function(&llvm_name, ty, None),
+            name: name.clone(),
+            param_names,
+            param_tys,
+            param_defaults,
+            ret,
+            rest,
+        };
+        self.fn_infos.insert(decl_idx, info);
+        Ok(())
+    }
+
+    fn generate(&mut self) -> GResult<()> {
+        self.scan_program();
+
+        // Declare every plain (non-method, non-generic) function up
+        // front; bodies are generated when the walk reaches their
+        // declaration (GenFnBody), mirroring the old two-level scheme
+        // where blocks declared their functions at block entry.
+        // Closure bodies (an environment prefix) are excluded: they
+        // are generated through the closure queue instead.
+        for idx in 0..self.mir.fn_decls.len() {
+            let decl = &self.mir.fn_decls[idx];
+            if decl.is_method || !decl.type_params.is_empty() {
+                continue;
+            }
+            if let Some(body) = decl.body {
+                if matches!(self.mir.bodies[body].prefix, eris_mir::BodyPrefix::Env) {
+                    continue;
+                }
+            }
+            self.declare_decl(idx)?;
+        }
+        // Declare non-generic classes up front (layouts, method and
+        // constructor declarations, static fields) so code anywhere
+        // in the program can use them; bodies follow at the class's
+        // GenClassBodies point in `main`.
+        self.declaring_phase = true;
+        let class_names: Vec<String> = self.class_decls.keys().cloned().collect();
+        for name in &class_names {
+            let decl = self.class_decls[name];
+            if decl.type_params.is_empty() {
+                self.ensure_class_instance(name, &[], self.mir.span)?;
+            }
+        }
+        self.declaring_phase = false;
+        // Pre-create top-level variables as globals so function bodies
+        // generated below can reference them; `main` fills in the
+        // initializers in statement order.
+        for global in &self.mir.globals {
+            let gname = format!("eris_global_{}", global.name);
+            let var = self.make_var_slots(&global.ty, &global.name, global.span, Some(&gname))?;
+            self.globals.insert(global.name.clone(), var);
+        }
+
+        // The main function. It takes the C (argc, argv) pair so the
+        // runtime can offer the arguments to `std:process`.
+        let i32t = self.context.i32_type();
+        let pt_main: BasicTypeEnum<'ctx> = self.ptr_type().into();
+        let i32_main: BasicTypeEnum<'ctx> = i32t.into();
+        let main_fn = self.module.add_function(
+            "main",
+            i32t.fn_type(&[i32_main.into(), pt_main.into()], false),
+            None,
+        );
+        let info = FnInfo {
+            llvm: main_fn,
+            name: "main".to_string(),
+            param_names: Vec::new(),
+            param_tys: Vec::new(),
+            param_defaults: Vec::new(),
+            ret: Type::Int32,
+            rest: None,
+        };
+        self.w_main_preamble = true;
+        self.gen_mir_body(self.mir.main, &info, HashMap::new(), None)?;
+        self.drain_closures()?;
+        Ok(())
+    }
+
+    /// Generate the constructor initializer function of a class
+    /// instantiation (once per call site decision of the caller):
+    /// the MIR ctor-init body (parent init, field initializers, the
+    /// declared constructor body) under the class substitution.
+    fn gen_ctor_init(&mut self, name: &str, args: &[Type], span: Span) -> GResult<()> {
+        let key = (name.to_string(), args_key(args));
+        let init_fn = self.ctor_inits[&key];
+        let sig = self.ctor_sigs.get(&key).cloned().unwrap();
+        let decl = self.class_decls[name];
+        let subst: HashMap<String, Type> = decl
+            .type_params
+            .iter()
+            .cloned()
+            .zip(args.iter().cloned())
+            .collect();
+        let info = FnInfo {
+            llvm: init_fn,
+            name: format!("new {name}"),
+            param_names: sig.param_names.clone(),
+            param_tys: sig.param_tys.clone(),
+            param_defaults: sig.param_defaults.clone(),
+            ret: Type::Void,
+            rest: sig.rest,
+        };
+        match decl.ctor_init {
+            Some(body) => self.gen_mir_body(
+                body,
+                &info,
+                subst,
+                Some((name.to_string(), args.to_vec())),
+            ),
+            None => {
+                // No initializer body: an empty function.
+                let saved_block = self.builder.get_insert_block();
+                let saved_fn = self.current_fn;
+                self.current_fn = Some(init_fn);
+                let entry = self.context.append_basic_block(init_fn, "entry");
+                self.builder.position_at_end(entry);
+                be(self.builder.build_return(None), span)?;
+                self.current_fn = saved_fn;
+                if let Some(block) = saved_block {
+                    self.builder.position_at_end(block);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // The MIR body walker
+    // ------------------------------------------------------------------
+
+    /// The (substituted) type of a MIR local in the current body.
+    fn local_ty(&self, id: LocalId) -> Type {
+        let raw = &self.mir.bodies[self.w_body].locals[id].ty;
+        self.subst_type(raw)
+    }
+
+    /// Ensure a local's storage exists, creating it on first use
+    /// (entry-block allocas, exactly as the old lazy declarations).
+    fn ensure_local(&mut self, id: LocalId, span: Span) -> GResult<()> {
+        if self.w_locals[id].is_some() {
+            return Ok(());
+        }
+        let (name, ty, kind) = {
+            let local = &self.mir.bodies[self.w_body].locals[id];
+            (
+                local.name.clone(),
+                self.subst_type(&local.ty),
+                local.kind,
+            )
+        };
+        let info = match kind {
+            LocalKind::Slot => {
+                let var = self.make_var_slots(&ty, name.as_deref().unwrap_or("v"), span, None)?;
+                LocalInfo::Slot(var)
+            }
+            LocalKind::Cell => {
+                let slot = self.entry_alloca(self.ptr_type().into(), "cell.ptr", span)?;
+                LocalInfo::Cell { ty, ptr_slot: slot }
+            }
+        };
+        self.w_locals[id] = Some(info);
+        Ok(())
+    }
+
+    /// The `VarInfo` view of a local (for the store/load helpers).
+    fn local_var(&mut self, id: LocalId, span: Span) -> GResult<VarInfo<'ctx>> {
+        self.ensure_local(id, span)?;
+        match self.w_locals[id].as_ref().unwrap() {
+            LocalInfo::Slot(var) => Ok(var.clone()),
+            LocalInfo::Cell { ty, ptr_slot } => {
+                let ptr_slot = *ptr_slot;
+                let ty = ty.clone();
+                let cell = be(
+                    self.builder.build_load(self.ptr_type(), ptr_slot, "cell"),
+                    span,
+                )?
+                .into_pointer_value();
+                Ok(VarInfo::boxed(ty, cell))
+            }
+        }
+    }
+
+    /// Load a local's value WITHOUT retaining (operand access): the
+    /// returned value borrows the local's own temp-table entry, so
+    /// the usual consume/release bookkeeping applies to it exactly as
+    /// it did to the expression value that produced the local.
+    fn val_of(&mut self, id: LocalId, span: Span) -> GResult<TVal<'ctx>> {
+        let var = self.local_var(id, span)?;
+        let val = if let Some(cell) = var.cell {
+            if matches!(&var.ty, Type::Nullable(inner) if is_heap_type(inner)) {
+                let ptr = self.load_ptr_at(cell, CELL_CHILD_OFF, span)?;
+                TVal::plain(var.ty.clone(), Val::Heap(ptr))
+            } else {
+                let slot = self.cell_slot(cell, &var.ty, span)?;
+                // Load through the element machinery without retain:
+                // load_element with retain=false reads the slot's
+                // leaves exactly like a variable load.
+                self.load_element(&var.ty, slot, false, span)?
+            }
+        } else {
+            let val = self.load_leaves(&var.ty, &var.slots, span)?;
+            TVal::plain(var.ty.clone(), val)
+        };
+        let mut value = val;
+        value.temp = self.w_local_temps.get(&id).copied();
+        Ok(value)
+    }
+
+    /// Load a local's value WITH retain, registered as a fresh
+    /// temporary (the `Copy` operation: the old `load_var`).
+    fn copy_local(&mut self, id: LocalId, span: Span) -> GResult<TVal<'ctx>> {
+        let var = self.local_var(id, span)?;
+        self.load_var(&var, span)
+    }
+
+    /// Load a local's value with NO retain but registered as a fresh
+    /// temporary, adopting a reference produced inside a branch (the
+    /// old `load_result_slots_owned`).
+    fn raw_load_local(&mut self, id: LocalId, span: Span) -> GResult<TVal<'ctx>> {
+        let mut value = self.val_of(id, span)?;
+        value.temp = None;
+        Ok(self.reg_temp(value))
+    }
+
+    /// Materialise call arguments as values (the old `gen_args`):
+    /// spread is an error here.
+    fn mir_args(&mut self, args: &[MirCallArg], _span: Span) -> GResult<Vec<TVal<'ctx>>> {
+        let mut out = Vec::new();
+        for arg in args {
+            match arg {
+                MirCallArg::Value(id) => out.push(self.val_of(*id, _span)?),
+                MirCallArg::Spread(_, sp) => return unsupported(*sp, "spread arguments"),
+            }
+        }
+        Ok(out)
+    }
+
+    /// Release the statement-local temporaries produced since `mark`
+    /// that are not owned by a MIR local (op-internal intermediates:
+    /// conversions, wraps and unwraps performed inside one MIR
+    /// operation). Locals keep their entries for their explicit MIR
+    /// `Release` statements.
+    fn release_stmt_temps(&mut self, mark: usize, span: Span) -> GResult<()> {
+        if self.terminated() {
+            // Nothing may be emitted into a terminated block; the
+            // entries die with the body's temp table.
+            for entry in self.temps.iter_mut().skip(mark) {
+                entry.consumed = true;
+            }
+            return Ok(());
+        }
+        let linked: std::collections::HashSet<usize> =
+            self.w_local_temps.values().copied().collect();
+        let mut i = self.temps.len();
+        while i > mark {
+            i -= 1;
+            if self.temps[i].consumed || linked.contains(&i) {
+                continue;
+            }
+            let obj = self.temps[i].obj;
+            self.temps[i].consumed = true;
+            self.call_release(obj, span)?;
+        }
+        Ok(())
+    }
+
+    /// Generate a full MIR body as the body of the LLVM function in
+    /// `info`, under `subst` / `class_ctx`. Mirrors the old
+    /// `gen_body` state discipline.
+    fn gen_mir_body(
+        &mut self,
+        body_id: BodyId,
+        info: &FnInfo<'ctx>,
+        subst: HashMap<String, Type>,
+        class_ctx: Option<(String, Vec<Type>)>,
+    ) -> GResult<()> {
+        let saved_block = self.builder.get_insert_block();
+        let saved_fn = self.current_fn;
+        let saved_fn_name = self.current_fn_name.clone();
+        let saved_ret = std::mem::replace(&mut self.ret_ty, info.ret.clone());
+        let saved_out = self.ret_out.take();
+        let saved_temps = std::mem::take(&mut self.temps);
+        let saved_subst = std::mem::replace(&mut self.type_subst, subst);
+        let saved_class = std::mem::replace(&mut self.current_class, class_ctx);
+        let saved_locals = std::mem::take(&mut self.w_locals);
+        let saved_blocks = std::mem::take(&mut self.w_blocks);
+        let saved_exc = std::mem::take(&mut self.w_exc);
+        let saved_ltemps = std::mem::take(&mut self.w_local_temps);
+        let saved_ldecl = std::mem::take(&mut self.w_local_decl);
+        let saved_finfos = std::mem::take(&mut self.w_fn_infos);
+        let saved_this = self.w_this.take();
+        let saved_body = std::mem::replace(&mut self.w_body, body_id);
+        let saved_splice = self.w_in_splice;
+        self.w_in_splice = false;
+
+        let result = self.gen_mir_body_inner(body_id, info);
+
+        self.w_locals = saved_locals;
+        self.w_blocks = saved_blocks;
+        self.w_exc = saved_exc;
+        self.w_local_temps = saved_ltemps;
+        self.w_local_decl = saved_ldecl;
+        self.w_fn_infos = saved_finfos;
+        self.w_this = saved_this;
+        self.w_body = saved_body;
+        self.w_in_splice = saved_splice;
+        self.temps = saved_temps;
+        self.ret_ty = saved_ret;
+        self.ret_out = saved_out;
+        self.type_subst = saved_subst;
+        self.current_class = saved_class;
+        self.current_fn = saved_fn;
+        self.current_fn_name = saved_fn_name;
+        if let Some(block) = saved_block {
+            self.builder.position_at_end(block);
+        }
+        result
+    }
+
+    fn gen_mir_body_inner(&mut self, body_id: BodyId, info: &FnInfo<'ctx>) -> GResult<()> {
+        let func = info.llvm;
+        self.current_fn = Some(func);
+        self.current_fn_name = info.name.clone();
+        let (n_locals, prefix, this_local, capture_count, param_count, span) = {
+            let body = &self.mir.bodies[body_id];
+            (
+                body.locals.len(),
+                body.prefix.clone(),
+                body.this_local,
+                body.capture_count,
+                body.param_count,
+                body.span,
+            )
+        };
+        self.w_locals = (0..n_locals).map(|_| None).collect();
+        // Create the LLVM blocks up front (MIR block i -> LLVM block i).
+        self.w_blocks = (0..self.mir.bodies[body_id].blocks.len())
+            .map(|i| {
+                if i == 0 {
+                    self.context.append_basic_block(func, "entry")
+                } else {
+                    self.context.append_basic_block(func, "bb")
+                }
+            })
+            .collect();
+        self.builder.position_at_end(self.w_blocks[0]);
+
+        // Bind the prefix (receiver / environment), the
+        // out-parameters and the parameters, in LLVM parameter order
+        // (the old gen_body order).
+        let raw_params: Vec<BasicValueEnum<'ctx>> = func.get_param_iter().collect();
+        let mut idx = 0usize;
+        let prefix_len = match &prefix {
+            eris_mir::BodyPrefix::None => 0,
+            eris_mir::BodyPrefix::This => {
+                let this_id = this_local.unwrap_or(0);
+                let this_ty = self.local_ty(this_id);
+                let this_ptr = raw_params[idx].into_pointer_value();
+                idx += 1;
+                let value = TVal::plain(this_ty.clone(), Val::Heap(this_ptr));
+                self.bind_local(this_id, &this_ty, value, span)?;
+                self.w_this = Some(this_id);
+                1
+            }
+            eris_mir::BodyPrefix::Env => {
+                let env = raw_params[idx].into_pointer_value();
+                idx += 1;
+                for i in 0..capture_count {
+                    let ty = self.local_ty(i);
+                    let cell = self.load_ptr_at(env, 64 + (i as u64) * 8, span)?;
+                    self.ensure_local(i, span)?;
+                    if let Some(LocalInfo::Cell { ptr_slot, .. }) = self.w_locals[i] {
+                        be(self.builder.build_store(ptr_slot, cell), span)?;
+                    }
+                }
+                0
+            }
+        };
+        let _ = prefix_len;
+        let ret_leaves = self.leaf_types(&info.ret).unwrap_or_default();
+        if ret_leaves.len() > 1 {
+            let mut outs = Vec::new();
+            for _ in &ret_leaves {
+                outs.push(raw_params[idx].into_pointer_value());
+                idx += 1;
+            }
+            self.ret_out = Some(outs);
+        }
+        // Parameter locals follow the prefix/captures in order.
+        let first_param = match &prefix {
+            eris_mir::BodyPrefix::Env => capture_count,
+            eris_mir::BodyPrefix::This => 1,
+            eris_mir::BodyPrefix::None => 0,
+        };
+        for p in 0..param_count {
+            let local = first_param + p;
+            let pty = self.local_ty(local);
+            let leaves = self.leaf_types(&pty).unwrap_or_default();
+            let value = self.unflatten(&pty, &raw_params[idx..idx + leaves.len()]);
+            idx += leaves.len();
+            let value = TVal::plain(pty.clone(), value);
+            self.bind_local(local, &pty, value, span)?;
+        }
+
+        if self.w_main_preamble {
+            self.w_main_preamble = false;
+            let argc = func.get_nth_param(0).unwrap();
+            let argv = func.get_nth_param(1).unwrap();
+            let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
+            let i32b: BasicTypeEnum<'ctx> = self.context.i32_type().into();
+            self.call_runtime(
+                "eris_process_init_args",
+                None,
+                &[i32b, pt],
+                &[argc.into(), argv.into()],
+                span,
+            )?;
+        }
+
+        self.walk_blocks(body_id)
+    }
+
+    /// Bind a borrowed parameter/receiver value to a local: the
+    /// value is retained so the local owns a reference (released by
+    /// the body's explicit scope-exit releases), or moved into a
+    /// fresh capture cell when the local is boxed. Mirrors the old
+    /// `bind_value_var`.
+    fn bind_local(
+        &mut self,
+        id: LocalId,
+        ty: &Type,
+        value: TVal<'ctx>,
+        span: Span,
+    ) -> GResult<()> {
+        self.retain_val(&value, span)?;
+        self.ensure_local(id, span)?;
+        match self.w_locals[id].as_ref().unwrap() {
+            LocalInfo::Cell { ptr_slot, .. } => {
+                let ptr_slot = *ptr_slot;
+                let cell = self.new_cell(ty, &value, span)?;
+                be(self.builder.build_store(ptr_slot, cell), span)?;
+            }
+            LocalInfo::Slot(_) => {
+                let var = self.local_var(id, span)?;
+                let zero = self.zero_val(ty);
+                self.store_raw(&var, &zero, span)?;
+                self.store_var(&var, value, span)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Walk every block of the current body in order.
+    fn walk_blocks(&mut self, body_id: BodyId) -> GResult<()> {
+        let n_blocks = self.mir.bodies[body_id].blocks.len();
+        for b in 0..n_blocks {
+            if self.w_splice_result.is_some() && self.w_in_splice {
+                break;
+            }
+            self.builder.position_at_end(self.w_blocks[b]);
+            let stmts = self.mir.bodies[body_id].blocks[b].stmts.clone();
+            for stmt in &stmts {
+                if self.terminated() {
+                    break;
+                }
+                let mark = self.temps.len();
+                self.gen_mir_stmt(&stmt.kind, stmt.span, b)?;
+                self.release_stmt_temps(mark, stmt.span)?;
+            }
+            if !self.terminated() {
+                let term = self.mir.bodies[body_id].blocks[b].term.clone();
+                let mark = self.temps.len();
+                self.gen_mir_term(&term.kind, term.span)?;
+                self.release_stmt_temps(mark, term.span)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Generate a small body (parameter default, field/static
+    /// initializer) inline in the current function, capturing its
+    /// returned value. `bindings` gives the values of the body's
+    /// parameters by position (JS semantics: defaults see the
+    /// parameters bound so far); unbound parameters read as zero.
+    /// Bodies with a `this` prefix (field initializers) share the
+    /// current body's `this` and parameter locals instead.
+    fn gen_spliced_body(
+        &mut self,
+        body_id: BodyId,
+        bindings: &[Option<TVal<'ctx>>],
         span: Span,
     ) -> GResult<TVal<'ctx>> {
-        let ExprKind::Identifier(target) = &right.kind else {
-            return err(
-                span,
-                "the right side of `instanceof` must be a class or interface name".to_string(),
-            );
+        // A `this`-prefixed small body (a field initializer) shares
+        // the host body's leading locals (`this` and the constructor
+        // parameters have the same layout in both).
+        let shared: Vec<Option<LocalInfo<'ctx>>> =
+            if matches!(self.mir.bodies[body_id].prefix, eris_mir::BodyPrefix::This) {
+                let n = 1 + self.mir.bodies[body_id].param_count;
+                (0..n).map(|i| self.w_locals.get(i).cloned().unwrap_or(None)).collect()
+            } else {
+                Vec::new()
+            };
+        let saved_locals = std::mem::take(&mut self.w_locals);
+        let saved_blocks = std::mem::take(&mut self.w_blocks);
+        let saved_exc = std::mem::take(&mut self.w_exc);
+        let saved_ltemps = std::mem::take(&mut self.w_local_temps);
+        let saved_ldecl = std::mem::take(&mut self.w_local_decl);
+        let saved_this = self.w_this;
+        let saved_body = std::mem::replace(&mut self.w_body, body_id);
+        let saved_ret = std::mem::replace(&mut self.ret_ty, self.mir.bodies[body_id].ret_ty.clone());
+        let saved_out = self.ret_out.take();
+        let saved_splice_flag = self.w_in_splice;
+        let saved_splice_result = self.w_splice_result.take();
+        let saved_splice_cont = self.w_splice_cont.take();
+        self.w_in_splice = true;
+        let cont = self.append_block("splice.cont");
+        self.w_splice_cont = Some(cont);
+
+        let result = self.gen_spliced_body_inner(body_id, bindings, &shared, span);
+
+        self.w_locals = saved_locals;
+        self.w_blocks = saved_blocks;
+        self.w_exc = saved_exc;
+        self.w_local_temps = saved_ltemps;
+        self.w_local_decl = saved_ldecl;
+        self.w_this = saved_this;
+        self.w_body = saved_body;
+        self.ret_ty = saved_ret;
+        self.ret_out = saved_out;
+        self.w_in_splice = saved_splice_flag;
+        self.w_splice_result = saved_splice_result;
+        self.w_splice_cont = saved_splice_cont;
+        // Host code continues in the continuation block.
+        self.builder.position_at_end(cont);
+        result
+    }
+
+    fn gen_spliced_body_inner(
+        &mut self,
+        body_id: BodyId,
+        bindings: &[Option<TVal<'ctx>>],
+        shared: &[Option<LocalInfo<'ctx>>],
+        span: Span,
+    ) -> GResult<TVal<'ctx>> {
+        let func = self.current_fn.unwrap();
+        let (n_locals, prefix, param_count) = {
+            let body = &self.mir.bodies[body_id];
+            (body.locals.len(), body.prefix.clone(), body.param_count)
         };
-        let target = target.name.clone();
+        self.w_locals = (0..n_locals).map(|_| None).collect();
+        for (i, info) in shared.iter().enumerate() {
+            self.w_locals[i] = info.clone();
+        }
+        self.w_blocks = (0..self.mir.bodies[body_id].blocks.len())
+            .map(|_| self.context.append_basic_block(func, "splice"))
+            .collect();
+        // A spliced body's blocks are reached by branching from the
+        // current block.
+        let entry = self.w_blocks[0];
+        be(self.builder.build_unconditional_branch(entry), span)?;
+        self.builder.position_at_end(entry);
+        // Bind parameters from the provided values (skipped for the
+        // shared leading locals of a `this`-prefixed body).
+        let first_param = match &prefix {
+            eris_mir::BodyPrefix::This => 1,
+            _ => 0,
+        };
+        for p in 0..param_count {
+            let local = first_param + p;
+            if local < shared.len() {
+                continue;
+            }
+            if let Some(Some(value)) = bindings.get(p) {
+                let value = value.clone();
+                self.ensure_local(local, span)?;
+                let var = self.local_var(local, span)?;
+                if var.cell.is_none() {
+                    self.store_leaves(&var.slots, &value.val, span)?;
+                }
+            }
+        }
+        self.walk_blocks(body_id)?;
+        let result_ty = self.mir.bodies[body_id]
+            .result_ty
+            .clone()
+            .unwrap_or(Type::Void);
+        match self.w_splice_result.take() {
+            Some(v) => Ok(v),
+            None => Ok(self.zero_val(&result_ty)),
+        }
+    }
+}
+
+impl<'ctx, 'ast> Gen<'ctx, 'ast> {
+    // ------------------------------------------------------------------
+    // MIR statements and terminators
+    // ------------------------------------------------------------------
+
+    fn gen_mir_stmt(
+        &mut self,
+        kind: &MirStmtKind,
+        span: Span,
+        cur_block: usize,
+    ) -> GResult<()> {
+        match kind {
+            MirStmtKind::Assign { dst, op } => {
+                let dst = *dst;
+                let dst_ty = self.local_ty(dst);
+                let value = self.gen_op(op, &dst_ty, span, cur_block)?;
+                // Record which declaration produced a function value
+                // (for callback default lookup).
+                match op {
+                    MirOp::FnValue { decl_span } => {
+                        if let Some(idx) = self.mir.fn_decl_by_span.get(decl_span).copied() {
+                            self.w_local_decl.insert(dst, idx);
+                        }
+                    }
+                    MirOp::MakeClosure { body, .. } => {
+                        if let Some(idx) = self.mir.bodies[*body].decl {
+                            self.w_local_decl.insert(dst, idx);
+                        }
+                    }
+                    _ => {}
+                }
+                self.assign_local(dst, value, span)?;
+            }
+            MirStmtKind::Op(op) => {
+                let _ = self.gen_op(op, &Type::Void, span, cur_block)?;
+            }
+            MirStmtKind::StoreLocal { local, src } => {
+                let var = self.local_var(*local, span)?;
+                let value = self.val_of(*src, span)?;
+                self.store_var(&var, value, span)?;
+            }
+            MirStmtKind::StoreGlobal { name, src } => {
+                let var = self.globals.get(name).cloned().ok_or_else(|| CodegenError { code: "E4000", args: Vec::new(), help: None, note: None,
+                    message: format!("internal: unknown global `{name}`"),
+                    span,
+                })?;
+                let value = self.val_of(*src, span)?;
+                self.store_var(&var, value, span)?;
+            }
+            MirStmtKind::StoreStatic { class, type_args, field, src } => {
+                let subst: HashMap<String, Type> = {
+                    let decl = self.class_decls[class];
+                    decl.type_params
+                        .iter()
+                        .cloned()
+                        .zip(type_args.iter().map(|t| self.subst_type(t)))
+                        .collect()
+                };
+                let args: Vec<Type> =
+                    type_args.iter().map(|t| self.subst_type(t)).collect();
+                let _ = subst;
+                self.ensure_class_instance(class, &args, span)?;
+                let var = self
+                    .static_fields
+                    .get(&(class.clone(), field.clone()))
+                    .cloned()
+                    .ok_or_else(|| CodegenError { code: "E4000", args: Vec::new(), help: None, note: None,
+                        message: format!("internal: unknown static field `{class}.{field}`"),
+                        span,
+                    })?;
+                let value = self.val_of(*src, span)?;
+                self.store_var(&var, value, span)?;
+            }
+            MirStmtKind::Retain(local) => {
+                let value = self.val_of(*local, span)?;
+                self.retain_val(&value, span)?;
+            }
+            MirStmtKind::Release(local) => {
+                let local = *local;
+                let var = self.local_var(local, span)?;
+                if var.cell.is_some() {
+                    // Releasing a cell local releases the cell (and
+                    // through it the content).
+                    self.release_var(&var, span)?;
+                } else {
+                    let mut value = self.val_of(local, span)?;
+                    if let Some(idx) = value.temp {
+                        // A temp already marked consumed had its
+                        // ownership transferred (e.g. `box_union`
+                        // consumed the source value into the box):
+                        // releasing it again would drop the box's
+                        // own reference.
+                        if self.temps[idx].consumed {
+                            self.w_local_temps.remove(&local);
+                            return Ok(());
+                        }
+                        self.temps[idx].consumed = true;
+                        self.w_local_temps.remove(&local);
+                        value.temp = None;
+                    }
+                    self.release_val(&value, span)?;
+                }
+            }
+            MirStmtKind::HandlerPop => {
+                self.call_runtime("eris_exc_pop", None, &[], &[], span)?;
+            }
+            MirStmtKind::DeclareLocal(local) => {
+                let local = *local;
+                self.ensure_local(local, span)?;
+                match self.w_locals[local].as_ref().unwrap() {
+                    LocalInfo::Slot(_) => {
+                        let var = self.local_var(local, span)?;
+                        let ty = var.ty.clone();
+                        let zero = self.zero_val(&ty);
+                        self.store_raw(&var, &zero, span)?;
+                    }
+                    LocalInfo::Cell { ptr_slot, .. } => {
+                        let ptr_slot = *ptr_slot;
+                        let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
+                        let cell = self
+                            .call_runtime("eris_cell_new", Some(pt), &[], &[], span)?
+                            .unwrap()
+                            .into_pointer_value();
+                        be(self.builder.build_store(ptr_slot, cell), span)?;
+                    }
+                }
+            }
+            MirStmtKind::StrCharIterNext { src, pos, cp, next, ok } => {
+                let (src, pos, cp, next, ok) = (*src, *pos, *cp, *next, *ok);
+                let src_val = self.val_of(src, span)?;
+                let (ptr, len) = self.str_bytes(&src_val, span)?;
+                let pos_val = self.val_of(pos, span)?;
+                let pos_i = self.expect_scalar(&pos_val, span)?.into_int_value();
+                let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
+                let i64t: BasicTypeEnum<'ctx> = self.context.i64_type().into();
+                // The runtime's shape: (ptr, len, byte_idx, out_cp,
+                // out_next) -> u8, with a u32 code point out-param.
+                let cp_slot = self.entry_alloca(self.context.i32_type().into(), "striter.cp", span)?;
+                let next_slot = self.entry_alloca(i64t, "striter.next", span)?;
+                let ok_v = self
+                    .call_runtime(
+                        "eris_str_char_iter",
+                        Some(self.context.i8_type().into()),
+                        &[pt, i64t, i64t, pt, pt],
+                        &[ptr.into(), len.into(), pos_i.into(), cp_slot.into(), next_slot.into()],
+                        span,
+                    )?
+                    .unwrap()
+                    .into_int_value();
+                let i64ty = self.context.i64_type();
+                let cp_v = be(self.builder.build_load(self.context.i32_type(), cp_slot, "cp"), span)?;
+                let next_v = be(self.builder.build_load(i64ty, next_slot, "next"), span)?;
+                let cp_var = self.local_var(cp, span)?;
+                self.store_leaves(&cp_var.slots, &Val::Scalar(cp_v), span)?;
+                let next_var = self.local_var(next, span)?;
+                self.store_leaves(&next_var.slots, &Val::Scalar(next_v), span)?;
+                let ok_b = be(
+                    self.builder.build_int_compare(
+                        IntPredicate::NE,
+                        ok_v,
+                        self.context.i8_type().const_zero(),
+                        "striter.okb",
+                    ),
+                    span,
+                )?;
+                let ok_var = self.local_var(ok, span)?;
+                self.store_leaves(&ok_var.slots, &Val::Scalar(ok_b.into()), span)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Store an operation's result into its destination local (a
+    /// plain leaf store: destination locals are SSA-like temporaries
+    /// or freshly declared variables, never live values to release).
+    fn assign_local(&mut self, dst: LocalId, value: TVal<'ctx>, span: Span) -> GResult<()> {
+        self.ensure_local(dst, span)?;
+        match self.w_locals[dst].as_ref().unwrap() {
+            LocalInfo::Slot(_) => {
+                let var = self.local_var(dst, span)?;
+                self.store_leaves(&var.slots, &value.val, span)?;
+            }
+            LocalInfo::Cell { .. } => {
+                // Not expected for expression results (they are
+                // always slot locals), but store through the cell
+                // for completeness; the temp is consumed by the
+                // store, as with any variable store.
+                let var = self.local_var(dst, span)?;
+                self.store_var(&var, value, span)?;
+                self.w_local_temps.remove(&dst);
+                return Ok(());
+            }
+        }
+        match value.temp {
+            Some(idx) => {
+                self.w_local_temps.insert(dst, idx);
+            }
+            None => {
+                self.w_local_temps.remove(&dst);
+            }
+        }
+        Ok(())
+    }
+
+    fn gen_mir_term(&mut self, kind: &MirTermKind, span: Span) -> GResult<()> {
+        match kind {
+            MirTermKind::Goto(target) => {
+                let bb = self.w_blocks[*target];
+                be(self.builder.build_unconditional_branch(bb), span)?;
+            }
+            MirTermKind::Branch { cond, then_b, else_b } => {
+                let cond = self.val_of(*cond, span)?;
+                let c = self.expect_scalar(&cond, span)?.into_int_value();
+                let t = self.w_blocks[*then_b];
+                let e = self.w_blocks[*else_b];
+                be(self.builder.build_conditional_branch(c, t, e), span)?;
+            }
+            MirTermKind::Return(value) => {
+                let value = match value {
+                    Some(id) => Some(self.val_of(*id, span)?),
+                    None => None,
+                };
+                if self.w_in_splice {
+                    // A spliced body's return captures its value for
+                    // the caller instead of returning from the LLVM
+                    // function.
+                    if let Some(mut v) = value {
+                        if let Some(idx) = v.temp {
+                            self.temps[idx].consumed = false;
+                        }
+                        self.w_splice_result = Some(v);
+                    } else {
+                        let ty = self.ret_ty.clone();
+                        self.w_splice_result = Some(self.zero_val(&ty));
+                    }
+                    // Branch to the splice continuation: the host
+                    // block's remaining code is emitted there.
+                    let cont = self.w_splice_cont.expect("splice continuation");
+                    be(self.builder.build_unconditional_branch(cont), span)?;
+                    self.builder.position_at_end(cont);
+                    return Ok(());
+                }
+                let ret_ty = self.ret_ty.clone();
+                if ret_ty == Type::Void {
+                    if let Some(v) = &value {
+                        let v = v.clone();
+                        self.consume_temp(&v);
+                        self.release_val(&v, span)?;
+                    }
+                    be(self.builder.build_return(None), span)?;
+                    return Ok(());
+                }
+                if let Some(outs) = self.ret_out.clone() {
+                    if let Some(v) = &value {
+                        self.consume_temp(v);
+                        let leaves = Self::flatten(&v.val);
+                        for (slot, leaf) in outs.iter().zip(leaves.iter()) {
+                            be(self.builder.build_store(*slot, *leaf), span)?;
+                        }
+                    }
+                    be(self.builder.build_return(None), span)?;
+                    return Ok(());
+                }
+                let leaves = self.leaf_types(&ret_ty).unwrap_or_default();
+                match (leaves.len(), value) {
+                    (_, Some(v)) => {
+                        self.consume_temp(&v);
+                        let flat = Self::flatten(&v.val);
+                        match flat.len() {
+                            0 => {
+                                be(self.builder.build_return(None), span)?;
+                            }
+                            1 => {
+                                be(self.builder.build_return(Some(&flat[0])), span)?;
+                            }
+                            _ => {
+                                be(self.builder.build_return(None), span)?;
+                            }
+                        }
+                    }
+                    (0, None) => {
+                        be(self.builder.build_return(None), span)?;
+                    }
+                    (1, None) => {
+                        let zero = self.zero_val(&ret_ty);
+                        let flat = Self::flatten(&zero.val);
+                        be(self.builder.build_return(Some(&flat[0])), span)?;
+                    }
+                    _ => {
+                        be(self.builder.build_return(None), span)?;
+                    }
+                }
+            }
+            MirTermKind::Throw(value) => {
+                let v = self.val_of(*value, span)?;
+                self.consume_temp(&v);
+                let ptr = self.expect_heap(&v, span)?;
+                let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
+                let i64t: BasicTypeEnum<'ctx> = self.context.i64_type().into();
+                let i32t: BasicTypeEnum<'ctx> = self.context.i32_type().into();
+                let f = self.runtime_fn("eris_throw_at", None, &[pt, pt, i64t, pt, i64t, i32t]);
+                let mut args: Vec<BasicMetadataValueEnum<'ctx>> = vec![ptr.into()];
+                args.extend(self.trace_args(span));
+                be(self.builder.build_call(f, &args, ""), span)?;
+                be(self.builder.build_unreachable(), span)?;
+            }
+            MirTermKind::Rethrow(value) => {
+                let v = self.val_of(*value, span)?;
+                self.consume_temp(&v);
+                let ptr = self.expect_heap(&v, span)?;
+                let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
+                self.call_runtime("eris_throw", None, &[pt], &[ptr.into()], span)?;
+                be(self.builder.build_unreachable(), span)?;
+            }
+            MirTermKind::Setjmp { normal, landing } => {
+                // Handler push + setjmp; the exception slot is keyed
+                // by the landing block for `CatchValue`.
+                let func = self.current_fn.unwrap();
+                let _ = func;
+                let pt = self.ptr_type();
+                let slot_ty: BasicTypeEnum<'ctx> = pt.into();
+                let exc_slot = self.entry_alloca(slot_ty, "exc.slot", span)?;
+                be(
+                    self.builder.build_store(exc_slot, pt.const_null()),
+                    span,
+                )?;
+                let buf = self.entry_alloca_bytes(256, "exc.buf", span)?;
+                let pt_t: BasicTypeEnum<'ctx> = pt.into();
+                self.call_runtime(
+                    "eris_exc_push",
+                    None,
+                    &[pt_t, pt_t],
+                    &[buf.into(), exc_slot.into()],
+                    span,
+                )?;
+                let setjmp = self.setjmp_fn();
+                let result = be(
+                    self.builder.build_call(setjmp, &[buf.into()], "setjmp"),
+                    span,
+                )?
+                .try_as_basic_value()
+                .basic()
+                .unwrap()
+                .into_int_value();
+                let zero = self.context.i32_type().const_zero();
+                let is_normal = be(
+                    self.builder.build_int_compare(IntPredicate::EQ, result, zero, "try.normal"),
+                    span,
+                )?;
+                self.w_exc.insert(*landing, exc_slot);
+                let n = self.w_blocks[*normal];
+                let l = self.w_blocks[*landing];
+                be(self.builder.build_conditional_branch(is_normal, n, l), span)?;
+            }
+            MirTermKind::Unreachable => {
+                be(self.builder.build_unreachable(), span)?;
+            }
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------
+    // MIR operations
+    // ------------------------------------------------------------------
+
+    /// Emit one MIR operation, producing its result value. Operand
+    /// locals are read with `val_of` (borrowed, temp-linked), so the
+    /// operation bodies below are the old expression emitters with
+    /// their operand evaluation replaced by local reads.
+    fn gen_op(
+        &mut self,
+        op: &MirOp,
+        dst_ty: &Type,
+        span: Span,
+        cur_block: usize,
+    ) -> GResult<TVal<'ctx>> {
+        match op {
+            MirOp::ConstInt(raw) => {
+                let value = eris_mir::types::parse_int_literal(raw);
+                Ok(TVal::plain(
+                    Type::Int64,
+                    Val::Scalar(self.context.i64_type().const_int(value as u64, false).into()),
+                ))
+            }
+            MirOp::ConstFloat(value) => Ok(TVal::plain(
+                Type::Float64,
+                Val::Scalar(self.context.f64_type().const_float(*value).into()),
+            )),
+            MirOp::ConstBool(b) => Ok(TVal::plain(
+                Type::Bool,
+                Val::Scalar(self.context.bool_type().const_int(*b as u64, false).into()),
+            )),
+            MirOp::ConstNull => Ok(TVal::plain(
+                Type::Null,
+                Val::Scalar(self.context.i64_type().const_zero().into()),
+            )),
+            MirOp::ConstString(raw) => {
+                let v = TVal::plain(Type::String, Val::Heap(self.string_literal(raw)));
+                Ok(self.reg_temp(v))
+            }
+            MirOp::Zero => Ok(self.zero_val(dst_ty)),
+            MirOp::Copy(id) => self.copy_local(*id, span),
+            MirOp::LoadGlobal(name) => {
+                let var = self.globals.get(name).cloned().ok_or_else(|| CodegenError { code: "E4000", args: Vec::new(), help: None, note: None,
+                    message: format!("internal: unknown global `{name}`"),
+                    span,
+                })?;
+                let v = self.load_var(&var, span)?;
+                Ok(self.reg_temp(v))
+            }
+            MirOp::RawLoad(id) => self.raw_load_local(*id, span),
+            MirOp::Convert { src, target } => {
+                let v = self.val_of(*src, span)?;
+                let target = self.subst_type(target);
+                self.convert(v, &target, span)
+            }
+            MirOp::AdjustStatic { src, target } => {
+                let v = self.val_of(*src, span)?;
+                let target = self.subst_type(target);
+                self.adjust_static(v, &target, span)
+            }
+            MirOp::Binary { op, l, r } => {
+                let l = self.val_of(*l, span)?;
+                let r = self.val_of(*r, span)?;
+                self.gen_binary(*op, l, r, span)
+            }
+            MirOp::Unary { op, arg } => {
+                let v = self.val_of(*arg, span)?;
+                self.gen_unary_op(*op, v, span)
+            }
+            MirOp::ToString { src } => {
+                let v = self.val_of(*src, span)?;
+                self.to_string_val(v, span)
+            }
+            MirOp::StrConcat { l, r } => {
+                let l = self.val_of(*l, span)?;
+                let r = self.val_of(*r, span)?;
+                self.str_concat(l, r, span)
+            }
+            MirOp::Bump { src, delta } => {
+                let v = self.val_of(*src, span)?;
+                self.bumped(&v, *delta, span)
+            }
+            MirOp::Compound { op, cur, value, target } => {
+                let cur = self.val_of(*cur, span)?;
+                let value = self.val_of(*value, span)?;
+                let target = self.subst_type(target);
+                self.compound_apply(*op, cur, value, &target, span)
+            }
+            MirOp::ValuesEqual { l, r } => {
+                let l = self.val_of(*l, span)?;
+                let r = self.val_of(*r, span)?;
+                let eq = self.values_equal(&l, &r, span)?;
+                Ok(TVal::plain(Type::Bool, Val::Scalar(eq.into())))
+            }
+            MirOp::UpdateLocal { local, op, prefix } => {
+                let delta = match op {
+                    UpdateOperator::Increment => 1i64,
+                    UpdateOperator::Decrement => -1i64,
+                };
+                let var = self.local_var(*local, span)?;
+                let old = self.load_var(&var, span)?;
+                let new = self.bumped(&old, delta, span)?;
+                self.store_var(&var, new.clone(), span)?;
+                Ok(if *prefix { new } else { old })
+            }
+            MirOp::UpdateProp { obj, prop, op, prefix } => {
+                let delta = match op {
+                    UpdateOperator::Increment => 1i64,
+                    UpdateOperator::Decrement => -1i64,
+                };
+                let obj = self.val_of(*obj, span)?;
+                match prop {
+                    MirProp::Computed(index) => {
+                        let Type::Array(elem) = obj.ty.clone() else {
+                            return unsupported(span, "`++`/`--` on this target");
+                        };
+                        let arr = self.expect_heap(&obj, span)?;
+                        let idx_v = self.val_of(*index, span)?;
+                        let idx = self.expect_scalar(&idx_v, span)?.into_int_value();
+                        let idx = self.to_i64(idx, &idx_v.ty, span)?;
+                        self.array_bounds_check(arr, idx, span)?;
+                        let elem_ptr = self.array_elem_ptr(arr, idx, &elem, span)?;
+                        let old = self.load_element(&elem, elem_ptr, false, span)?;
+                        let new = self.bumped(&old, delta, span)?;
+                        self.store_element(&elem, elem_ptr, &new, false, span)?;
+                        Ok(if *prefix { new } else { old })
+                    }
+                    MirProp::Named(name) => {
+                        if matches!(obj.ty, Type::Object(_) | Type::Tuple(_) | Type::Named(..)) {
+                            let old = self.load_named_field(&obj, name, span)?;
+                            let new = self.bumped(&old, delta, span)?;
+                            self.store_named_field(&obj, name, new.clone(), span)?;
+                            Ok(if *prefix { new } else { old })
+                        } else {
+                            unsupported(span, "`++`/`--` on this target")
+                        }
+                    }
+                }
+            }
+            MirOp::ArrayLiteral { elems, tuple } => {
+                self.gen_array_literal(elems, tuple.clone(), &dst_ty, span)
+            }
+            MirOp::ObjectLiteral { target, fields } => {
+                let target = self.subst_type(target);
+                self.gen_object_literal(&target, fields, span)
+            }
+            MirOp::MapLiteral { target, items } => {
+                let target = self.subst_type(target);
+                self.gen_map_literal(&target, items, span)
+            }
+            MirOp::MemberGet { obj, prop, optional } => {
+                let obj = self.val_of(*obj, span)?;
+                self.gen_member_get(obj, prop, *optional, dst_ty, span)
+            }
+            MirOp::CallMember { obj, prop, args, optional } => {
+                let obj = self.val_of(*obj, span)?;
+                self.gen_call_member(obj, prop, args, *optional, dst_ty, span)
+            }
+            MirOp::ConsoleBegin { stderr } => {
+                let i8t: BasicTypeEnum<'ctx> = self.context.i8_type().into();
+                self.call_runtime(
+                    "eris_print_set_stream",
+                    None,
+                    &[i8t],
+                    &[self.context.i8_type().const_int(*stderr as u64, false).into()],
+                    span,
+                )?;
+                Ok(TVal::plain(Type::Void, Val::None))
+            }
+            MirOp::ConsoleSpace => {
+                self.call_runtime("eris_print_space", None, &[], &[], span)?;
+                Ok(TVal::plain(Type::Void, Val::None))
+            }
+            MirOp::ConsolePrint { value } => {
+                let value = self.val_of(*value, span)?;
+                self.print_value(value, span)?;
+                Ok(TVal::plain(Type::Void, Val::None))
+            }
+            MirOp::ConsoleEnd => {
+                self.call_runtime("eris_print_newline", None, &[], &[], span)?;
+                Ok(TVal::plain(Type::Void, Val::None))
+            }
+            MirOp::MathCall { method, args } => {
+                let args: Vec<MirCallArg> =
+                    args.iter().map(|id| MirCallArg::Value(*id)).collect();
+                self.gen_math_call(method, &args, span)
+            }
+            MirOp::JsonCall { method, args } => {
+                let args: Vec<MirCallArg> =
+                    args.iter().map(|id| MirCallArg::Value(*id)).collect();
+                let target = if method == "parse" { Some(dst_ty) } else { None };
+                self.gen_json_call(method, &args, target, span)
+            }
+            MirOp::ParseCall { name, args } => {
+                let args: Vec<MirCallArg> =
+                    args.iter().map(|id| MirCallArg::Value(*id)).collect();
+                self.gen_parse_call(name, &args, span)
+            }
+            MirOp::CallValue { callee, args } => {
+                let callee = self.val_of(*callee, span)?;
+                self.gen_closure_call(callee, args, span)
+            }
+            MirOp::CallPlain { decl, args } => {
+                let info = self
+                    .w_fn_infos
+                    .get(decl)
+                    .or_else(|| self.fn_infos.get(decl))
+                    .cloned()
+                    .ok_or_else(|| CodegenError { code: "E4000", args: Vec::new(), help: None, note: None,
+                        message: "internal: function not declared".to_string(),
+                        span,
+                    })?;
+                self.gen_plain_call(&info, args, span)
+            }
+            MirOp::CallGeneric { decl_span, type_args, args } => {
+                let decl = self.mir.fn_decl_by_span.get(decl_span).copied().ok_or_else(|| CodegenError { code: "E4000", args: Vec::new(), help: None, note: None,
+                    message: "internal: generic function definition not found".to_string(),
+                    span,
+                })?;
+                let type_args: Vec<Type> =
+                    type_args.iter().map(|t| self.subst_type(t)).collect();
+                self.gen_generic_call(decl, &type_args, args, span)
+            }
+            MirOp::CallNative { symbol, trace_name, args } => {
+                let info = self
+                    .mir
+                    .fn_decls
+                    .iter()
+                    .position(|d| d.is_native && d.name.as_deref() == Some(trace_name.as_str()))
+                    .and_then(|idx| self.fn_infos.get(&idx))
+                    .cloned()
+                    .ok_or_else(|| CodegenError { code: "E4000", args: Vec::new(), help: None, note: None,
+                        message: format!("internal: native function `{symbol}` not declared"),
+                        span,
+                    })?;
+                self.gen_plain_call(&info, args, span)
+            }
+            MirOp::CallStatic { class, type_args, name, args } => {
+                let type_args: Vec<Type> =
+                    type_args.iter().map(|t| self.subst_type(t)).collect();
+                self.ensure_class_instance(class, &type_args, span)?;
+                let key = (class.clone(), args_key(&type_args), name.clone());
+                if let Some(info) = self.static_fns.get(&key).cloned() {
+                    return self.gen_plain_call(&info, args, span);
+                }
+                // A static field of function type, called through its
+                // loaded value.
+                let fkey = (class.clone(), name.clone());
+                if let Some(var) = self.static_fields.get(&fkey).cloned() {
+                    if matches!(var.ty, Type::Function(..)) {
+                        let v = self.load_var(&var, span)?;
+                        let v = self.reg_temp(v);
+                        return self.gen_closure_call(v, args, span);
+                    }
+                }
+                err(span, format!("class `{class}` has no static method `{name}`"))
+            }
+            MirOp::CallSuperMethod { name, args } => {
+                self.gen_super_method_call(name, args, span)
+            }
+            MirOp::SuperCtor { args, forward } => {
+                self.gen_super_ctor(args, *forward, span)?;
+                Ok(TVal::plain(Type::Void, Val::None))
+            }
+            MirOp::FnValue { decl_span } => {
+                let decl = self.mir.fn_decl_by_span.get(decl_span).copied().ok_or_else(|| CodegenError { code: "E4000", args: Vec::new(), help: None, note: None,
+                    message: "internal: function not found".to_string(),
+                    span,
+                })?;
+                let info = self
+                    .w_fn_infos
+                    .get(&decl)
+                    .or_else(|| self.fn_infos.get(&decl))
+                    .cloned()
+                    .ok_or_else(|| CodegenError { code: "E4000", args: Vec::new(), help: None, note: None,
+                        message: "internal: function not declared".to_string(),
+                        span,
+                    })?;
+                self.gen_fn_value(&info, span)
+            }
+            MirOp::MakeClosure { body, captures } => {
+                self.gen_make_closure(*body, captures, dst_ty, span)
+            }
+            MirOp::BoundMethod { obj, name } => {
+                let obj = self.val_of(*obj, span)?;
+                self.gen_bound_method_value(obj, name, span)
+            }
+            MirOp::New { class, type_args, args } => {
+                let type_args: Vec<Type> =
+                    type_args.iter().map(|t| self.subst_type(t)).collect();
+                self.gen_new_class(class, &type_args, args, span)
+            }
+            MirOp::NewBuiltin { kind, type_args, args } => {
+                let type_args: Vec<Type> =
+                    type_args.iter().map(|t| self.subst_type(t)).collect();
+                self.gen_new_builtin(kind, &type_args, args, dst_ty, span)
+            }
+            MirOp::LoadStaticField { class, field } => {
+                let key = (class.clone(), field.clone());
+                let var = self.static_fields.get(&key).cloned().ok_or_else(|| CodegenError { code: "E4000", args: Vec::new(), help: None, note: None,
+                    message: format!("internal: unknown static field `{class}.{field}`"),
+                    span,
+                })?;
+                let v = self.load_var(&var, span)?;
+                Ok(self.reg_temp(v))
+            }
+            MirOp::LoadNamedField { obj, name } => {
+                let obj = self.val_of(*obj, span)?;
+                self.load_named_field(&obj, name, span)
+            }
+            MirOp::StoreNamedField { obj, name, value } => {
+                let obj = self.val_of(*obj, span)?;
+                let value = self.val_of(*value, span)?;
+                self.store_named_field(&obj, name, value, span)?;
+                Ok(TVal::plain(Type::Void, Val::None))
+            }
+            MirOp::InstanceOf { obj, target } => {
+                let obj = self.val_of(*obj, span)?;
+                self.gen_instanceof_val(&obj, target, span)
+            }
+            MirOp::AssignErrorMessage { obj, value } => {
+                let obj = self.val_of(*obj, span)?;
+                let value = self.val_of(*value, span)?;
+                let value = self.convert(value, &Type::String, span)?;
+                let err_ptr = self.expect_heap(&obj, span)?;
+                let old = self.load_ptr_at(err_ptr, ERR_MSG_OFF, span)?;
+                let new = self.expect_heap(&value, span)?;
+                self.store_ptr_at(err_ptr, ERR_MSG_OFF, new, span)?;
+                self.consume_temp(&value);
+                self.call_release(old, span)?;
+                self.call_retain(new, span)?;
+                let v = TVal::plain(Type::String, Val::Heap(new));
+                Ok(self.reg_temp(v))
+            }
+            MirOp::LoadElement { arr, index, elem_ty, retain } => {
+                let arr = self.val_of(*arr, span)?;
+                let arr_ptr = self.expect_heap(&arr, span)?;
+                let idx_v = self.val_of(*index, span)?;
+                let idx = self.expect_scalar(&idx_v, span)?.into_int_value();
+                let idx = self.to_i64(idx, &idx_v.ty, span)?;
+                let elem_ty = self.subst_type(elem_ty);
+                let elem_ptr = self.array_elem_ptr(arr_ptr, idx, &elem_ty, span)?;
+                let v = self.load_element(&elem_ty, elem_ptr, *retain, span)?;
+                Ok(if *retain { self.reg_temp(v) } else { v })
+            }
+            MirOp::StoreElement { arr, index, value, elem_ty, release_old } => {
+                let arr = self.val_of(*arr, span)?;
+                let arr_ptr = self.expect_heap(&arr, span)?;
+                let idx_v = self.val_of(*index, span)?;
+                let idx = self.expect_scalar(&idx_v, span)?.into_int_value();
+                let idx = self.to_i64(idx, &idx_v.ty, span)?;
+                let elem_ty = self.subst_type(elem_ty);
+                let elem_ptr = self.array_elem_ptr(arr_ptr, idx, &elem_ty, span)?;
+                let value = self.val_of(*value, span)?;
+                self.store_element(&elem_ty, elem_ptr, &value, *release_old, span)?;
+                Ok(TVal::plain(Type::Void, Val::None))
+            }
+            MirOp::BoundsCheck { arr, index } => {
+                let arr = self.val_of(*arr, span)?;
+                let arr_ptr = self.expect_heap(&arr, span)?;
+                let idx_v = self.val_of(*index, span)?;
+                let idx = self.expect_scalar(&idx_v, span)?.into_int_value();
+                let idx = self.to_i64(idx, &idx_v.ty, span)?;
+                self.array_bounds_check(arr_ptr, idx, span)?;
+                Ok(TVal::plain(Type::Void, Val::None))
+            }
+            MirOp::ArrayLength { arr } => {
+                let arr = self.val_of(*arr, span)?;
+                let arr_ptr = self.expect_heap(&arr, span)?;
+                let n = self.load_u64_at(arr_ptr, ARR_LEN_OFF, span)?;
+                Ok(TVal::plain(Type::Int64, Val::Scalar(n.into())))
+            }
+            MirOp::MapLength { map } => {
+                let map = self.val_of(*map, span)?;
+                let map_ptr = self.expect_heap(&map, span)?;
+                let n = self.load_u64_at(map_ptr, MAP_LEN_OFF, span)?;
+                Ok(TVal::plain(Type::Int64, Val::Scalar(n.into())))
+            }
+            MirOp::StrLenChars { src } => {
+                let src = self.val_of(*src, span)?;
+                let n = self.str_len_chars(&src, span)?;
+                Ok(TVal::plain(Type::Int64, Val::Scalar(n.into())))
+            }
+            MirOp::ForEachMapNext { map, index, key_ty, val_ty, keys_only } => {
+                let map = self.val_of(*map, span)?;
+                let map_ptr = self.expect_heap(&map, span)?;
+                let idx_v = self.val_of(*index, span)?;
+                let idx = self.expect_scalar(&idx_v, span)?.into_int_value();
+                let key_ty = self.subst_type(key_ty);
+                let val_ty = val_ty.as_ref().map(|t| self.subst_type(t));
+                self.gen_for_each_map_next(map_ptr, idx, &key_ty, val_ty.as_ref(), *keys_only, span)
+            }
+            MirOp::LoadTupleField { obj, index } => {
+                let obj = self.val_of(*obj, span)?;
+                self.load_named_field(&obj, &index.to_string(), span)
+            }
+            MirOp::ArrayRest { arr, from, elem_ty } => {
+                let arr = self.val_of(*arr, span)?;
+                let arr_ptr = self.expect_heap(&arr, span)?;
+                let len = self.load_u64_at(arr_ptr, ARR_LEN_OFF, span)?;
+                let elem_ty = self.subst_type(elem_ty);
+                self.array_rest(arr_ptr, len, *from, &elem_ty, span)
+            }
+            MirOp::ObjectRest { src, target } => {
+                let src = self.val_of(*src, span)?;
+                let target = self.subst_type(target);
+                self.gen_object_rest(&src, &target, span)
+            }
+            MirOp::TupleRest { src, from, target } => {
+                let src = self.val_of(*src, span)?;
+                let target = self.subst_type(target);
+                self.gen_tuple_rest(&src, *from, &target, span)
+            }
+            MirOp::NullablePresent { src } => {
+                let src = self.val_of(*src, span)?;
+                let present = self.nullable_present(&src, span)?;
+                Ok(TVal::plain(Type::Bool, Val::Scalar(present.into())))
+            }
+            MirOp::UnwrapNullable { src, inner } => {
+                let src = self.val_of(*src, span)?;
+                let inner = self.subst_type(inner);
+                Ok(self.unwrap_nullable(src, &inner))
+            }
+            MirOp::UnwrapLiteralUnion { src, target } => {
+                let src = self.val_of(*src, span)?;
+                let target = self.subst_type(target);
+                self.unwrap_literal_union(src, &target, span)
+            }
+            MirOp::ErrorNew { src } => {
+                let src = self.val_of(*src, span)?;
+                let (ptr, len) = self.str_bytes(&src, span)?;
+                let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
+                let i64t: BasicTypeEnum<'ctx> = self.context.i64_type().into();
+                let obj = self
+                    .call_runtime("eris_error_new", Some(pt), &[pt, i64t], &[ptr.into(), len.into()], span)?
+                    .unwrap()
+                    .into_pointer_value();
+                let v = TVal::plain(Type::Error, Val::Heap(obj));
+                Ok(self.reg_temp(v))
+            }
+            MirOp::CatchValue => {
+                let slot = self.w_exc.get(&cur_block).copied().ok_or_else(|| CodegenError { code: "E4000", args: Vec::new(), help: None, note: None,
+                    message: "internal: catch value outside a landing block".to_string(),
+                    span,
+                })?;
+                let ptr = be(
+                    self.builder.build_load(self.ptr_type(), slot, "exc"),
+                    span,
+                )?
+                .into_pointer_value();
+                Ok(TVal::plain(Type::Error, Val::Heap(ptr)))
+            }
+            MirOp::Splice { body } => {
+                let bindings: Vec<Option<TVal<'ctx>>> = Vec::new();
+                self.gen_spliced_body(*body, &bindings, span)
+            }
+            MirOp::PanicMsg(message) => {
+                self.call_panic_msg(message, span)?;
+                Ok(TVal::plain(Type::Never, Val::None))
+            }
+            MirOp::GenFnBody { decl } => {
+                self.gen_fn_body_op(*decl, span)?;
+                Ok(TVal::plain(Type::Void, Val::None))
+            }
+            MirOp::GenClassBodies { class } => {
+                let decl = self.class_decls[class];
+                if decl.type_params.is_empty() {
+                    self.gen_class_bodies(class, &[], span)?;
+                }
+                Ok(TVal::plain(Type::Void, Val::None))
+            }
+            MirOp::DeclareFn { decl } => {
+                if !self.fn_infos.contains_key(decl) && !self.w_fn_infos.contains_key(decl) {
+                    self.declare_decl(*decl)?;
+                }
+                Ok(TVal::plain(Type::Void, Val::None))
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Operation helpers (ports of the old expression emitters)
+    // ------------------------------------------------------------------
+
+    fn gen_unary_op(
+        &mut self,
+        op: UnaryOperator,
+        v: TVal<'ctx>,
+        span: Span,
+    ) -> GResult<TVal<'ctx>> {
+        match op {
+            UnaryOperator::TypeOf => {
+                // Lowering handles `typeof` (blocks for nullable
+                // operands, a constant otherwise); reaching here the
+                // operand type is known statically.
+                let name = eris_mir::types::type_name_of(&v.ty);
+                let out = TVal::plain(Type::String, Val::Heap(self.string_literal(name)));
+                Ok(self.reg_temp(out))
+            }
+            UnaryOperator::Delete => unsupported(span, "`delete`"),
+            UnaryOperator::Void => unsupported(span, "`void`"),
+            UnaryOperator::Await => unsupported(span, "`await` (Phase 8)"),
+            UnaryOperator::Not => {
+                let b = self.expect_int(&v, span)?;
+                let zero = b.get_type().const_zero();
+                let r = be(self.builder.build_int_compare(IntPredicate::EQ, b, zero, "not"), span)?;
+                Ok(TVal::plain(Type::Bool, Val::Scalar(r.into())))
+            }
+            UnaryOperator::BitNot => {
+                let x = self.expect_scalar(&v, span)?.into_int_value();
+                let r = be(self.builder.build_not(x, "bitnot"), span)?;
+                Ok(TVal::plain(v.ty.clone(), Val::Scalar(r.into())))
+            }
+            UnaryOperator::Positive => {
+                if !is_numeric(&v.ty) {
+                    return err(span, "unary `+` needs a number");
+                }
+                Ok(v)
+            }
+            UnaryOperator::Negate => match v.val.clone() {
+                Val::Scalar(BasicValueEnum::IntValue(x)) => {
+                    let r = be(self.builder.build_int_neg(x, "neg"), span)?;
+                    Ok(TVal::plain(v.ty.clone(), Val::Scalar(r.into())))
+                }
+                Val::Scalar(BasicValueEnum::FloatValue(x)) => {
+                    let r = be(self.builder.build_float_neg(x, "neg"), span)?;
+                    Ok(TVal::plain(v.ty.clone(), Val::Scalar(r.into())))
+                }
+                _ => err(span, "unary `-` needs a number"),
+            },
+        }
+    }
+
+    /// Member access as a value (the old `gen_member_on`).
+    fn gen_member_get(
+        &mut self,
+        obj: TVal<'ctx>,
+        prop: &MirProp,
+        optional: bool,
+        dst_ty: &Type,
+        span: Span,
+    ) -> GResult<TVal<'ctx>> {
+        let _ = dst_ty;
+        match prop {
+            MirProp::Named(name) => match (&obj.ty, name.as_str()) {
+                (t, "length") if is_stringy(t) => {
+                    let n = self.str_len_chars(&obj, span)?;
+                    Ok(TVal::plain(Type::Int64, Val::Scalar(n.into())))
+                }
+                (Type::Array(_), "length") => {
+                    let arr = self.expect_heap(&obj, span)?;
+                    let n = self.load_u64_at(arr, ARR_LEN_OFF, span)?;
+                    Ok(TVal::plain(Type::Int64, Val::Scalar(n.into())))
+                }
+                (Type::Error, "message") => {
+                    let err = self.expect_heap(&obj, span)?;
+                    let msg = self.load_ptr_at(err, ERR_MSG_OFF, span)?;
+                    self.call_retain(msg, span)?;
+                    let v = TVal::plain(Type::String, Val::Heap(msg));
+                    Ok(self.reg_temp(v))
+                }
+                (Type::Error, "stack") => {
+                    let err = self.expect_heap(&obj, span)?;
+                    let stack = self.load_ptr_at(err, ERR_STACK_OFF, span)?;
+                    self.call_retain(stack, span)?;
+                    let v = TVal::plain(Type::String, Val::Heap(stack));
+                    Ok(self.reg_temp(v))
+                }
+                (Type::Map(..), "size") | (Type::Set(_), "size") => {
+                    let map = self.expect_heap(&obj, span)?;
+                    let n = self.load_u64_at(map, MAP_LEN_OFF, span)?;
+                    Ok(TVal::plain(Type::Int64, Val::Scalar(n.into())))
+                }
+                (Type::Object(_), _) | (Type::Tuple(_), _) | (Type::Named(..), _) => {
+                    if self.shape_has_field(&obj.ty, name, span) {
+                        self.load_named_field(&obj, name, span)
+                    } else {
+                        self.gen_bound_method_value(obj, name, span)
+                    }
+                }
+                (Type::Union(_), _) => self.gen_union_member(&obj, name, span),
+                (Type::Nullable(_), _) => {
+                    let Type::Nullable(inner) = &obj.ty else { unreachable!() };
+                    let inner = (**inner).clone();
+                    let unwrapped = self.unwrap_nullable(obj, &inner);
+                    self.gen_member_get(unwrapped, prop, optional, dst_ty, span)
+                }
+                _ => unsupported(span, &format!("property `.{name}` as a value")),
+            },
+            MirProp::Computed(index) => {
+                if let Type::Nullable(inner) = &obj.ty {
+                    let inner = (**inner).clone();
+                    let unwrapped = self.unwrap_nullable(obj, &inner);
+                    return self.gen_member_get(unwrapped, prop, optional, dst_ty, span);
+                }
+                if let Type::Tuple(_) = &obj.ty {
+                    return unsupported(span, "tuple indexes must be integer literals");
+                }
+                let idx = self.val_of(*index, span)?;
+                let idx_ty = idx.ty.clone();
+                let idx = self.expect_scalar(&idx, span)?.into_int_value();
+                let idx = self.to_i64(idx, &idx_ty, span)?;
+                match &obj.ty {
+                    Type::Array(elem) => {
+                        let elem = (**elem).clone();
+                        let arr = self.expect_heap(&obj, span)?;
+                        self.array_bounds_check(arr, idx, span)?;
+                        let elem_ptr = self.array_elem_ptr(arr, idx, &elem, span)?;
+                        let v = self.load_element(&elem, elem_ptr, true, span)?;
+                        Ok(self.reg_temp(v))
+                    }
+                    t if is_stringy(t) => {
+                        let (ptr, len) = self.str_bytes(&obj, span)?;
+                        let count = self.str_len_chars(&obj, span)?;
+                        let neg = be(
+                            self.builder.build_int_compare(
+                                IntPredicate::SLT,
+                                idx,
+                                self.context.i64_type().const_zero(),
+                                "sidx.neg",
+                            ),
+                            span,
+                        )?;
+                        let big = be(
+                            self.builder.build_int_compare(IntPredicate::SGE, idx, count, "sidx.big"),
+                            span,
+                        )?;
+                        let oob = be(self.builder.build_or(neg, big, "sidx.oob"), span)?;
+                        let ok_bb = self.append_block("sidx.ok");
+                        let bad_bb = self.append_block("sidx.bad");
+                        be(self.builder.build_conditional_branch(oob, bad_bb, ok_bb), span)?;
+                        self.builder.position_at_end(bad_bb);
+                        self.call_throw_error("string index out of bounds", span)?;
+                        self.builder.position_at_end(ok_bb);
+                        let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
+                        let i64t: BasicTypeEnum<'ctx> = self.context.i64_type().into();
+                        let ch = self
+                            .call_runtime(
+                                "eris_str_char_at",
+                                Some(pt),
+                                &[pt, i64t, i64t],
+                                &[ptr.into(), len.into(), idx.into()],
+                                span,
+                            )?
+                            .unwrap()
+                            .into_pointer_value();
+                        let v = TVal::plain(Type::String, Val::Heap(ch));
+                        Ok(self.reg_temp(v))
+                    }
+                    _ => unsupported(span, "indexing this type"),
+                }
+            }
+        }
+    }
+
+    /// A method call through a member (the old `gen_method_call`
+    /// dispatch; console/Math/JSON/super/class-name callees are
+    /// separate MIR operations by the time we get here).
+    fn gen_call_member(
+        &mut self,
+        obj: TVal<'ctx>,
+        prop: &MirProp,
+        args: &[MirCallArg],
+        optional: bool,
+        dst_ty: &Type,
+        span: Span,
+    ) -> GResult<TVal<'ctx>> {
+        let name = match prop {
+            MirProp::Named(name) => name.clone(),
+            MirProp::Computed(_) => return unsupported(span, "calls through members"),
+        };
+        if optional {
+            if let Type::Nullable(inner) = &obj.ty {
+                let inner = (**inner).clone();
+                let unwrapped = self.unwrap_nullable(obj, &inner);
+                return self.gen_call_member(unwrapped, prop, args, false, dst_ty, span);
+            }
+        }
+        let result = self.dispatch_method(obj, &name, args, span, dst_ty)?;
+        // Method arguments are borrowed by the dispatch (the bodies
+        // retain what they keep); the caller's argument temporaries
+        // are released now — the method-call instance of the call
+        // argument ownership convention. Arguments a method body
+        // consumed itself (e.g. `push`, whose push takes the value's
+        // reference over) are already marked consumed and skipped.
+        for arg in args {
+            if let MirCallArg::Value(id) = arg {
+                if let Some(&idx) = self.w_local_temps.get(id) {
+                    if !self.temps[idx].consumed {
+                        self.temps[idx].consumed = true;
+                        let obj = self.temps[idx].obj;
+                        self.call_release(obj, span)?;
+                    }
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    /// The old `gen_array_literal` over MIR element locals.
+    fn gen_array_literal(
+        &mut self,
+        elements: &[eris_mir::MirArrayElem],
+        tuple: Option<Vec<Type>>,
+        dst_ty: &Type,
+        span: Span,
+    ) -> GResult<TVal<'ctx>> {
+        if let Some(field_tys) = tuple {
+            let field_tys: Vec<Type> =
+                field_tys.iter().map(|t| self.subst_type(t)).collect();
+            let mut fields: Vec<(String, TVal<'ctx>)> = Vec::new();
+            for (i, element) in elements.iter().enumerate() {
+                let eris_mir::MirArrayElem::Single(id) = element else {
+                    return unsupported(span, "spread elements in a tuple literal");
+                };
+                let v = self.val_of(*id, span)?;
+                let v = self.convert(v, &field_tys[i], span)?;
+                fields.push((i.to_string(), v));
+            }
+            let tuple_ty = Type::Tuple(field_tys);
+            return self.build_shape(&tuple_ty, &fields, span);
+        }
+        // Element type: the literal's checked type (carried by the
+        // MIR destination local), else the type of the first element
+        // seen — the old code's order (checker map, then fallback).
+        let mut elem_ty: Option<Type> = match dst_ty {
+            Type::Array(elem) => Some((**elem).clone()),
+            _ => None,
+        };
+        let mut arr: Option<PointerValue<'ctx>> = None;
+        for element in elements {
+            match element {
+                eris_mir::MirArrayElem::Single(id) => {
+                    let v = self.val_of(*id, span)?;
+                    if elem_ty.is_none() {
+                        elem_ty = Some(v.ty.clone());
+                    }
+                    let elem_ty = elem_ty.clone().unwrap();
+                    if arr.is_none() {
+                        arr = Some(self.new_array(&elem_ty, span)?);
+                    }
+                    self.array_push_value(arr.unwrap(), &elem_ty, &v, span)?;
+                }
+                eris_mir::MirArrayElem::Spread(id) => {
+                    let v = self.val_of(*id, span)?;
+                    let Type::Array(source_elem) = v.ty.clone() else {
+                        return err(span, "a spread element must be an array".to_string());
+                    };
+                    let source_elem = (*source_elem).clone();
+                    if elem_ty.is_none() {
+                        elem_ty = Some(source_elem.clone());
+                    }
+                    let elem_ty = elem_ty.clone().unwrap();
+                    if arr.is_none() {
+                        arr = Some(self.new_array(&elem_ty, span)?);
+                    }
+                    let arr = arr.unwrap();
+                    let src_arr = self.expect_heap(&v, span)?;
+                    if source_elem == elem_ty {
+                        self.array_extend(arr, src_arr, &elem_ty, span)?;
+                    } else {
+                        let len = self.load_u64_at(src_arr, ARR_LEN_OFF, span)?;
+                        let i64ty = self.context.i64_type();
+                        let idx_slot = self.entry_alloca(i64ty.into(), "litspread.i", span)?;
+                        be(self.builder.build_store(idx_slot, i64ty.const_zero()), span)?;
+                        let cond_bb = self.append_block("litspread.cond");
+                        let body_bb = self.append_block("litspread.body");
+                        let end_bb = self.append_block("litspread.end");
+                        be(self.builder.build_unconditional_branch(cond_bb), span)?;
+                        self.builder.position_at_end(cond_bb);
+                        let i = be(self.builder.build_load(i64ty, idx_slot, "i"), span)?.into_int_value();
+                        let has = be(self.builder.build_int_compare(IntPredicate::SLT, i, len, "litspread.has"), span)?;
+                        be(self.builder.build_conditional_branch(has, body_bb, end_bb), span)?;
+                        self.builder.position_at_end(body_bb);
+                        let ep = self.array_elem_ptr(src_arr, i, &source_elem, span)?;
+                        let piece = self.load_element(&source_elem, ep, true, span)?;
+                        self.array_push_value(arr, &elem_ty, &piece, span)?;
+                        self.release_val(&piece, span)?;
+                        let next = be(self.builder.build_int_add(i, i64ty.const_int(1, false), "next"), span)?;
+                        be(self.builder.build_store(idx_slot, next), span)?;
+                        be(self.builder.build_unconditional_branch(cond_bb), span)?;
+                        self.builder.position_at_end(end_bb);
+                    }
+                }
+            }
+        }
+        let Some(elem_ty) = elem_ty else {
+            return err(span, "cannot infer the element type of an empty array literal");
+        };
+        self.check_supported_type(&Type::Array(Box::new(elem_ty.clone())), span)?;
+        let arr = match arr {
+            Some(arr) => arr,
+            None => self.new_array(&elem_ty, span)?,
+        };
+        let value = TVal::plain(Type::Array(Box::new(elem_ty)), Val::Heap(arr));
+        Ok(self.reg_temp(value))
+    }
+
+    /// The old `gen_object_literal` for shape/interface/union targets
+    /// over MIR field locals (spread and shorthand were expanded by
+    /// the lowering; duplicate keys already resolved, later wins).
+    fn gen_object_literal(
+        &mut self,
+        target: &Type,
+        fields: &[(String, LocalId)],
+        span: Span,
+    ) -> GResult<TVal<'ctx>> {
+        let mut values: Vec<(String, TVal<'ctx>)> = Vec::new();
+        for (name, id) in fields {
+            values.push((name.clone(), self.val_of(*id, span)?));
+        }
+        match target {
+            Type::Object(_) => self.build_shape(target, &values, span),
+            Type::Named(name, args) if self.interface_decls.contains_key(name) => {
+                let layout = self.iface_layout(name, args, span)?;
+                let shape_ty = Type::object(
+                    values
+                        .iter()
+                        .map(|(field_name, _)| {
+                            let ty = layout
+                                .fields
+                                .iter()
+                                .find(|(n, _)| n == field_name)
+                                .map(|(_, t)| t.clone())
+                                .unwrap_or(Type::Never);
+                            (field_name.clone(), ty)
+                        })
+                        .collect(),
+                );
+                let shape = self.build_shape(&shape_ty, &values, span)?;
+                self.convert(shape, target, span)
+            }
+            Type::Union(members) => {
+                let members = members.clone();
+                for member in &members {
+                    let Type::Object(member_fields) = member else {
+                        continue;
+                    };
+                    if !literal_matches_member(&values, member_fields) {
+                        continue;
+                    }
+                    let shape = self.build_shape(member, &values, span)?;
+                    return self.convert(shape, target, span);
+                }
+                err(span, "no union member matches this object literal".to_string())
+            }
+            _ => err(span, format!("an object literal cannot have type `{target}`")),
+        }
+    }
+
+    /// The Map arm of the old `gen_object_literal`.
+    fn gen_map_literal(
+        &mut self,
+        target: &Type,
+        items: &[(String, LocalId)],
+        span: Span,
+    ) -> GResult<TVal<'ctx>> {
+        let Type::Map(key_ty, val_ty) = target else {
+            return err(span, format!("an object literal cannot have type `{target}`"));
+        };
+        if **key_ty != Type::String {
+            return err(span, "object literal keys must be strings".to_string());
+        }
+        let val_ty = (**val_ty).clone();
+        let (val_size, val_kind) = elem_layout(&val_ty).unwrap_or((8, EK_HEAP));
+        let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
+        let i64t: BasicTypeEnum<'ctx> = self.context.i64_type().into();
+        let i64ty = self.context.i64_type();
+        let map = self
+            .call_runtime(
+                "eris_map_new",
+                Some(pt),
+                &[i64t, i64t, i64t, i64t],
+                &[
+                    i64ty.const_int(EK_STRING, false).into(),
+                    i64ty.const_int(8, false).into(),
+                    i64ty.const_int(val_kind, false).into(),
+                    i64ty.const_int(val_size, false).into(),
+                ],
+                span,
+            )?
+            .unwrap()
+            .into_pointer_value();
+        let value = self.reg_temp(TVal::plain(target.clone(), Val::Heap(map)));
+        for (key_name, id) in items {
+            let key_value = TVal::plain(
+                Type::String,
+                Val::Heap(self.string_literal(key_name)),
+            );
+            let key_buf = self.entry_alloca_bytes(8, "map.key", span)?;
+            self.store_element(&Type::String, key_buf, &key_value, false, span)?;
+            let item = self.val_of(*id, span)?;
+            let item = self.convert(item, &val_ty, span)?;
+            let val_buf = self.entry_alloca_bytes(val_size.max(1) as u32, "map.val", span)?;
+            self.store_element(&val_ty, val_buf, &item, false, span)?;
+            // `eris_map_set` retains the value for the map; the
+            // item's temporary is released at frame end (here: the
+            // enclosing statement's temp cleanup).
+            self.call_runtime(
+                "eris_map_set",
+                None,
+                &[pt, pt, pt],
+                &[map.into(), key_buf.into(), val_buf.into()],
+                span,
+            )?;
+        }
+        Ok(value)
+    }
+
+    /// The parent-constructor call inside a ctor-init body (the old
+    /// gen_ctor_init's parent step + `super_call_args`).
+    fn gen_super_ctor(
+        &mut self,
+        args: &[MirCallArg],
+        forward: bool,
+        span: Span,
+    ) -> GResult<()> {
+        let Some((cname, cargs)) = self.current_class.clone() else {
+            return err(span, "`super` is only available inside a class method".to_string());
+        };
+        let decl = self.class_decls[&cname];
+        let Some(extends) = &decl.extends else {
+            return err(span, format!("class `{cname}` has no parent class"));
+        };
+        let subst: HashMap<String, Type> = decl
+            .type_params
+            .iter()
+            .cloned()
+            .zip(cargs.iter().cloned())
+            .collect();
+        let parent_ty = resolve_type_expr_as(extends, &self.aliases, &subst);
+        let Type::Named(parent_name, parent_args) = parent_ty else {
+            return err(span, "the parent of a class must be a class".to_string());
+        };
+        self.ensure_class_instance(&parent_name, &parent_args, span)?;
+        let parent_key = (parent_name.clone(), args_key(&parent_args));
+        let parent_init = self.ctor_inits[&parent_key];
+        let parent_sig = self.ctor_sigs.get(&parent_key).cloned().unwrap();
+        let this_id = self.w_this.ok_or_else(|| CodegenError { code: "E4000", args: Vec::new(), help: None, note: None,
+            message: "`this` is not available here".to_string(),
+            span,
+        })?;
+        let this_val = self.val_of(this_id, span)?;
+        let this_ptr = self.expect_heap(&this_val, span)?;
+        if forward {
+            // Forward our own parameters directly (they arrive as
+            // the op's arguments): convert, consume, release after.
+            let mut leaves: Vec<BasicMetadataValueEnum<'ctx>> = vec![this_ptr.into()];
+            let mut releases: Vec<TVal<'ctx>> = Vec::new();
+            for (i, arg) in args.iter().enumerate() {
+                let MirCallArg::Value(id) = arg else {
+                    return unsupported(span, "spread arguments");
+                };
+                let v = self.val_of(*id, span)?;
+                let pty = parent_sig
+                    .param_tys
+                    .get(i)
+                    .cloned()
+                    .unwrap_or_else(|| v.ty.clone());
+                let v = self.convert(v, &pty, span)?;
+                if v.temp.is_some() {
+                    self.consume_temp(&v);
+                    releases.push(v.clone());
+                }
+                leaves.extend(Self::flatten(&v.val).into_iter().map(
+                    |v: BasicValueEnum<'ctx>| -> BasicMetadataValueEnum<'ctx> { v.into() },
+                ));
+            }
+            be(self.builder.build_call(parent_init, &leaves, ""), span)?;
+            self.release_call_args(&releases, span)?;
+            return Ok(());
+        }
+        let call_args = self.gen_call_args(
+            &parent_sig.param_tys,
+            &parent_sig.param_defaults,
+            parent_sig.rest,
+            args,
+            span,
+        )?;
+        let mut leaves: Vec<BasicMetadataValueEnum<'ctx>> = vec![this_ptr.into()];
+        leaves.extend(call_args.leaves.iter().copied());
+        be(self.builder.build_call(parent_init, &leaves, ""), span)?;
+        self.release_call_args(&call_args.releases, span)?;
+        Ok(())
+    }
+
+    /// A closure value (the old `gen_closure_value`).
+    fn gen_make_closure(
+        &mut self,
+        body: BodyId,
+        captures: &[LocalId],
+        dst_ty: &Type,
+        span: Span,
+    ) -> GResult<TVal<'ctx>> {
+        let decl_idx = self.mir.bodies[body].decl.ok_or_else(|| CodegenError { code: "E4000", args: Vec::new(), help: None, note: None,
+            message: "internal: closure body without a declaration".to_string(),
+            span,
+        })?;
+        let decl = &self.mir.fn_decls[decl_idx];
+        if !decl.type_params.is_empty() {
+            return unsupported(span, "generic function values");
+        }
+        if decl.is_async {
+            return unsupported(span, "async functions");
+        }
+        let subst = self.type_subst.clone();
+        let (param_tys, ret) = match self.mir_fn_info(decl_idx, &subst, span) {
+            Ok((_, tys, _, _, ret)) => (tys, ret),
+            Err(e) => {
+                // A callback whose parameter types come from its
+                // context: the destination local's type is the full
+                // function type the checker recorded.
+                match dst_ty {
+                    Type::Function(params, ret) => (params.clone(), (**ret).clone()),
+                    _ => return Err(e),
+                }
+            }
+        };
+        let fn_ty = self.llvm_closure_type(&param_tys, &ret);
+        self.fn_counter += 1;
+        let llvm = self.module.add_function(
+            &format!("eris_cl_{}", self.fn_counter),
+            fn_ty,
+            None,
+        );
+        // Capture names/types from the closure body's leading locals.
+        let capture_meta: Vec<(String, Type)> = {
+            let b = &self.mir.bodies[body];
+            (0..b.capture_count)
+                .map(|i| {
+                    let local = &b.locals[i];
+                    (
+                        local.name.clone().unwrap_or_default(),
+                        subst_type_map(&local.ty, &subst),
+                    )
+                })
+                .collect()
+        };
+        self.closure_queue.push(ClosureJob {
+            body,
+            decl: decl_idx,
+            llvm,
+            param_tys: param_tys.clone(),
+            ret: ret.clone(),
+            captures: capture_meta.clone(),
+            subst,
+            class_ctx: self.current_class.clone(),
+        });
+        let key = self.closure_layout(captures.len(), span)?;
+        let obj = self.struct_alloc(&key, span)?;
+        self.store_ptr_at(
+            obj,
+            STRUCT_FIELDS_OFF,
+            llvm.as_global_value().as_pointer_value(),
+            span,
+        )?;
+        for (i, capture) in captures.iter().enumerate() {
+            let var = self.local_var(*capture, span)?;
+            let Some(cell) = var.cell else {
+                let name = capture_meta
+                    .get(i)
+                    .map(|(n, _)| n.clone())
+                    .unwrap_or_default();
+                return err(
+                    span,
+                    format!("internal: captured variable `{name}` is not boxed"),
+                );
+            };
+            self.call_retain(cell, span)?;
+            self.store_ptr_at(obj, 64 + (i as u64) * 8, cell, span)?;
+        }
+        let value = TVal::plain(
+            Type::Function(param_tys, Box::new(ret)),
+            Val::Heap(obj),
+        );
+        Ok(self.reg_temp(value))
+    }
+
+    /// `new SomeClass(...)` (the old gen_new class arm; the MIR op
+    /// carries the resolved type arguments).
+    fn gen_new_class(
+        &mut self,
+        class: &str,
+        type_args: &[Type],
+        args: &[MirCallArg],
+        span: Span,
+    ) -> GResult<TVal<'ctx>> {
+        let result_ty = Type::Named(class.to_string(), type_args.to_vec());
+        self.ensure_class_instance(class, type_args, span)?;
+        let key = (class.to_string(), args_key(type_args));
+        let new_fn = self.ctor_fns[&key];
+        let sig = self.ctor_sigs.get(&key).cloned().unwrap();
+        let call_args = self.gen_call_args(
+            &sig.param_tys,
+            &sig.param_defaults,
+            sig.rest,
+            args,
+            span,
+        )?;
+        self.frame_push(&format!("new {class}"), span)?;
+        let call = be(self.builder.build_call(new_fn, &call_args.leaves, "new"), span)?;
+        self.frame_pop(span)?;
+        self.release_call_args(&call_args.releases, span)?;
+        let obj = call
+            .try_as_basic_value()
+            .basic()
+            .ok_or_else(|| CodegenError { code: "E4000", args: Vec::new(), help: None, note: None,
+                message: "internal: constructor returned no value".to_string(),
+                span,
+            })?
+            .into_pointer_value();
+        let value = TVal::plain(result_ty, Val::Heap(obj));
+        Ok(self.reg_temp(value))
+    }
+
+    /// `new Error/Array/Map/Set` (the old gen_new builtin arms).
+    fn gen_new_builtin(
+        &mut self,
+        kind: &str,
+        type_args: &[Type],
+        args: &[MirCallArg],
+        dst_ty: &Type,
+        span: Span,
+    ) -> GResult<TVal<'ctx>> {
+        match kind {
+            "Error" => {
+                let values = self.mir_args(args, span)?;
+                let (ptr, len) = match values.into_iter().next() {
+                    Some(msg) => self.str_bytes(&msg, span)?,
+                    None => {
+                        let empty = self.string_literal("");
+                        self.str_bytes(&TVal::plain(Type::String, Val::Heap(empty)), span)?
+                    }
+                };
+                let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
+                let i64t: BasicTypeEnum<'ctx> = self.context.i64_type().into();
+                let obj = self
+                    .call_runtime("eris_error_new", Some(pt), &[pt, i64t], &[ptr.into(), len.into()], span)?
+                    .unwrap()
+                    .into_pointer_value();
+                let v = TVal::plain(Type::Error, Val::Heap(obj));
+                Ok(self.reg_temp(v))
+            }
+            "Array" => {
+                let elem = match type_args.first() {
+                    Some(elem) => elem.clone(),
+                    None => match args.first() {
+                        Some(MirCallArg::Value(id)) => match &self.local_ty(*id) {
+                            Type::Array(elem) => (**elem).clone(),
+                            _ => return err(span, "cannot infer the element type for `new Array`"),
+                        },
+                        _ => return err(span, "cannot infer the element type for `new Array`"),
+                    },
+                };
+                let arr_ty = Type::Array(Box::new(elem.clone()));
+                self.check_supported_type(&arr_ty, span)?;
+                let (size, kind) = elem_layout(&elem).unwrap_or((8, 0));
+                let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
+                let i64t: BasicTypeEnum<'ctx> = self.context.i64_type().into();
+                let i64ty = self.context.i64_type();
+                let arr = self
+                    .call_runtime(
+                        "eris_array_new",
+                        Some(pt),
+                        &[i64t, i64t],
+                        &[i64ty.const_int(size, false).into(), i64ty.const_int(kind, false).into()],
+                        span,
+                    )?
+                    .unwrap()
+                    .into_pointer_value();
+                let v = self.reg_temp(TVal::plain(arr_ty, Val::Heap(arr)));
+                // An iterable argument fills the array element by
+                // element (checker: at most one, of Array<T> type).
+                if let [MirCallArg::Value(src_id)] = args {
+                    let src_val = self.val_of(*src_id, span)?;
+                    if let Type::Array(src_elem) = src_val.ty.clone() {
+                        if *src_elem != elem {
+                            return err(
+                                span,
+                                format!(
+                                    "internal: `new Array` source element type `{src_elem}` does not match `{elem}`"
+                                ),
+                            );
+                        }
+                        let src_arr = self.expect_heap(&src_val, span)?;
+                        let n = self.load_u64_at(src_arr, ARR_LEN_OFF, span)?;
+                        let buf = self.entry_alloca_bytes(size.max(1) as u32, "newarr.buf", span)?;
+                        let i_slot = self.entry_alloca(i64ty.into(), "newarr.i", span)?;
+                        be(self.builder.build_store(i_slot, i64ty.const_zero()), span)?;
+                        let cond_bb = self.append_block("newarr.cond");
+                        let body_bb = self.append_block("newarr.body");
+                        let end_bb = self.append_block("newarr.end");
+                        be(self.builder.build_unconditional_branch(cond_bb), span)?;
+                        self.builder.position_at_end(cond_bb);
+                        let i = be(self.builder.build_load(i64ty, i_slot, "i"), span)?.into_int_value();
+                        let has = be(self.builder.build_int_compare(IntPredicate::SLT, i, n, "newarr.has"), span)?;
+                        be(self.builder.build_conditional_branch(has, body_bb, end_bb), span)?;
+                        self.builder.position_at_end(body_bb);
+                        let sp = self.array_elem_ptr(src_arr, i, &elem, span)?;
+                        let el = self.load_element(&elem, sp, true, span)?;
+                        self.store_element(&elem, buf, &el, false, span)?;
+                        self.call_runtime("eris_array_push", None, &[pt, pt], &[arr.into(), buf.into()], span)?;
+                        let next = be(self.builder.build_int_add(i, i64ty.const_int(1, false), "next"), span)?;
+                        be(self.builder.build_store(i_slot, next), span)?;
+                        be(self.builder.build_unconditional_branch(cond_bb), span)?;
+                        self.builder.position_at_end(end_bb);
+                    } else {
+                        return err(span, "`new Array` expects an array argument".to_string());
+                    }
+                }
+                Ok(v)
+            }
+            "Map" | "Set" => {
+                let result_ty = dst_ty.clone();
+                match &result_ty {
+                    Type::Map(key_ty, val_ty) => {
+                        let (key_ty, val_ty) = ((**key_ty).clone(), (**val_ty).clone());
+                        let (key_size, key_kind) = elem_layout(&key_ty).unwrap_or((8, EK_HEAP));
+                        let (val_size, val_kind) = elem_layout(&val_ty).unwrap_or((8, EK_HEAP));
+                        let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
+                        let i64t: BasicTypeEnum<'ctx> = self.context.i64_type().into();
+                        let i64ty = self.context.i64_type();
+                        let map = self
+                            .call_runtime(
+                                "eris_map_new",
+                                Some(pt),
+                                &[i64t, i64t, i64t, i64t],
+                                &[
+                                    i64ty.const_int(key_kind, false).into(),
+                                    i64ty.const_int(key_size, false).into(),
+                                    i64ty.const_int(val_kind, false).into(),
+                                    i64ty.const_int(val_size, false).into(),
+                                ],
+                                span,
+                            )?
+                            .unwrap()
+                            .into_pointer_value();
+                        let value = self.reg_temp(TVal::plain(result_ty.clone(), Val::Heap(map)));
+                        // Optional iterable of [K, V] tuples. The
+                        // element type must be exactly the entry
+                        // tuple (the checker enforces this; the
+                        // guard stays so a checker hole can never
+                        // become memory corruption).
+                        if let [MirCallArg::Value(source_id)] = args {
+                            let source = self.val_of(*source_id, span)?;
+                            let Type::Array(source_elem) = source.ty.clone() else {
+                                return err(span, "`new Map` expects an array of entries".to_string());
+                            };
+                            let entry_ty = Type::Tuple(vec![key_ty.clone(), val_ty.clone()]);
+                            if *source_elem != entry_ty {
+                                return err(
+                                    span,
+                                    format!(
+                                        "internal: `new Map` entries element type `{source_elem}` does not match `{entry_ty}`"
+                                    ),
+                                );
+                            }
+                            let src_arr = self.expect_heap(&source, span)?;
+                            let n = self.load_u64_at(src_arr, ARR_LEN_OFF, span)?;
+                            let idx_slot = self.entry_alloca(i64ty.into(), "newmap.i", span)?;
+                            be(self.builder.build_store(idx_slot, i64ty.const_zero()), span)?;
+                            let cond_bb = self.append_block("newmap.cond");
+                            let body_bb = self.append_block("newmap.body");
+                            let end_bb = self.append_block("newmap.end");
+                            be(self.builder.build_unconditional_branch(cond_bb), span)?;
+                            self.builder.position_at_end(cond_bb);
+                            let i = be(self.builder.build_load(i64ty, idx_slot, "i"), span)?.into_int_value();
+                            let has = be(self.builder.build_int_compare(IntPredicate::SLT, i, n, "newmap.has"), span)?;
+                            be(self.builder.build_conditional_branch(has, body_bb, end_bb), span)?;
+                            self.builder.position_at_end(body_bb);
+                            let elem_ty = entry_ty;
+                            let ep = self.array_elem_ptr(src_arr, i, &elem_ty, span)?;
+                            let entry = self.load_element(&elem_ty, ep, true, span)?;
+                            let key = self.load_named_field(&entry, "0", span)?;
+                            let val = self.load_named_field(&entry, "1", span)?;
+                            let key_buf = self.map_key_buf(&key_ty, key.clone(), span)?;
+                            let val_buf = self.entry_alloca_bytes(val_size.max(1) as u32, "newmap.val", span)?;
+                            let val = self.convert(val, &val_ty, span)?;
+                            self.store_element(&val_ty, val_buf, &val, false, span)?;
+                            self.consume_temp(&val);
+                            self.call_runtime("eris_map_set", None, &[pt, pt, pt], &[map.into(), key_buf.into(), val_buf.into()], span)?;
+                            // The map retained its own references to
+                            // the key and value; the loads' references
+                            // (and the entry tuple's) end here, inside
+                            // the loop — frame-end cleanup would only
+                            // run once for all iterations.
+                            self.release_val(&val, span)?;
+                            self.consume_temp(&key);
+                            self.release_val(&key, span)?;
+                            self.release_val(&entry, span)?;
+                            let next = be(self.builder.build_int_add(i, i64ty.const_int(1, false), "next"), span)?;
+                            be(self.builder.build_store(idx_slot, next), span)?;
+                            be(self.builder.build_unconditional_branch(cond_bb), span)?;
+                            self.builder.position_at_end(end_bb);
+                        }
+                        Ok(value)
+                    }
+                    Type::Set(elem_ty) => {
+                        let elem_ty = (**elem_ty).clone();
+                        let (elem_size, elem_kind) = elem_layout(&elem_ty).unwrap_or((8, EK_HEAP));
+                        let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
+                        let i64t: BasicTypeEnum<'ctx> = self.context.i64_type().into();
+                        let i64ty = self.context.i64_type();
+                        let set = self
+                            .call_runtime(
+                                "eris_set_new",
+                                Some(pt),
+                                &[i64t, i64t],
+                                &[
+                                    i64ty.const_int(elem_kind, false).into(),
+                                    i64ty.const_int(elem_size, false).into(),
+                                ],
+                                span,
+                            )?
+                            .unwrap()
+                            .into_pointer_value();
+                        let value = self.reg_temp(TVal::plain(result_ty.clone(), Val::Heap(set)));
+                        // Optional iterable of values. A set is a
+                        // map object, NOT an array: fill it element
+                        // by element through `eris_set_add`.
+                        if let [MirCallArg::Value(source_id)] = args {
+                            let source = self.val_of(*source_id, span)?;
+                            let Type::Array(source_elem) = source.ty.clone() else {
+                                return err(span, "`new Set` expects an array of values".to_string());
+                            };
+                            if *source_elem != elem_ty {
+                                return err(
+                                    span,
+                                    format!(
+                                        "internal: `new Set` source element type `{source_elem}` does not match `{elem_ty}`"
+                                    ),
+                                );
+                            }
+                            let src_arr = self.expect_heap(&source, span)?;
+                            let n = self.load_u64_at(src_arr, ARR_LEN_OFF, span)?;
+                            let idx_slot = self.entry_alloca(i64ty.into(), "newset.i", span)?;
+                            be(self.builder.build_store(idx_slot, i64ty.const_zero()), span)?;
+                            let cond_bb = self.append_block("newset.cond");
+                            let body_bb = self.append_block("newset.body");
+                            let end_bb = self.append_block("newset.end");
+                            be(self.builder.build_unconditional_branch(cond_bb), span)?;
+                            self.builder.position_at_end(cond_bb);
+                            let i = be(self.builder.build_load(i64ty, idx_slot, "i"), span)?.into_int_value();
+                            let has = be(self.builder.build_int_compare(IntPredicate::SLT, i, n, "newset.has"), span)?;
+                            be(self.builder.build_conditional_branch(has, body_bb, end_bb), span)?;
+                            self.builder.position_at_end(body_bb);
+                            let ep = self.array_elem_ptr(src_arr, i, &elem_ty, span)?;
+                            let el = self.load_element(&elem_ty, ep, true, span)?;
+                            let key_buf = self.map_key_buf(&elem_ty, el.clone(), span)?;
+                            self.call_runtime(
+                                "eris_set_add",
+                                Some(self.context.i8_type().into()),
+                                &[pt, pt],
+                                &[set.into(), key_buf.into()],
+                                span,
+                            )?;
+                            // `eris_set_add` retains its own
+                            // reference to heap elements; the load's
+                            // reference ends here, inside the loop.
+                            self.release_val(&el, span)?;
+                            let next = be(self.builder.build_int_add(i, i64ty.const_int(1, false), "next"), span)?;
+                            be(self.builder.build_store(idx_slot, next), span)?;
+                            be(self.builder.build_unconditional_branch(cond_bb), span)?;
+                            self.builder.position_at_end(end_bb);
+                        }
+                        Ok(value)
+                    }
+                    _ => err(span, format!("cannot infer the type arguments for `new {kind}`")),
+                }
+            }
+            _ => unsupported(span, &format!("`new {kind}`")),
+        }
+    }
+
+    /// `instanceof` against a class or interface name (the old
+    /// gen_instanceof over a materialised value).
+    fn gen_instanceof_val(
+        &mut self,
+        value: &TVal<'ctx>,
+        target: &str,
+        span: Span,
+    ) -> GResult<TVal<'ctx>> {
         let mut ids: Vec<u64> = Vec::new();
-        if self.class_decls.contains_key(&target) {
-            if let Some(set) = self.class_id_sets.get(&target) {
+        if self.class_decls.contains_key(target) {
+            if let Some(set) = self.class_id_sets.get(target) {
                 ids.extend(set.iter().copied());
             }
-        } else if self.interface_decls.contains_key(&target) {
+        } else if self.interface_decls.contains_key(target) {
             let mut set = std::collections::HashSet::new();
             let names: Vec<String> = self.class_decls.keys().cloned().collect();
             for name in names {
-                if self.class_implements(&name, &target) {
+                if self.class_implements(&name, target) {
                     if let Some(class_ids) = self.class_id_sets.get(&name) {
                         set.extend(class_ids.iter().copied());
                     }
@@ -14557,7 +12446,6 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         } else {
             return err(span, format!("`{target}` is not a class or interface"));
         }
-        let value = self.gen_expr(left)?;
         let bool_ty = self.context.bool_type();
         let id = match &value.val {
             Val::Heap(ptr) => {
@@ -14602,6 +12490,150 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         };
         Ok(TVal::plain(Type::Bool, Val::Scalar(result.into())))
     }
+
+    /// One iteration step of a `for-of` over a Map/Set (the old
+    /// gen_for_each_map's per-index entry load): returns the entry
+    /// (a `[key, value]` tuple, or the key alone).
+    fn gen_for_each_map_next(
+        &mut self,
+        map: PointerValue<'ctx>,
+        idx: IntValue<'ctx>,
+        key_ty: &Type,
+        val_ty: Option<&Type>,
+        keys_only: bool,
+        span: Span,
+    ) -> GResult<TVal<'ctx>> {
+        let (key_size, _) = elem_layout(key_ty).unwrap_or((8, EK_HEAP));
+        let key_buf = self.entry_alloca_bytes(key_size.max(1) as u32, "foreach.key", span)?;
+        let val_buf = match val_ty {
+            Some(v) if !keys_only => {
+                let (val_size, _) = elem_layout(v).unwrap_or((8, EK_HEAP));
+                Some(self.entry_alloca_bytes(val_size.max(1) as u32, "foreach.val", span)?)
+            }
+            _ => None,
+        };
+        let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
+        let i64t: BasicTypeEnum<'ctx> = self.context.i64_type().into();
+        let val_arg: BasicMetadataValueEnum<'ctx> = match val_buf {
+            Some(buf) => buf.into(),
+            None => self.ptr_type().const_null().into(),
+        };
+        self.call_runtime(
+            "eris_map_entry_at",
+            Some(self.context.i8_type().into()),
+            &[pt, i64t, pt, pt],
+            &[map.into(), idx.into(), key_buf.into(), val_arg],
+            span,
+        )?;
+        // `eris_map_entry_at` retains the key (and value); the loads
+        // below take over those references.
+        let key_value = self.load_element(key_ty, key_buf, false, span)?;
+        let item = match (val_ty, keys_only) {
+            (Some(val_ty), false) => {
+                let val_buf = val_buf.unwrap();
+                let val_value = self.load_element(val_ty, val_buf, false, span)?;
+                let tuple_ty = Type::Tuple(vec![key_ty.clone(), val_ty.clone()]);
+                let key = self.layout_key_for(&tuple_ty, span)?;
+                let layout = self.layouts.get(&key).cloned().unwrap();
+                let tuple = self.struct_alloc(&key, span)?;
+                for (field, piece) in
+                    layout.fields.iter().zip([key_value, val_value].into_iter())
+                {
+                    self.store_field(tuple, field, piece, span)?;
+                }
+                TVal::plain(tuple_ty, Val::Heap(tuple))
+            }
+            _ => key_value,
+        };
+        Ok(item)
+    }
+
+    /// The object-rest piece of destructuring (the old
+    /// bind_pattern_value arm): a fresh shape with the fields of
+    /// `target` copied from the source object.
+    fn gen_object_rest(
+        &mut self,
+        src: &TVal<'ctx>,
+        target: &Type,
+        span: Span,
+    ) -> GResult<TVal<'ctx>> {
+        let Type::Object(_) = &src.ty else {
+            return unsupported(span, "object rest patterns on class/interface values");
+        };
+        let source_obj = self.expect_heap(src, span)?;
+        let source_key = self.layout_key_for(&src.ty, span)?;
+        let source_layout = self.layouts.get(&source_key).cloned().unwrap();
+        let rest_key = self.layout_key_for(target, span)?;
+        let rest_layout = self.layouts.get(&rest_key).cloned().unwrap();
+        let rest_obj = self.struct_alloc(&rest_key, span)?;
+        for field in &rest_layout.fields {
+            let source_field = source_layout
+                .fields
+                .iter()
+                .find(|f| f.name == field.name)
+                .unwrap();
+            let piece = self.load_field(source_obj, source_field, span)?;
+            self.store_field(rest_obj, field, piece, span)?;
+        }
+        let rest = TVal::plain(target.clone(), Val::Heap(rest_obj));
+        Ok(self.reg_temp(rest))
+    }
+
+    /// The tuple-rest piece of destructuring.
+    fn gen_tuple_rest(
+        &mut self,
+        src: &TVal<'ctx>,
+        from: usize,
+        target: &Type,
+        span: Span,
+    ) -> GResult<TVal<'ctx>> {
+        let obj = self.expect_heap(src, span)?;
+        let key = self.layout_key_for(&src.ty, span)?;
+        let layout = self.layouts.get(&key).cloned().unwrap();
+        let rest_key = self.layout_key_for(target, span)?;
+        let rest_layout = self.layouts.get(&rest_key).cloned().unwrap();
+        let rest_obj = self.struct_alloc(&rest_key, span)?;
+        for (j, field) in rest_layout.fields.iter().enumerate() {
+            let source_field = &layout.fields[from + j];
+            let piece = self.load_field(obj, source_field, span)?;
+            self.store_field(rest_obj, field, piece, span)?;
+        }
+        let rest = TVal::plain(target.clone(), Val::Heap(rest_obj));
+        Ok(self.reg_temp(rest))
+    }
+
+    /// Generate a function declaration's body at its declaration
+    /// point (the old gen_function_body trigger). Under an active
+    /// generic substitution the declaration is re-declared with the
+    /// substituted signature, as the old block-entry declaration did.
+    fn gen_fn_body_op(&mut self, decl: usize, span: Span) -> GResult<()> {
+        let Some(body) = self.mir.fn_decls[decl].body else {
+            return Ok(());
+        };
+        if !self.type_subst.is_empty() {
+            let subst = self.type_subst.clone();
+            let (param_names, param_tys, param_defaults, rest, ret) =
+                self.mir_fn_info(decl, &subst, span)?;
+            self.fn_counter += 1;
+            let fname = self.mir.fn_decls[decl].name.clone().unwrap_or_default();
+            let llvm = self.module.add_function(
+                &format!("eris_fn_{fname}_{}", self.fn_counter),
+                self.llvm_fn_type(&param_tys, &ret),
+                None,
+            );
+            let info = FnInfo { llvm, name: fname, param_names, param_tys, param_defaults, ret, rest };
+            self.w_fn_infos.insert(decl, info.clone());
+            let class_ctx = self.current_class.clone();
+            return self.gen_mir_body(body, &info, subst, class_ctx);
+        }
+        let info = self.fn_infos.get(&decl).cloned().ok_or_else(|| CodegenError { code: "E4000", args: Vec::new(), help: None, note: None,
+            message: "internal: function not declared".to_string(),
+            span,
+        })?;
+        let class_ctx = self.current_class.clone();
+        self.gen_mir_body(body, &info, HashMap::new(), class_ctx)
+    }
+
 }
 
 #[cfg(test)]
@@ -14612,9 +12644,23 @@ mod tests {
         let program = eris_parser::parse(source).expect("parse");
         let output = eris_checker::check_with_output(&program);
         assert!(output.errors.is_empty(), "check errors: {:?}", output.errors);
+        let mir = eris_mir::lower_program(&program, &output)
+            .map_err(|errors| {
+                errors
+                    .into_iter()
+                    .map(|e| CodegenError {
+                        message: e.message,
+                        span: e.span,
+                        code: e.code,
+                        args: e.args,
+                        help: e.help,
+                        note: e.note,
+                    })
+                    .collect::<Vec<_>>()
+            })?;
         let out = std::env::temp_dir()
             .join(format!("eris_codegen_test_{}_{}.o", std::process::id(), tag));
-        compile_to_object(&program, &output, "test", &out)?;
+        compile_to_object(&mir, "test", &out)?;
         Ok(out)
     }
 
@@ -14686,9 +12732,9 @@ try {
         let program = eris_parser::parse("async function f(): int { return 1; }\nconst p = f();").expect("parse");
         let output = eris_checker::check_with_output(&program);
         assert!(output.errors.is_empty());
-        let out = std::env::temp_dir().join("eris_codegen_test_unsupported.o");
-        let result = compile_to_object(&program, &output, "test", &out);
-        let errors = result.expect_err("async functions must be rejected");
-        assert!(errors[0].message.contains("not supported in codegen yet"), "{}", errors[0].message);
+        // Rejected at the MIR stage already (async is Phase 8).
+        let errors = eris_mir::lower_program(&program, &output)
+            .expect_err("async functions must be rejected");
+        assert!(errors[0].message.contains("not supported"), "{}", errors[0].message);
     }
 }
