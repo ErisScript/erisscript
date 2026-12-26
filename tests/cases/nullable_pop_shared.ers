@@ -1,0 +1,23 @@
+// Regression: pop() on a shared (cross-task) nullable array takes
+// the runtime path; the popped value must be canonicalised exactly
+// as on the inlined path — present value, stored null, then the
+// remaining element. Channel<T?> payloads share the same wrap: a
+// sent value arrives intact and a sent null arrives as null.
+async function popper(a: (int?)[]): int {
+  const v: int? = a.pop();
+  if (v === null) { return -1; }
+  return v;
+}
+const xs: (int?)[] = [10, null, 30];
+console.log(await popper(xs));
+console.log(await popper(xs));
+console.log(await popper(xs));
+console.log(xs.length);
+
+const ch = new Channel<int?>();
+ch.send(42);
+ch.send(null);
+const a: int? = await ch.receive();
+if (a === null) { console.log("chan null"); } else { console.log(a); }
+const b: int? = await ch.receive();
+if (b === null) { console.log("chan null ok"); } else { console.log("chan NOT NULL"); }

@@ -1,0 +1,87 @@
+// Regression: pop()/at()/find() on nullable-element arrays must
+// return the stored value, including a stored null. The result of
+// pop on a `(T?)[]` is `T?` itself; an extra nullable wrap in
+// codegen used to scramble the tag and payload (present values came
+// back as garbage, a stored null came back as present). Map.get on
+// a nullable value type had the same defect.
+const xs: (int?)[] = [10, null, 30];
+console.log(xs.pop());
+const x1: int? = xs.pop();
+if (x1 === null) { console.log("null ok"); } else { console.log("NOT NULL"); }
+console.log(xs.pop());
+console.log(xs.length);
+const x2: int? = xs.pop();
+if (x2 === null) { console.log("empty null ok"); } else { console.log("empty NOT NULL"); }
+
+const ss: (string?)[] = ["a", null, "b"];
+console.log(ss.pop());
+const s1: string? = ss.pop();
+if (s1 === null) { console.log("null ok"); } else { console.log("NOT NULL"); }
+console.log(ss.pop());
+
+const fs: (float?)[] = [1.5, null, 2.5];
+console.log(fs.pop());
+const f1: float? = fs.pop();
+if (f1 === null) { console.log("null ok"); } else { console.log("NOT NULL"); }
+console.log(fs.pop());
+
+const bs: (bool?)[] = [true, null, false];
+console.log(bs.pop());
+const b1: bool? = bs.pop();
+if (b1 === null) { console.log("null ok"); } else { console.log("NOT NULL"); }
+console.log(bs.pop());
+
+// Push after pop, mixed present/null sequence.
+const ms: (int?)[] = [];
+ms.push(1);
+ms.push(null);
+ms.push(2);
+console.log(ms.pop());
+const m1: int? = ms.pop();
+if (m1 === null) { console.log("null ok"); } else { console.log("NOT NULL"); }
+console.log(ms.pop());
+
+// `??` over pop results: stored null, present value, empty array.
+const qs: (int?)[] = [5, null];
+console.log(qs.pop() ?? -1);
+console.log(qs.pop() ?? -1);
+console.log(qs.pop() ?? -1);
+
+// .at on nullable arrays: present, stored null, out of range.
+const as: (int?)[] = [10, null, 30];
+console.log(as.at(-1));
+const a1: int? = as.at(-2);
+if (a1 === null) { console.log("null ok"); } else { console.log("NOT NULL"); }
+console.log(as.at(0));
+const a2: int? = as.at(9);
+if (a2 === null) { console.log("oob null ok"); } else { console.log("oob NOT NULL"); }
+
+// find on nullable arrays: the null element, a present element,
+// and no match.
+const fd: int? = as.find(v => v === null);
+if (fd === null) { console.log("find null ok"); } else { console.log("find NOT NULL"); }
+console.log(as.find(v => v === 30));
+const fn: int? = as.find(v => v === 99);
+if (fn === null) { console.log("find none null ok"); } else { console.log("find none NOT NULL"); }
+
+// indexOf / includes treat a stored null as a normal element.
+console.log(as.indexOf(null));
+console.log(as.includes(null));
+console.log(as.includes(99));
+
+// slice keeps nullable elements intact; popping the slice works.
+const sl = as.slice(1);
+console.log(sl.length);
+console.log(sl.pop());
+const s9: int? = sl.pop();
+if (s9 === null) { console.log("null ok"); } else { console.log("NOT NULL"); }
+
+// Map.get with nullable values: present, stored null, missing key.
+const mp = new Map<string, int?>();
+mp.set("a", 42);
+mp.set("b", null);
+console.log(mp.get("a"));
+const g1: int? = mp.get("b");
+if (g1 === null) { console.log("null ok"); } else { console.log("NOT NULL"); }
+const g2: int? = mp.get("missing");
+if (g2 === null) { console.log("missing null ok"); } else { console.log("missing NOT NULL"); }

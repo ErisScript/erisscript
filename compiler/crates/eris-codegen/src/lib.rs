@@ -4037,9 +4037,21 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                 )?;
                 // Ownership of the popped element transfers to the
                 // result (no retain). Canonicalise the nullable shape.
+                // The result type collapses (`Type::nullable`): when
+                // the element is itself nullable, the result is
+                // present only when an element was popped AND the
+                // element's own tag says present — wrapping the
+                // element's nullable value in a second nullable layer
+                // would report a stored null as present and scramble
+                // the payload.
                 let inner = self.load_element(&elem, buf, false, span)?;
-                let result_ty = Type::Nullable(Box::new(elem.clone()));
-                let val = if is_heap_type(&elem) {
+                let result_ty = Type::nullable(elem.clone());
+                let val = if is_heap_type(&elem)
+                    || matches!(&elem, Type::Nullable(t) if is_heap_type(t))
+                {
+                    // Heap element (or nullable heap element, which
+                    // `load_element` already canonicalised to a
+                    // possibly-null pointer): an absent pop is null.
                     let p = self.expect_heap(&inner, span)?;
                     let chosen = be(
                         self.builder.build_select(present, p, self.ptr_type().const_null(), "pop.ptr"),
@@ -4047,6 +4059,16 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                     )?
                     .into_pointer_value();
                     Val::Heap(chosen)
+                } else if matches!(elem, Type::Nullable(_)) {
+                    let (elem_present, payload) = match inner.val {
+                        Val::Nullable { present: p, inner: i } => (p, i),
+                        _ => return err(span, "internal: bad nullable pop load"),
+                    };
+                    let both = be(
+                        self.builder.build_and(present, elem_present, "pop.both"),
+                        span,
+                    )?;
+                    Val::Nullable { present: both, inner: payload }
                 } else {
                     Val::Nullable { present, inner: Box::new(inner.val) }
                 };
@@ -4077,8 +4099,11 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                 let present = be(self.builder.build_and(in_lo, in_hi, "at.present"), span)?;
                 // The element load happens only on the in-bounds path
                 // (an out-of-bounds index must never be dereferenced);
-                // the two paths merge through result slots.
-                let result_ty = Type::Nullable(Box::new(elem.clone()));
+                // the two paths merge through result slots. The
+                // result type collapses (`Type::nullable`), as in
+                // `pop`: a nullable element is already the result
+                // shape and must not be wrapped a second time.
+                let result_ty = Type::nullable(elem.clone());
                 let slots = self.leaf_slots(&result_ty, "at", span)?;
                 let some_bb = self.append_block("at.some");
                 let none_bb = self.append_block("at.none");
@@ -4087,7 +4112,11 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                 self.builder.position_at_end(some_bb);
                 let elem_ptr = self.array_elem_ptr(arr, adjusted, &elem, span)?;
                 let inner = self.load_element(&elem, elem_ptr, false, span)?;
-                let wrapped = if is_heap_type(&elem) {
+                let wrapped = if is_heap_type(&elem) || matches!(elem, Type::Nullable(_)) {
+                    // A nullable element's loaded value is already in
+                    // result shape (tag + payload, or a canonical
+                    // possibly-null pointer); wrapping it again would
+                    // report a stored null as present.
                     inner.val.clone()
                 } else {
                     Val::Nullable {
@@ -4236,7 +4265,9 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                 let cb_local = arg_local(0)?;
                 let cb = self.val_of(cb_local, span)?;
                 let cb_decl = self.w_local_decl.get(&cb_local).copied();
-                let result_ty = Type::Nullable(Box::new(elem.clone()));
+                // Collapses (`Type::nullable`), as in `pop`/`at`: a
+                // nullable element is already the result shape.
+                let result_ty = Type::nullable(elem.clone());
                 let slots = self.leaf_slots(&result_ty, "find", span)?;
                 let none_bb = self.append_block("find.none");
                 let len = self.load_u64_at(arr, ARR_LEN_OFF, span)?;
@@ -4252,7 +4283,14 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                 let miss_bb = self.append_block("find.miss");
                 be(self.builder.build_conditional_branch(hit, hit_bb, miss_bb), span)?;
                 self.builder.position_at_end(hit_bb);
-                let wrapped = self.wrap_nullable(elem_val.clone(), &result_ty);
+                // A nullable element's loaded value is already in
+                // result shape; `wrap_nullable` would wrap it a
+                // second time and report a stored null as present.
+                let wrapped = if matches!(elem, Type::Nullable(_)) {
+                    elem_val.clone()
+                } else {
+                    self.wrap_nullable(elem_val.clone(), &result_ty)
+                };
                 self.store_branch_result(&slots, &result_ty, wrapped, mark, span)?;
                 // The slots retained their own reference; drop the
                 // reference this load created.
@@ -11082,7 +11120,9 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
             ),
             span,
         )?;
-        let result_ty = Type::Nullable(Box::new(val_ty.clone()));
+        // Collapses (`Type::nullable`), as in array `pop`/`at`: a
+        // nullable value type is already the result shape.
+        let result_ty = Type::nullable(val_ty.clone());
         let slots = self.leaf_slots(&result_ty, "map.get", span)?;
         let some_bb = self.append_block("map.some");
         let none_bb = self.append_block("map.none");
@@ -11092,7 +11132,14 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         // The runtime's copy into `val_buf` owns a fresh reference for
         // heap values; the load takes it over.
         let piece = self.load_element(val_ty, val_buf, false, span)?;
-        let wrapped = self.wrap_nullable(piece, &result_ty);
+        // A nullable value type's loaded value is already in result
+        // shape; `wrap_nullable` would wrap it a second time and
+        // report a stored null as present.
+        let wrapped = if matches!(val_ty, Type::Nullable(_)) {
+            piece
+        } else {
+            self.wrap_nullable(piece, &result_ty)
+        };
         self.store_leaves(&slots, &wrapped.val, span)?;
         be(self.builder.build_unconditional_branch(end_bb), span)?;
         self.builder.position_at_end(none_bb);
@@ -14975,7 +15022,10 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         match name {
             "send" => {
                 let elem = targs.first().cloned().unwrap_or(Type::Void);
-                let nullable = Type::Nullable(Box::new(elem));
+                // Collapses (`Type::nullable`), as in array
+                // `pop`/`at`: a `Channel<T?>` payload is already
+                // nullable and must not be wrapped a second time.
+                let nullable = Type::nullable(elem);
                 let MirCallArg::Value(id) = args[0] else {
                     return err(span, "internal: channel send without a value");
                 };

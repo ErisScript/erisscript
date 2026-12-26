@@ -1,0 +1,23 @@
+// Regression: pop() on nullable-element arrays for the remaining
+// element shapes — nullable structs (value payloads) and nullable
+// class references (heap payloads canonicalised to a possibly-null
+// pointer) must round-trip exactly, including a stored null.
+struct P { v: int; }
+class Box { n: int = 7; }
+
+const ps: (P?)[] = [{ v: 1 }, null, { v: 3 }];
+const p1: P? = ps.pop();
+if (p1 === null) { console.log("null"); } else { console.log(p1.v); }
+const p2: P? = ps.pop();
+if (p2 === null) { console.log("null ok"); } else { console.log("NOT NULL"); }
+const p3: P? = ps.pop();
+if (p3 === null) { console.log("null"); } else { console.log(p3.v); }
+console.log(ps.length);
+
+const cs: (Box?)[] = [new Box(), null];
+const c1: Box? = cs.pop();
+if (c1 === null) { console.log("null ok"); } else { console.log("NOT NULL"); }
+const c2: Box? = cs.pop();
+if (c2 === null) { console.log("null"); } else { console.log(c2.n); }
+const c3: Box? = cs.pop();
+if (c3 === null) { console.log("empty null ok"); } else { console.log("empty NOT NULL"); }
