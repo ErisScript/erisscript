@@ -3435,6 +3435,22 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
             Type::Function(..) => self.string_literal("function"),
             Type::Tuple(fields) => {
                 let fields = fields.clone();
+                // Every intermediate created below (field loads,
+                // per-field texts, earlier accumulator values) is a
+                // registered temporary. They must be released *here*,
+                // not left for the statement-end cleanup: when this
+                // conversion runs inside a loop body (the `join`
+                // general loop), the cleanup block sits after the loop
+                // and is not dominated by the blocks that defined the
+                // intermediates — the module then fails verification
+                // with "Instruction does not dominate all uses". The
+                // arm is a linear chain of sub-conversions (branchy
+                // ones converge to a single exit block and release
+                // their branch temps internally), so every definition
+                // dominates this arm's final block. The result is
+                // retained afresh and re-registered, mirroring
+                // `load_result_slots`.
+                let mark = self.temps.len();
                 let mut acc = TVal::plain(Type::String, Val::Heap(self.string_literal("")));
                 for (i, _) in fields.iter().enumerate() {
                     if i > 0 {
@@ -3446,7 +3462,10 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                     let text = self.to_string_val(piece, span)?;
                     acc = self.str_concat(acc, text, span)?;
                 }
-                return Ok(acc);
+                let obj = self.expect_heap(&acc, span)?;
+                self.call_retain(obj, span)?;
+                self.release_temps_from(mark, span)?;
+                return Ok(self.reg_temp(TVal::plain(Type::String, Val::Heap(obj))));
             }
             Type::Union(members) => {
                 let members = members.clone();

@@ -1,0 +1,84 @@
+// Stringifying tuple values through Array.prototype.join (the
+// general element loop). Regression: the tuple arm of the string
+// conversion used to leave its intermediate temporaries for the
+// statement-end cleanup, which sits after the join loop and is not
+// dominated by the loop body — the module failed verification with
+// "Instruction does not dominate all uses" (E4000). The conversion
+// format is the template-interpolation one: fields joined with
+// commas, no brackets, strings unquoted.
+
+const rows: [int, string][] = [[1, "a"], [2, "b"]];
+console.log(rows.join("-"));
+console.log(rows.join());
+console.log(rows.join("::"));
+
+// Field order swapped (string field first).
+const flipped: [string, int][] = [["a", 1], ["b", 2]];
+console.log(flipped.join("-"));
+
+// Empty and single-element arrays.
+const none: [int, string][] = [];
+console.log("[" + none.join("-") + "]");
+const single: [int, string][] = [[7, "x"]];
+console.log(single.join("-"));
+
+// Nullable fields, present and null.
+const withNulls: [int, string?][] = [[1, "a"], [2, null], [3, "c"]];
+console.log(withNulls.join("-"));
+const nullFirst: [int?, string][] = [[null, "a"], [5, "b"]];
+console.log(nullFirst.join("-"));
+
+// Nested tuples.
+const nested: [[int, string], bool][] = [[[1, "a"], true], [[2, "b"], false]];
+console.log(nested.join("-"));
+
+// A class instance field stringifies as [object Object], exactly
+// as it does in a template.
+class P { name: string = "p"; }
+const withObj: [P, int][] = [[new P(), 7], [new P(), 8]];
+console.log(withObj.join("-"));
+
+// A union member field.
+type Shape =
+  | { kind: "circle", radius: int }
+  | { kind: "rect", w: int, h: int };
+const sc: Shape = { kind: "circle", radius: 3 };
+const withUnion: [Shape, int][] = [[sc, 9]];
+console.log(withUnion.join("-"));
+
+// Mixed scalar fields.
+const mixed: [int, float64, bool, string, int?][] = [[1, 2.5, true, "s", 7], [3, 0.5, false, "t", null]];
+console.log(mixed.join("|"));
+
+// Join inside a function, called repeatedly; and in a loop.
+function render(rs: [int, string][]): string {
+  return rs.join(";");
+}
+console.log(render([[1, "a"]]));
+console.log(render([[2, "b"], [3, "c"]]));
+console.log(render([]));
+for (let i = 0; i < 2; i++) {
+  console.log(rows.join("-"));
+}
+
+// Many elements, cross-checked against an independent construction
+// (template interpolation + append, the path that always worked).
+const big: [int, string][] = [];
+let expected = "";
+for (let i = 0; i < 50; i++) {
+  big.push([i, "x"]);
+  if (i > 0) { expected += "-"; }
+  expected += `${big[i]}`;
+}
+const joined = big.join("-");
+console.log(joined === expected);
+console.log(joined.length);
+
+// The template path itself, pinned to the same format.
+const pair: [string, int] = ["hp", 100];
+console.log(`pair=${pair}`);
+console.log(`${rows[0]}`);
+
+// Join does not mutate the array.
+console.log(rows.length);
+console.log(rows.join("-"));
