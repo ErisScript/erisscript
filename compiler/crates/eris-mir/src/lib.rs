@@ -125,6 +125,13 @@ pub struct MirProgram {
     /// Phase 8: (class, field) static fields that more than one
     /// task can touch; filled by the shared analysis.
     pub shared_statics: Vec<(String, String)>,
+    /// Phase 9: imported C functions by merged declaration name
+    /// (the checker's table): the C symbol to call and whether the
+    /// function is variadic.
+    pub c_functions: HashMap<String, eris_checker::CFnInfo>,
+    /// Phase 9: declared value types by name, with their resolved
+    /// fields (the checker's table).
+    pub value_types: HashMap<String, Vec<(String, Type)>>,
 }
 
 #[derive(Debug, Clone)]
@@ -196,6 +203,10 @@ pub struct MirClass {
     pub implements: Vec<TypeExpr>,
     pub members: Vec<MirMember>,
     pub span: Span,
+    /// Phase 9: this declaration is a value type (`value class` or
+    /// an imported C struct): values are stored inline and copied,
+    /// with no reference-count header and no identity.
+    pub is_value: bool,
     /// The constructor initializer body (parent init, field
     /// initializers, constructor body), built once per class and
     /// generated per instantiation. `None` until lowering fills it.
@@ -426,6 +437,32 @@ pub enum MirObjProp {
     Spread(LocalId),
 }
 
+/// Phase 9: the root of a *place* — storage that can be addressed,
+/// stored through, or passed by pointer to a method. Places exist
+/// because value types live inside other storage (a local, a field
+/// of a class object, an array element), so a field store or a
+/// method call on a nested value cannot go through a detached
+/// temporary.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MirPlaceRoot {
+    Local(LocalId),
+    Global(String),
+    This,
+    /// The value a pointer local points at (`(*p).field`): the
+    /// place's address is the pointer's value.
+    Deref(LocalId),
+}
+
+/// Phase 9: one step from a place root towards the addressed value.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MirPlaceStep {
+    /// A named field of a class object or of a value type.
+    Field(String),
+    /// An array element (index local, already bounds-checked by the
+    /// lowering where the source language requires it).
+    Index(LocalId),
+}
+
 /// One combine step of the old AST codegen, with every operand a
 /// local. An op's result type is always the type of its destination
 /// local. Unless the op is documented as consuming an operand,
@@ -538,6 +575,39 @@ pub enum MirOp {
     /// `obj.name = value` field store (releases the old content;
     /// consumes the value).
     StoreNamedField { obj: LocalId, name: String, value: LocalId },
+    /// Phase 9: call an imported C function (declaration index, as
+    /// in `CallPlain`). The callee is the C symbol recorded in
+    /// `MirProgram::c_functions`; arguments convert under C rules at
+    /// code generation.
+    CallC { decl: usize, args: Vec<MirCallArg> },
+    /// Phase 9: the address of a place (`&place`), as a
+    /// `ptr<pointee>` value.
+    AddrOf { root: MirPlaceRoot, steps: Vec<MirPlaceStep>, pointee: Type },
+    /// Phase 9: load through a raw pointer (`*p` as a value).
+    DerefLoad { ptr: LocalId },
+    /// Phase 9: store through a raw pointer (`*p = value`).
+    DerefStore { ptr: LocalId, value: LocalId },
+    /// Phase 9: pointer arithmetic (`p + n` / `p - n`), scaled by
+    /// the pointee's size.
+    PtrAdd { ptr: LocalId, offset: LocalId, pointee: Type, subtract: bool },
+    /// Phase 9: read a field of the value type a pointer points at
+    /// (`p.field`, C's `->`).
+    PtrFieldGet { ptr: LocalId, name: String },
+    /// Phase 9: write a field through a pointer (`p.field = value`).
+    PtrFieldSet { ptr: LocalId, name: String, value: LocalId },
+    /// Phase 9: store a value into a place (a field or element of a
+    /// value type nested inside other storage).
+    PlaceStore { root: MirPlaceRoot, steps: Vec<MirPlaceStep>, value: LocalId },
+    /// Phase 9: load the value stored at a place.
+    PlaceLoad { root: MirPlaceRoot, steps: Vec<MirPlaceStep> },
+    /// Phase 9: call a method on the value type stored at a place;
+    /// the method receives the place's address as `this`.
+    PlaceCall {
+        root: MirPlaceRoot,
+        steps: Vec<MirPlaceStep>,
+        name: String,
+        args: Vec<MirCallArg>,
+    },
     /// Array element load through an index local.
     LoadElement { arr: LocalId, index: LocalId, elem_ty: Type, retain: bool },
     /// Array element store through an index local.
@@ -751,6 +821,38 @@ fn fmt_op(body: &MirBody, op: &MirOp) -> String {
         MirOp::StoreNamedField { obj, name, value } => {
             format!("store_field {}.{name} = {}", l(obj), l(value))
         }
+        MirOp::CallC { decl, args } => {
+            format!("call_c decl#{decl}({})", fmt_call_args(body, args))
+        }
+        MirOp::AddrOf { root, steps, pointee } => {
+            format!("addr_of {} : {}", fmt_place(body, root, steps), ty(pointee))
+        }
+        MirOp::DerefLoad { ptr } => format!("deref_load {}", l(ptr)),
+        MirOp::DerefStore { ptr, value } => {
+            format!("deref_store {} = {}", l(ptr), l(value))
+        }
+        MirOp::PtrAdd { ptr, offset, pointee, subtract } => format!(
+            "ptr_add {} {} {} : {}",
+            l(ptr),
+            if *subtract { "-" } else { "+" },
+            l(offset),
+            ty(pointee)
+        ),
+        MirOp::PtrFieldGet { ptr, name } => format!("ptr_field {}.{name}", l(ptr)),
+        MirOp::PtrFieldSet { ptr, name, value } => {
+            format!("ptr_field_set {}.{name} = {}", l(ptr), l(value))
+        }
+        MirOp::PlaceStore { root, steps, value } => {
+            format!("place_store {} = {}", fmt_place(body, root, steps), l(value))
+        }
+        MirOp::PlaceLoad { root, steps } => {
+            format!("place_load {}", fmt_place(body, root, steps))
+        }
+        MirOp::PlaceCall { root, steps, name, args } => format!(
+            "place_call {}.{name}({})",
+            fmt_place(body, root, steps),
+            fmt_call_args(body, args)
+        ),
         MirOp::LoadElement { arr, index, elem_ty, retain } => {
             format!("load_element {}[{}] as {} retain={retain}", l(arr), l(index), ty(elem_ty))
         }
@@ -809,6 +911,24 @@ fn fmt_prop(body: &MirBody, prop: &MirProp) -> String {
         MirProp::Named(name) => format!(".{name}"),
         MirProp::Computed(id) => format!("[{}]", local_name(body, *id)),
     }
+}
+
+fn fmt_place(body: &MirBody, root: &MirPlaceRoot, steps: &[MirPlaceStep]) -> String {
+    let mut out = match root {
+        MirPlaceRoot::Local(id) => local_name(body, *id),
+        MirPlaceRoot::Global(name) => format!("global {name}"),
+        MirPlaceRoot::This => "this".to_string(),
+        MirPlaceRoot::Deref(id) => format!("*{}", local_name(body, *id)),
+    };
+    for step in steps {
+        match step {
+            MirPlaceStep::Field(name) => out.push_str(&format!(".{name}")),
+            MirPlaceStep::Index(id) => {
+                out.push_str(&format!("[{}]", local_name(body, *id)))
+            }
+        }
+    }
+    out
 }
 
 fn fmt_args(body: &MirBody, args: &[LocalId]) -> String {

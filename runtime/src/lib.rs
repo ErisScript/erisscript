@@ -1071,6 +1071,61 @@ pub unsafe extern "C" fn eris_str_new(ptr: *const u8, len: usize) -> *mut u8 {
     unsafe { string_from_bytes(bytes_of(ptr, len)) }
 }
 
+// Phase 9 (C boundary): the libc allocator entry points, declared
+// directly (the runtime crate takes no libc dependency).
+extern "C" {
+    fn malloc(size: usize) -> *mut u8;
+    fn free(ptr: *mut u8);
+    fn strlen(ptr: *const u8) -> usize;
+}
+
+/// Phase 9 (C boundary): copy `len` bytes into a fresh `malloc`'d,
+/// NUL-terminated buffer and return it. The buffer is a plain C
+/// allocation — it is NOT a runtime heap object and is never
+/// retained, released, or cycle-collected; the owner frees it with
+/// `free` (the codegen's scoped C-call conversion frees it right
+/// after the call; a stored `cstr` is freed by the holder, see
+/// SPEC §6 and `std:c`).
+#[no_mangle]
+pub unsafe extern "C" fn eris_string_to_cstr(ptr: *const u8, len: usize) -> *mut u8 {
+    let buf = unsafe { malloc(len + 1) };
+    if buf.is_null() {
+        return buf;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(ptr, buf, len);
+        *buf.add(len) = 0;
+    }
+    buf
+}
+
+/// Phase 9 (C boundary): free a buffer made by
+/// `eris_string_to_cstr` (a plain `free`).
+#[no_mangle]
+pub unsafe extern "C" fn eris_free_cstr(ptr: *mut u8) {
+    unsafe { free(ptr) }
+}
+
+/// Phase 9: the `std:c` native form of `eris_string_to_cstr`,
+/// taking a heap string object instead of a byte pointer + length.
+#[no_mangle]
+pub unsafe extern "C" fn eris_std_c_to_cstr(obj: *const u8) -> *mut u8 {
+    let (ptr, len) = unsafe { string_bytes(obj) };
+    unsafe { eris_string_to_cstr(ptr, len) }
+}
+
+/// Phase 9 (C boundary): build a heap string from a NUL-terminated
+/// C string (the bytes up to the first NUL). The result is an
+/// ordinary reference-counted string.
+#[no_mangle]
+pub unsafe extern "C" fn eris_cstr_to_string(ptr: *const u8) -> *mut u8 {
+    if ptr.is_null() {
+        return unsafe { string_from_bytes(&[]) };
+    }
+    let len = unsafe { strlen(ptr) };
+    unsafe { string_from_bytes(bytes_of(ptr, len)) }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn eris_str_concat(
     a_ptr: *const u8,

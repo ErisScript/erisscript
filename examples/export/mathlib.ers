@@ -1,0 +1,22 @@
+// Phase 9 (M4): the export direction. `eris build --shared`
+// emits a shared library whose entry-module `export function`s
+// are callable from C under their plain names:
+//
+//   eris build --shared examples/export/mathlib.ers -o liberis_demo.so
+//   cc examples/export/main.c -L. -leris_demo -o demo
+//
+// Scalars cross directly; a `string` parameter arrives as a
+// `const char*`, and a `string` result is a malloc'd `char*`
+// the C caller frees with `free`. See scripts/verify_m4.sh.
+
+export function add(a: int32, b: int32): int32 {
+  return a + b;
+}
+
+export function greet(name: string): string {
+  return "hello, " + name;
+}
+
+export function distance(x: float64, y: float64): float64 {
+  return Math.sqrt(x * x + y * y);
+}

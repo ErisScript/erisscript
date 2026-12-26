@@ -118,7 +118,7 @@ use eris_checker::Type;
 use eris_lexer::Span;
 use eris_mir::{
     BodyId, LocalId, LocalKind, MirBody, MirCallArg, MirClass, MirFnDecl, MirGlobal, MirMember,
-    MirOp, MirProgram, MirProp, MirStmtKind, MirTermKind,
+    MirOp, MirPlaceRoot, MirPlaceStep, MirProgram, MirProp, MirStmtKind, MirTermKind,
 };
 use eris_parser::{
     AssignmentOperator, BinaryOperator, InterfaceDecl, Literal, LogicalOperator, MemberProperty,
@@ -297,6 +297,10 @@ fn native_symbol(merged: &str) -> Option<(&'static str, String)> {
         ("time", "now") => "eris_std_time_now",
         ("time", "sleep") => "eris_std_time_sleep",
         ("time", "_partsRaw") => "eris_std_time_parts",
+        // std:c (Phase 9)
+        ("c", "_toCstrRaw") => "eris_std_c_to_cstr",
+        ("c", "_freeCstr") => "eris_free_cstr",
+        ("c", "_cstrToString") => "eris_cstr_to_string",
         // std:json
         ("json", "_isValid") => "eris_json_is_valid",
         // std:regex
@@ -319,6 +323,27 @@ pub fn compile_to_object(
     mir: &MirProgram,
     module_name: &str,
     out: &Path,
+) -> Result<(), Vec<CodegenError>> {
+    compile_impl(mir, module_name, out, Vec::new())
+}
+
+/// Phase 9 (export direction): compile a program for a shared
+/// library: like `compile_to_object`, plus C-ABI wrapper functions
+/// for the exported names — (C symbol, Eris function name) pairs.
+pub fn compile_shared_object(
+    mir: &MirProgram,
+    module_name: &str,
+    out: &Path,
+    exports: Vec<(String, String)>,
+) -> Result<(), Vec<CodegenError>> {
+    compile_impl(mir, module_name, out, exports)
+}
+
+fn compile_impl(
+    mir: &MirProgram,
+    module_name: &str,
+    out: &Path,
+    shared_exports: Vec<(String, String)>,
 ) -> Result<(), Vec<CodegenError>> {
     let context = Context::create();
     let module = context.create_module(module_name);
@@ -363,6 +388,8 @@ pub fn compile_to_object(
         ctor_sigs: HashMap::new(),
         bodies_done: std::collections::HashSet::new(),
         declaring_phase: false,
+        value_declared: std::collections::HashSet::new(),
+        shared_exports,
         fn_infos: HashMap::new(),
         mir_bodies_done: std::collections::HashSet::new(),
         w_locals: Vec::new(),
@@ -731,6 +758,11 @@ fn resolve_named(
     let resolved: Vec<Type> =
         args.iter().map(|a| resolve_type_expr_as(a, aliases, subst)).collect();
     match name {
+        // Phase 9 raw types.
+        "ptr" => Type::Pointer(Box::new(
+            resolved.into_iter().next().unwrap_or(Type::Void),
+        )),
+        "cstr" => Type::CString,
         "Array" => Type::Array(Box::new(resolved.into_iter().next().unwrap_or(Type::Never))),
         "Map" => {
             let mut it = resolved.into_iter();
@@ -956,6 +988,11 @@ struct Gen<'ctx, 'ast> {
     /// True during generate()'s up-front declaration phase: method
     /// bodies are only declared then, never generated.
     declaring_phase: bool,
+    /// Phase 9: value types whose methods/statics are declared.
+    value_declared: std::collections::HashSet<String>,
+    /// Phase 9: exported names for a shared-library build
+    /// (C symbol name -> Eris function name); empty for programs.
+    shared_exports: Vec<(String, String)>,
     /// FnInfo of every declared (non-generic) function declaration,
     /// by MIR declaration index.
     fn_infos: HashMap<usize, FnInfo<'ctx>>,
@@ -1185,7 +1222,9 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
     /// aliases and applying the active generic substitution.
     fn resolve_type(&self, ty: &TypeExpr) -> Type {
         let resolved = resolve_type_expr_as(ty, &self.aliases, &self.type_subst);
-        resolved
+        // Phase 9: nominal references to value types become the
+        // field-carrying form the rest of codegen works with.
+        eris_mir::types::fix_value_types(&resolved, &self.mir.value_types)
     }
 
     fn ptr_type(&self) -> inkwell::types::PointerType<'ctx> {
@@ -1227,6 +1266,10 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
             Type::Float32 => vec![self.context.f32_type().into()],
             Type::Float64 => vec![self.context.f64_type().into()],
             t if is_heap_type(t) => vec![pt],
+            // Phase 9: raw pointers and `cstr` are single pointers;
+            // a value type is a single LLVM struct value (C layout).
+            Type::Pointer(_) | Type::CString => vec![pt],
+            Type::ValueStruct(_, fields) => vec![self.value_struct_type(fields)?.into()],
             Type::StringView => vec![pt, i64t],
             Type::Null | Type::Never => vec![i64t],
             Type::Nullable(inner) => match &**inner {
@@ -1240,6 +1283,26 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
             },
             _ => return None,
         })
+    }
+
+    /// Phase 9: the LLVM struct type of a value type's fields, in
+    /// declaration order. A non-packed LLVM struct lays its fields
+    /// out with C's natural alignment rules on the target, which is
+    /// exactly the C layout `eris_mir::types::c_struct_layout`
+    /// computes (the header importer verifies the two agree).
+    fn value_struct_type(
+        &self,
+        fields: &[(String, Type)],
+    ) -> Option<inkwell::types::StructType<'ctx>> {
+        let mut field_types = Vec::with_capacity(fields.len());
+        for (_, field_ty) in fields {
+            let leaves = self.leaf_types(field_ty)?;
+            if leaves.len() != 1 {
+                return None;
+            }
+            field_types.push(leaves[0]);
+        }
+        Some(self.context.struct_type(&field_types, false))
     }
 
     fn flatten(val: &Val<'ctx>) -> Vec<BasicValueEnum<'ctx>> {
@@ -1657,6 +1720,8 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
             BasicTypeEnum::FloatType(t) => be(b.build_alloca(t, name), span)?,
             BasicTypeEnum::PointerType(t) => be(b.build_alloca(t, name), span)?,
             BasicTypeEnum::ArrayType(t) => be(b.build_alloca(t, name), span)?,
+            // Phase 9: a value type's slot is a C-layout struct.
+            BasicTypeEnum::StructType(t) => be(b.build_alloca(t, name), span)?,
             _ => return err(span, "internal: unsupported alloca type"),
         };
         Ok(slot)
@@ -1796,6 +1861,9 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                         BasicTypeEnum::IntType(t) => self.module.add_global(*t, None, &gname),
                         BasicTypeEnum::FloatType(t) => self.module.add_global(*t, None, &gname),
                         BasicTypeEnum::PointerType(t) => self.module.add_global(*t, None, &gname),
+                        // Phase 9: a value type global is one
+                        // C-layout struct global.
+                        BasicTypeEnum::StructType(t) => self.module.add_global(*t, None, &gname),
                         _ => return err(span, "internal: bad global type"),
                     };
                     g.set_initializer(&self.zero_leaf(ty, i)?);
@@ -1826,6 +1894,13 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         let zero_len = self.context.i64_type().const_zero();
         let val = match ty {
             Type::Void => Val::None,
+            // Phase 9: pointers start null; a value type starts as
+            // the all-zero struct (C's zero-initialisation).
+            Type::Pointer(_) | Type::CString => Val::Scalar(null_ptr.into()),
+            Type::ValueStruct(_, fields) => match self.value_struct_type(fields) {
+                Some(struct_ty) => Val::Scalar(struct_ty.const_zero().into()),
+                None => Val::Scalar(self.context.i64_type().const_zero().into()),
+            },
             t if is_heap_type(t) => Val::Heap(null_ptr),
             Type::StringView => Val::Str { ptr: null_ptr, len: zero_len },
             Type::Nullable(inner) => match &**inner {
@@ -2105,6 +2180,41 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                 )?;
                 Ok(TVal::plain(target.clone(), Val::Scalar(zext.into())))
             }
+            // Phase 9: pointers and `cstr` are the same machine
+            // value; conversions between them (and from `null`) are
+            // free re-interpretations.
+            (Val::Scalar(v), s, t)
+                if (matches!(s, Type::Pointer(_) | Type::CString | Type::Null)
+                    && matches!(t, Type::Pointer(_) | Type::CString)) =>
+            {
+                let out = if *s == Type::Null {
+                    self.ptr_type().const_null().into()
+                } else {
+                    *v
+                };
+                Ok(TVal::plain(target.clone(), Val::Scalar(out)))
+            }
+            // Phase 9: a string converted to `cstr` outside a direct
+            // C-call argument (where the conversion is scoped to the
+            // call) materialises a malloc'd NUL-terminated copy; the
+            // holder owns it and frees it with `free` (std:c).
+            (val, s, Type::CString) if is_stringy(s) => {
+                let borrowed = TVal::plain(s.clone(), val.clone());
+                let (ptr, len) = self.str_bytes(&borrowed, span)?;
+                let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
+                let i64t: BasicTypeEnum<'ctx> = self.context.i64_type().into();
+                let buf = self
+                    .call_runtime(
+                        "eris_string_to_cstr",
+                        Some(pt),
+                        &[pt, i64t],
+                        &[ptr.into(), len.into()],
+                        span,
+                    )?
+                    .unwrap()
+                    .into_pointer_value();
+                Ok(TVal::plain(target.clone(), Val::Scalar(buf.into())))
+            }
             _ => err(
                 span,
                 format!("conversion from `{source}` to `{target}` is not supported in codegen yet"),
@@ -2263,6 +2373,15 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         match ty {
             t if is_numeric(t) || matches!(t, Type::Bool | Type::BoolLit(_) | Type::Void) || is_stringy(t) => Ok(()),
             Type::Null | Type::Never | Type::Error => Ok(()),
+            // Phase 9: raw pointers and value types are plain data.
+            Type::Pointer(inner) => self.check_supported_type(inner, span),
+            Type::CString => Ok(()),
+            Type::ValueStruct(_, fields) => {
+                for (_, field_ty) in fields {
+                    self.check_supported_type(field_ty, span)?;
+                }
+                Ok(())
+            }
             Type::Array(elem) => self.check_supported_type(elem, span),
             Type::Nullable(inner) => self.check_supported_type(inner, span),
             Type::Object(fields) => {
@@ -2341,6 +2460,8 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                 BasicTypeEnum::IntType(t) => t.fn_type(&params, false),
                 BasicTypeEnum::FloatType(t) => t.fn_type(&params, false),
                 BasicTypeEnum::PointerType(t) => t.fn_type(&params, false),
+                // Phase 9: a value type returns as one struct value.
+                BasicTypeEnum::StructType(t) => t.fn_type(&params, false),
                 _ => unreachable!(),
             },
             _ => self.context.void_type().fn_type(&params, false),
@@ -2352,6 +2473,167 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
 
 
 
+
+    /// Phase 9: the LLVM type of an imported C function: plain C
+    /// ABI — parameters are the flattened leaves (every C-boundary
+    /// type is a single leaf), the return is direct (a struct value
+    /// for value types), and variadic functions are marked.
+    fn c_fn_type(
+        &self,
+        param_tys: &[Type],
+        ret: &Type,
+        variadic: bool,
+    ) -> FunctionType<'ctx> {
+        let mut params: Vec<inkwell::types::BasicMetadataTypeEnum<'ctx>> = Vec::new();
+        for ty in param_tys {
+            if let Some(leaves) = self.c_int_pack_leaves(ty) {
+                for leaf in leaves {
+                    params.push(leaf.into());
+                }
+            } else {
+                for leaf in self.leaf_types(ty).unwrap_or_default() {
+                    params.push(leaf.into());
+                }
+            }
+        }
+        if let Some(leaves) = self.c_int_pack_leaves(ret) {
+            return match leaves.len() {
+                1 => match leaves[0] {
+                    BasicTypeEnum::IntType(t) => t.fn_type(&params, variadic),
+                    _ => unreachable!(),
+                },
+                _ => {
+                    let fields: Vec<BasicTypeEnum<'ctx>> = leaves;
+                    let packed = self.context.struct_type(
+                        &fields
+                            .iter()
+                            .map(|f| match f {
+                                BasicTypeEnum::IntType(t) => (*t).into(),
+                                _ => unreachable!(),
+                            })
+                            .collect::<Vec<_>>(),
+                        false,
+                    );
+                    packed.fn_type(&params, variadic)
+                }
+            };
+        }
+        let ret_leaves = self.leaf_types(ret).unwrap_or_default();
+        match ret_leaves.len() {
+            1 => match ret_leaves[0] {
+                BasicTypeEnum::IntType(t) => t.fn_type(&params, variadic),
+                BasicTypeEnum::FloatType(t) => t.fn_type(&params, variadic),
+                BasicTypeEnum::PointerType(t) => t.fn_type(&params, variadic),
+                BasicTypeEnum::StructType(t) => t.fn_type(&params, variadic),
+                _ => self.context.void_type().fn_type(&params, variadic),
+            },
+            _ => self.context.void_type().fn_type(&params, variadic),
+        }
+    }
+
+    /// Phase 9: the SysV "eightbyte" coercion for a small
+    /// all-integer value struct crossing a C call. C returns (and
+    /// passes) a struct like `div_t { int quot; int rem; }` packed
+    /// into integer registers, NOT as an LLVM aggregate — clang
+    /// performs the same coercion. Returns the integer leaf types
+    /// the value is packed into (one per eightbyte), or None when
+    /// the type is not such a struct (float-bearing and >16-byte
+    /// structs keep the direct aggregate form; see SPEC §6 for
+    /// the documented boundary).
+    fn c_int_pack_leaves(&self, ty: &Type) -> Option<Vec<BasicTypeEnum<'ctx>>> {
+        fn all_int(fields: &[(String, Type)]) -> bool {
+            fields.iter().all(|(_, t)| match t {
+                Type::ValueStruct(_, inner) => all_int(inner),
+                t => {
+                    is_int(t)
+                        || matches!(t, Type::Bool | Type::Char32 | Type::Pointer(_) | Type::CString)
+                }
+            })
+        }
+        let Type::ValueStruct(_, fields) = ty else {
+            return None;
+        };
+        if !all_int(fields) {
+            return None;
+        }
+        let (size, _) = eris_mir::types::c_layout(ty)?;
+        if size == 0 || size > 16 {
+            return None;
+        }
+        let leaf = |bits: u64| -> BasicTypeEnum<'ctx> {
+            self.context.custom_width_int_type(bits as u32).into()
+        };
+        if size <= 8 {
+            Some(vec![leaf(size * 8)])
+        } else {
+            Some(vec![leaf(64), leaf((size - 8) * 8)])
+        }
+    }
+
+    /// Pack a value-struct value into its coerced C-call leaves
+    /// (see `c_int_pack_leaves`): store the struct to a scratch
+    /// slot and load the integer eightbytes back out.
+    fn pack_c_struct(
+        &mut self,
+        value: &TVal<'ctx>,
+        span: Span,
+    ) -> GResult<Vec<BasicValueEnum<'ctx>>> {
+        let Type::ValueStruct(_, fields) = &value.ty else {
+            return err(span, "internal: packing a non-struct as a C struct");
+        };
+        let leaves = self
+            .c_int_pack_leaves(&value.ty)
+            .ok_or_else(|| CodegenError { code: "E4000", args: Vec::new(), help: None, note: None,
+                message: "internal: type has no C integer packing".to_string(), span })?;
+        let struct_ty = self
+            .value_struct_type(fields)
+            .ok_or_else(|| CodegenError { code: "E4000", args: Vec::new(), help: None, note: None,
+                message: "internal: bad value struct type".to_string(), span })?;
+        let slot = self.entry_alloca(struct_ty.into(), "cpack", span)?;
+        let agg = self.expect_scalar(value, span)?;
+        be(self.builder.build_store(slot, agg), span)?;
+        let mut out = Vec::new();
+        for (j, leaf) in leaves.iter().enumerate() {
+            let addr = if j == 0 {
+                slot
+            } else {
+                self.gep_bytes(slot, 8, "cpack.off", span)?
+            };
+            out.push(be(self.builder.build_load(*leaf, addr, "cpack.v"), span)?);
+        }
+        Ok(out)
+    }
+
+    /// The inverse of `pack_c_struct`: rebuild a value-struct
+    /// value from its coerced C-call leaves.
+    fn unpack_c_struct(
+        &mut self,
+        leaves: &[BasicValueEnum<'ctx>],
+        ty: &Type,
+        span: Span,
+    ) -> GResult<TVal<'ctx>> {
+        let Type::ValueStruct(_, fields) = ty else {
+            return err(span, "internal: unpacking a non-struct as a C struct");
+        };
+        let struct_ty = self
+            .value_struct_type(fields)
+            .ok_or_else(|| CodegenError { code: "E4000", args: Vec::new(), help: None, note: None,
+                message: "internal: bad value struct type".to_string(), span })?;
+        let slot = self.entry_alloca(struct_ty.into(), "cunpack", span)?;
+        for (j, leaf) in leaves.iter().enumerate() {
+            let addr = if j == 0 {
+                slot
+            } else {
+                self.gep_bytes(slot, 8, "cunpack.off", span)?
+            };
+            be(self.builder.build_store(addr, *leaf), span)?;
+        }
+        let agg = be(
+            self.builder.build_load(struct_ty, slot, "cunpack.v"),
+            span,
+        )?;
+        Ok(TVal::plain(ty.clone(), Val::Scalar(agg)))
+    }
 
     /// Generate any queued closure bodies (innermost generation last).
     fn drain_closures(&mut self) -> GResult<()> {
@@ -4350,6 +4632,80 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                 }
                 _ => unsupported(span, "this operator on strings"),
             };
+        }
+        // Phase 9: raw pointer comparisons and pointer difference.
+        {
+            let pointerish = |t: &Type| {
+                matches!(t, Type::Pointer(_) | Type::CString | Type::Null)
+            };
+            if (pointerish(&l.ty) || pointerish(&r.ty))
+                && (matches!(l.ty, Type::Pointer(_) | Type::CString)
+                    || matches!(r.ty, Type::Pointer(_) | Type::CString))
+            {
+                let as_ptr = |g: &mut Self, v: &TVal<'ctx>| -> GResult<PointerValue<'ctx>> {
+                    if v.ty == Type::Null {
+                        Ok(g.ptr_type().const_null())
+                    } else {
+                        g.expect_scalar(v, span).map(|s| s.into_pointer_value())
+                    }
+                };
+                let lp = as_ptr(self, &l)?;
+                let rp = as_ptr(self, &r)?;
+                let i64t = self.context.i64_type();
+                return match operator {
+                    StrictEqual | StrictNotEqual => {
+                        let li = be(self.builder.build_ptr_to_int(lp, i64t, "p.l"), span)?;
+                        let ri = be(self.builder.build_ptr_to_int(rp, i64t, "p.r"), span)?;
+                        let pred = if operator == StrictEqual {
+                            IntPredicate::EQ
+                        } else {
+                            IntPredicate::NE
+                        };
+                        let v = be(self.builder.build_int_compare(pred, li, ri, "p.cmp"), span)?;
+                        Ok(TVal::plain(Type::Bool, Val::Scalar(v.into())))
+                    }
+                    LessThan | LessThanOrEqual | GreaterThan | GreaterThanOrEqual => {
+                        let li = be(self.builder.build_ptr_to_int(lp, i64t, "p.l"), span)?;
+                        let ri = be(self.builder.build_ptr_to_int(rp, i64t, "p.r"), span)?;
+                        let pred = match operator {
+                            LessThan => IntPredicate::ULT,
+                            LessThanOrEqual => IntPredicate::ULE,
+                            GreaterThan => IntPredicate::UGT,
+                            _ => IntPredicate::UGE,
+                        };
+                        let v = be(self.builder.build_int_compare(pred, li, ri, "p.cmp"), span)?;
+                        Ok(TVal::plain(Type::Bool, Val::Scalar(v.into())))
+                    }
+                    Subtract => {
+                        let pointee = match &l.ty {
+                            Type::Pointer(inner) => (**inner).clone(),
+                            Type::CString => Type::UInt8,
+                            _ => match &r.ty {
+                                Type::Pointer(inner) => (**inner).clone(),
+                                _ => Type::UInt8,
+                            },
+                        };
+                        let (size, _) = elem_layout(&pointee).unwrap_or((1, 0));
+                        let li = be(self.builder.build_ptr_to_int(lp, i64t, "p.l"), span)?;
+                        let ri = be(self.builder.build_ptr_to_int(rp, i64t, "p.r"), span)?;
+                        let diff = be(self.builder.build_int_sub(li, ri, "p.diff"), span)?;
+                        let v = if size > 1 {
+                            be(
+                                self.builder.build_int_signed_div(
+                                    diff,
+                                    i64t.const_int(size, false),
+                                    "p.scaled",
+                                ),
+                                span,
+                            )?
+                        } else {
+                            diff
+                        };
+                        Ok(TVal::plain(Type::Int64, Val::Scalar(v.into())))
+                    }
+                    _ => unsupported(span, "this operator on pointers"),
+                };
+            }
         }
         // Nullable / null equality.
         let l_nullable = matches!(l.ty, Type::Nullable(_)) || l.ty == Type::Null;
@@ -6673,6 +7029,38 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                 let (ptr, len) = self.string_literal_bytes("undefined");
                 self.call_runtime("eris_print_str", None, &[pt, i64t], &[ptr.into(), len.into()], span)?;
             }
+            // Phase 9: a value type prints like a JS object.
+            Type::ValueStruct(_, fields) => {
+                let fields = fields.clone();
+                let agg = self.expect_scalar(&value, span)?.into_struct_value();
+                let print_text = |me: &mut Self, text: &str| -> GResult<()> {
+                    let (p, l) = me.string_literal_bytes(text);
+                    me.call_runtime("eris_print_str", None, &[pt, i64t], &[p.into(), l.into()], span)?;
+                    Ok(())
+                };
+                print_text(self, "{ ")?;
+                for (i, (name, field_ty)) in fields.iter().enumerate() {
+                    if i > 0 {
+                        print_text(self, ", ")?;
+                    }
+                    print_text(self, name)?;
+                    print_text(self, ": ")?;
+                    let piece = be(
+                        self.builder.build_extract_value(agg, i as u32, "vfield"),
+                        span,
+                    )?;
+                    let piece = TVal::plain(field_ty.clone(), Val::Scalar(piece));
+                    self.print_value_nested(piece, span, true)?;
+                }
+                print_text(self, " }")?;
+            }
+            // Phase 9: a raw pointer prints as its address.
+            Type::Pointer(_) | Type::CString => {
+                let p = self.expect_scalar(&value, span)?.into_pointer_value();
+                let addr = be(self.builder.build_ptr_to_int(p, self.context.i64_type(), "p.addr"), span)?;
+                let as_int = TVal::plain(Type::Int64, Val::Scalar(addr.into()));
+                self.print_value_nested(as_int, span, nested)?;
+            }
             other => return unsupported(span, &format!("printing a value of type `{other}`")),
         }
         Ok(())
@@ -6882,6 +7270,9 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
             Some(BasicTypeEnum::IntType(t)) => t.fn_type(&params, false),
             Some(BasicTypeEnum::FloatType(t)) => t.fn_type(&params, false),
             Some(BasicTypeEnum::PointerType(t)) => t.fn_type(&params, false),
+            // Phase 9: a value type return is a single struct leaf,
+            // returned directly.
+            Some(BasicTypeEnum::StructType(t)) => t.fn_type(&params, false),
             _ => self.context.void_type().fn_type(&params, false),
         }
     }
@@ -6901,6 +7292,11 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         args: &[Type],
         span: Span,
     ) -> GResult<()> {
+        // Phase 9: value types take the light declaration path (no
+        // constructor, no method table).
+        if self.class_decls.get(name).map(|d| d.is_value).unwrap_or(false) {
+            return self.ensure_value_class(name, span);
+        }
         let key = (name.to_string(), args_key(args));
         if self.ctor_fns.contains_key(&key) {
             return Ok(());
@@ -7066,6 +7462,59 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
             return Ok(());
         }
         self.bodies_done.insert(marker);
+        // Phase 9: value types generate only their method and
+        // static bodies (no constructor machinery).
+        if self.class_decls.get(name).map(|d| d.is_value).unwrap_or(false) {
+            self.ensure_value_class(name, span)?;
+            let method_names: Vec<String> = {
+                let decl = self.class_decls[name];
+                decl.members
+                    .iter()
+                    .filter_map(|member| match member {
+                        MirMember::Method { decl: fdecl, is_static: false } => {
+                            self.mir.fn_decls[*fdecl].name.clone()
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            };
+            for mname in &method_names {
+                if mname == "constructor" {
+                    continue;
+                }
+                let entry = self.value_method_entry(name, mname, span)?;
+                self.gen_method_impl(&entry, span)?;
+            }
+            // Static method bodies.
+            let decl = self.class_decls[name];
+            for member in &decl.members {
+                if let MirMember::Method { decl: fdecl, is_static: true } = member {
+                    let fdecl = *fdecl;
+                    let Some(mname) = self.mir.fn_decls[fdecl].name.clone() else {
+                        continue;
+                    };
+                    let skey = (name.to_string(), String::new(), mname.clone());
+                    let body_key = (name.to_string(), String::new(), format!("s:{mname}"));
+                    if self.bodies_done.contains(&body_key) {
+                        continue;
+                    }
+                    self.bodies_done.insert(body_key);
+                    let Some(info) = self.static_fns.get(&skey).cloned() else {
+                        continue;
+                    };
+                    let Some(body) = self.mir.fn_decls[fdecl].body else {
+                        continue;
+                    };
+                    self.gen_mir_body(
+                        body,
+                        &info,
+                        HashMap::new(),
+                        Some((name.to_string(), Vec::new())),
+                    )?;
+                }
+            }
+            return self.drain_closures();
+        }
         self.ensure_class_instance(name, args, span)?;
         self.gen_ctor_new(name, args, span)?;
         self.gen_ctor_init(name, args, span)?;
@@ -7783,7 +8232,16 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         let mut children = Vec::new();
         for (name, ty) in fields {
             let (size, _) = elem_layout(&ty).unwrap_or((8, EK_HEAP));
-            offset = align_up(offset, slot_align(size));
+            // Phase 9: a value-type field keeps its C alignment
+            // inside the enclosing object, so a pointer taken to a
+            // field inside it stays correctly aligned for C.
+            let align = match &ty {
+                Type::ValueStruct(..) => eris_mir::types::c_layout(&ty)
+                    .map(|(_, align)| align)
+                    .unwrap_or_else(|| slot_align(size)),
+                _ => slot_align(size),
+            };
+            offset = align_up(offset, align);
             let child_offset = slot_child_offset(&ty, offset);
             if let Some(child) = child_offset {
                 children.push(child);
@@ -8555,6 +9013,441 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
     }
 
     /// Call a known plain function value.
+    // ------------------------------------------------------------------
+    // Phase 9: places, C calls, value types
+    // ------------------------------------------------------------------
+
+    /// The address of the value a place denotes, and that value's
+    /// type. The walk tracks (address of the value, its type): a
+    /// field step through a heap object loads the object pointer
+    /// first; through a value type it GEPs the struct; an index
+    /// step loads the array pointer and bounds-checks.
+    fn place_address(
+        &mut self,
+        root: &MirPlaceRoot,
+        steps: &[MirPlaceStep],
+        span: Span,
+    ) -> GResult<(PointerValue<'ctx>, Type)> {
+        let (mut addr, mut ty): (PointerValue<'ctx>, Type) = match root {
+            MirPlaceRoot::Local(id) => {
+                let var = self.local_var(*id, span)?;
+                if var.cell.is_some() {
+                    return err(span, "internal: a place cannot be rooted at a captured variable");
+                }
+                let ty = self.subst_type(&var.ty);
+                (var.slots[0], ty)
+            }
+            MirPlaceRoot::Global(name) => {
+                let var = self.globals.get(name).cloned().ok_or_else(|| {
+                    CodegenError { code: "E4000", args: Vec::new(), help: None, note: None,
+                        message: format!("internal: unknown global `{name}`"),
+                        span,
+                    }
+                })?;
+                let ty = self.subst_type(&var.ty);
+                (var.slots[0], ty)
+            }
+            MirPlaceRoot::This => {
+                let id = self.w_this.ok_or_else(|| {
+                    CodegenError { code: "E4000", args: Vec::new(), help: None, note: None,
+                        message: "internal: a place rooted at `this` outside a method".to_string(),
+                        span,
+                    }
+                })?;
+                let var = self.local_var(id, span)?;
+                match &var.ty {
+                    // A value method's `this` slot holds the
+                    // pointer to the value: the place is the pointee.
+                    Type::Pointer(inner) => {
+                        let inner = (**inner).clone();
+                        let p = be(
+                            self.builder.build_load(self.ptr_type(), var.slots[0], "this.ptr"),
+                            span,
+                        )?
+                        .into_pointer_value();
+                        (p, self.subst_type(&inner))
+                    }
+                    other => (var.slots[0], self.subst_type(other)),
+                }
+            }
+            MirPlaceRoot::Deref(id) => {
+                let v = self.val_of(*id, span)?;
+                let p = self.expect_scalar(&v, span)?.into_pointer_value();
+                let ty = match &v.ty {
+                    Type::Pointer(inner) => (**inner).clone(),
+                    Type::CString => Type::UInt8,
+                    other => other.clone(),
+                };
+                (p, self.subst_type(&ty))
+            }
+        };
+        for step in steps {
+            match step {
+                MirPlaceStep::Field(name) => match &ty {
+                    Type::ValueStruct(_, fields) => {
+                        let fields = fields.clone();
+                        let Some(index) = fields.iter().position(|(n, _)| n == name) else {
+                            return err(span, format!("value type `{ty}` has no field `{name}`"));
+                        };
+                        let struct_ty = self.value_struct_type(&fields).ok_or_else(|| {
+                            CodegenError { code: "E4000", args: Vec::new(), help: None, note: None,
+                                message: "internal: no struct type".to_string(),
+                                span,
+                            }
+                        })?;
+                        addr = be(
+                            self.builder
+                                .build_struct_gep(struct_ty, addr, index as u32, "place.field"),
+                            span,
+                        )?;
+                        ty = fields[index].1.clone();
+                    }
+                    Type::Named(..) | Type::Object(_) | Type::Tuple(_) => {
+                        // `addr` addresses the slot holding the
+                        // object pointer; the field lives inside the
+                        // object.
+                        let obj = be(
+                            self.builder.build_load(self.ptr_type(), addr, "place.obj"),
+                            span,
+                        )?
+                        .into_pointer_value();
+                        let key = self.layout_key_for(&ty, span)?;
+                        let layout = self.layouts.get(&key).cloned().ok_or_else(|| {
+                            CodegenError { code: "E4000", args: Vec::new(), help: None, note: None,
+                                message: format!("internal: no layout for `{ty}`"),
+                                span,
+                            }
+                        })?;
+                        let Some(field) =
+                            layout.fields.iter().find(|f| &f.name == name).cloned()
+                        else {
+                            return err(span, format!("type `{ty}` has no field `{name}`"));
+                        };
+                        addr = self.gep_bytes(obj, field.offset, "place.field", span)?;
+                        ty = field.ty.clone();
+                    }
+                    _ => {
+                        return err(
+                            span,
+                            format!("a place cannot pass through a field of `{ty}`"),
+                        )
+                    }
+                },
+                MirPlaceStep::Index(index) => {
+                    let Type::Array(elem) = &ty else {
+                        return err(span, format!("a place cannot index into `{ty}`"));
+                    };
+                    let elem = (**elem).clone();
+                    let arr = be(
+                        self.builder.build_load(self.ptr_type(), addr, "place.arr"),
+                        span,
+                    )?
+                    .into_pointer_value();
+                    let idx = self.val_of(*index, span)?;
+                    let idx_ty = idx.ty.clone();
+                    let idx = self.expect_scalar(&idx, span)?.into_int_value();
+                    let idx = self.to_i64(idx, &idx_ty, span)?;
+                    self.array_bounds_check(arr, idx, span)?;
+                    addr = self.array_elem_ptr(arr, idx, &elem, span)?;
+                    ty = elem;
+                }
+            }
+        }
+        Ok((addr, ty))
+    }
+
+    /// Phase 9: call a value type's method with the place's address
+    /// as `this`. The method is an ordinary function (no dispatch:
+    /// value types have no inheritance).
+    fn gen_place_call(
+        &mut self,
+        addr: PointerValue<'ctx>,
+        ty: &Type,
+        name: &str,
+        arguments: &[MirCallArg],
+        span: Span,
+    ) -> GResult<TVal<'ctx>> {
+        let Type::ValueStruct(class_name, _) = ty else {
+            return err(span, format!("internal: a method call on a non-value place `{ty}`"));
+        };
+        let class_name = class_name.clone();
+        self.ensure_value_class(&class_name, span)?;
+        let entry = self.value_method_entry(&class_name, name, span)?;
+        let info = self.ensure_method_decl(&entry)?.info;
+        let mut args: Vec<BasicMetadataValueEnum<'ctx>> = vec![addr.into()];
+        let out_slots = self.prepare_out_args(&mut args, &info.ret, span)?;
+        let call_args = self.gen_call_args(
+            &info.param_tys,
+            &info.param_defaults,
+            info.rest,
+            arguments,
+            span,
+        )?;
+        args.extend(call_args.leaves);
+        self.frame_push(name, span)?;
+        let call = be(self.builder.build_call(info.llvm, &args, "mcall"), span)?;
+        self.frame_pop(span)?;
+        self.release_call_args(&call_args.releases, span)?;
+        self.finish_call(call, out_slots, &info.ret, span)
+    }
+
+    /// The dispatch entry of one instance method of a value type.
+    fn value_method_entry(
+        &mut self,
+        class_name: &str,
+        method: &str,
+        span: Span,
+    ) -> GResult<MethodEntry> {
+        let decl = *self.class_decls.get(class_name).ok_or_else(|| {
+            CodegenError { code: "E4000", args: Vec::new(), help: None, note: None,
+                message: format!("internal: unknown value type `{class_name}`"),
+                span,
+            }
+        })?;
+        for member in &decl.members {
+            if let MirMember::Method { decl: fdecl, is_static: false } = member {
+                if self.mir.fn_decls[*fdecl].name.as_deref() == Some(method) {
+                    let empty_subst: HashMap<String, Type> = HashMap::new();
+                    let (param_names, param_tys, param_defaults, rest, ret) =
+                        self.mir_fn_info(*fdecl, &empty_subst, span)?;
+                    return Ok(MethodEntry {
+                        slot: 0,
+                        declaring: class_name.to_string(),
+                        declaring_args: Vec::new(),
+                        decl: *fdecl,
+                        param_names,
+                        param_tys,
+                        param_defaults,
+                        rest,
+                        ret,
+                    });
+                }
+            }
+        }
+        err(span, format!("value type `{class_name}` has no method `{method}`"))
+    }
+
+    /// Phase 9: declare a value type's methods and statics (no
+    /// constructor, no method table: values have no identity).
+    fn ensure_value_class(&mut self, name: &str, span: Span) -> GResult<()> {
+        if self.value_declared.contains(name) {
+            return Ok(());
+        }
+        self.value_declared.insert(name.to_string());
+        let decl = *self.class_decls.get(name).ok_or_else(|| {
+            CodegenError { code: "E4000", args: Vec::new(), help: None, note: None,
+                message: format!("internal: unknown value type `{name}`"),
+                span,
+            }
+        })?;
+        let mangled = format!("{name}$");
+        for member in &decl.members {
+            match member {
+                MirMember::Method { decl: fdecl, is_static: false } => {
+                    let Some(mname) = self.mir.fn_decls[*fdecl].name.clone() else {
+                        continue;
+                    };
+                    if mname == "constructor" {
+                        continue;
+                    }
+                    let entry = self.value_method_entry(name, &mname, span)?;
+                    self.ensure_method_decl(&entry)?;
+                }
+                MirMember::Method { decl: fdecl, is_static: true } => {
+                    let fdecl = *fdecl;
+                    let Some(mname) = self.mir.fn_decls[fdecl].name.clone() else {
+                        continue;
+                    };
+                    let skey = (name.to_string(), String::new(), mname.clone());
+                    if self.static_fns.contains_key(&skey) {
+                        continue;
+                    }
+                    let empty_subst: HashMap<String, Type> = HashMap::new();
+                    let (param_names, param_tys, param_defaults, rest, ret) =
+                        self.mir_fn_info(fdecl, &empty_subst, span)?;
+                    let llvm = self.module.add_function(
+                        &format!("eris_s_{mangled}_{mname}"),
+                        self.llvm_fn_type(&param_tys, &ret),
+                        None,
+                    );
+                    self.static_fns.insert(
+                        skey,
+                        FnInfo { llvm, name: mname.clone(), param_names, param_tys, param_defaults, ret, rest },
+                    );
+                }
+                MirMember::Field { name: fname, ty, init, is_static: true, .. } => {
+                    let fkey = (name.to_string(), fname.clone());
+                    if self.static_fields.contains_key(&fkey) {
+                        continue;
+                    }
+                    let field_ty = match ty {
+                        Some(annotation) => self.resolve_type(annotation),
+                        None => match init {
+                            Some(init) => self.mir.bodies[*init]
+                                .result_ty
+                                .clone()
+                                .unwrap_or(Type::Never),
+                            None => Type::Never,
+                        },
+                    };
+                    let gname = format!("eris_sf_{}_{}", name, fname);
+                    let var = self.make_var_slots(&field_ty, fname, span, Some(&gname))?;
+                    self.static_fields.insert(fkey, var);
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Phase 9: call an imported C function. No Eris frame, no
+    /// out-parameters, no argument releases — the C ABI throughout,
+    /// with C's implicit conversions applied to the arguments.
+    /// String arguments materialise a NUL-terminated buffer that is
+    /// freed when the call returns (the scoped conversion of
+    /// SPEC §6).
+    fn gen_c_call(
+        &mut self,
+        info: &FnInfo<'ctx>,
+        decl_name: &str,
+        arguments: &[MirCallArg],
+        span: Span,
+    ) -> GResult<TVal<'ctx>> {
+        let variadic = self
+            .mir
+            .c_functions
+            .get(decl_name)
+            .map(|info| info.variadic)
+            .unwrap_or(false);
+        let mut args: Vec<BasicMetadataValueEnum<'ctx>> = Vec::new();
+        let mut scoped: Vec<PointerValue<'ctx>> = Vec::new();
+        for (i, arg) in arguments.iter().enumerate() {
+            let MirCallArg::Value(id) = arg else {
+                return unsupported(span, "spread arguments to a C function");
+            };
+            let v = self.val_of(*id, span)?;
+            let target = info.param_tys.get(i);
+            // A small all-integer struct crosses packed into
+            // integer eightbytes (the SysV coercion).
+            let pack_ty = match target {
+                Some(ty) if self.c_int_pack_leaves(ty).is_some() => Some(ty.clone()),
+                None if self.c_int_pack_leaves(&v.ty).is_some() => Some(v.ty.clone()),
+                _ => None,
+            };
+            if pack_ty.is_some() {
+                for leaf in self.pack_c_struct(&v, span)? {
+                    args.push(leaf.into());
+                }
+                continue;
+            }
+            let v = self.c_arg_value(v, target, variadic && target.is_none(), span, &mut scoped)?;
+            for leaf in Self::flatten(&v.val) {
+                args.push(leaf.into());
+            }
+        }
+        let call = be(self.builder.build_call(info.llvm, &args, "ccall"), span)?;
+        for buf in scoped {
+            let free_fn = self.runtime_fn(
+                "free",
+                None,
+                &[self.ptr_type().into()],
+            );
+            be(
+                self.builder.build_call(free_fn, &[buf.into()], ""),
+                span,
+            )?;
+        }
+        if self.c_int_pack_leaves(&info.ret).is_some() {
+            // The result arrives packed; unpack it into the
+            // value struct.
+            let raw = call
+                .try_as_basic_value()
+                .basic()
+                .ok_or_else(|| CodegenError { code: "E4000", args: Vec::new(), help: None, note: None,
+                    message: "internal: packed C return has no value".to_string(), span })?;
+            let leaves: Vec<BasicValueEnum<'ctx>> = match raw {
+                BasicValueEnum::StructValue(s) => {
+                    let n = s.get_type().count_fields();
+                    (0..n)
+                        .map(|j| {
+                            be(
+                                self.builder.build_extract_value(s, j, "cret"),
+                                span,
+                            )
+                        })
+                        .collect::<GResult<Vec<_>>>()?
+                }
+                other => vec![other],
+            };
+            return self.unpack_c_struct(&leaves, &info.ret, span);
+        }
+        self.finish_call(call, None, &info.ret, span)
+    }
+
+    /// Convert one argument value for a C call. `target` is the
+    /// declared parameter type (`None` in a variadic tail, where C's
+    /// default promotions apply instead).
+    fn c_arg_value(
+        &mut self,
+        v: TVal<'ctx>,
+        target: Option<&Type>,
+        promote: bool,
+        span: Span,
+        scoped: &mut Vec<PointerValue<'ctx>>,
+    ) -> GResult<TVal<'ctx>> {
+        // A string argument for a `cstr` parameter (or a variadic
+        // tail) becomes a scoped NUL-terminated buffer.
+        let wants_cstr = matches!(target, Some(Type::CString)) || (promote && is_stringy(&v.ty));
+        if wants_cstr && is_stringy(&v.ty) {
+            let (ptr, len) = self.str_bytes(&v, span)?;
+            let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
+            let i64t: BasicTypeEnum<'ctx> = self.context.i64_type().into();
+            let buf = self
+                .call_runtime(
+                    "eris_string_to_cstr",
+                    Some(pt),
+                    &[pt, i64t],
+                    &[ptr.into(), len.into()],
+                    span,
+                )?
+                .unwrap()
+                .into_pointer_value();
+            scoped.push(buf);
+            return Ok(TVal::plain(Type::CString, Val::Scalar(buf.into())));
+        }
+        if promote {
+            // C default argument promotions: small integers widen
+            // to `int`, `float` widens to `double`, bool to `int`.
+            return match &v.ty {
+                Type::Float32 => self.convert(v, &Type::Float64, span),
+                t if is_int(t) && int_width(t) < 32 => {
+                    let target = if is_signed_int(t) || *t == Type::Char32 {
+                        Type::Int32
+                    } else {
+                        Type::UInt32
+                    };
+                    self.convert(v, &target, span)
+                }
+                Type::Bool => self.convert(v, &Type::Int32, span),
+                _ => Ok(v),
+            };
+        }
+        let Some(target) = target else {
+            return Ok(v);
+        };
+        let target = target.clone();
+        if v.ty == target {
+            return Ok(v);
+        }
+        // Pointer-flavoured re-interpretations are free.
+        if matches!(v.ty, Type::Pointer(_) | Type::CString | Type::Null)
+            && matches!(target, Type::Pointer(_) | Type::CString)
+        {
+            return self.convert(v, &target, span);
+        }
+        self.convert(v, &target, span)
+    }
+
     fn gen_plain_call(
         &mut self,
         info: &FnInfo<'ctx>,
@@ -10125,6 +11018,33 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
             // function; callers receive the task's promise.
             ret = Type::Named("Promise".to_string(), vec![ret]);
         }
+        if decl.is_native && name.starts_with("c$") {
+            // Phase 9: an imported C function binds directly to its
+            // C symbol with a C-ABI signature (no Eris frame, no
+            // out-parameters); calls go through `gen_c_call`.
+            let Some(cinfo) = self.mir.c_functions.get(&name).cloned() else {
+                return err(
+                    decl.span,
+                    format!("internal: no C binding recorded for `{name}`"),
+                );
+            };
+            let ty = self.c_fn_type(&param_tys, &ret, cinfo.variadic);
+            let llvm = match self.module.get_function(&cinfo.symbol) {
+                Some(existing) => existing,
+                None => self.module.add_function(&cinfo.symbol, ty, None),
+            };
+            let info = FnInfo {
+                llvm,
+                name: cinfo.symbol.clone(),
+                param_names,
+                param_tys,
+                param_defaults,
+                ret,
+                rest,
+            };
+            self.fn_infos.insert(decl_idx, info);
+            return Ok(());
+        }
         if decl.is_native {
             // A native declaration (std-internal, see std/README.md)
             // binds directly to a runtime entry point: the LLVM
@@ -10326,11 +11246,211 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                 self.builder.position_at_end(block);
             }
             self.drain_closures()?;
+            self.gen_export_wrappers()?;
             return Ok(());
         }
         self.w_main_preamble = true;
         self.gen_mir_body(self.mir.main, &info, HashMap::new(), None)?;
         self.drain_closures()?;
+        self.gen_export_wrappers()?;
+        Ok(())
+    }
+
+    /// Phase 9 (export direction): for each name the CLI marked as
+    /// exported, generate a C-ABI wrapper under the plain symbol:
+    /// C arguments convert to Eris values (a `const char*` becomes
+    /// a `string`), the Eris function runs, and the result converts
+    /// back (a `string` result becomes a malloc'd `char*` the C
+    /// caller frees with `free`).
+    fn gen_export_wrappers(&mut self) -> GResult<()> {
+        let exports = self.shared_exports.clone();
+        for (symbol, local) in &exports {
+            let Some(decl_idx) = self.mir.fn_decls.iter().position(|d| {
+                d.name.as_deref() == Some(local.as_str()) && !d.is_method && !d.is_native
+            }) else {
+                return err(
+                    self.mir.span,
+                    format!("exported function `{local}` is not a plain function"),
+                );
+            };
+            let Some(info) = self.fn_infos.get(&decl_idx).cloned() else {
+                return err(
+                    self.mir.span,
+                    format!("exported function `{local}` was not declared"),
+                );
+            };
+            self.gen_export_wrapper(symbol, &info)?;
+        }
+        Ok(())
+    }
+
+    fn gen_export_wrapper(&mut self, symbol: &str, info: &FnInfo<'ctx>) -> GResult<()> {
+        let span = self.mir.span;
+        let exportable = |ty: &Type| {
+            is_numeric(ty)
+                || matches!(
+                    ty,
+                    Type::Bool
+                        | Type::Char32
+                        | Type::Pointer(_)
+                        | Type::CString
+                        | Type::ValueStruct(..)
+                        | Type::String
+                        | Type::StringView
+                        | Type::Void
+                )
+        };
+        for ty in info.param_tys.iter().chain(std::iter::once(&info.ret)) {
+            if !exportable(ty) {
+                return err(
+                    span,
+                    format!(
+                        "type `{ty}` cannot cross the C boundary in an exported \
+                         function; use scalars, `string`, `ptr<T>`, `cstr`, or \
+                         value types"
+                    ),
+                );
+            }
+        }
+        let c_param_tys: Vec<Type> = info
+            .param_tys
+            .iter()
+            .map(|ty| match ty {
+                Type::String | Type::StringView => Type::CString,
+                other => other.clone(),
+            })
+            .collect();
+        let c_ret = match &info.ret {
+            Type::String | Type::StringView => Type::CString,
+            other => other.clone(),
+        };
+        let fn_ty = self.c_fn_type(&c_param_tys, &c_ret, false);
+        let f = self.module.add_function(symbol, fn_ty, None);
+        let saved_block = self.builder.get_insert_block();
+        let saved_fn = self.current_fn;
+        let saved_name = self.current_fn_name.clone();
+        self.current_fn = Some(f);
+        self.current_fn_name = symbol.to_string();
+        let entry = self.context.append_basic_block(f, "entry");
+        self.builder.position_at_end(entry);
+        let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
+        let i64t: BasicTypeEnum<'ctx> = self.context.i64_type().into();
+        let raw_params: Vec<BasicValueEnum<'ctx>> = f.get_param_iter().collect();
+        let mut call_args: Vec<BasicMetadataValueEnum<'ctx>> = Vec::new();
+        let out_slots = self.prepare_out_args(&mut call_args, &info.ret, span)?;
+        let mut raw_idx = 0usize;
+        for ty in info.param_tys.iter() {
+            // A small all-integer struct arrives packed into
+            // integer eightbytes (the SysV coercion).
+            if let Some(pack) = self.c_int_pack_leaves(ty) {
+                let leaves: Vec<BasicValueEnum<'ctx>> =
+                    raw_params[raw_idx..raw_idx + pack.len()].to_vec();
+                raw_idx += pack.len();
+                let v = self.unpack_c_struct(&leaves, ty, span)?;
+                for leaf in Self::flatten(&v.val) {
+                    call_args.push(leaf.into());
+                }
+                continue;
+            }
+            let raw = raw_params[raw_idx];
+            raw_idx += 1;
+            let v = match ty {
+                Type::String => {
+                    let p = raw.into_pointer_value();
+                    let len = self
+                        .call_runtime("strlen", Some(i64t), &[pt], &[p.into()], span)?
+                        .unwrap()
+                        .into_int_value();
+                    let s = self
+                        .call_runtime(
+                            "eris_str_new",
+                            Some(pt),
+                            &[pt, i64t],
+                            &[p.into(), len.into()],
+                            span,
+                        )?
+                        .unwrap()
+                        .into_pointer_value();
+                    TVal::plain(Type::String, Val::Heap(s))
+                }
+                Type::StringView => {
+                    let p = raw.into_pointer_value();
+                    let len = self
+                        .call_runtime("strlen", Some(i64t), &[pt], &[p.into()], span)?
+                        .unwrap()
+                        .into_int_value();
+                    TVal::plain(Type::StringView, Val::Str { ptr: p, len })
+                }
+                _ => TVal::plain(ty.clone(), Val::Scalar(raw)),
+            };
+            for leaf in Self::flatten(&v.val) {
+                call_args.push(leaf.into());
+            }
+        }
+        self.frame_push(symbol, span)?;
+        let call = be(self.builder.build_call(info.llvm, &call_args, "xcall"), span)?;
+        self.frame_pop(span)?;
+        let result = self.finish_call(call, out_slots, &info.ret, span)?;
+        match &info.ret {
+            Type::Void => {
+                be(self.builder.build_return(None), span)?;
+            }
+            Type::String | Type::StringView => {
+                let (ptr, len) = self.str_bytes(&result, span)?;
+                let buf = self
+                    .call_runtime(
+                        "eris_string_to_cstr",
+                        Some(pt),
+                        &[pt, i64t],
+                        &[ptr.into(), len.into()],
+                        span,
+                    )?
+                    .unwrap()
+                    .into_pointer_value();
+                self.release_val(&result, span)?;
+                be(self.builder.build_return(Some(&buf)), span)?;
+            }
+            _ => {
+                if self.c_int_pack_leaves(&info.ret).is_some() {
+                    // Return the struct packed into its integer
+                    // eightbytes.
+                    let leaves = self.pack_c_struct(&result, span)?;
+                    if leaves.len() == 1 {
+                        be(self.builder.build_return(Some(&leaves[0])), span)?;
+                    } else {
+                        let packed_ty = match leaves[0] {
+                            BasicValueEnum::IntValue(a) => {
+                                let b = leaves[1].into_int_value();
+                                self.context.struct_type(&[a.get_type().into(), b.get_type().into()], false)
+                            }
+                            _ => unreachable!(),
+                        };
+                        let mut agg = packed_ty.const_zero();
+                        for (j, leaf) in leaves.iter().enumerate() {
+                            agg = be(
+                                self.builder.build_insert_value(agg, *leaf, j as u32, "xret"),
+                                span,
+                            )?
+                            .into_struct_value();
+                        }
+                        be(self.builder.build_return(Some(&agg)), span)?;
+                    }
+                } else {
+                    let leaf = Self::flatten(&result.val).into_iter().next().ok_or_else(|| {
+                        CodegenError { code: "E4000", args: Vec::new(), help: None, note: None,
+                            message: "internal: exported function has no return value".to_string(),
+                            span,
+                        }
+                    })?;
+                    be(self.builder.build_return(Some(&leaf)), span)?;
+                }
+            }
+        }
+        self.current_fn = saved_fn;
+        self.current_fn_name = saved_name;
+        if let Some(block) = saved_block {
+            self.builder.position_at_end(block);
+        }
         Ok(())
     }
 
@@ -12590,6 +13710,163 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                     })?;
                 self.gen_plain_call(&info, args, span)
             }
+            MirOp::CallC { decl, args } => {
+                let info = self
+                    .w_fn_infos
+                    .get(decl)
+                    .or_else(|| self.fn_infos.get(decl))
+                    .cloned()
+                    .ok_or_else(|| CodegenError { code: "E4000", args: Vec::new(), help: None, note: None,
+                        message: "internal: C function not declared".to_string(),
+                        span,
+                    })?;
+                let decl_name = self.mir.fn_decls[*decl]
+                    .name
+                    .clone()
+                    .unwrap_or_default();
+                self.gen_c_call(&info, &decl_name, args, span)
+            }
+            MirOp::AddrOf { root, steps, pointee } => {
+                let (addr, _) = self.place_address(root, steps, span)?;
+                let ty = Type::Pointer(Box::new(self.subst_type(pointee)));
+                Ok(TVal::plain(ty, Val::Scalar(addr.into())))
+            }
+            MirOp::DerefLoad { ptr } => {
+                let ptr = self.val_of(*ptr, span)?;
+                let p = self.expect_scalar(&ptr, span)?.into_pointer_value();
+                let v = self.load_element(dst_ty, p, false, span)?;
+                Ok(self.reg_temp(v))
+            }
+            MirOp::DerefStore { ptr, value } => {
+                let ptr = self.val_of(*ptr, span)?;
+                let p = self.expect_scalar(&ptr, span)?.into_pointer_value();
+                let value = self.val_of(*value, span)?;
+                let pointee = match &ptr.ty {
+                    Type::Pointer(inner) => (**inner).clone(),
+                    Type::CString => Type::UInt8,
+                    other => other.clone(),
+                };
+                let pointee = self.subst_type(&pointee);
+                let value = self.convert(value, &pointee, span)?;
+                self.store_element(&pointee, p, &value, false, span)?;
+                Ok(TVal::plain(Type::Void, Val::None))
+            }
+            MirOp::PtrAdd { ptr, offset, pointee, subtract } => {
+                let ptr = self.val_of(*ptr, span)?;
+                let p = self.expect_scalar(&ptr, span)?.into_pointer_value();
+                let offset = self.val_of(*offset, span)?;
+                let offset_ty = offset.ty.clone();
+                let off = self.expect_scalar(&offset, span)?.into_int_value();
+                let off = self.to_i64(off, &offset_ty, span)?;
+                let pointee = self.subst_type(pointee);
+                let off = if *subtract {
+                    be(self.builder.build_int_neg(off, "ptr.neg"), span)?
+                } else {
+                    off
+                };
+                // A GEP over the pointee type scales by its size;
+                // anything else falls back to byte arithmetic.
+                let out = match self.leaf_types(&pointee) {
+                    Some(leaves) if leaves.len() == 1 => be(
+                        // SAFETY: pointer arithmetic inside `unsafe {}`
+                        // is the caller's responsibility, exactly as in
+                        // C; the result is only dereferenced there too.
+                        unsafe { self.builder.build_gep(leaves[0], p, &[off], "ptr.add") },
+                        span,
+                    )?,
+                    _ => {
+                        let (size, _) = elem_layout(&pointee).unwrap_or((1, 0));
+                        let bytes = be(
+                            self.builder.build_int_mul(
+                                off,
+                                self.context.i64_type().const_int(size, false),
+                                "ptr.bytes",
+                            ),
+                            span,
+                        )?;
+                        self.gep_dyn(p, bytes, span)?
+                    }
+                };
+                Ok(TVal::plain(dst_ty.clone(), Val::Scalar(out.into())))
+            }
+            MirOp::PtrFieldGet { ptr, name } => {
+                let ptr = self.val_of(*ptr, span)?;
+                let p = self.expect_scalar(&ptr, span)?.into_pointer_value();
+                let pointee = match &ptr.ty {
+                    Type::Pointer(inner) => (**inner).clone(),
+                    other => other.clone(),
+                };
+                let pointee = self.subst_type(&pointee);
+                let Type::ValueStruct(_, fields) = &pointee else {
+                    return err(span, format!("field access through a non-struct pointer `{pointee}`"));
+                };
+                let fields = fields.clone();
+                let Some(index) = fields.iter().position(|(n, _)| n == name) else {
+                    return err(span, format!("value type `{pointee}` has no field `{name}`"));
+                };
+                let field_ty = fields[index].1.clone();
+                let struct_ty = self.value_struct_type(&fields).ok_or_else(|| {
+                    CodegenError { code: "E4000", args: Vec::new(), help: None, note: None,
+                        message: "internal: no struct type".to_string(),
+                        span,
+                    }
+                })?;
+                let field_ptr = be(
+                    self.builder
+                        .build_struct_gep(struct_ty, p, index as u32, "ptr.field"),
+                    span,
+                )?;
+                let v = self.load_element(&field_ty, field_ptr, false, span)?;
+                Ok(self.reg_temp(v))
+            }
+            MirOp::PtrFieldSet { ptr, name, value } => {
+                let ptr = self.val_of(*ptr, span)?;
+                let p = self.expect_scalar(&ptr, span)?.into_pointer_value();
+                let pointee = match &ptr.ty {
+                    Type::Pointer(inner) => (**inner).clone(),
+                    other => other.clone(),
+                };
+                let pointee = self.subst_type(&pointee);
+                let Type::ValueStruct(_, fields) = &pointee else {
+                    return err(span, format!("field access through a non-struct pointer `{pointee}`"));
+                };
+                let fields = fields.clone();
+                let Some(index) = fields.iter().position(|(n, _)| n == name) else {
+                    return err(span, format!("value type `{pointee}` has no field `{name}`"));
+                };
+                let field_ty = fields[index].1.clone();
+                let struct_ty = self.value_struct_type(&fields).ok_or_else(|| {
+                    CodegenError { code: "E4000", args: Vec::new(), help: None, note: None,
+                        message: "internal: no struct type".to_string(),
+                        span,
+                    }
+                })?;
+                let field_ptr = be(
+                    self.builder
+                        .build_struct_gep(struct_ty, p, index as u32, "ptr.field"),
+                    span,
+                )?;
+                let value = self.val_of(*value, span)?;
+                let value = self.convert(value, &field_ty, span)?;
+                self.store_element(&field_ty, field_ptr, &value, false, span)?;
+                Ok(TVal::plain(Type::Void, Val::None))
+            }
+            MirOp::PlaceLoad { root, steps } => {
+                let (addr, ty) = self.place_address(root, steps, span)?;
+                let v = self.load_element(&ty, addr, true, span)?;
+                Ok(self.reg_temp(v))
+            }
+            MirOp::PlaceStore { root, steps, value } => {
+                let (addr, ty) = self.place_address(root, steps, span)?;
+                let value = self.val_of(*value, span)?;
+                let value = self.convert(value, &ty, span)?;
+                self.store_element(&ty, addr, &value, false, span)?;
+                Ok(TVal::plain(Type::Void, Val::None))
+            }
+            MirOp::PlaceCall { root, steps, name, args } => {
+                let (addr, ty) = self.place_address(root, steps, span)?;
+                self.gen_place_call(addr, &ty, name, args, span)
+            }
             MirOp::CallGeneric { decl_span, type_args, args } => {
                 let decl = self.mir.fn_decl_by_span.get(decl_span).copied().ok_or_else(|| CodegenError { code: "E4000", args: Vec::new(), help: None, note: None,
                     message: "internal: generic function definition not found".to_string(),
@@ -13051,6 +14328,23 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                         self.gen_bound_method_value(obj, name, span)
                     }
                 }
+                // Phase 9: a field of a value type is extracted from
+                // the aggregate value.
+                (Type::ValueStruct(_, fields), _) => {
+                    let Some(index) = fields.iter().position(|(n, _)| n == name) else {
+                        return err(
+                            span,
+                            format!("value type `{}` has no field `{name}`", obj.ty),
+                        );
+                    };
+                    let field_ty = fields[index].1.clone();
+                    let agg = self.expect_scalar(&obj, span)?.into_struct_value();
+                    let piece = be(
+                        self.builder.build_extract_value(agg, index as u32, "vfield"),
+                        span,
+                    )?;
+                    Ok(TVal::plain(field_ty, Val::Scalar(piece)))
+                }
                 (Type::Union(_), _) => self.gen_union_member(&obj, name, span),
                 (Type::Nullable(_), _) => {
                     let Type::Nullable(inner) = &obj.ty else { unreachable!() };
@@ -13340,6 +14634,35 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
             values.push((name.clone(), self.val_of(*id, span)?));
         }
         match target {
+            // Phase 9: build the aggregate field by field.
+            Type::ValueStruct(_, field_tys) => {
+                let struct_ty = self.value_struct_type(field_tys).ok_or_else(|| {
+                    CodegenError { code: "E4000", args: Vec::new(), help: None, note: None,
+                        message: format!("internal: no struct type for `{target}`"),
+                        span,
+                    }
+                })?;
+                let mut agg = struct_ty.get_undef();
+                for (name, value) in &values {
+                    let Some(index) = field_tys.iter().position(|(n, _)| n == name) else {
+                        return err(span, format!("value type `{target}` has no field `{name}`"));
+                    };
+                    let field_ty = field_tys[index].1.clone();
+                    let value = self.convert(value.clone(), &field_ty, span)?;
+                    let leaf = Self::flatten(&value.val).into_iter().next().ok_or_else(|| {
+                        CodegenError { code: "E4000", args: Vec::new(), help: None, note: None,
+                            message: "internal: empty value field".to_string(),
+                            span,
+                        }
+                    })?;
+                    agg = be(
+                        self.builder.build_insert_value(agg, leaf, index as u32, "vfield"),
+                        span,
+                    )?
+                    .into_struct_value();
+                }
+                Ok(TVal::plain(target.clone(), Val::Scalar(agg.into())))
+            }
             Type::Object(_) => self.build_shape(target, &values, span),
             Type::Named(name, args) if self.interface_decls.contains_key(name) => {
                 let layout = self.iface_layout(name, args, span)?;

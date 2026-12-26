@@ -1,0 +1,3 @@
+import { strlen } from "c:string.h";
+
+const n = strlen("abc");

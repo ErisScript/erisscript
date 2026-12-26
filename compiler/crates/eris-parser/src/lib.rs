@@ -170,6 +170,10 @@ pub enum StmtKind {
     ClassDeclaration(ClassDecl),
     InterfaceDeclaration(InterfaceDecl),
     TypeAliasDeclaration(TypeAlias),
+    /// `unsafe { ... }` (Phase 9, SPEC §6): the only region where
+    /// raw pointers, C calls and C-string conversions may appear.
+    /// The checker enforces the boundary; the parser only shapes it.
+    Unsafe(Vec<Stmt>),
     Switch {
         discriminant: Expr,
         cases: Vec<SwitchCase>,
@@ -192,6 +196,11 @@ pub struct ClassDecl {
     pub implements: Vec<TypeExpr>,
     pub members: Vec<ClassMember>,
     pub span: Span,
+    /// A `value class` (Phase 9): a C-layout value type — stored
+    /// inline, copied on assignment, no reference counting, no
+    /// inheritance. Doubles as the representation of imported C
+    /// structs.
+    pub is_value: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -350,6 +359,12 @@ pub enum ExprKind {
         operator: UnaryOperator,
         argument: Box<Expr>,
     },
+    /// `&place` (Phase 9): the address of an lvalue as a `ptr<T>`.
+    /// Only legal inside `unsafe {}` (checker-enforced).
+    AddressOf(Box<Expr>),
+    /// `*ptr` (Phase 9): dereference a `ptr<T>`. Only legal inside
+    /// `unsafe {}` (checker-enforced).
+    Deref(Box<Expr>),
     Update {
         operator: UpdateOperator,
         argument: Box<Expr>,
@@ -681,6 +696,20 @@ impl Parser {
             let span = function.span;
             return Ok(Stmt { kind: StmtKind::FunctionDeclaration(function), span });
         }
+        // `unsafe { ... }` (Phase 9): a block statement whose body
+        // may use raw pointers and C calls. `unsafe` stays an
+        // ordinary identifier everywhere else.
+        if self.at_ident("unsafe") && self.peek_kind_is(1, &TokenKind::LBrace) {
+            self.bump();
+            let (body, span) = self.parse_block_statements()?;
+            return Ok(Stmt { kind: StmtKind::Unsafe(body), span });
+        }
+        // `value class Name { ... }` (Phase 9): a class declaration
+        // with the `value` modifier — a C-layout value type.
+        if self.at_ident("value") && self.peek_kind_is(1, &TokenKind::Class) {
+            self.bump();
+            return self.parse_class_declaration(true);
+        }
         match self.current_kind().clone() {
             TokenKind::Semicolon => {
                 self.bump();
@@ -722,7 +751,7 @@ impl Parser {
                 Ok(Stmt { kind: StmtKind::Throw(value), span })
             }
             TokenKind::Try => self.parse_try(),
-            TokenKind::Class => self.parse_class_declaration(),
+            TokenKind::Class => self.parse_class_declaration(false),
             TokenKind::Interface => self.parse_interface_declaration(),
             TokenKind::Import => self.parse_import(),
             TokenKind::Export => self.parse_export(),
@@ -866,7 +895,7 @@ impl Parser {
         Ok(Stmt { kind: StmtKind::Try { block, handler, finalizer }, span: span_join(start, end) })
     }
 
-    fn parse_class_declaration(&mut self) -> PResult<Stmt> {
+    fn parse_class_declaration(&mut self, is_value: bool) -> PResult<Stmt> {
         let start = self.expect(&TokenKind::Class, "`class`")?.span;
         let name = self.parse_binding_ident()?;
         let type_params = if self.at(&TokenKind::Lt) { self.parse_type_params()? } else { Vec::new() };
@@ -904,6 +933,7 @@ impl Parser {
                 implements,
                 members,
                 span,
+                is_value,
             }),
             span,
         })
@@ -1784,6 +1814,22 @@ impl Parser {
                 kind: ExprKind::Update { operator: update, argument: Box::new(argument), prefix: true },
                 span,
             });
+        }
+
+        // Prefix `&` / `*` (Phase 9): address-of and dereference.
+        // They parse everywhere; the checker confines them to
+        // `unsafe {}` blocks.
+        if self.at(&TokenKind::Amp) {
+            self.bump();
+            let argument = self.parse_unary()?;
+            let span = span_join(start, argument.span);
+            return Ok(Expr { kind: ExprKind::AddressOf(Box::new(argument)), span });
+        }
+        if self.at(&TokenKind::Star) {
+            self.bump();
+            let argument = self.parse_unary()?;
+            let span = span_join(start, argument.span);
+            return Ok(Expr { kind: ExprKind::Deref(Box::new(argument)), span });
         }
 
         let unary = match self.current_kind() {

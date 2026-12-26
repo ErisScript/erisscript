@@ -524,6 +524,43 @@ fn op_uses(op: &MirOp, out: &mut Vec<LocalId>) {
         | MirOp::ObjectRest { src: obj, .. }
         | MirOp::TupleRest { src: obj, .. } => out.push(*obj),
         MirOp::Splice { .. } => {}
+        // Phase 9 ops.
+        MirOp::CallC { args, .. } => args_uses(args, out),
+        MirOp::AddrOf { root, steps, .. } => place_uses(root, steps, out),
+        MirOp::DerefLoad { ptr } => out.push(*ptr),
+        MirOp::DerefStore { ptr, value } => {
+            out.push(*ptr);
+            out.push(*value);
+        }
+        MirOp::PtrAdd { ptr, offset, .. } => {
+            out.push(*ptr);
+            out.push(*offset);
+        }
+        MirOp::PtrFieldGet { ptr, .. } => out.push(*ptr),
+        MirOp::PtrFieldSet { ptr, value, .. } => {
+            out.push(*ptr);
+            out.push(*value);
+        }
+        MirOp::PlaceStore { root, steps, value } => {
+            place_uses(root, steps, out);
+            out.push(*value);
+        }
+        MirOp::PlaceLoad { root, steps } => place_uses(root, steps, out),
+        MirOp::PlaceCall { root, steps, args, .. } => {
+            place_uses(root, steps, out);
+            args_uses(args, out);
+        }
+    }
+}
+
+fn place_uses(root: &crate::MirPlaceRoot, steps: &[crate::MirPlaceStep], out: &mut Vec<LocalId>) {
+    if let crate::MirPlaceRoot::Local(id) | crate::MirPlaceRoot::Deref(id) = root {
+        out.push(*id);
+    }
+    for step in steps {
+        if let crate::MirPlaceStep::Index(id) = step {
+            out.push(*id);
+        }
     }
 }
 

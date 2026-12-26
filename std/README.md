@@ -80,6 +80,17 @@ primitives, identity for objects/arrays), `assertTrue`,
 `assertThrows`, and `finish(): int`, which prints a summary and
 returns the failure count.
 
+### std:c — C boundary helpers (Phase 9)
+
+`toCString(s): CString` (an owned, NUL-terminated copy of a
+string, as a value type with a `ptr: cstr` field and a `free()`
+method), `fromCString(p: cstr): string` (copies a C string into
+an ErisScript string; never takes ownership), and
+`cstrLength(p: cstr): int`. The lifetime rules are at the top of
+`std/c.ers`: a `string` passed directly to a C call is converted
+scoped to that call, while a `CString` from `toCString` is owned
+by its holder and freed exactly once with `.free()`.
+
 ### std:regex
 
 `RegExp` class with `test`, `match` (first match or `null`),

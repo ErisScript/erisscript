@@ -29,9 +29,13 @@ fn usage() {
     eprintln!("eris — ErisScript compiler");
     eprintln!("usage:");
     eprintln!("  eris check <file.ers> [--lang <code>]");
-    eprintln!("  eris build <file.ers> [-o <output>] [--lang <code>]");
+    eprintln!("  eris build <file.ers> [-o <output>] [--lang <code>] [--shared]");
     eprintln!("  eris run <file.ers> [--lang <code>]");
     eprintln!("diagnostic language: --lang <code> or the ERIS_LANG env var (default: en)");
+    eprintln!("C interop (Phase 9): --c-include <dir> adds a header search path");
+    eprintln!("  (or ERIS_C_INCLUDE, colon-separated); --link <lib> adds `-l<lib>`");
+    eprintln!("  to the final link (e.g. --link SDL2); --shared builds a shared");
+    eprintln!("  library whose entry-module `export function`s are callable from C");
 }
 
 // ---------------------------------------------------------------------
@@ -133,12 +137,15 @@ fn report_message(path: &Path, span: Span, message: &str) {
 struct Frontend {
     program: eris_parser::Program,
     output: eris_checker::CheckOutput,
+    /// The entry module's exports as (exported name, final name)
+    /// pairs — used by `eris build --shared` (Phase 9).
+    entry_exports: Vec<(String, String)>,
 }
 
 /// Parse + module-link + check. On any error, print all of them and
 /// return None.
 fn frontend(path: &Path) -> Option<Frontend> {
-    let program = link_modules(path)?;
+    let (program, entry_exports) = link_modules(path)?;
     let output = eris_checker::check_with_output(&program);
     if !output.errors.is_empty() {
         for error in &output.errors {
@@ -152,7 +159,7 @@ fn frontend(path: &Path) -> Option<Frontend> {
         }
         return None;
     }
-    Some(Frontend { program, output })
+    Some(Frontend { program, output, entry_exports })
 }
 
 // ---------------------------------------------------------------------
@@ -197,6 +204,13 @@ struct LoadedModule {
     /// from a `std:<name>` specifier (Phase 7); std modules get the
     /// `std$<name>$` prefix instead of a numbered one.
     std_name: Option<String>,
+    /// `Some(name)` when this module is a generated C-header
+    /// binding loaded from a `c:<header>` specifier (Phase 9);
+    /// C modules get the `c$<name>$` prefix.
+    c_name: Option<String>,
+    /// For C modules: declared function name -> variadic flag,
+    /// published to the checker under the final merged names.
+    c_variadic: HashMap<String, bool>,
 }
 
 struct Loader {
@@ -281,10 +295,37 @@ impl Loader {
             prefix: String::new(),
             export_finals: HashMap::new(),
             std_name: None,
+            c_name: None,
+            c_variadic: HashMap::new(),
         });
         self.stack.push(idx);
         let mut deps: Vec<(usize, Import)> = Vec::new();
         for import in &imports {
+            if let Some(header) = import.source.strip_prefix("c:") {
+                // C header import (Phase 9, SPEC §6): the header is
+                // parsed with libclang and the generated binding
+                // module is linked like any other module, under the
+                // `c$<header>$` prefix.
+                let Some(file) = find_c_header(header) else {
+                    let args = vec![("source".to_string(), import.source.clone())];
+                    let message = format!(
+                        "cannot find C header `{}` (looked in --c-include paths, \
+                         ERIS_C_INCLUDE, /usr/include, /usr/local/include)",
+                        import.source
+                    );
+                    report(display, import.span, &DiagView {
+                        code: "E4103",
+                        args: &args,
+                        message: &message,
+                        help: None,
+                        note: None,
+                    });
+                    return None;
+                };
+                let dep = self.load_c_header(&file)?;
+                deps.push((dep, import.clone()));
+                continue;
+            }
             if let Some(std_mod) = import.source.strip_prefix("std:") {
                 // Bundled std module (Phase 7): `std:fs` and friends
                 // resolve to `<std dir>/<name>.ers`. The name is a
@@ -364,6 +405,131 @@ impl Loader {
         self.order.push(idx);
         Some(idx)
     }
+
+    /// Load a C header as a generated binding module (Phase 9).
+    /// The header is parsed once per canonical path; the generated
+    /// ErisScript source goes through the ordinary parser so the
+    /// checker, renamer and codegen treat it like any module.
+    fn load_c_header(&mut self, file: &Path) -> Option<usize> {
+        let canon = std::fs::canonicalize(file).ok()?;
+        if let Some(&idx) = self.by_canon.get(&canon) {
+            return Some(idx);
+        }
+        let mut include_dirs = c_include_dirs();
+        if let Some(parent) = canon.parent() {
+            include_dirs.push(parent.to_path_buf());
+        }
+        include_dirs.push(PathBuf::from("/usr/include"));
+        include_dirs.push(PathBuf::from("/usr/local/include"));
+        let module = match eris_cheader::parse_header(&canon, &include_dirs) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return None;
+            }
+        };
+        if env::var_os("ERIS_C_NOTES").is_some() {
+            for note in &module.skipped {
+                eprintln!("note: c:{}: {note}", file.display());
+            }
+        }
+        register_source(&file.display().to_string(), &module.source);
+        let program = match eris_parser::parse(&module.source) {
+            Ok(p) => p,
+            Err(errors) => {
+                for error in &errors {
+                    report_with_source(
+                        &file.display().to_string(),
+                        &module.source,
+                        error.span,
+                        &DiagView {
+                            code: error.code,
+                            args: &error.args,
+                            message: &error.message,
+                            help: error.help.as_deref(),
+                            note: error.note.as_deref(),
+                        },
+                    );
+                }
+                return None;
+            }
+        };
+        let idx = self.modules.len();
+        self.by_canon.insert(canon, idx);
+        let top_names = top_level_names(&program);
+        let raw_name = file
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "header".to_string());
+        let c_name: String = raw_name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect();
+        self.modules.push(LoadedModule {
+            display: file.to_path_buf(),
+            program,
+            top_names,
+            deps: Vec::new(),
+            prefix: String::new(),
+            export_finals: HashMap::new(),
+            std_name: None,
+            c_name: Some(c_name),
+            c_variadic: module.variadic,
+        });
+        self.order.push(idx);
+        Some(idx)
+    }
+}
+
+/// Extra include directories for C headers, from the global
+/// `--c-include <dir>` options and the `ERIS_C_INCLUDE`
+/// (colon-separated) environment variable.
+static C_INCLUDE_DIRS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+/// Extra libraries for the final link, from `--link <name>`
+/// options (`-l<name>`), e.g. `--link SDL2` for the SDL demo.
+static LINK_LIBS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn c_include_dirs() -> Vec<PathBuf> {
+    let mut dirs = C_INCLUDE_DIRS.lock().unwrap().clone();
+    if let Ok(env_dirs) = env::var("ERIS_C_INCLUDE") {
+        for part in env_dirs.split(':') {
+            if !part.is_empty() {
+                dirs.push(PathBuf::from(part));
+            }
+        }
+    }
+    dirs
+}
+
+/// Resolve a `c:` header name (`SDL.h`, `stdio.h`, `sys/stat.h`)
+/// to a file: user include dirs first, then the system include
+/// dirs, then one level of subdirectories of /usr/include (where
+/// e.g. SDL2 lives).
+fn find_c_header(name: &str) -> Option<PathBuf> {
+    if name.is_empty()
+        || name.starts_with('/')
+        || name.split('/').any(|part| part == "..")
+    {
+        return None;
+    }
+    let mut candidates = c_include_dirs();
+    candidates.push(PathBuf::from("/usr/include"));
+    candidates.push(PathBuf::from("/usr/local/include"));
+    for dir in &candidates {
+        let path = dir.join(name);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir("/usr/include") {
+        for entry in entries.flatten() {
+            let path = entry.path().join(name);
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+    }
+    None
 }
 
 /// All names a program binds at its top level.
@@ -772,6 +938,13 @@ impl Renamer<'_> {
                     self.scopes.pop();
                 }
             }
+            StmtKind::Unsafe(stmts) => {
+                self.scopes.push(HashSet::new());
+                for s in stmts {
+                    self.stmt(s, false);
+                }
+                self.scopes.pop();
+            }
             StmtKind::ClassDeclaration(decl) => {
                 if top {
                     if let Some(new) = self.map.get(&decl.name.name).cloned() {
@@ -949,6 +1122,7 @@ impl Renamer<'_> {
                 }
             }
             ExprKind::Unary { argument, .. } => self.expr(argument),
+            ExprKind::AddressOf(argument) | ExprKind::Deref(argument) => self.expr(argument),
             ExprKind::Update { argument, .. } => self.expr(argument),
             ExprKind::Binary { left, right, .. } | ExprKind::Logical { left, right, .. } => {
                 self.expr(left);
@@ -1001,7 +1175,7 @@ impl Renamer<'_> {
 
 /// Load the entry file and its relative imports, rename and merge
 /// them into one program (dependencies first, entry last).
-fn link_modules(entry: &Path) -> Option<Program> {
+fn link_modules(entry: &Path) -> Option<(Program, Vec<(String, String)>)> {
     let mut loader = Loader {
         modules: Vec::new(),
         by_canon: HashMap::new(),
@@ -1017,6 +1191,8 @@ fn link_modules(entry: &Path) -> Option<Program> {
         if idx != entry_idx {
             if let Some(name) = &loader.modules[idx].std_name {
                 loader.modules[idx].prefix = format!("std${name}$");
+            } else if let Some(name) = &loader.modules[idx].c_name {
+                loader.modules[idx].prefix = format!("c${name}$");
             } else {
                 loader.modules[idx].prefix = format!("m{counter}$");
                 counter += 1;
@@ -1083,16 +1259,36 @@ fn link_modules(entry: &Path) -> Option<Program> {
         loader.modules[idx].export_finals = finals;
         rename_module(&mut loader.modules[idx].program, &map);
     }
+    // Phase 9: publish the variadic flags of C declarations under
+    // their final merged names, so the checker's C-call path can
+    // enforce/allow the variadic tail.
+    for module in &loader.modules {
+        if module.c_name.is_some() {
+            for (exported, final_name) in &module.export_finals {
+                if let Some(&variadic) = module.c_variadic.get(exported) {
+                    eris_checker::register_c_function(final_name, variadic);
+                }
+            }
+        }
+    }
+    let entry_exports: Vec<(String, String)> = loader.modules[entry_idx]
+        .export_finals
+        .iter()
+        .map(|(exported, final_name)| (exported.clone(), final_name.clone()))
+        .collect();
     let mut body: Vec<Stmt> = Vec::new();
     for &idx in &order {
         body.append(&mut loader.modules[idx].program.body);
     }
-    Some(Program {
-        body,
-        span: loader.modules[entry_idx].program.span,
-        imports: Vec::new(),
-        exports: Vec::new(),
-    })
+    Some((
+        Program {
+            body,
+            span: loader.modules[entry_idx].program.span,
+            imports: Vec::new(),
+            exports: Vec::new(),
+        },
+        entry_exports,
+    ))
 }
 
 /// Locate a bundled std module file (`<name>.ers`, Phase 7). The
@@ -1204,7 +1400,7 @@ fn lower(path: &Path, front: &Frontend) -> Option<eris_mir::MirProgram> {
     }
 }
 
-fn build_to(path: &Path, out: &Path) -> bool {
+fn build_to(path: &Path, out: &Path, shared: bool) -> bool {
     let Some(front) = frontend(path) else { return false };
     let stem = path
         .file_stem()
@@ -1213,9 +1409,26 @@ fn build_to(path: &Path, out: &Path) -> bool {
     let obj = env::temp_dir().join(format!("eris-{}-{stem}.o", std::process::id()));
     let module_name = path.display().to_string();
     let Some(mir) = lower(path, &front) else { return false };
-    if let Err(errors) =
+    // Phase 9: in --shared mode, the entry module's exported plain
+    // functions get C-ABI wrappers under their exported names.
+    let compiled = if shared {
+        let exports: Vec<(String, String)> = front
+            .entry_exports
+            .iter()
+            .filter(|(_, final_name)| {
+                mir.fn_decls.iter().any(|d| {
+                    d.name.as_deref() == Some(final_name.as_str())
+                        && !d.is_method
+                        && !d.is_native
+                })
+            })
+            .cloned()
+            .collect();
+        eris_codegen::compile_shared_object(&mir, &module_name, &obj, exports)
+    } else {
         eris_codegen::compile_to_object(&mir, &module_name, &obj)
-    {
+    };
+    if let Err(errors) = compiled {
         for error in &errors {
             report(path, error.span, &DiagView {
                 code: error.code,
@@ -1235,11 +1448,15 @@ fn build_to(path: &Path, out: &Path) -> bool {
         let _ = std::fs::remove_file(&obj);
         return false;
     };
-    let status = Command::new("cc")
-        .arg(&obj)
-        .arg(&runtime)
-        .arg("-o")
-        .arg(out)
+    let mut link = Command::new("cc");
+    if shared {
+        link.arg("-shared");
+    }
+    link.arg(&obj).arg(&runtime).arg("-o").arg(out);
+    for lib in LINK_LIBS.lock().unwrap().iter() {
+        link.arg(format!("-l{lib}"));
+    }
+    let status = link
         .arg("-lpthread")
         .arg("-ldl")
         .arg("-lm")
@@ -1263,6 +1480,7 @@ fn main() -> ExitCode {
     // wherever it appears; the rest keeps the positional layout.
     let mut lang_arg: Option<String> = None;
     let mut dump_mir = false;
+    let mut shared = false;
     let mut args: Vec<String> = Vec::new();
     let mut raw = env::args().skip(1).peekable();
     while let Some(arg) = raw.next() {
@@ -1272,6 +1490,23 @@ fn main() -> ExitCode {
             lang_arg = Some(value.to_string());
         } else if arg == "--dump-mir" {
             dump_mir = true;
+        } else if arg == "--shared" {
+            shared = true;
+        } else if arg == "--c-include" {
+            if let Some(dir) = raw.next() {
+                C_INCLUDE_DIRS.lock().unwrap().push(PathBuf::from(dir));
+            }
+        } else if let Some(value) = arg.strip_prefix("--c-include=") {
+            C_INCLUDE_DIRS
+                .lock()
+                .unwrap()
+                .push(PathBuf::from(value.to_string()));
+        } else if arg == "--link" {
+            if let Some(lib) = raw.next() {
+                LINK_LIBS.lock().unwrap().push(lib);
+            }
+        } else if let Some(value) = arg.strip_prefix("--link=") {
+            LINK_LIBS.lock().unwrap().push(value.to_string());
         } else {
             args.push(arg);
         }
@@ -1311,7 +1546,7 @@ fn main() -> ExitCode {
                 usage();
                 return ExitCode::FAILURE;
             };
-            if build_to(&file, &out) {
+            if build_to(&file, &out, shared) {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::FAILURE
@@ -1319,7 +1554,7 @@ fn main() -> ExitCode {
         }
         "run" => {
             let bin = env::temp_dir().join(format!("eris-run-{}", std::process::id()));
-            if !build_to(&file, &bin) {
+            if !build_to(&file, &bin, false) {
                 return ExitCode::FAILURE;
             }
             // Arguments after the program file reach the program

@@ -31,6 +31,10 @@ pub const EK_ARRAY: u64 = 16;
 pub const EK_ERROR: u64 = 17;
 pub const EK_STRVIEW: u64 = 18;
 pub const EK_HEAP: u64 = 19;
+/// Phase 9: raw bytes with no ownership — raw pointers, `cstr`, and
+/// value types (C structs) stored inline in arrays. The runtime
+/// copies the bytes and never retains or releases through them.
+pub const EK_BLOB: u64 = 20;
 pub const EK_NULLABLE: u64 = 32;
 
 pub fn is_stringy(ty: &Type) -> bool {
@@ -223,6 +227,68 @@ pub fn subst_type_map(ty: &Type, map: &HashMap<String, Type>) -> Type {
         Type::Union(members) => {
             Type::union(members.iter().map(|t| subst_type_map(t, map)).collect())
         }
+        Type::Pointer(inner) => Type::Pointer(Box::new(subst_type_map(inner, map))),
+        Type::ValueStruct(name, fields) => Type::ValueStruct(
+            name.clone(),
+            fields
+                .iter()
+                .map(|(n, t)| (n.clone(), subst_type_map(t, map)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// Phase 9: rewrite nominal references to declared value types
+/// into `Type::ValueStruct` (which carries the resolved fields).
+/// The checker's types already have this form; types resolved from
+/// annotations inside the MIR layer do not, so they are fixed up
+/// with the checker's value-type table.
+pub fn fix_value_types(
+    ty: &Type,
+    value_types: &HashMap<String, Vec<(String, Type)>>,
+) -> Type {
+    match ty {
+        Type::Named(name, args) if args.is_empty() && value_types.contains_key(name) => {
+            Type::ValueStruct(name.clone(), value_types[name].clone())
+        }
+        Type::Array(inner) => {
+            Type::Array(Box::new(fix_value_types(inner, value_types)))
+        }
+        Type::Map(k, v) => Type::Map(
+            Box::new(fix_value_types(k, value_types)),
+            Box::new(fix_value_types(v, value_types)),
+        ),
+        Type::Set(inner) => Type::Set(Box::new(fix_value_types(inner, value_types))),
+        Type::Tuple(items) => Type::Tuple(
+            items.iter().map(|t| fix_value_types(t, value_types)).collect(),
+        ),
+        Type::Function(params, ret) => Type::Function(
+            params.iter().map(|t| fix_value_types(t, value_types)).collect(),
+            Box::new(fix_value_types(ret, value_types)),
+        ),
+        Type::Nullable(inner) => {
+            Type::nullable(fix_value_types(inner, value_types))
+        }
+        Type::Object(fields) => Type::object(
+            fields
+                .iter()
+                .map(|(n, t)| (n.clone(), fix_value_types(t, value_types)))
+                .collect(),
+        ),
+        Type::Union(members) => Type::union(
+            members.iter().map(|t| fix_value_types(t, value_types)).collect(),
+        ),
+        Type::Pointer(inner) => {
+            Type::Pointer(Box::new(fix_value_types(inner, value_types)))
+        }
+        Type::ValueStruct(name, fields) => Type::ValueStruct(
+            name.clone(),
+            fields
+                .iter()
+                .map(|(n, t)| (n.clone(), fix_value_types(t, value_types)))
+                .collect(),
+        ),
         other => other.clone(),
     }
 }
@@ -355,6 +421,11 @@ pub fn resolve_named(
             )
         }
         "Set" => Type::Set(Box::new(resolved.into_iter().next().unwrap_or(Type::Never))),
+        // Phase 9 raw boundary types.
+        "ptr" => Type::Pointer(Box::new(
+            resolved.into_iter().next().unwrap_or(Type::Never),
+        )),
+        "cstr" => Type::CString,
         _ => Type::Named(name.to_string(), resolved),
     }
 }
@@ -394,8 +465,56 @@ pub fn elem_layout(ty: &Type) -> Option<(u64, u64)> {
             let (size, kind) = elem_layout(inner)?;
             (8 + size, kind + EK_NULLABLE)
         }
+        // Phase 9: raw pointers and `cstr` are plain 8-byte slots
+        // with no ownership; value types occupy their C size inline.
+        Type::Pointer(_) | Type::CString => (8, EK_BLOB),
+        Type::ValueStruct(_, fields) => {
+            let (size, _, _) = c_struct_layout(fields)?;
+            (size, EK_BLOB)
+        }
         _ => return None,
     })
+}
+
+/// Phase 9: the C size and natural alignment of a plain-data type
+/// (a value-type field type). Mirrors C on LP64: scalars align to
+/// their size (128-bit integers to 16), pointers to 8, and a nested
+/// value type to its own alignment.
+pub fn c_layout(ty: &Type) -> Option<(u64, u64)> {
+    Some(match ty {
+        Type::Bool | Type::Int8 | Type::UInt8 => (1, 1),
+        Type::Int16 | Type::UInt16 => (2, 2),
+        Type::Int32 | Type::UInt32 | Type::Char32 | Type::Float32 => (4, 4),
+        Type::Int64 | Type::UInt64 | Type::Usize | Type::Float64 => (8, 8),
+        Type::Int128 | Type::UInt128 => (16, 16),
+        Type::Pointer(_) | Type::CString => (8, 8),
+        Type::ValueStruct(_, fields) => {
+            let (size, align, _) = c_struct_layout(fields)?;
+            (size, align)
+        }
+        _ => return None,
+    })
+}
+
+/// Phase 9: the C layout of a field list: each field sits at the
+/// next offset that satisfies its alignment, and the struct's size
+/// is rounded up to its alignment (the largest field alignment).
+/// Returns (size, align, offsets). This is the layout C uses for
+/// the same declaration on LP64, and the header importer verifies
+/// it against libclang's offsets before accepting a struct.
+pub fn c_struct_layout(fields: &[(String, Type)]) -> Option<(u64, u64, Vec<u64>)> {
+    let mut offset = 0u64;
+    let mut align = 1u64;
+    let mut offsets = Vec::with_capacity(fields.len());
+    for (_, field_ty) in fields {
+        let (size, field_align) = c_layout(field_ty)?;
+        align = align.max(field_align);
+        offset = offset.div_ceil(field_align) * field_align;
+        offsets.push(offset);
+        offset += size;
+    }
+    let size = offset.div_ceil(align) * align;
+    Some((size, align, offsets))
 }
 
 /// The static result type of a member access, computed structurally
@@ -488,6 +607,16 @@ pub fn check_supported_type(
                 crate::unsupported(span, &format!("type `{ty}`"))
             }
         }
+        // Phase 9: raw boundary types. A pointer's pointee needs no
+        // layout of its own (the pointer is one word); `cstr` is one
+        // word; a value type checks its fields.
+        Type::Pointer(_) | Type::CString => Ok(()),
+        Type::ValueStruct(_, fields) => {
+            for (_, field_ty) in fields {
+                check_supported_type(field_ty, span, classes, interfaces)?;
+            }
+            Ok(())
+        }
         other => crate::unsupported(span, &format!("type `{other}`")),
     }
 }
@@ -506,6 +635,8 @@ pub fn contains_typevar(ty: &Type) -> bool {
             params.iter().any(contains_typevar) || contains_typevar(ret)
         }
         Type::Named(_, args) => args.iter().any(contains_typevar),
+        Type::Pointer(inner) => contains_typevar(inner),
+        Type::ValueStruct(_, fields) => fields.iter().any(|(_, t)| contains_typevar(t)),
         _ => false,
     }
 }

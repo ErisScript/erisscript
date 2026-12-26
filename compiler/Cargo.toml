@@ -6,6 +6,7 @@ members = [
     "crates/eris-checker",
     "crates/eris-codegen",
     "crates/eris-mir",
+    "crates/eris-cheader",
     "crates/eris-cli",
 ]
 

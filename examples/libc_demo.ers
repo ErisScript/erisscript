@@ -1,0 +1,17 @@
+// Phase 9 (M4): libc through header imports. Functions are
+// imported straight from their C headers - the compiler parses
+// the header with libclang and generates the bindings - and may
+// only be called inside `unsafe {}`, because the call crosses
+// into unchecked C code (SPEC section 6).
+
+import { strlen, strcmp } from "c:string.h";
+import { getpid } from "c:unistd.h";
+import { printf } from "c:stdio.h";
+
+unsafe {
+  console.log(strlen("hello, libc"));
+  console.log(strcmp("abc", "abd") < 0);
+  console.log(getpid() > 0);
+  // Variadic C functions work too, with C's default promotions.
+  printf("printf from C: n=%d s=%s f=%.1f\n", 42, "eris", 2.5);
+}

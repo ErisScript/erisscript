@@ -1,0 +1,3 @@
+c_call_requires_unsafe.check.ers:3:11: error [E3000]: calling a C function is only allowed inside `unsafe {}`; the call crosses into unchecked C code (SPEC §6)
+const n = strlen("abc");
+          ^^^^^^^^^^^^^

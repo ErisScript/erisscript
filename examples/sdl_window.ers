@@ -1,0 +1,26 @@
+// Phase 9 (M4): SDL through a header import. The compiler parses
+// SDL.h with libclang (824 functions, the SDL_Rect/SDL_Point
+// value types, and the SDL_INIT_* constants for SDL2 on this
+// system) and generates the bindings on the fly.
+//
+// Run it (the SDL library must be linked explicitly):
+//   eris run examples/sdl_window.ers --link SDL2
+// On a headless machine, SDL's dummy video driver stands in for
+// a display: SDL_VIDEODRIVER=dummy eris run ...
+
+import { SDL_Init, SDL_CreateWindow, SDL_DestroyWindow, SDL_Quit, SDL_INIT_VIDEO } from "c:SDL.h";
+
+unsafe {
+  const rc = SDL_Init(SDL_INIT_VIDEO);
+  if (rc !== 0) {
+    throw new Error("SDL_Init failed");
+  }
+  const win = SDL_CreateWindow("eris sdl demo", 100, 100, 320, 240, 0);
+  if (win === null) {
+    throw new Error("SDL_CreateWindow failed");
+  }
+  console.log("window created");
+  SDL_DestroyWindow(win);
+  SDL_Quit();
+}
+console.log("sdl ok");

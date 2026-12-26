@@ -1,0 +1,3 @@
+unsafe_required.check.ers:2:10: error [E3000]: dereferencing a raw pointer (`*p`) is only allowed inside `unsafe {}`
+  return *p;
+         ^^

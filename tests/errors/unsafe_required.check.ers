@@ -1,0 +1,3 @@
+function deref(p: ptr<int32>): int32 {
+  return *p;
+}

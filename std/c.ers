@@ -1,0 +1,69 @@
+// std:c — C boundary helpers (SPEC §6, Phase 9).
+//
+// The string boundary, with its lifetime rules:
+//
+// - Passing an ErisScript `string` directly as a `cstr` argument
+//   of a C call (inside `unsafe`) converts it SCOPED: the compiler
+//   materializes a NUL-terminated copy, hands it to the call, and
+//   frees it when the call returns. The pointer is valid only
+//   during that call — C code must not keep it, and the checker
+//   rejects storing the result of a conversion anywhere it could
+//   outlive the call.
+// - When C code needs to keep the string (or the pointer must
+//   outlive one call), use `toCString`: it returns an owned
+//   `CString` buffer. The owner must call `.free()` exactly once;
+//   after `free()` the handle reads as null. A `CString` is a
+//   value type: copying it copies the pointer, not the buffer, so
+//   exactly one copy may free it (the same discipline as a C
+//   `char*`).
+// - `fromCString` copies a NUL-terminated C string into an
+//   ErisScript `string`. It never takes ownership: the C buffer
+//   stays the caller's to free.
+//
+// The `declare function` entries are the standard library's
+// internal native bindings (see std/README.md); they are not a
+// user-facing feature.
+
+declare function _toCstrRaw(s: string): cstr;
+declare function _freeCstr(p: cstr): void;
+declare function _cstrToString(p: cstr): string;
+
+// An owned, NUL-terminated copy of a string, as a value type:
+// the handle is copied by value, the buffer is not.
+export value class CString {
+  // The buffer: a `char*` owned by this handle (null after free).
+  ptr: cstr;
+
+  // Release the buffer. Safe to call more than once; after the
+  // first call the handle reads as null.
+  free(): void {
+    if (this.ptr !== null) {
+      _freeCstr(this.ptr);
+      this.ptr = null;
+    }
+  }
+}
+
+// Copy `s` into a fresh NUL-terminated C buffer. The returned
+// handle owns the buffer: call `.free()` on it exactly once (see
+// the lifetime rules at the top of this module).
+export function toCString(s: string): CString {
+  return { ptr: _toCstrRaw(s) };
+}
+
+// Copy a NUL-terminated C string into an ErisScript string.
+// Does not free or take ownership of the C buffer.
+export function fromCString(p: cstr): string {
+  return _cstrToString(p);
+}
+
+// The length of a NUL-terminated C string, in bytes.
+export function cstrLength(p: cstr): int {
+  let n: int = 0;
+  unsafe {
+    while (p[n] !== 0) {
+      n = n + 1;
+    }
+  }
+  return n;
+}

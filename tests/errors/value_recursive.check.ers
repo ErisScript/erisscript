@@ -1,0 +1,4 @@
+value class Node {
+  next: Node;
+  value: int32;
+}

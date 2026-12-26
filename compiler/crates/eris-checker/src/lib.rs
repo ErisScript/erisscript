@@ -136,6 +136,51 @@ pub struct CheckOutput {
     /// inferred or explicit type arguments in parameter order). Codegen
     /// monomorphises exactly these instantiations.
     pub generic_calls: HashMap<usize, (usize, Vec<Type>)>,
+    /// Phase 9: C functions imported through `c:` headers, keyed by
+    /// the declaration's merged name (`c$<header>$<name>`): the C
+    /// symbol to call and whether it is variadic. Filled from the
+    /// declarations the checker validated; consumed by MIR lowering.
+    pub c_functions: HashMap<String, CFnInfo>,
+    /// Phase 9: value types (`value class` declarations and imported
+    /// C structs), keyed by merged name: their fields in declaration
+    /// order with resolved types. Consumed by MIR lowering/codegen
+    /// for layout and type resolution.
+    pub value_types: HashMap<String, Vec<(String, Type)>>,
+}
+
+/// Phase 9: how one imported C function binds at the C ABI boundary.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CFnInfo {
+    /// The symbol the C linker sees (the C function's own name).
+    pub symbol: String,
+    /// A C variadic (`...`) function: trailing arguments are passed
+    /// with C default argument promotions.
+    pub variadic: bool,
+}
+
+/// Phase 9: C-function facts the CLI learns from libclang that the
+/// generated binding source cannot express (currently just
+/// variadicity), keyed by merged declaration name. The CLI registers
+/// entries while linking `c:` modules, before checking runs.
+static C_FN_REGISTRY: std::sync::Mutex<Option<HashMap<String, bool>>> =
+    std::sync::Mutex::new(None);
+
+/// Register one imported C function's variadicity under its merged
+/// name. Called by the CLI's module linker for `c:` modules.
+pub fn register_c_function(merged_name: &str, variadic: bool) {
+    let mut registry = C_FN_REGISTRY.lock().unwrap();
+    registry
+        .get_or_insert_with(HashMap::new)
+        .insert(merged_name.to_string(), variadic);
+}
+
+fn c_function_variadic(merged_name: &str) -> bool {
+    C_FN_REGISTRY
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|registry| registry.get(merged_name).copied())
+        .unwrap_or(false)
 }
 
 /// The checker's canonical type representation.
@@ -188,6 +233,23 @@ pub enum Type {
     /// A string literal type, from a literal in a type annotation
     /// (`kind: "message"`). Assignable to `string`, and to itself only.
     StrLit(String),
+    /// Phase 9: a raw C pointer, written `ptr<T>`. Carries no
+    /// ownership and no reference counting; only usable inside
+    /// `unsafe {}` blocks and C signatures. `ptr<void>` is the
+    /// opaque pointer (any `ptr<T>` converts to and from it at the
+    /// C boundary).
+    Pointer(Box<Type>),
+    /// Phase 9: a borrowed NUL-terminated C string (`char*` /
+    /// `const char*`), written `cstr`. A raw pointer in disguise:
+    /// no ownership, no length; convert to `string` explicitly
+    /// through `std:c`.
+    CString,
+    /// Phase 9: a value type (`value class` declaration or an
+    /// imported C struct): the type name plus its fields in
+    /// declaration order with resolved types. Stored inline and
+    /// copied by value; fields are plain data only (scalars,
+    /// pointers, `cstr`, other value types) — never heap-owning.
+    ValueStruct(String, Vec<(String, Type)>),
     /// A boolean literal type (`flag: true`).
     BoolLit(bool),
     /// A generic type parameter inside the declaration that introduces
@@ -404,6 +466,9 @@ impl fmt::Display for Type {
             Type::StrLit(value) => write!(f, "\"{value}\""),
             Type::BoolLit(value) => write!(f, "{value}"),
             Type::TypeVar(name) => write!(f, "{name}"),
+            Type::Pointer(inner) => write!(f, "ptr<{inner}>"),
+            Type::CString => write!(f, "cstr"),
+            Type::ValueStruct(name, _) => write!(f, "{name}"),
         }
     }
 }
@@ -426,6 +491,8 @@ pub fn check_with_output(program: &Program) -> CheckOutput {
         errors: checker.errors,
         expr_types: checker.expr_types,
         generic_calls: checker.generic_calls,
+        c_functions: checker.c_functions,
+        value_types: checker.value_types_out,
     }
 }
 
@@ -569,6 +636,30 @@ struct AliasInfo {
     target: TypeExpr,
 }
 
+/// Phase 9: a declared value type (`value class` or imported C
+/// struct). Unlike classes there is no inheritance: the field list
+/// is exactly the declaration's own fields.
+#[derive(Debug, Clone)]
+struct ValueInfo {
+    /// Instance fields in declaration order: (name, type, has_init).
+    fields: Vec<(String, Type, bool)>,
+    /// Instance methods by name.
+    methods: HashMap<String, FnSig>,
+    /// Static methods by name.
+    statics: HashMap<String, FnSig>,
+    /// Static fields: (name, type).
+    static_fields: Vec<(String, Type)>,
+}
+
+/// Phase 9: which boundary a `declare function` binds to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NativeKind {
+    /// A bundled std module's internal binding (runtime symbol).
+    Std,
+    /// An imported C function (C ABI, `c:` header import).
+    C,
+}
+
 #[derive(Debug, Default)]
 struct DeclContext {
     preregistered: HashSet<String>,
@@ -602,6 +693,26 @@ struct Checker {
     // Phase 6 declaration registries.
     class_decls: HashMap<String, eris_parser::ClassDecl>,
     interface_decls: HashMap<String, eris_parser::InterfaceDecl>,
+    // Phase 9 declaration registries.
+    /// `value class` declarations (and imported C structs, which are
+    /// generated as value classes), by merged name.
+    value_decls: HashMap<String, eris_parser::ClassDecl>,
+    /// Built value-type infos (fields/methods/statics), by name.
+    value_infos: HashMap<String, ValueInfo>,
+    /// Value types whose info is currently being built (recursion
+    /// detection: a value type cannot contain itself by value).
+    value_building: HashSet<String>,
+    /// Depth of enclosing `unsafe {}` blocks; raw-pointer
+    /// operations and C calls require depth > 0.
+    unsafe_depth: usize,
+    /// The kind of each `declare function` by name (std-internal or
+    /// imported C), recorded at pre-registration so call sites can
+    /// apply the right rules regardless of declaration order.
+    fn_native_kinds: HashMap<String, NativeKind>,
+    /// Imported C functions validated by this run (see CheckOutput).
+    c_functions: HashMap<String, CFnInfo>,
+    /// Value types validated by this run (see CheckOutput).
+    value_types_out: HashMap<String, Vec<(String, Type)>>,
     classes: HashMap<String, ClassInfo>,
     interfaces: HashMap<String, InterfaceInfo>,
     aliases: HashMap<String, AliasInfo>,
@@ -640,6 +751,13 @@ impl Checker {
             quiet: 0,
             class_decls: HashMap::new(),
             interface_decls: HashMap::new(),
+            value_decls: HashMap::new(),
+            value_infos: HashMap::new(),
+            value_building: HashSet::new(),
+            unsafe_depth: 0,
+            fn_native_kinds: HashMap::new(),
+            c_functions: HashMap::new(),
+            value_types_out: HashMap::new(),
             classes: HashMap::new(),
             interfaces: HashMap::new(),
             aliases: HashMap::new(),
@@ -917,6 +1035,20 @@ impl Checker {
                 }
                 Type::Error
             }
+            // Phase 9: raw C pointer type. The pointee may be any
+            // type (`ptr<void>` is the opaque pointer); the value is
+            // only usable inside `unsafe {}` and C signatures.
+            "ptr" => {
+                let args = self.resolve_args(name, args, 1, span);
+                Type::Pointer(Box::new(args.into_iter().next().unwrap_or(Type::Never)))
+            }
+            // Phase 9: borrowed NUL-terminated C string type.
+            "cstr" => {
+                if !args.is_empty() {
+                    self.error(span, "`cstr` does not take type arguments");
+                }
+                Type::CString
+            }
             _ => {
                 // A type variable currently being substituted (alias
                 // expansion) resolves to the substituted type.
@@ -960,6 +1092,19 @@ impl Checker {
                     self.subst_stack.pop();
                     self.alias_expanding.remove(name);
                     return expanded;
+                }
+                // A declared value type (Phase 9): nominal, no type
+                // arguments; the type carries its resolved fields.
+                if self.value_decls.contains_key(name) {
+                    if !args.is_empty() {
+                        self.error(
+                            span,
+                            format!("value type `{name}` does not take type arguments"),
+                        );
+                    }
+                    if let Some(ty) = self.value_type(name) {
+                        return ty;
+                    }
                 }
                 // A declared class or interface: a nominal type whose
                 // type arguments are checked against the declaration.
@@ -1070,6 +1215,14 @@ impl Checker {
             Type::Union(members) => {
                 Type::union(members.iter().map(|m| Self::subst_type(m, map)).collect())
             }
+            Type::Pointer(inner) => Type::Pointer(Box::new(Self::subst_type(inner, map))),
+            Type::ValueStruct(name, fields) => Type::ValueStruct(
+                name.clone(),
+                fields
+                    .iter()
+                    .map(|(field_name, ty)| (field_name.clone(), Self::subst_type(ty, map)))
+                    .collect(),
+            ),
             other => other.clone(),
         }
     }
@@ -1105,6 +1258,7 @@ impl Checker {
                     let name = class.name.name.clone();
                     if self.class_decls.contains_key(&name)
                         || self.interface_decls.contains_key(&name)
+                        || self.value_decls.contains_key(&name)
                     {
                         self.error(
                             class.name.span,
@@ -1112,12 +1266,17 @@ impl Checker {
                         );
                         continue;
                     }
-                    self.class_decls.insert(name, class.clone());
+                    if class.is_value {
+                        self.value_decls.insert(name, class.clone());
+                    } else {
+                        self.class_decls.insert(name, class.clone());
+                    }
                 }
                 StmtKind::InterfaceDeclaration(interface) => {
                     let name = interface.name.name.clone();
                     if self.class_decls.contains_key(&name)
                         || self.interface_decls.contains_key(&name)
+                        || self.value_decls.contains_key(&name)
                     {
                         self.error(
                             interface.name.span,
@@ -1184,6 +1343,244 @@ impl Checker {
         self.building.remove(name);
         self.interfaces.insert(name.to_string(), info.clone());
         Some(info)
+    }
+
+    /// Phase 9: the info of a value type (`value class` or imported
+    /// C struct). Building resolves the field types; a value type
+    /// that (transitively) contains itself by value is an error —
+    /// its size would be infinite, exactly as in C.
+    fn value_info(&mut self, name: &str) -> Option<ValueInfo> {
+        if let Some(info) = self.value_infos.get(name) {
+            return Some(info.clone());
+        }
+        let decl = self.value_decls.get(name)?.clone();
+        if !self.value_building.insert(name.to_string()) {
+            self.error(
+                decl.name.span,
+                format!(
+                    "value type `{name}` contains itself by value, so its size \
+                     would be infinite; store a `ptr<{name}>` instead"
+                ),
+            );
+            let info = ValueInfo {
+                fields: Vec::new(),
+                methods: HashMap::new(),
+                statics: HashMap::new(),
+                static_fields: Vec::new(),
+            };
+            self.value_infos.insert(name.to_string(), info.clone());
+            return Some(info);
+        }
+        let info = self.build_value(&decl);
+        self.value_building.remove(name);
+        self.value_types_out.insert(
+            name.to_string(),
+            info.fields
+                .iter()
+                .map(|(field_name, ty, _)| (field_name.clone(), ty.clone()))
+                .collect(),
+        );
+        self.value_infos.insert(name.to_string(), info.clone());
+        Some(info)
+    }
+
+    /// Whether a type may appear as a field of a value type: plain
+    /// data only. Anything reference-counted would need copy/release
+    /// logic on every by-value copy, which is exactly what value
+    /// types exist to avoid; C structs agree (their fields are plain
+    /// data or pointers).
+    fn value_field_type_ok(&mut self, ty: &Type) -> bool {
+        match ty {
+            t if t.is_numeric() => true,
+            Type::Bool | Type::BoolLit(_) | Type::Char32 => true,
+            Type::Pointer(_) | Type::CString => true,
+            Type::ValueStruct(name, _) => {
+                let name = name.clone();
+                self.value_info(&name).is_some()
+            }
+            Type::Never => true,
+            _ => false,
+        }
+    }
+
+    fn build_value(&mut self, decl: &eris_parser::ClassDecl) -> ValueInfo {
+        let name = decl.name.name.clone();
+        if decl.extends.is_some() {
+            self.error(
+                decl.name.span,
+                format!(
+                    "value type `{name}` cannot extend anything; value types \
+                     have no inheritance (compose fields instead)"
+                ),
+            );
+        }
+        if !decl.implements.is_empty() {
+            self.error(
+                decl.name.span,
+                format!("value type `{name}` cannot implement interfaces in this version"),
+            );
+        }
+        if !decl.type_params.is_empty() {
+            self.error(
+                decl.name.span,
+                format!(
+                    "value type `{name}` cannot have type parameters in this \
+                     version; declare one value type per element type"
+                ),
+            );
+        }
+        let mut fields: Vec<(String, Type, bool)> = Vec::new();
+        let mut methods: HashMap<String, FnSig> = HashMap::new();
+        let mut statics: HashMap<String, FnSig> = HashMap::new();
+        let mut static_fields: Vec<(String, Type)> = Vec::new();
+        // Pass 1: fields. The `value_building` guard is active
+        // here, so a field that (transitively) contains this type
+        // by value is the genuine infinite-size error.
+        for member in &decl.members {
+            match member {
+                ClassMember::Field { name: field_name, ty, init, optional, is_static, span } => {
+                    let field_ty = match ty {
+                        Some(annotation) => self.resolve_type(annotation),
+                        None => match init {
+                            Some(init) => match &init.kind {
+                                ExprKind::Literal(literal) => self.literal_type(literal),
+                                _ => {
+                                    self.error(
+                                        *span,
+                                        format!(
+                                            "field `{}` of value type `{name}` needs a \
+                                             type annotation",
+                                            field_name.name
+                                        ),
+                                    );
+                                    Type::Never
+                                }
+                            },
+                            None => {
+                                self.error(
+                                    *span,
+                                    format!(
+                                        "field `{}` of value type `{name}` needs a \
+                                         type annotation",
+                                        field_name.name
+                                    ),
+                                );
+                                Type::Never
+                            }
+                        },
+                    };
+                    if *optional {
+                        self.error(
+                            *span,
+                            format!(
+                                "field `{}` of value type `{name}` cannot be optional; \
+                                 wrap the whole value in `T?` instead",
+                                field_name.name
+                            ),
+                        );
+                    }
+                    if !self.value_field_type_ok(&field_ty) {
+                        self.error(
+                            *span,
+                            format!(
+                                "field `{}` of value type `{name}` has type \
+                                 `{field_ty}`, which is reference-counted or \
+                                 managed; value type fields must be plain data \
+                                 (numbers, bool, char32, ptr<T>, cstr, or other \
+                                 value types)",
+                                field_name.name
+                            ),
+                        );
+                    }
+                    if fields.iter().any(|(n, _, _)| n == &field_name.name)
+                        || static_fields.iter().any(|(n, _)| n == &field_name.name)
+                    {
+                        self.error(
+                            *span,
+                            format!("duplicate field `{}` in value type `{name}`", field_name.name),
+                        );
+                    }
+                    if *is_static {
+                        static_fields.push((field_name.name.clone(), field_ty));
+                    } else {
+                        fields.push((field_name.name.clone(), field_ty, init.is_some()));
+                    }
+                }
+                ClassMember::Method { .. } => {}
+            }
+        }
+        // Publish the field layout before resolving method
+        // signatures: a method may take or return this very type
+        // (`add(o: Vec3): Vec3`), which is fine — only by-value
+        // FIELDS are containment.
+        self.value_types_out.insert(
+            name.clone(),
+            fields
+                .iter()
+                .map(|(field_name, ty, _)| (field_name.clone(), ty.clone()))
+                .collect(),
+        );
+        self.value_infos.insert(
+            name.clone(),
+            ValueInfo {
+                fields: fields.clone(),
+                methods: HashMap::new(),
+                statics: HashMap::new(),
+                static_fields: static_fields.clone(),
+            },
+        );
+        // Pass 2: method signatures.
+        for member in &decl.members {
+            match member {
+                ClassMember::Field { .. } => {}
+                ClassMember::Method { function, is_static } => {
+                    let method_name = function
+                        .name
+                        .as_ref()
+                        .map(|n| n.name.clone())
+                        .unwrap_or_default();
+                    if method_name == "constructor" {
+                        self.error(
+                            function.span,
+                            format!(
+                                "value type `{name}` cannot declare a constructor; \
+                                 build values with an object literal or a static \
+                                 factory method"
+                            ),
+                        );
+                        continue;
+                    }
+                    if function.is_async {
+                        self.error(
+                            function.span,
+                            format!(
+                                "method `{method_name}` of value type `{name}` cannot \
+                                 be async in this version"
+                            ),
+                        );
+                    }
+                    let sig = self.method_sig(function);
+                    if *is_static {
+                        statics.insert(method_name, sig);
+                    } else {
+                        methods.insert(method_name, sig);
+                    }
+                }
+            }
+        }
+        ValueInfo { fields, methods, statics, static_fields }
+    }
+
+    /// The `Type` of a value type by name (fields resolved).
+    fn value_type(&mut self, name: &str) -> Option<Type> {
+        let info = self.value_info(name)?;
+        Some(Type::ValueStruct(
+            name.to_string(),
+            info.fields
+                .iter()
+                .map(|(field_name, ty, _)| (field_name.clone(), ty.clone()))
+                .collect(),
+        ))
     }
 
     /// A signature from a method/constructor AST: parameter and return
@@ -1761,6 +2158,30 @@ impl Checker {
             // A view may be copied into an owned string (codegen
             // materialises the copy), as with `s.slice(..)` results.
             (Type::StringView, Type::String) => true,
+            // Phase 9: raw pointers. `null` is a valid pointer;
+            // `ptr<void>` converts to and from every pointer type
+            // (the C `void*` rule — conversions only take effect
+            // inside `unsafe {}`, which is where pointers are used).
+            (Type::Null, Type::Pointer(_)) | (Type::Null, Type::CString) => true,
+            (Type::Pointer(a), Type::Pointer(b)) => {
+                a == b || **a == Type::Void || **b == Type::Void
+            }
+            // A `cstr` is a `char*`: interchangeable with pointers
+            // to bytes and with `ptr<void>`.
+            (Type::CString, Type::Pointer(inner)) => {
+                matches!(&**inner, Type::UInt8 | Type::Int8 | Type::Void)
+            }
+            (Type::Pointer(inner), Type::CString) => {
+                matches!(&**inner, Type::UInt8 | Type::Int8 | Type::Void)
+            }
+            // A string converts to a `cstr` by materialising a
+            // NUL-terminated copy at the boundary (SPEC §6). The
+            // unsafe gate for this conversion lives in
+            // `require_assignable` / the C-call checker, since it is
+            // a property of the context, not of the types.
+            (Type::String, Type::CString)
+            | (Type::StringView, Type::CString)
+            | (Type::StrLit(_), Type::CString) => true,
             (Type::StrLit(_), Type::String) | (Type::StrLit(_), Type::StringView) => true,
             (Type::BoolLit(_), Type::Bool) => true,
             (Type::Object(source_fields), Type::Object(target_fields)) => {
@@ -1984,6 +2405,16 @@ impl Checker {
                 members.iter().any(|member| self.comparable(member, &other))
             }
             (Type::StrLit(_), Type::StrLit(_)) => true,
+            // Phase 9: pointers (and `cstr`) compare against each
+            // other and against `null`, as in C.
+            (Type::Pointer(_), Type::Pointer(_))
+            | (Type::Pointer(_), Type::CString)
+            | (Type::CString, Type::Pointer(_))
+            | (Type::CString, Type::CString)
+            | (Type::Null, Type::Pointer(_))
+            | (Type::Pointer(_), Type::Null)
+            | (Type::Null, Type::CString)
+            | (Type::CString, Type::Null) => true,
             (Type::StrLit(_), Type::String)
             | (Type::String, Type::StrLit(_))
             | (Type::StrLit(_), Type::StringView)
@@ -2015,6 +2446,21 @@ impl Checker {
     }
 
     fn require_assignable(&mut self, source: &Type, target: &Type, span: Span, context: &str) {
+        // Phase 9: materialising a `cstr` from a string creates a
+        // raw pointer; like every raw-pointer operation it belongs
+        // inside `unsafe {}`.
+        if *target == Type::CString
+            && matches!(source, Type::String | Type::StringView | Type::StrLit(_))
+            && self.unsafe_depth == 0
+        {
+            self.error(
+                span,
+                "converting a string to `cstr` creates a raw pointer and is only \
+                 allowed inside `unsafe {}`; inside safe code, keep the value a \
+                 `string` and convert at the C call, or use `std:c`",
+            );
+            return;
+        }
         if !self.is_assignable(source, target) {
             let context =
                 if context.is_empty() { String::new() } else { format!("{context}: ") };
@@ -2060,6 +2506,16 @@ impl Checker {
         for stmt in statements {
             if let StmtKind::FunctionDeclaration(function) = &stmt.kind {
                 if let Some(name) = &function.name {
+                    // Phase 9: remember which boundary each native
+                    // declaration binds to, so call sites apply the
+                    // right rules in any declaration order.
+                    if function.is_native {
+                        if name.name.starts_with("c$") {
+                            self.fn_native_kinds.insert(name.name.clone(), NativeKind::C);
+                        } else if name.name.starts_with("std$") {
+                            self.fn_native_kinds.insert(name.name.clone(), NativeKind::Std);
+                        }
+                    }
                     if context.preregistered.contains(&name.name)
                         || self.lookup_current(&name.name).is_some()
                     {
@@ -2327,7 +2783,16 @@ impl Checker {
                 }
             }
             StmtKind::ClassDeclaration(class) => {
-                self.check_class_decl(class);
+                if class.is_value {
+                    self.check_value_class_decl(class);
+                } else {
+                    self.check_class_decl(class);
+                }
+            }
+            StmtKind::Unsafe(statements) => {
+                self.unsafe_depth += 1;
+                self.check_block(statements);
+                self.unsafe_depth -= 1;
             }
             StmtKind::InterfaceDeclaration(interface) => {
                 // Building the info resolves and validates member types.
@@ -2848,6 +3313,100 @@ impl Checker {
     /// Check a class declaration: field initializers, method and
     /// constructor bodies, `super(...)` discipline, and the
     /// `implements` conformance of the class against its interfaces.
+    /// Phase 9: check a `value class` declaration: field
+    /// initializers (no `this` — a value has no identity while it is
+    /// being built), static initializers, and method bodies with
+    /// `this` bound to the value type. Info (fields and signatures)
+    /// was built by `value_info`, which also reported declaration
+    /// shape errors (inheritance, generics, managed fields).
+    fn check_value_class_decl(&mut self, class: &eris_parser::ClassDecl) {
+        let class_name = class.name.name.clone();
+        let Some(info) = self.value_info(&class_name) else {
+            return;
+        };
+        let this_ty = Type::ValueStruct(
+            class_name.clone(),
+            info.fields
+                .iter()
+                .map(|(field_name, ty, _)| (field_name.clone(), ty.clone()))
+                .collect(),
+        );
+
+        // Field initializers (instance and static).
+        for member in &class.members {
+            if let ClassMember::Field { name, init, is_static, .. } = member {
+                if let Some(init) = init {
+                    let field_ty = if *is_static {
+                        info.static_fields
+                            .iter()
+                            .find(|(n, _)| n == &name.name)
+                            .map(|(_, ty)| ty.clone())
+                    } else {
+                        info.fields
+                            .iter()
+                            .find(|(n, _, _)| n == &name.name)
+                            .map(|(_, ty, _)| ty.clone())
+                    };
+                    match field_ty {
+                        Some(field_ty) => {
+                            let actual = self.check_expr_expected(init, &field_ty);
+                            self.require_assignable(
+                                &actual,
+                                &field_ty,
+                                init.span,
+                                &format!("initializer for field `{}`", name.name),
+                            );
+                        }
+                        None => {
+                            self.check_expr(init);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Method bodies: unannotated first (inference), then
+        // annotated — the same order as classes, minus constructors
+        // (value types have none; `build_value` reported them).
+        let mut methods: Vec<(&Function, bool)> = Vec::new();
+        for member in &class.members {
+            if let ClassMember::Method { function, is_static } = member {
+                if function.name.as_ref().map(|n| n.name.as_str()) == Some("constructor") {
+                    continue;
+                }
+                methods.push((function, *is_static));
+            }
+        }
+        for pass in 0..2 {
+            for (function, is_static) in &methods {
+                let unannotated = function.return_type.is_none();
+                if (pass == 0) != unannotated {
+                    continue;
+                }
+                let function = *function;
+                let is_static = *is_static;
+                if is_static {
+                    self.check_function(function, None, false);
+                } else {
+                    self.pending_this = Some(this_ty.clone());
+                    let final_ty = self.check_function(function, None, false);
+                    self.pending_this = None;
+                    if let Type::Function(_, ret) = final_ty {
+                        let ret = (*ret).clone();
+                        if let Some(mut stored) = self.value_infos.get(&class_name).cloned() {
+                            let method_name =
+                                function.name.as_ref().unwrap().name.clone();
+                            if let Some(sig) = stored.methods.get_mut(&method_name) {
+                                sig.ret = ret;
+                            }
+                            self.value_infos.insert(class_name.clone(), stored);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn check_class_decl(&mut self, class: &eris_parser::ClassDecl) {
         let class_name = class.name.name.clone();
         let Some(info) = self.class_info(&class_name) else {
@@ -3210,6 +3769,10 @@ impl Checker {
         match ty {
             t if t.is_numeric() => true,
             Type::Bool | Type::Char32 | Type::String | Type::Error => true,
+            // Phase 9: raw boundary types are single pointers.
+            Type::Pointer(_) | Type::CString => true,
+            // Phase 9: a value type crosses as one C struct value.
+            Type::ValueStruct(..) => true,
             Type::Array(inner) => self.native_type_ok(inner),
             Type::Map(key, value) => self.native_type_ok(key) && self.native_type_ok(value),
             Type::Set(inner) => self.native_type_ok(inner),
@@ -3233,6 +3796,13 @@ impl Checker {
     /// the function's type.
     fn check_native_declaration(&mut self, function: &Function) {
         let name = function.name.as_ref().unwrap();
+        // Phase 9: declarations in a `c:` header module (merged
+        // names carry the `c$` prefix) are imported C functions,
+        // validated against the C boundary rules instead.
+        if name.name.starts_with("c$") {
+            self.check_c_declaration(function);
+            return;
+        }
         if !name.name.starts_with("std$") {
             self.error(
                 function.span,
@@ -3286,6 +3856,74 @@ impl Checker {
                 }
             }
         }
+    }
+
+    /// Phase 9: whether a type may cross the C ABI boundary in an
+    /// imported function's signature: C scalars, raw pointers,
+    /// `cstr`, value types (C structs), and `void`.
+    fn c_type_ok(&self, ty: &Type) -> bool {
+        match ty {
+            t if t.is_numeric() => true,
+            Type::Bool | Type::Char32 => true,
+            Type::Pointer(_) | Type::CString => true,
+            Type::ValueStruct(..) => true,
+            Type::Never => true,
+            _ => false,
+        }
+    }
+
+    /// Phase 9: validate an imported C function declaration (from a
+    /// `c:` header module) and record how it binds. C declarations
+    /// use only C-boundary types; the recorded symbol is the C name
+    /// (the merged name's suffix), and variadicity comes from the
+    /// CLI's libclang registry (the generated source cannot spell
+    /// it).
+    fn check_c_declaration(&mut self, function: &Function) {
+        let name = function.name.as_ref().unwrap();
+        let merged = name.name.clone();
+        if !function.type_params.is_empty() {
+            self.error(function.span, "C function declarations cannot be generic");
+        }
+        if function.return_type.is_none() {
+            self.error(function.span, "a C function declaration must annotate its return type");
+        } else {
+            let ret = self.resolve_type(function.return_type.as_ref().unwrap());
+            if ret != Type::Void && !self.c_type_ok(&ret) {
+                self.error(
+                    function.span,
+                    format!("type `{ret}` cannot cross the C boundary"),
+                );
+            }
+        }
+        for param in &function.params {
+            if param.rest {
+                self.error(param.span, "C function declarations cannot take rest parameters");
+            }
+            if param.default.is_some() {
+                self.error(param.span, "C function declarations cannot have default values");
+            }
+            match &param.ty {
+                None => {
+                    self.error(param.span, "a C function declaration must annotate every parameter");
+                }
+                Some(annotation) => {
+                    let ty = self.resolve_type(annotation);
+                    if !self.c_type_ok(&ty) {
+                        self.error(
+                            param.span,
+                            format!("type `{ty}` cannot cross the C boundary"),
+                        );
+                    }
+                }
+            }
+        }
+        let symbol = merged
+            .rsplit('$')
+            .next()
+            .unwrap_or(&merged)
+            .to_string();
+        let variadic = c_function_variadic(&merged);
+        self.c_functions.insert(merged, CFnInfo { symbol, variadic });
     }
 
     /// Checks a function declaration or function expression and returns its
@@ -4211,6 +4849,19 @@ impl Checker {
                 Type::String
             }
             ExprKind::Unary { operator, argument } => {
+                // A negated integer literal adapts to the numeric
+                // type its context demands, exactly like the bare
+                // literal does (`const x: int32 = -1`).
+                if *operator == UnaryOperator::Negate {
+                    if let (Some(expected), ExprKind::Literal(Literal::Int(_))) =
+                        (expected, &argument.kind)
+                    {
+                        if expected.is_numeric() {
+                            self.check_expr_expected(argument, expected);
+                            return expected.clone();
+                        }
+                    }
+                }
                 let arg = self.check_expr(argument);
                 self.unary_result(*operator, &arg, expr.span)
             }
@@ -4247,7 +4898,38 @@ impl Checker {
                 } else {
                     self.check_expr(right)
                 };
+                // Phase 9: pointer arithmetic is intercepted before
+                // the numeric rules.
+                if let Some(result) =
+                    self.pointer_binary(*operator, &left_ty, &right_ty, expr.span)
+                {
+                    return result;
+                }
                 self.binary_result(*operator, &left_ty, &right_ty, expr.span)
+            }
+            ExprKind::AddressOf(inner) => self.check_address_of(inner, expr.span),
+            ExprKind::Deref(inner) => {
+                if self.unsafe_depth == 0 {
+                    self.error(
+                        expr.span,
+                        "dereferencing a raw pointer (`*p`) is only allowed inside \
+                         `unsafe {}`",
+                    );
+                }
+                let inner_ty = self.check_expr(inner);
+                match inner_ty {
+                    Type::Pointer(pointee) => *pointee,
+                    Type::CString => Type::UInt8,
+                    Type::Never => Type::Never,
+                    other => {
+                        self.error(
+                            expr.span,
+                            format!("cannot dereference a value of type `{other}`; \
+                                     only `ptr<T>` and `cstr` can be dereferenced"),
+                        );
+                        Type::Never
+                    }
+                }
             }
             ExprKind::Logical { operator, left, right } => {
                 self.check_logical(*operator, left, right, expected, expr.span)
@@ -4314,6 +4996,128 @@ impl Checker {
                 self.error_coded(ident.span, "E3002", vec![("name".to_string(), ident.name.clone())]);
                 Type::Never
             }
+        }
+    }
+
+    /// Phase 9: `&place` — the address of a variable, a field of a
+    /// value type, an array element, or a dereferenced pointer.
+    /// Only inside `unsafe {}`; the pointee must be plain data
+    /// (taking the address of a reference-counted value would expose
+    /// the managed representation, so it is rejected outright).
+    fn check_address_of(&mut self, inner: &Expr, span: Span) -> Type {
+        if self.unsafe_depth == 0 {
+            self.error(
+                span,
+                "taking the address of a value (`&x`) is only allowed inside \
+                 `unsafe {}`",
+            );
+        }
+        // The operand must be a place, not a computed value.
+        fn is_place(expr: &Expr) -> bool {
+            match &expr.kind {
+                ExprKind::Identifier(_)
+                | ExprKind::This
+                | ExprKind::Deref(_) => true,
+                ExprKind::Member { object, .. } => is_place(object),
+                _ => false,
+            }
+        }
+        if !is_place(inner) {
+            self.error(
+                span,
+                "`&` needs a place (a variable, a field, an element, or `*p`), \
+                 not a computed value",
+            );
+            self.check_expr(inner);
+            return Type::Never;
+        }
+        let pointee = self.check_expr(inner);
+        if pointee.is_heap_owning() {
+            self.error(
+                span,
+                format!(
+                    "cannot take the address of a `{pointee}`: it is \
+                     reference-counted, so its storage is managed; copy the \
+                     plain data you need into a value type first"
+                ),
+            );
+            return Type::Never;
+        }
+        // The pointee must have a single C storage slot: a scalar, a
+        // pointer, a `cstr`, or a value type. (Multi-part values
+        // like `str` views have no single address to hand to C.)
+        if !self.value_field_type_ok(&pointee)
+            && !matches!(pointee, Type::Pointer(_) | Type::CString | Type::Never)
+        {
+            self.error(
+                span,
+                format!(
+                    "cannot take the address of a `{pointee}`: only plain data \
+                     (numbers, bool, char32, pointers, `cstr`, value types) has \
+                     a single C address"
+                ),
+            );
+            return Type::Never;
+        }
+        Type::Pointer(Box::new(pointee))
+    }
+
+    /// Phase 9: pointer arithmetic for the Binary arm. Returns
+    /// `Some` when either operand is a raw pointer type.
+    fn pointer_binary(
+        &mut self,
+        operator: BinaryOperator,
+        left: &Type,
+        right: &Type,
+        span: Span,
+    ) -> Option<Type> {
+        let pointerish = |ty: &Type| matches!(ty, Type::Pointer(_) | Type::CString);
+        if !pointerish(left) && !pointerish(right) {
+            return None;
+        }
+        match operator {
+            BinaryOperator::Add | BinaryOperator::Subtract => {
+                if self.unsafe_depth == 0 {
+                    self.error(
+                        span,
+                        "pointer arithmetic is only allowed inside `unsafe {}`",
+                    );
+                }
+                let as_pointer = |ty: &Type| -> Type {
+                    match ty {
+                        Type::CString => Type::Pointer(Box::new(Type::UInt8)),
+                        other => other.clone(),
+                    }
+                };
+                match (left, right) {
+                    (Type::Pointer(_), r) if r.is_integer() => {
+                        Some(as_pointer(left))
+                    }
+                    (l, Type::Pointer(_)) if l.is_integer() && operator == BinaryOperator::Add => {
+                        Some(as_pointer(right))
+                    }
+                    (Type::CString, r) if r.is_integer() => Some(as_pointer(left)),
+                    (l, Type::CString) if l.is_integer() && operator == BinaryOperator::Add => {
+                        Some(as_pointer(right))
+                    }
+                    (Type::Pointer(_), Type::Pointer(_))
+                        if operator == BinaryOperator::Subtract =>
+                    {
+                        Some(Type::Int64)
+                    }
+                    _ => {
+                        self.error(
+                            span,
+                            format!(
+                                "invalid pointer arithmetic: `{left} {} {right}`",
+                                if operator == BinaryOperator::Add { "+" } else { "-" }
+                            ),
+                        );
+                        Some(Type::Never)
+                    }
+                }
+            }
+            _ => None,
         }
     }
 
@@ -4713,6 +5517,95 @@ impl Checker {
             }
             return Type::Map(Box::new(key_ty), Box::new(value_ty));
         }
+        // Phase 9: an object literal against a value type builds the
+        // value. Every field without an initializer must be given;
+        // unknown fields are an error (the shape is fixed, as in C).
+        if let Some(Type::ValueStruct(name, fields)) = expected {
+            let (name, fields) = (name.clone(), fields.clone());
+            let info = self.value_info(&name);
+            let mut seen: HashSet<String> = HashSet::new();
+            for property in properties {
+                match property {
+                    ObjectProperty::KeyValue { key, value } => {
+                        let Some(key_name) = self.object_key_name(key) else {
+                            self.error(key_span(key), "value field names must be plain names");
+                            continue;
+                        };
+                        if !seen.insert(key_name.clone()) {
+                            self.error(
+                                key_span(key),
+                                format!("duplicate field `{key_name}` in the literal"),
+                            );
+                        }
+                        match fields.iter().find(|(n, _)| *n == key_name) {
+                            Some((_, field_ty)) => {
+                                let field_ty = field_ty.clone();
+                                let actual = self.check_expr_expected(value, &field_ty);
+                                self.require_assignable(
+                                    &actual,
+                                    &field_ty,
+                                    value.span,
+                                    &format!("field `{key_name}` of `{name}`"),
+                                );
+                            }
+                            None => {
+                                self.error(
+                                    key_span(key),
+                                    format!("value type `{name}` has no field `{key_name}`"),
+                                );
+                                self.check_expr(value);
+                            }
+                        }
+                    }
+                    ObjectProperty::Shorthand(ident) => {
+                        if !seen.insert(ident.name.clone()) {
+                            self.error(
+                                ident.span,
+                                format!("duplicate field `{}` in the literal", ident.name),
+                            );
+                        }
+                        match fields.iter().find(|(n, _)| *n == ident.name) {
+                            Some((_, field_ty)) => {
+                                let field_ty = field_ty.clone();
+                                let actual = self.check_identifier(ident);
+                                self.require_assignable(
+                                    &actual,
+                                    &field_ty,
+                                    ident.span,
+                                    &format!("field `{}` of `{name}`", ident.name),
+                                );
+                            }
+                            None => {
+                                self.error(
+                                    ident.span,
+                                    format!("value type `{name}` has no field `{}`", ident.name),
+                                );
+                            }
+                        }
+                    }
+                    _ => {
+                        self.error(
+                            span,
+                            "spread and methods are not allowed in a value literal",
+                        );
+                    }
+                }
+            }
+            if let Some(info) = &info {
+                for (field_name, _, has_init) in &info.fields {
+                    if !seen.contains(field_name) && !has_init {
+                        self.error(
+                            span,
+                            format!(
+                                "the literal is missing field `{field_name}` of \
+                                 `{name}`, which has no initializer"
+                            ),
+                        );
+                    }
+                }
+            }
+            return Type::ValueStruct(name, fields);
+        }
 
         let mut expected_named: Option<Type> = None;
         let expected_fields: Option<Vec<(String, Type)>> = match expected {
@@ -5061,6 +5954,31 @@ impl Checker {
 
     fn lvalue_type(&mut self, expr: &Expr, purpose: LvaluePurpose) -> Option<Type> {
         match &expr.kind {
+            // Phase 9: `*p = value` — writing through a raw pointer,
+            // inside `unsafe {}` only.
+            ExprKind::Deref(inner) => {
+                if self.unsafe_depth == 0 {
+                    self.error(
+                        expr.span,
+                        "writing through a raw pointer (`*p = ...`) is only \
+                         allowed inside `unsafe {}`",
+                    );
+                }
+                let inner_ty = self.check_expr(inner);
+                self.expr_types.insert(expr.span.start, inner_ty.clone());
+                match inner_ty {
+                    Type::Pointer(pointee) => Some(*pointee),
+                    Type::CString => Some(Type::UInt8),
+                    Type::Never => Some(Type::Never),
+                    other => {
+                        self.error(
+                            expr.span,
+                            format!("cannot assign through a value of type `{other}`"),
+                        );
+                        None
+                    }
+                }
+            }
             ExprKind::Identifier(ident) => {
                 let symbol = match self.lookup(&ident.name).cloned() {
                     Some(symbol) => symbol,
@@ -5210,7 +6128,10 @@ impl Checker {
         // `Stack.create` — the class name is not a value, so it is
         // resolved here instead of by `check_expr`.
         if let ExprKind::Identifier(ident) = &object.kind {
-            if self.lookup(&ident.name).is_none() && self.class_decls.contains_key(&ident.name) {
+            if self.lookup(&ident.name).is_none()
+                && (self.class_decls.contains_key(&ident.name)
+                    || self.value_decls.contains_key(&ident.name))
+            {
                 let class_name = ident.name.clone();
                 self.expr_types
                     .insert(object.span.start, Type::Named(class_name.clone(), Vec::new()));
@@ -5246,6 +6167,23 @@ impl Checker {
 
     /// The type of a static field or method of a class.
     fn static_member_type(&mut self, class_name: &str, member: &str, span: Span) -> Type {
+        // Phase 9: statics of a value type.
+        if self.value_decls.contains_key(class_name) {
+            let Some(info) = self.value_info(class_name) else {
+                return Type::Never;
+            };
+            if let Some((_, field_ty)) = info.static_fields.iter().find(|(n, _)| n == member) {
+                return field_ty.clone();
+            }
+            if let Some(sig) = info.statics.get(member) {
+                return sig.as_type();
+            }
+            self.error(
+                span,
+                format!("value type `{class_name}` has no static member `{member}`"),
+            );
+            return Type::Never;
+        }
         let Some(info) = self.class_info(class_name) else {
             return Type::Never;
         };
@@ -5400,6 +6338,58 @@ impl Checker {
                     Type::Never
                 }
             }
+            // Phase 9: fields of a value type (methods were resolved
+            // by `method_signature` above).
+            Type::ValueStruct(type_name, fields) => {
+                match fields.iter().find(|(n, _)| n == name) {
+                    Some((_, field_ty)) => field_ty.clone(),
+                    None => {
+                        // A static member reached through an instance.
+                        if let Some(info) = self.value_infos.get(type_name) {
+                            if info.statics.contains_key(name)
+                                || info.static_fields.iter().any(|(n, _)| n == name)
+                            {
+                                self.error(
+                                    span,
+                                    format!(
+                                        "`{name}` is a static member of value type \
+                                         `{type_name}`; access it through the type \
+                                         name as `{type_name}.{name}`"
+                                    ),
+                                );
+                                return Type::Never;
+                            }
+                        }
+                        self.unknown_member(ty, name, span)
+                    }
+                }
+            }
+            // Phase 9: field access through a pointer to a value
+            // type — the C `->` — inside `unsafe {}` only.
+            Type::Pointer(inner) => {
+                if self.unsafe_depth == 0 {
+                    self.error(
+                        span,
+                        "accessing a field through a raw pointer is only allowed \
+                         inside `unsafe {}`",
+                    );
+                }
+                match &**inner {
+                    Type::ValueStruct(_, fields) => {
+                        match fields.iter().find(|(n, _)| n == name) {
+                            Some((_, field_ty)) => field_ty.clone(),
+                            None => self.unknown_member(ty, name, span),
+                        }
+                    }
+                    _ => {
+                        self.error(
+                            span,
+                            format!("cannot access field `{name}` through `{ty}`"),
+                        );
+                        Type::Never
+                    }
+                }
+            }
             Type::String | Type::StringView => {
                 if name == "length" {
                     Type::Int64
@@ -5449,6 +6439,39 @@ impl Checker {
     ) -> Type {
         match ty {
             Type::Never => Type::Never,
+            // Phase 9: indexing a raw pointer (`p[i]`) or a `cstr`
+            // (byte access) — `unsafe {}` only, no bounds checks,
+            // exactly as in C.
+            Type::Pointer(inner) => {
+                if self.unsafe_depth == 0 {
+                    self.error(
+                        span,
+                        "indexing a raw pointer is only allowed inside `unsafe {}`",
+                    );
+                }
+                if !index_ty.is_integer() && *index_ty != Type::Never {
+                    self.error(
+                        span,
+                        format!("pointer index must be an integer, found `{index_ty}`"),
+                    );
+                }
+                (**inner).clone()
+            }
+            Type::CString => {
+                if self.unsafe_depth == 0 {
+                    self.error(
+                        span,
+                        "indexing a `cstr` is only allowed inside `unsafe {}`",
+                    );
+                }
+                if !index_ty.is_integer() && *index_ty != Type::Never {
+                    self.error(
+                        span,
+                        format!("`cstr` index must be an integer, found `{index_ty}`"),
+                    );
+                }
+                Type::UInt8
+            }
             Type::Array(inner) => {
                 if !index_ty.is_integer() && *index_ty != Type::Never {
                     self.error(
@@ -5554,6 +6577,13 @@ impl Checker {
         let req = |ty: Type| (ty, false, false);
         let opt = |ty: Type| (ty, true, false);
         match ty {
+            // Phase 9: methods declared on a value type (info is
+            // built when the type is resolved, so it is present).
+            Type::ValueStruct(type_name, _) => self
+                .value_infos
+                .get(type_name)
+                .and_then(|info| info.methods.get(name))
+                .cloned(),
             // Phase 8: channels. `receive` returns a promise for the
             // next value (`T?` — null once closed and drained).
             Type::Named(named, args) if named == "Channel" && args.len() == 1 => {
@@ -6226,6 +7256,11 @@ impl Checker {
                             vec![("found".to_string(), sig.as_type().to_string())],
                         );
                     }
+                    // Phase 9: calls to imported C functions follow
+                    // the C boundary rules, not the ordinary ones.
+                    if self.fn_native_kinds.get(&ident.name) == Some(&NativeKind::C) {
+                        return self.check_c_call(&ident.name, &sig, arguments, span);
+                    }
                     self.validate_arguments(&sig, arguments, span);
                     return sig.call_ret();
                 }
@@ -6248,13 +7283,39 @@ impl Checker {
         {
             if let ExprKind::Identifier(object_ident) = &object.kind {
                 if self.lookup(&object_ident.name).is_none()
-                    && self.class_decls.contains_key(&object_ident.name)
+                    && (self.class_decls.contains_key(&object_ident.name)
+                        || self.value_decls.contains_key(&object_ident.name))
                 {
                     let class_name = object_ident.name.clone();
                     self.expr_types.insert(
                         object.span.start,
                         Type::Named(class_name.clone(), Vec::new()),
                     );
+                    // Phase 9: statics of a value type resolve the
+                    // same way.
+                    if self.value_decls.contains_key(&class_name) {
+                        let info = self.value_info(&class_name);
+                        match info.and_then(|info| info.statics.get(&name.name).cloned()) {
+                            Some(sig) => {
+                                self.expr_types.insert(callee.span.start, sig.as_type());
+                                self.validate_arguments(&sig, arguments, span);
+                                return sig.call_ret();
+                            }
+                            None => {
+                                self.error(
+                                    callee.span,
+                                    format!(
+                                        "value type `{class_name}` has no static method `{}`",
+                                        name.name
+                                    ),
+                                );
+                                for argument in arguments {
+                                    self.check_argument_plain(argument);
+                                }
+                                return Type::Never;
+                            }
+                        }
+                    }
                     let info = self.class_info(&class_name);
                     match info.and_then(|info| info.statics.get(&name.name).cloned()) {
                         Some(sig) => {
@@ -6627,6 +7688,114 @@ impl Checker {
             || (*expected == Type::String && *actual == Type::StringView)
     }
 
+    /// Phase 9: check a call to an imported C function. C calls
+    /// live inside `unsafe {}` and follow C's own argument rules
+    /// (SPEC §6: inside the boundary zone, the boundary is C):
+    /// integer/float arguments convert between numeric types the
+    /// way C converts them, strings materialise as `cstr`, and
+    /// pointers convert freely. Variadic functions (per the
+    /// libclang registry) accept extra arguments of promotable
+    /// types.
+    fn check_c_call(
+        &mut self,
+        merged_name: &str,
+        sig: &FnSig,
+        arguments: &[CallArgument],
+        span: Span,
+    ) -> Type {
+        if self.unsafe_depth == 0 {
+            self.error(
+                span,
+                "calling a C function is only allowed inside `unsafe {}`; \
+                 the call crosses into unchecked C code (SPEC §6)",
+            );
+        }
+        let variadic = self
+            .c_functions
+            .get(merged_name)
+            .map(|info| info.variadic)
+            .unwrap_or(false);
+        let fixed = sig.params.len();
+        if arguments.len() < fixed {
+            self.error_coded(span, "E3004", vec![
+                ("expected".to_string(), fixed.to_string()),
+                ("found".to_string(), arguments.len().to_string()),
+            ]);
+        }
+        if arguments.len() > fixed && !variadic {
+            self.error_coded(span, "E3005", vec![
+                ("expected".to_string(), fixed.to_string()),
+                ("found".to_string(), arguments.len().to_string()),
+            ]);
+        }
+        for (index, argument) in arguments.iter().enumerate() {
+            let expr = match argument {
+                CallArgument::Expression(expr) => expr,
+                CallArgument::Spread(expr) => {
+                    self.check_expr(expr);
+                    self.error(expr.span, "spread arguments cannot cross into C");
+                    continue;
+                }
+            };
+            if index < fixed {
+                let param = &sig.params[index];
+                let actual = self.check_expr_expected(expr, &param.ty);
+                if !self.c_arg_assignable(&actual, &param.ty) {
+                    self.error_coded(expr.span, "E3001", vec![
+                        ("context".to_string(), "argument: ".to_string()),
+                        ("expected".to_string(), param.ty.to_string()),
+                        ("found".to_string(), actual.to_string()),
+                    ]);
+                }
+            } else {
+                // Variadic tail: C default promotions apply at code
+                // generation; the value must be of a promotable kind.
+                let actual = self.check_expr(expr);
+                let promotable = actual.is_numeric()
+                    || actual == Type::Bool
+                    || matches!(
+                        actual,
+                        Type::Pointer(_)
+                            | Type::CString
+                            | Type::String
+                            | Type::StringView
+                            | Type::StrLit(_)
+                            | Type::ValueStruct(..)
+                            | Type::Null
+                            | Type::Never
+                    );
+                if !promotable {
+                    self.error(
+                        expr.span,
+                        format!(
+                            "a variadic C argument must be a number, bool, string, \
+                             pointer, or value type, found `{actual}`"
+                        ),
+                    );
+                }
+            }
+        }
+        sig.call_ret()
+    }
+
+    /// Whether a value may be passed for a C parameter of the given
+    /// type, under C's implicit conversion rules.
+    fn c_arg_assignable(&mut self, source: &Type, target: &Type) -> bool {
+        if self.is_assignable(source, target) {
+            return true;
+        }
+        match (source, target) {
+            // C converts between arithmetic types implicitly.
+            (s, t) if s.is_numeric() && t.is_numeric() => true,
+            (Type::Bool, t) if t.is_numeric() => true,
+            // Pointers convert freely at the boundary (the caller is
+            // inside `unsafe {}` and vouches for the pointee).
+            (Type::Pointer(_), Type::Pointer(_)) => true,
+            (Type::Pointer(_), Type::CString) | (Type::CString, Type::Pointer(_)) => true,
+            _ => false,
+        }
+    }
+
     fn validate_arguments(
         &mut self,
         sig: &FnSig,
@@ -6938,6 +8107,24 @@ impl Checker {
     ) -> Type {
         let args: &[CallArgument] = arguments.unwrap_or(&[]);
         if let ExprKind::Identifier(ident) = &callee.kind {
+            // Phase 9: value types are built with object literals,
+            // not `new` (they have no constructor and no identity).
+            if self.value_decls.contains_key(&ident.name)
+                && self.lookup(&ident.name).is_none()
+            {
+                self.error(
+                    span,
+                    format!(
+                        "`{}` is a value type; build it with an object literal \
+                         (`const v: {} = {{ ... }}`), not with `new`",
+                        ident.name, ident.name
+                    ),
+                );
+                for argument in args {
+                    self.check_argument_plain(argument);
+                }
+                return self.value_type(&ident.name).unwrap_or(Type::Never);
+            }
             match ident.name.as_str() {
                 "Channel" if !self.class_decls.contains_key("Channel")
                     && !self.interface_decls.contains_key("Channel") =>

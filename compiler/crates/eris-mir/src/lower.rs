@@ -655,6 +655,10 @@ pub struct Lowerer<'a> {
     program: &'a Program,
     expr_types: &'a HashMap<usize, Type>,
     generic_calls: &'a HashMap<usize, (usize, Vec<Type>)>,
+    /// Phase 9: the checker's C-function table (merged name ->
+    /// symbol/variadic) and value-type table (name -> fields).
+    c_functions: &'a HashMap<String, eris_checker::CFnInfo>,
+    value_types: &'a HashMap<String, Vec<(String, Type)>>,
     // Declaration tables under construction.
     fn_decls: Vec<MirFnDecl>,
     decl_by_span: HashMap<usize, usize>,
@@ -696,6 +700,8 @@ impl<'a> Lowerer<'a> {
             program,
             expr_types: &check.expr_types,
             generic_calls: &check.generic_calls,
+            c_functions: &check.c_functions,
+            value_types: &check.value_types,
             fn_decls: Vec::new(),
             decl_by_span: HashMap::new(),
             classes: Vec::new(),
@@ -723,16 +729,42 @@ impl<'a> Lowerer<'a> {
         self.expr_types.get(&expr.span.start).cloned().unwrap_or(Type::Never)
     }
 
+    /// Resolve a function AST node to its declaration index.
+    /// `decl_by_span` alone is not enough: span starts collide
+    /// across module files (every file's offsets start at 0), and
+    /// with generated C-header modules in the program (hundreds of
+    /// declarations at dense offsets) a collision is guaranteed.
+    /// Confirm the candidate by name — names in the merged program
+    /// are module-prefixed, hence unique per scope — and fall back
+    /// to a name+span search.
+    fn decl_for_fn(&self, f: &Function) -> Option<usize> {
+        let want = f.name.as_ref().map(|n| n.name.as_str());
+        if let Some(&idx) = self.decl_by_span.get(&f.span.start) {
+            if self.fn_decls[idx].name.as_deref() == want {
+                return Some(idx);
+            }
+        }
+        self.fn_decls
+            .iter()
+            .position(|d| d.name.as_deref() == want && d.span.start == f.span.start)
+    }
+
     fn alias_map(&self) -> HashMap<String, &TypeAlias> {
         self.aliases.iter().map(|a| (a.name.name.clone(), a)).collect()
     }
 
     fn resolve_type(&self, ty: &TypeExpr) -> Type {
-        resolve_type_expr_as(ty, &self.alias_map(), &HashMap::new())
+        crate::types::fix_value_types(
+            &resolve_type_expr_as(ty, &self.alias_map(), &HashMap::new()),
+            self.value_types,
+        )
     }
 
     fn resolve_type_subst(&self, ty: &TypeExpr, subst: &HashMap<String, Type>) -> Type {
-        resolve_type_expr_as(ty, &self.alias_map(), subst)
+        crate::types::fix_value_types(
+            &resolve_type_expr_as(ty, &self.alias_map(), subst),
+            self.value_types,
+        )
     }
 
     fn class_names(&self) -> HashMap<String, ()> {
@@ -938,8 +970,9 @@ impl<'a> Lowerer<'a> {
         for stmt in &program.body {
             if let StmtKind::FunctionDeclaration(f) = &stmt.kind {
                 if let Some(name) = &f.name {
-                    let idx = self.decl_by_span[&f.span.start];
-                    self.program_fns.insert(name.name.clone(), idx);
+                    if let Some(idx) = self.decl_for_fn(f) {
+                        self.program_fns.insert(name.name.clone(), idx);
+                    }
                 }
             }
         }
@@ -955,6 +988,7 @@ impl<'a> Lowerer<'a> {
                 self.transcribe_class(decl);
             }
             StmtKind::Block(body) => self.transcribe_stmts(body),
+            StmtKind::Unsafe(body) => self.transcribe_stmts(body),
             StmtKind::If { consequent, alternate, .. } => {
                 self.transcribe_stmt(consequent);
                 if let Some(alternate) = alternate {
@@ -1037,6 +1071,7 @@ impl<'a> Lowerer<'a> {
             implements: decl.implements.clone(),
             members,
             span: decl.span,
+            is_value: decl.is_value,
             ctor_init: None,
         });
     }
@@ -1718,7 +1753,7 @@ impl<'a> Lowerer<'a> {
         for s in stmts {
             if let StmtKind::FunctionDeclaration(f) = &s.kind {
                 if let Some(name) = &f.name {
-                    if let Some(&decl) = self.decl_by_span.get(&f.span.start) {
+                    if let Some(decl) = self.decl_for_fn(f) {
                         b.fn_scopes.last_mut().unwrap().insert(name.name.clone(), decl);
                     }
                 }
@@ -1767,7 +1802,7 @@ impl<'a> Lowerer<'a> {
                 Ok(())
             }
             StmtKind::FunctionDeclaration(f) => {
-                let Some(&decl_idx) = self.decl_by_span.get(&f.span.start) else {
+                let Some(decl_idx) = self.decl_for_fn(f) else {
                     return Ok(());
                 };
                 let body_id = self.fn_decls[decl_idx]
@@ -1842,6 +1877,9 @@ impl<'a> Lowerer<'a> {
                 self.gen_switch(b, discriminant, cases, s.span)
             }
             StmtKind::Block(stmts) => self.block(b, stmts),
+            // Phase 9: `unsafe {}` is a plain block for lowering —
+            // the boundary discipline is the checker's.
+            StmtKind::Unsafe(stmts) => self.block(b, stmts),
         }
     }
 
@@ -3090,7 +3128,31 @@ impl<'a> Lowerer<'a> {
                     return Err(MirError::msg(e.span, "`this` is not available here"));
                 };
                 let ty = b.local_ty(local);
+                // Phase 9: inside a value type's method, `this` is
+                // stored as a pointer to the value; using `this` as
+                // a value loads the value itself.
+                if let Type::Pointer(inner) = &ty {
+                    if matches!(&**inner, Type::ValueStruct(..)) {
+                        let expected = self.expr_ty(e);
+                        if matches!(expected, Type::ValueStruct(..)) {
+                            let p = b.produce(&ty, MirOp::Copy(local), e.span);
+                            let v = b.produce(
+                                &expected,
+                                MirOp::DerefLoad { ptr: p },
+                                e.span,
+                            );
+                            return Ok((v, expected));
+                        }
+                    }
+                }
                 let v = b.produce(&ty, MirOp::Copy(local), e.span);
+                Ok((v, ty))
+            }
+            ExprKind::AddressOf(inner) => self.gen_address_of(b, inner, e),
+            ExprKind::Deref(inner) => {
+                let (ptr, _) = self.expr(b, inner)?;
+                let ty = self.expr_ty(e);
+                let v = b.produce(&ty, MirOp::DerefLoad { ptr }, e.span);
                 Ok((v, ty))
             }
             ExprKind::Super => Err(MirError::msg(
@@ -3419,6 +3481,102 @@ impl<'a> Lowerer<'a> {
             UpdateOperator::Increment => 1,
             UpdateOperator::Decrement => -1,
         };
+        // Phase 9: `++`/`--` through raw pointers and value places.
+        match &argument.kind {
+            ExprKind::Deref(inner) => {
+                let (ptr, _) = self.expr(b, inner)?;
+                let ty = self.expr_ty(argument);
+                let old = b.produce(&ty, MirOp::DerefLoad { ptr }, span);
+                let new = b.produce_reg(&ty, MirOp::Bump { src: old, delta }, span, false);
+                b.consume_temp(new);
+                b.emit(MirStmtKind::Op(MirOp::DerefStore { ptr, value: new }), span);
+                return Ok(if prefix { (new, ty) } else { (old, ty) });
+            }
+            ExprKind::Member { object, property, optional: false } => {
+                let obj_ty = self.place_object_ty(b, object);
+                if matches!(obj_ty, Type::ValueStruct(..)) {
+                    let (root, steps, field_ty) = self.expr_place(b, argument)?;
+                    let old = b.produce(
+                        &field_ty,
+                        MirOp::PlaceLoad { root: root.clone(), steps: steps.clone() },
+                        span,
+                    );
+                    let new = b.produce_reg(
+                        &field_ty,
+                        MirOp::Bump { src: old, delta },
+                        span,
+                        false,
+                    );
+                    b.consume_temp(new);
+                    b.emit(
+                        MirStmtKind::Op(MirOp::PlaceStore { root, steps, value: new }),
+                        span,
+                    );
+                    return Ok(if prefix { (new, field_ty) } else { (old, field_ty) });
+                }
+                if matches!(obj_ty, Type::Pointer(_)) {
+                    let (ptr, _) = self.expr(b, object)?;
+                    match property {
+                        MemberProperty::Identifier(name) => {
+                            let field_ty = self.place_field_ty(b, &obj_ty, property, span);
+                            let name = name.name.clone();
+                            let old = b.produce(
+                                &field_ty,
+                                MirOp::PtrFieldGet { ptr, name: name.clone() },
+                                span,
+                            );
+                            let new = b.produce_reg(
+                                &field_ty,
+                                MirOp::Bump { src: old, delta },
+                                span,
+                                false,
+                            );
+                            b.consume_temp(new);
+                            b.emit(
+                                MirStmtKind::Op(MirOp::PtrFieldSet { ptr, name, value: new }),
+                                span,
+                            );
+                            return Ok(if prefix { (new, field_ty) } else { (old, field_ty) });
+                        }
+                        MemberProperty::Computed(index) => {
+                            let Type::Pointer(pointee) = &obj_ty else {
+                                unreachable!()
+                            };
+                            let pointee = (**pointee).clone();
+                            let (idx, _) = self.expr(b, index)?;
+                            let elem_ptr = b.produce(
+                                &obj_ty,
+                                MirOp::PtrAdd {
+                                    ptr,
+                                    offset: idx,
+                                    pointee: pointee.clone(),
+                                    subtract: false,
+                                },
+                                span,
+                            );
+                            let old = b.produce(
+                                &pointee,
+                                MirOp::DerefLoad { ptr: elem_ptr },
+                                span,
+                            );
+                            let new = b.produce_reg(
+                                &pointee,
+                                MirOp::Bump { src: old, delta },
+                                span,
+                                false,
+                            );
+                            b.consume_temp(new);
+                            b.emit(
+                                MirStmtKind::Op(MirOp::DerefStore { ptr: elem_ptr, value: new }),
+                                span,
+                            );
+                            return Ok(if prefix { (new, pointee) } else { (old, pointee) });
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
         match &argument.kind {
             ExprKind::Identifier(ident) => {
                 // Top-level variables are globals, not body locals.
@@ -3562,7 +3720,49 @@ impl<'a> Lowerer<'a> {
         }
         let (l, lty) = self.expr(b, left)?;
         let (r, rty) = self.expr(b, right)?;
-        let result_ty = binary_result_ty(operator, &lty, &rty);
+        // Phase 9: pointer arithmetic scales by the pointee size;
+        // pointer difference and comparisons go through the
+        // ordinary Binary op with pointer operands (code generation
+        // handles them), typed by the checker.
+        let pointerish = |ty: &Type| matches!(ty, Type::Pointer(_) | Type::CString);
+        if matches!(operator, BinaryOperator::Add | BinaryOperator::Subtract)
+            && (pointerish(&lty) || pointerish(&rty))
+            && !(pointerish(&lty) && pointerish(&rty))
+        {
+            let (ptr, offset, ptr_ty, pointee) = if pointerish(&lty) {
+                let pointee = match &lty {
+                    Type::Pointer(inner) => (**inner).clone(),
+                    _ => Type::UInt8,
+                };
+                (l, r, lty.clone(), pointee)
+            } else {
+                let pointee = match &rty {
+                    Type::Pointer(inner) => (**inner).clone(),
+                    _ => Type::UInt8,
+                };
+                (r, l, rty.clone(), pointee)
+            };
+            let result_ty = match &ptr_ty {
+                Type::CString => Type::Pointer(Box::new(Type::UInt8)),
+                other => other.clone(),
+            };
+            let v = b.produce(
+                &result_ty,
+                MirOp::PtrAdd {
+                    ptr,
+                    offset,
+                    pointee,
+                    subtract: operator == BinaryOperator::Subtract,
+                },
+                span,
+            );
+            return Ok((v, result_ty));
+        }
+        let result_ty = if pointerish(&lty) || pointerish(&rty) {
+            self.expr_ty(e)
+        } else {
+            binary_result_ty(operator, &lty, &rty)
+        };
         let v = b.produce(
             &result_ty,
             MirOp::Binary { op: operator, l, r },
@@ -3898,6 +4098,196 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// Phase 9: resolve an expression to the *place* it denotes —
+    /// the storage a value type lives in — for `&place`, field
+    /// stores through nested values, and method calls on nested
+    /// values. Returns the place root, the steps from the root to
+    /// the value, and the value's type. Only expressions the
+    /// Phase 9: the type of a member-access object, resolved
+    /// structurally (locals, globals, `this`, and field/index
+    /// chains). The checker's span-keyed type map cannot be used
+    /// for this: `a`, `a.b` and `a.b.c` all share one span start,
+    /// so the map holds the OUTERMOST expression's type at that
+    /// key. Returns `Type::Never` when the shape is not one a
+    /// place can start from (calls, `new`, …), in which case the
+    /// generic paths handle the expression.
+    fn place_object_ty(&self, b: &BodyB<'a>, object: &Expr) -> Type {
+        match &object.kind {
+            ExprKind::Identifier(ident) => {
+                if let Some(var) = b.lookup_var(&ident.name) {
+                    b.local_ty(var)
+                } else if let Some(g) = self.globals.iter().find(|g| g.name == ident.name) {
+                    g.ty.clone()
+                } else {
+                    Type::Never
+                }
+            }
+            ExprKind::This => b
+                .this_local
+                .map(|id| b.local_ty(id))
+                .unwrap_or(Type::Never),
+            ExprKind::Deref(_) => Type::Pointer(Box::new(Type::Never)),
+            ExprKind::Member { object: inner, property, optional: false } => {
+                let base = self.place_object_ty(b, inner);
+                self.place_field_ty(b, &base, property, object.span)
+            }
+            _ => Type::Never,
+        }
+    }
+
+    /// Phase 9: the type of `base.property` / `base[index]` for
+    /// place purposes (see `place_object_ty`).
+    fn place_field_ty(
+        &self,
+        b: &BodyB<'a>,
+        base: &Type,
+        property: &MemberProperty,
+        span: Span,
+    ) -> Type {
+        match property {
+            MemberProperty::Identifier(name) => {
+                let struct_fields = match base {
+                    Type::ValueStruct(_, fields) => Some(fields),
+                    Type::Pointer(inner) => match &**inner {
+                        Type::ValueStruct(_, fields) => Some(fields),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(fields) = struct_fields {
+                    return fields
+                        .iter()
+                        .find(|(n, _)| n == &name.name)
+                        .map(|(_, t)| t.clone())
+                        .unwrap_or(Type::Never);
+                }
+                match base {
+                    Type::ValueStruct(..) | Type::Pointer(_) | Type::CString => {
+                        Type::Never
+                    }
+                    _ => self
+                        .named_field_ty(b, base, &name.name, span)
+                        .unwrap_or(Type::Never),
+                }
+            }
+            MemberProperty::Computed(_) => match base {
+                Type::Array(elem) => (**elem).clone(),
+                Type::Pointer(inner) => (**inner).clone(),
+                Type::CString => Type::UInt8,
+                _ => Type::Never,
+            },
+        }
+    }
+
+    /// checker accepted as places reach here.
+    fn expr_place(
+        &mut self,
+        b: &mut BodyB<'a>,
+        e: &'a Expr,
+    ) -> LResult<(MirPlaceRoot, Vec<MirPlaceStep>, Type)> {
+        match &e.kind {
+            ExprKind::Identifier(ident) => {
+                if let Some(local) = b.lookup_var(&ident.name) {
+                    if b.locals[local].kind == LocalKind::Cell {
+                        return Err(MirError::msg(
+                            e.span,
+                            format!(
+                                "cannot take the address of `{}`: it is captured \
+                                 by a closure, so it lives in a heap cell; copy it \
+                                 to a plain variable first",
+                                ident.name
+                            ),
+                        ));
+                    }
+                    let ty = b.local_ty(local);
+                    return Ok((MirPlaceRoot::Local(local), Vec::new(), ty));
+                }
+                if let Some(g) = self.globals.iter().find(|g| g.name == ident.name) {
+                    let ty = g.ty.clone();
+                    return Ok((MirPlaceRoot::Global(ident.name.clone()), Vec::new(), ty));
+                }
+                Err(MirError::msg(
+                    e.span,
+                    format!("`{}` does not denote a place", ident.name),
+                ))
+            }
+            ExprKind::This => {
+                let Some(this_local) = b.this_local else {
+                    return Err(MirError::msg(e.span, "`this` is not available here"));
+                };
+                // For a class, the place is the object (addressed
+                // through the `this` pointer); for a value method,
+                // the pointed-to value. Either way the place's type
+                // is the object/value type, not the pointer.
+                let ty = match b.local_ty(this_local) {
+                    Type::Pointer(inner) => (*inner).clone(),
+                    other => other,
+                };
+                Ok((MirPlaceRoot::This, Vec::new(), ty))
+            }
+            ExprKind::Deref(inner) => {
+                let (ptr, ptr_ty) = self.expr(b, inner)?;
+                let ty = match &ptr_ty {
+                    Type::Pointer(inner) => (**inner).clone(),
+                    Type::CString => Type::UInt8,
+                    _ => self.expr_ty(e),
+                };
+                Ok((MirPlaceRoot::Deref(ptr), Vec::new(), ty))
+            }
+            ExprKind::Member { object, property, optional: false } => {
+                let (root, mut steps, obj_ty) = self.expr_place(b, object)?;
+                match property {
+                    MemberProperty::Identifier(name) => {
+                        let field_ty = match &obj_ty {
+                            Type::ValueStruct(_, fields) => fields
+                                .iter()
+                                .find(|(n, _)| n == &name.name)
+                                .map(|(_, t)| t.clone()),
+                            Type::Named(..) | Type::Object(_) | Type::Tuple(_) => {
+                                Some(self.named_field_ty(b, &obj_ty, &name.name, e.span)?)
+                            }
+                            _ => None,
+                        };
+                        let Some(field_ty) = field_ty else {
+                            return Err(MirError::unsupported(
+                                e.span,
+                                "a place through this member",
+                            ));
+                        };
+                        steps.push(MirPlaceStep::Field(name.name.clone()));
+                        Ok((root, steps, field_ty))
+                    }
+                    MemberProperty::Computed(index) => {
+                        let Type::Array(elem) = &obj_ty else {
+                            return Err(MirError::unsupported(
+                                e.span,
+                                "a place through this index",
+                            ));
+                        };
+                        let elem = (**elem).clone();
+                        let (idx, _) = self.expr(b, index)?;
+                        steps.push(MirPlaceStep::Index(idx));
+                        Ok((root, steps, elem))
+                    }
+                }
+            }
+            _ => Err(MirError::unsupported(e.span, "address of this expression")),
+        }
+    }
+
+    /// Phase 9: `&place`.
+    fn gen_address_of(
+        &mut self,
+        b: &mut BodyB<'a>,
+        inner: &'a Expr,
+        e: &'a Expr,
+    ) -> LResult<(LocalId, Type)> {
+        let (root, steps, pointee) = self.expr_place(b, inner)?;
+        let ty = Type::Pointer(Box::new(pointee.clone()));
+        let v = b.produce(&ty, MirOp::AddrOf { root, steps, pointee }, e.span);
+        Ok((v, ty))
+    }
+
     fn gen_assignment(
         &mut self,
         b: &mut BodyB<'a>,
@@ -4026,9 +4416,256 @@ impl<'a> Lowerer<'a> {
                 }
             }
             ExprKind::Member { object, property, optional: false } => {
+                // Phase 9: assignments through value types and raw
+                // pointers go through places / pointer ops — the
+                // generic path would store into a detached copy.
+                let obj_ty = self.place_object_ty(b, object);
+                if matches!(
+                    obj_ty,
+                    Type::ValueStruct(..) | Type::Pointer(_) | Type::CString
+                ) {
+                    return self.gen_place_assignment(b, operator, target, value, span);
+                }
                 self.gen_member_assignment(b, operator, object, property, value, span)
             }
+            ExprKind::Deref(inner) => {
+                // Phase 9: `*p = value` and compound forms.
+                let (ptr, _) = self.expr(b, inner)?;
+                let pointee = self.expr_ty(target);
+                match operator {
+                    Assign => {
+                        let (v, _) = self.expr(b, value)?;
+                        let v = self.convert(b, v, &pointee, span);
+                        b.consume_temp(v);
+                        b.emit(
+                            MirStmtKind::Op(MirOp::DerefStore { ptr, value: v }),
+                            span,
+                        );
+                        let result = b.produce(&pointee, MirOp::DerefLoad { ptr }, span);
+                        Ok((result, pointee))
+                    }
+                    _ => {
+                        let old = b.produce(&pointee, MirOp::DerefLoad { ptr }, span);
+                        let (v, _) = self.expr(b, value)?;
+                        let result = b.produce_reg(
+                            &pointee,
+                            MirOp::Compound {
+                                op: operator,
+                                cur: old,
+                                value: v,
+                                target: pointee.clone(),
+                            },
+                            span,
+                            false,
+                        );
+                        b.consume_temp(result);
+                        b.emit(
+                            MirStmtKind::Op(MirOp::DerefStore { ptr, value: result }),
+                            span,
+                        );
+                        b.consume_temp(old);
+                        b.emit(MirStmtKind::Release(old), span);
+                        let result = b.produce(&pointee, MirOp::DerefLoad { ptr }, span);
+                        Ok((result, pointee))
+                    }
+                }
+            }
             _ => Err(MirError::unsupported(span, "assignment to this target")),
+        }
+    }
+
+    /// Phase 9: assignment whose target is a member of a value type
+    /// or of a raw pointer's pointee: `v.field = x`, `arr[i].field
+    /// = x`, `p.field = x`, `p[i] = x`, `cs[i] = x`, and the
+    /// compound forms.
+    fn gen_place_assignment(
+        &mut self,
+        b: &mut BodyB<'a>,
+        operator: AssignmentOperator,
+        target: &'a Expr,
+        value: &'a Expr,
+        span: Span,
+    ) -> LResult<(LocalId, Type)> {
+        use AssignmentOperator::*;
+        let ExprKind::Member { object, property, .. } = &target.kind else {
+            unreachable!()
+        };
+        let obj_ty = self.place_object_ty(b, object);
+        // Through a raw pointer: `p.field` / `p[i]`.
+        if matches!(obj_ty, Type::Pointer(_) | Type::CString) {
+            let (ptr, _) = self.expr(b, object)?;
+            let pointee = match &obj_ty {
+                Type::Pointer(inner) => (**inner).clone(),
+                _ => Type::UInt8,
+            };
+            match property {
+                MemberProperty::Identifier(name) => {
+                    let field_ty = self.place_field_ty(b, &obj_ty, property, span);
+                    let name = name.name.clone();
+                    match operator {
+                        Assign => {
+                            let (v, _) = self.expr(b, value)?;
+                            let v = self.convert(b, v, &field_ty, span);
+                            b.consume_temp(v);
+                            b.emit(
+                                MirStmtKind::Op(MirOp::PtrFieldSet {
+                                    ptr,
+                                    name: name.clone(),
+                                    value: v,
+                                }),
+                                span,
+                            );
+                            let result = b.produce(
+                                &field_ty,
+                                MirOp::PtrFieldGet { ptr, name },
+                                span,
+                            );
+                            return Ok((result, field_ty));
+                        }
+                        _ => {
+                            let old = b.produce(
+                                &field_ty,
+                                MirOp::PtrFieldGet { ptr, name: name.clone() },
+                                span,
+                            );
+                            let (v, _) = self.expr(b, value)?;
+                            let result = b.produce_reg(
+                                &field_ty,
+                                MirOp::Compound {
+                                    op: operator,
+                                    cur: old,
+                                    value: v,
+                                    target: field_ty.clone(),
+                                },
+                                span,
+                                false,
+                            );
+                            b.consume_temp(result);
+                            b.emit(
+                                MirStmtKind::Op(MirOp::PtrFieldSet {
+                                    ptr,
+                                    name,
+                                    value: result,
+                                }),
+                                span,
+                            );
+                            return Ok((result, field_ty));
+                        }
+                    }
+                }
+                MemberProperty::Computed(index) => {
+                    let (idx, _) = self.expr(b, index)?;
+                    let elem_ptr = b.produce(
+                        &obj_ty,
+                        MirOp::PtrAdd {
+                            ptr,
+                            offset: idx,
+                            pointee: pointee.clone(),
+                            subtract: false,
+                        },
+                        span,
+                    );
+                    match operator {
+                        Assign => {
+                            let (v, _) = self.expr(b, value)?;
+                            let v = self.convert(b, v, &pointee, span);
+                            b.consume_temp(v);
+                            b.emit(
+                                MirStmtKind::Op(MirOp::DerefStore { ptr: elem_ptr, value: v }),
+                                span,
+                            );
+                            let result =
+                                b.produce(&pointee, MirOp::DerefLoad { ptr: elem_ptr }, span);
+                            return Ok((result, pointee));
+                        }
+                        _ => {
+                            let old = b.produce(
+                                &pointee,
+                                MirOp::DerefLoad { ptr: elem_ptr },
+                                span,
+                            );
+                            let (v, _) = self.expr(b, value)?;
+                            let result = b.produce_reg(
+                                &pointee,
+                                MirOp::Compound {
+                                    op: operator,
+                                    cur: old,
+                                    value: v,
+                                    target: pointee.clone(),
+                                },
+                                span,
+                                false,
+                            );
+                            b.consume_temp(result);
+                            b.emit(
+                                MirStmtKind::Op(MirOp::DerefStore { ptr: elem_ptr, value: result }),
+                                span,
+                            );
+                            return Ok((result, pointee));
+                        }
+                    }
+                }
+            }
+        }
+        // Through a value type: resolve the target's place.
+        let (root, steps, field_ty) = self.expr_place(b, target)?;
+        match operator {
+            Assign => {
+                let (v, _) = self.expr(b, value)?;
+                let v = self.convert(b, v, &field_ty, span);
+                b.consume_temp(v);
+                b.emit(
+                    MirStmtKind::Op(MirOp::PlaceStore {
+                        root: root.clone(),
+                        steps: steps.clone(),
+                        value: v,
+                    }),
+                    span,
+                );
+                let result = b.produce(
+                    &field_ty,
+                    MirOp::PlaceLoad { root, steps },
+                    span,
+                );
+                Ok((result, field_ty))
+            }
+            _ => {
+                // A compound update of a shared global place takes
+                // the global's guard, like a plain global update.
+                let guard = match &root {
+                    MirPlaceRoot::Global(name) => {
+                        b.emit(MirStmtKind::GuardGlobal(name.clone()), span);
+                        true
+                    }
+                    _ => false,
+                };
+                let old = b.produce(
+                    &field_ty,
+                    MirOp::PlaceLoad { root: root.clone(), steps: steps.clone() },
+                    span,
+                );
+                let (v, _) = self.expr(b, value)?;
+                let result = b.produce_reg(
+                    &field_ty,
+                    MirOp::Compound {
+                        op: operator,
+                        cur: old,
+                        value: v,
+                        target: field_ty.clone(),
+                    },
+                    span,
+                    false,
+                );
+                b.consume_temp(result);
+                b.emit(
+                    MirStmtKind::Op(MirOp::PlaceStore { root, steps, value: result }),
+                    span,
+                );
+                if guard {
+                    b.unguard(span);
+                }
+                Ok((result, field_ty))
+            }
         }
     }
 
@@ -4637,6 +5274,14 @@ impl<'a> Lowerer<'a> {
                     return ty;
                 }
                 match obj_ty {
+                    // Phase 9: a value type's field type comes from
+                    // the type itself (the span-keyed map cannot be
+                    // trusted at a member chain's shared span start).
+                    Type::ValueStruct(_, fields) => fields
+                        .iter()
+                        .find(|(n, _)| n == &name.name)
+                        .map(|(_, t)| t.clone())
+                        .unwrap_or_else(|| self.expr_ty(e)),
                     Type::Object(_) | Type::Tuple(_) | Type::Named(..) => {
                         if let Ok(ty) = self.named_field_ty(b, obj_ty, &name.name, e.span) {
                             return ty;
@@ -4757,6 +5402,46 @@ impl<'a> Lowerer<'a> {
             }
         }
         let (obj, obj_ty) = self.expr(b, object)?;
+        // Phase 9: member access through a raw pointer — field
+        // reads go through the pointer; indexing is load-through-
+        // arithmetic (`p[i]` is `*(p + i)`).
+        if matches!(obj_ty, Type::Pointer(_) | Type::CString) && !optional {
+            // The result type is resolved structurally: the
+            // span-keyed type map holds the outermost expression's
+            // type at a member chain's shared span start.
+            let result_ty = self.place_field_ty(b, &obj_ty, property, span);
+            match property {
+                MemberProperty::Identifier(prop) => {
+                    return Ok(b.produce(
+                        &result_ty,
+                        MirOp::PtrFieldGet { ptr: obj, name: prop.name.clone() },
+                        span,
+                    ));
+                }
+                MemberProperty::Computed(index) => {
+                    let pointee = match &obj_ty {
+                        Type::Pointer(inner) => (**inner).clone(),
+                        _ => Type::UInt8,
+                    };
+                    let (idx, _) = self.expr(b, index)?;
+                    let elem_ptr = b.produce(
+                        &obj_ty,
+                        MirOp::PtrAdd {
+                            ptr: obj,
+                            offset: idx,
+                            pointee,
+                            subtract: false,
+                        },
+                        span,
+                    );
+                    return Ok(b.produce(
+                        &result_ty,
+                        MirOp::DerefLoad { ptr: elem_ptr },
+                        span,
+                    ));
+                }
+            }
+        }
         if optional {
             let Type::Nullable(inner) = &obj_ty else {
                 let ty = self.member_get_ty(b, &obj_ty, property, e);
@@ -5042,6 +5727,11 @@ impl<'a> Lowerer<'a> {
                 self.decl_ret_ty(decl, &subst)
             })
             .unwrap_or_else(|| self.expr_ty(e));
+        // Phase 9: an imported C function calls its C symbol.
+        if self.c_functions.contains_key(&ident.name) {
+            let v = b.produce(&ty, MirOp::CallC { decl, args }, span);
+            return Ok((v, ty));
+        }
         let v = b.produce(&ty, MirOp::CallPlain { decl, args }, span);
         Ok((v, ty))
     }
@@ -5216,6 +5906,34 @@ impl<'a> Lowerer<'a> {
                     span,
                     format!("class `{}` has no static method `{method_name}`", ns.name),
                 ));
+            }
+        }
+        // Phase 9: a method call on a value type goes through the
+        // value's place — the method receives the storage address,
+        // so mutations land in the original storage, not a copy.
+        // (A `this` receiver inside a value method has pointer
+        // type; its place root is the dereferenced pointer.)
+        {
+            let receiver_ty = self.place_object_ty(b, object);
+            let is_value_receiver = matches!(receiver_ty, Type::ValueStruct(..));
+            let is_pointer_receiver = matches!(&receiver_ty, Type::Pointer(inner) if matches!(&**inner, Type::ValueStruct(..)));
+            if (is_value_receiver || is_pointer_receiver) && !optional {
+                let (root, steps) = if is_pointer_receiver {
+                    // `p.method()`: the place is the pointee.
+                    let (ptr, _) = self.expr(b, object)?;
+                    (MirPlaceRoot::Deref(ptr), Vec::new())
+                } else {
+                    let (root, steps, _) = self.expr_place(b, object)?;
+                    (root, steps)
+                };
+                let args = self.eval_call_args(b, arguments)?;
+                let ty = self.expr_ty(e);
+                let v = b.produce(
+                    &ty,
+                    MirOp::PlaceCall { root, steps, name: method_name.clone(), args },
+                    span,
+                );
+                return Ok((v, ty));
             }
         }
         let (obj, obj_ty) = self.expr(b, object)?;
@@ -5508,6 +6226,48 @@ impl<'a> Lowerer<'a> {
                     }
                     t => t.clone(),
                 };
+                for (_, value) in &fields {
+                    b.consume_temp(*value);
+                }
+                let v = b.produce(
+                    &target,
+                    MirOp::ObjectLiteral { target: target.clone(), fields },
+                    span,
+                );
+                Ok((v, target))
+            }
+            // Phase 9: a value type is built by an object literal
+            // against its annotation. Fields the literal omits take
+            // their declared initializers, spliced in here.
+            Type::ValueStruct(name, _) => {
+                let mut fields = self.collect_literal_fields(b, properties, span)?;
+                if let Some(&class_idx) = self.class_by_name.get(name.as_str()) {
+                    let members = self.classes[class_idx].members.clone();
+                    for member in &members {
+                        if let MirMember::Field {
+                            name: field_name,
+                            init: Some(init_body),
+                            is_static: false,
+                            ..
+                        } = member
+                        {
+                            if fields.iter().any(|(n, _)| n == field_name) {
+                                continue;
+                            }
+                            let value_ty = self
+                                .bodies[*init_body]
+                                .as_ref()
+                                .and_then(|body| body.result_ty.clone())
+                                .unwrap_or(Type::Never);
+                            let value = b.produce(
+                                &value_ty,
+                                MirOp::Splice { body: *init_body },
+                                span,
+                            );
+                            fields.push((field_name.clone(), value));
+                        }
+                    }
+                }
                 for (_, value) in &fields {
                     b.consume_temp(*value);
                 }
@@ -5891,7 +6651,7 @@ impl<'a> Lowerer<'a> {
             ClassMember::Method { function, is_static: false }
                 if function.name.as_ref().map(|n| n.name.as_str()) == Some("constructor") =>
             {
-                self.decl_by_span.get(&function.span.start).copied()
+                self.decl_for_fn(function)
             }
             _ => None,
         });
@@ -6082,7 +6842,7 @@ impl<'a> Lowerer<'a> {
             match &stmt.kind {
                 StmtKind::FunctionDeclaration(f) => {
                     if f.type_params.is_empty() && !f.is_native {
-                        if let Some(&decl_idx) = self.decl_by_span.get(&f.span.start) {
+                        if let Some(decl_idx) = self.decl_for_fn(f) {
                             b.emit(MirStmtKind::Op(MirOp::GenFnBody { decl: decl_idx }), stmt.span);
                         }
                     }
@@ -6181,9 +6941,14 @@ pub fn lower_program(
         }
     }
     // Field initializers, then constructor init bodies, per class.
+    // Value types have no constructors (Phase 9), so no ctor init
+    // body is built for them; their field initializers are spliced
+    // into object literals instead.
     for class_idx in 0..l.classes.len() {
         l.build_field_inits(class_idx).map_err(|e| vec![e])?;
-        l.build_ctor_init(class_idx).map_err(|e| vec![e])?;
+        if !l.classes[class_idx].is_value {
+            l.build_ctor_init(class_idx).map_err(|e| vec![e])?;
+        }
     }
     // Function and method bodies.
     for decl_idx in 0..l.fn_decls.len() {
@@ -6202,10 +6967,22 @@ pub fn lower_program(
                     tp.push(t.name.clone());
                 }
             }
-            let this_ty = Type::Named(
-                class_name.clone(),
-                class.type_params.iter().map(|n| Type::TypeVar(n.clone())).collect(),
-            );
+            // Phase 9: a value type's methods receive `this` as a
+            // pointer to the value's storage (the value itself has
+            // no identity to point at).
+            let this_ty = if class.is_value {
+                let fields = l
+                    .value_types
+                    .get(&class_name)
+                    .cloned()
+                    .unwrap_or_default();
+                Type::Pointer(Box::new(Type::ValueStruct(class_name.clone(), fields)))
+            } else {
+                Type::Named(
+                    class_name.clone(),
+                    class.type_params.iter().map(|n| Type::TypeVar(n.clone())).collect(),
+                )
+            };
             l.build_fn_body(
                 body_id,
                 FnBodySpec {
@@ -6289,6 +7066,8 @@ pub fn lower_program(
         main: l.main_placeholder,
         globals: l.globals,
         shared_statics: Vec::new(),
+        c_functions: l.c_functions.clone(),
+        value_types: l.value_types.clone(),
     };
     // Phase 8: mark task-shared globals/statics, then rewrite every
     // async body into its resumable (split-at-await) form.

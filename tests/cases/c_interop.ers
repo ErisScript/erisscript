@@ -1,0 +1,56 @@
+// Phase 9: C interoperability - libc functions imported from
+// their headers, raw pointers inside `unsafe {}`, and the std:c
+// string boundary helpers. Safe code cannot touch any of this.
+
+import { strlen, strcmp } from "c:string.h";
+import { malloc, free, div } from "c:stdlib.h";
+import { getpid } from "c:unistd.h";
+import { toCString, fromCString, cstrLength } from "std:c";
+
+unsafe {
+  // Strings convert to NUL-terminated form for the call only.
+  console.log(strlen("hello, libc"));
+  console.log(strcmp("abc", "abd") < 0);
+  console.log(getpid() > 0);
+
+  // Raw memory: malloc'd storage through pointer arithmetic,
+  // indexing, dereference, and stores.
+  const buf = malloc(16);
+  const p: ptr<int32> = buf;
+  p[0] = 111;
+  p[1] = 222;
+  console.log(p[0] + p[1]);
+  const q = p + 1;
+  console.log(*q);
+  *q = 5;
+  console.log(p[1]);
+  free(buf);
+
+  // A C struct returned by value (div_t { int quot; int rem; }):
+  // the SysV integer packing is applied at the boundary.
+  const d = div(17, 5);
+  console.log(d.quot);
+  console.log(d.rem);
+
+  // Address-of and dereference on a value type.
+  const v: Vec2 = { x: 3, y: 4 };
+  const pv = &v;
+  console.log(pv.x + pv.y);
+  pv.y = 40;
+  console.log(v.y);
+}
+
+value class Vec2 {
+  x: int32;
+  y: int32;
+}
+
+// std:c owned conversions: the buffer outlives one call, and the
+// owner frees it exactly once.
+const cs = toCString("owned c string");
+console.log(cstrLength(cs.ptr));
+unsafe {
+  console.log(fromCString(cs.ptr));
+}
+cs.free();
+console.log(cs.ptr === null);

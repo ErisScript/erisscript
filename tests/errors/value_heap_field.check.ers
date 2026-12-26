@@ -1,0 +1,3 @@
+value class Bad {
+  name: string;
+}
