@@ -1,0 +1,31 @@
+// Bug 1 repro (Claude handover): capturing a C-style for-loop variable
+// in a closure must work, with JS per-iteration binding semantics.
+const a = [1, 2, 3, 4];
+for (let i = 0; i < 3; i++) { console.log(a.filter(x => x > i)); }
+
+const fs: (() => int)[] = [];
+for (let i = 0; i < 3; i++) { fs.push(() => i); }
+console.log(fs.map(f => f()));
+
+// A mutation of the loop variable inside the body is visible to that
+// iteration's closures, but the increment operates on the next
+// iteration's binding (JS semantics): iteration 1 sets i = 50, so the
+// copied value becomes 51 and the loop ends.
+const hs: (() => int)[] = [];
+for (let i = 0; i < 3; i++) {
+  hs.push(() => i);
+  if (i === 1) { i = 50; }
+}
+console.log(hs.map(f => f()));
+
+// A closure that mutates the loop variable mutates only its own
+// iteration's binding.
+const inc: (() => int)[] = [];
+for (let i = 0; i < 2; i++) {
+  inc.push(() => { i = i + 100; return i; });
+}
+const inc0 = inc[0];
+const inc1 = inc[1];
+console.log(inc0());
+console.log(inc0());
+console.log(inc1());

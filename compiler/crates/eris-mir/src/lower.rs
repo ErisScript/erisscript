@@ -80,9 +80,7 @@ fn collect_declared_names(stmts: &[Stmt], out: &mut std::collections::HashSet<St
                     collect_declared_names(std::slice::from_ref(alternate.as_ref()), out);
                 }
             }
-            StmtKind::While { body, .. }
-            | StmtKind::DoWhile { body, .. }
-            | StmtKind::For { body, .. } => {
+            StmtKind::While { body, .. } | StmtKind::DoWhile { body, .. } => {
                 collect_declared_names(std::slice::from_ref(body.as_ref()), out)
             }
             StmtKind::ForEach { head, body, .. } => {
@@ -2747,8 +2745,33 @@ impl<'a> Lowerer<'a> {
                 }
             }
         }
+        // JS: `let`/`const` in a for head create a FRESH binding per
+        // iteration. For head variables that are boxed (captured by a
+        // closure), collect their locals now: the loop tail rebinds
+        // each one (copy the value out, release the old cell, declare
+        // a fresh cell, store the value) so closures created in an
+        // iteration keep that iteration's cell, while the update
+        // expression runs on the next iteration's binding — exactly
+        // the JS evaluation order.
+        let mut rebind_vars: Vec<LocalId> = Vec::new();
+        if let Some(ForInit::VariableDeclaration(decl)) = init {
+            let mut names = std::collections::HashSet::new();
+            for declarator in &decl.declarations {
+                collect_pattern_names(&declarator.pattern, &mut names);
+            }
+            for name in names {
+                if let Some(id) = b.lookup_var(&name) {
+                    if b.locals[id as usize].kind == LocalKind::Cell {
+                        rebind_vars.push(id);
+                    }
+                }
+            }
+            rebind_vars.sort_unstable();
+            rebind_vars.dedup();
+        }
         let cond_bb = b.new_block();
         let body_bb = b.new_block();
+        let rebind_bb = b.new_block();
         let update_bb = b.new_block();
         let end_bb = b.new_block();
         b.goto(cond_bb, span);
@@ -2768,7 +2791,7 @@ impl<'a> Lowerer<'a> {
         b.switch_to(body_bb);
         b.loops.push(LoopB {
             break_b: end_bb,
-            continue_b: update_bb,
+            continue_b: rebind_bb,
             var_depth: b.scopes.len(),
             temp_mark: b.temp_marks.last().copied().unwrap_or(0),
             is_switch: false,
@@ -2776,6 +2799,19 @@ impl<'a> Lowerer<'a> {
         let result = self.stmt(b, body);
         b.loops.pop();
         result?;
+        b.goto(rebind_bb, span);
+        b.switch_to(rebind_bb);
+        // Per-iteration rebind of boxed head variables (see above).
+        // The copy retains the value out of the old cell before the
+        // release, so a heap value survives the cell swap; closures
+        // of this iteration hold their own reference to the old cell.
+        for var in rebind_vars {
+            let ty = b.local_ty(var).clone();
+            let tmp = b.produce(&ty, MirOp::Copy(var), span);
+            b.emit(MirStmtKind::Release(var), span);
+            b.emit(MirStmtKind::DeclareLocal(var), span);
+            self.store_local(b, var, tmp, span);
+        }
         b.goto(update_bb, span);
         b.switch_to(update_bb);
         if let Some(update) = update {
