@@ -1160,6 +1160,14 @@ struct BodyB<'a> {
     /// Phase 8: per-block innermost-try landing snapshot, parallel
     /// to `blocks`; maintained by `emit`/`set_term`.
     block_landing: Vec<Option<BlockId>>,
+    /// Set by statement positions whose value is discarded (an
+    /// expression statement, a `for` init/update) when the statement
+    /// expression is directly an assignment. `gen_assignment` takes
+    /// (clears) it on entry, so it applies only to that outermost
+    /// assignment, never to assignments nested inside its
+    /// sub-expressions; the member-assignment lowering then skips
+    /// producing the assignment's result value.
+    discard_result: bool,
 }
 
 fn zero_span() -> Span {
@@ -1196,6 +1204,7 @@ impl<'a> BodyB<'a> {
             decl: None,
             is_async: false,
             block_landing: vec![None],
+            discard_result: false,
         }
     }
 
@@ -1792,7 +1801,12 @@ impl<'a> Lowerer<'a> {
         match &s.kind {
             StmtKind::Empty => Ok(()),
             StmtKind::Expression(e) => {
-                self.expr(b, e)?;
+                let discard = self.begin_discard(b, e);
+                let result = self.expr(b, e);
+                if discard {
+                    b.discard_result = false;
+                }
+                result?;
                 Ok(())
             }
             StmtKind::VariableDeclaration(decl) => {
@@ -2471,6 +2485,22 @@ impl<'a> Lowerer<'a> {
         Ok(result)
     }
 
+    /// Arm the discard flag (see `BodyB::discard_result`) for an
+    /// expression evaluated in a position that discards its value,
+    /// when the expression is directly an assignment. Returns
+    /// whether the flag was set; the caller clears it once the
+    /// evaluation finishes. Nested assignments never see the flag:
+    /// `gen_assignment` takes it on entry, before any sub-expression
+    /// is evaluated.
+    fn begin_discard(&self, b: &mut BodyB<'a>, e: &'a Expr) -> bool {
+        if matches!(e.kind, ExprKind::Assignment { .. }) {
+            b.discard_result = true;
+            true
+        } else {
+            false
+        }
+    }
+
     fn gen_if(
         &mut self,
         b: &mut BodyB<'a>,
@@ -2557,7 +2587,12 @@ impl<'a> Lowerer<'a> {
                     }
                 }
                 ForInit::Expression(e) => {
-                    self.expr_releasing(b, e)?;
+                    let discard = self.begin_discard(b, e);
+                    let result = self.expr_releasing(b, e);
+                    if discard {
+                        b.discard_result = false;
+                    }
+                    result?;
                 }
             }
         }
@@ -2593,7 +2628,12 @@ impl<'a> Lowerer<'a> {
         b.goto(update_bb, span);
         b.switch_to(update_bb);
         if let Some(update) = update {
-            self.expr_releasing(b, update)?;
+            let discard = self.begin_discard(b, update);
+            let result = self.expr_releasing(b, update);
+            if discard {
+                b.discard_result = false;
+            }
+            result?;
         }
         b.goto(cond_bb, span);
         b.switch_to(end_bb);
@@ -4297,6 +4337,9 @@ impl<'a> Lowerer<'a> {
         span: Span,
     ) -> LResult<(LocalId, Type)> {
         use AssignmentOperator::*;
+        // Take the discard flag before evaluating anything: it
+        // belongs to this assignment alone (see `begin_discard`).
+        let discard = std::mem::take(&mut b.discard_result);
         match &target.kind {
             ExprKind::Identifier(ident) => {
                 if b.lookup_var(&ident.name).is_none()
@@ -4426,7 +4469,7 @@ impl<'a> Lowerer<'a> {
                 ) {
                     return self.gen_place_assignment(b, operator, target, value, span);
                 }
-                self.gen_member_assignment(b, operator, object, property, value, span)
+                self.gen_member_assignment(b, operator, object, property, value, span, discard)
             }
             ExprKind::Deref(inner) => {
                 // Phase 9: `*p = value` and compound forms.
@@ -4677,6 +4720,7 @@ impl<'a> Lowerer<'a> {
         property: &'a MemberProperty,
         value: &'a Expr,
         span: Span,
+        discard: bool,
     ) -> LResult<(LocalId, Type)> {
         use AssignmentOperator::*;
         match property {
@@ -4702,6 +4746,17 @@ impl<'a> Lowerer<'a> {
                                     span,
                                 );
                                 b.consume_temp(v);
+                                if discard {
+                                    // The assignment's value is
+                                    // discarded by the caller: skip
+                                    // the reload that would produce
+                                    // it (a retain the statement
+                                    // frame would only release).
+                                    // `v` is returned unconsumed-by-
+                                    // anyone; it was consumed by the
+                                    // store above.
+                                    return Ok((v, elem));
+                                }
                                 let result = b.produce(
                                     &elem,
                                     MirOp::LoadElement {
@@ -4746,6 +4801,13 @@ impl<'a> Lowerer<'a> {
                                 );
                                 b.consume_temp(joined);
                                 b.emit(MirStmtKind::Release(old), span);
+                                if discard {
+                                    // See the `Assign` arm: no
+                                    // result reload in discard
+                                    // position.
+                                    b.unguard(span);
+                                    return Ok((joined, elem));
+                                }
                                 let result = b.produce(
                                     &elem,
                                     MirOp::LoadElement {
@@ -4796,6 +4858,13 @@ impl<'a> Lowerer<'a> {
                                 );
                                 b.consume_temp(result);
                                 b.emit(MirStmtKind::Release(old), span);
+                                if discard {
+                                    // See the `Assign` arm: no
+                                    // result reload in discard
+                                    // position.
+                                    b.unguard(span);
+                                    return Ok((result, elem));
+                                }
                                 let result = b.produce(
                                     &elem,
                                     MirOp::LoadElement {

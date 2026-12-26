@@ -1321,12 +1321,12 @@ pub unsafe extern "C" fn eris_str_split(
         let mut buf = [0u8; 4];
         for c in s.chars() {
             let part = unsafe { string_from_str(c.encode_utf8(&mut buf)) };
-            unsafe { array_push_ptr(arr, part) };
+            unsafe { array_push_ptr_fresh(arr, part) };
         }
     } else {
         for part in s.split(sep) {
             let obj = unsafe { string_from_str(part) };
-            unsafe { array_push_ptr(arr, obj) };
+            unsafe { array_push_ptr_fresh(arr, obj) };
         }
     }
     arr
@@ -1480,18 +1480,20 @@ unsafe fn array_grow(arr: *mut u8) {
     let esize = unsafe { read_u64(arr, ARR_ESIZE) } as usize;
     let new_cap = if cap == 0 { 4 } else { cap * 2 };
     let new_layout = std::alloc::Layout::from_size_align(esize * new_cap, 8).unwrap();
-    let new_data = unsafe { std::alloc::alloc(new_layout) };
+    let old_data = unsafe { read_ptr(arr, ARR_DATA) };
+    // `realloc` extends the buffer in place when the allocator can,
+    // instead of the alloc + copy + dealloc this used to do on every
+    // growth; the contents and the header bookkeeping are the same
+    // either way (the data pointer is re-read from the header by
+    // every user after a push that may have grown the array).
+    let new_data = if old_data.is_null() {
+        unsafe { std::alloc::alloc(new_layout) }
+    } else {
+        let old_layout = std::alloc::Layout::from_size_align(esize * cap, 8).unwrap();
+        unsafe { std::alloc::realloc(old_data, old_layout, esize * new_cap) }
+    };
     if new_data.is_null() {
         std::process::abort();
-    }
-    let old_data = unsafe { read_ptr(arr, ARR_DATA) };
-    let len = unsafe { read_u64(arr, ARR_LEN) } as usize;
-    if !old_data.is_null() && len > 0 {
-        unsafe { std::ptr::copy_nonoverlapping(old_data, new_data, len * esize) };
-    }
-    if !old_data.is_null() && cap > 0 {
-        let old_layout = std::alloc::Layout::from_size_align(esize * cap, 8).unwrap();
-        unsafe { std::alloc::dealloc(old_data, old_layout) };
     }
     unsafe { write_ptr(arr, ARR_DATA, new_data) };
     unsafe { write_u64(arr, ARR_CAP, new_cap as u64) };
@@ -1502,11 +1504,23 @@ unsafe fn array_grow(arr: *mut u8) {
 /// separately for the array, nor release it).
 #[no_mangle]
 pub unsafe extern "C" fn eris_array_push(arr: *mut u8, src: *const u8) {
-    unsafe { container_lock(arr) };
-    if unsafe { is_shared(arr) } {
+    // One shared-flag read drives both the container lock and the
+    // element marking (this used to load the flag twice, once inside
+    // `container_lock` and once here).
+    let shared = unsafe { is_shared(arr) };
+    unsafe { guard_lock(guard_stripe_for(arr), shared) };
+    if shared {
         let ekind = unsafe { read_u64(arr, ARR_EKIND) };
         unsafe { mark_element_shared(ekind, src) };
     }
+    unsafe { array_push_body(arr, src) };
+    guard_unlock_top();
+}
+
+/// The append itself: grow on demand, copy the element bytes, bump
+/// the length. Callers provide whatever locking / shared-marking
+/// their array needs (or provably does not need).
+unsafe fn array_push_body(arr: *mut u8, src: *const u8) {
     let len = unsafe { read_u64(arr, ARR_LEN) } as usize;
     let cap = unsafe { read_u64(arr, ARR_CAP) } as usize;
     if len == cap {
@@ -1516,7 +1530,17 @@ pub unsafe extern "C" fn eris_array_push(arr: *mut u8, src: *const u8) {
     let data = unsafe { read_ptr(arr, ARR_DATA) };
     unsafe { std::ptr::copy_nonoverlapping(src, data.add(len * esize), esize) };
     unsafe { write_u64(arr, ARR_LEN, (len + 1) as u64) };
-    guard_unlock_top();
+}
+
+/// Append to an array that is provably unpublished — created by the
+/// caller and not yet reachable from any shared container or another
+/// task — so the container lock and the shared-marking check of
+/// `eris_array_push` are no-ops for it and are skipped. Runtime
+/// builders that fill a fresh array before handing it out (split,
+/// slice output, the JSON builders, `Promise.all` pre-sizing) use
+/// this; the stored bytes and ownership transfer are identical.
+unsafe fn array_push_fresh(arr: *mut u8, src: *const u8) {
+    unsafe { array_push_body(arr, src) };
 }
 
 /// Push an already-allocated heap object pointer as an element
@@ -1524,6 +1548,13 @@ pub unsafe extern "C" fn eris_array_push(arr: *mut u8, src: *const u8) {
 unsafe fn array_push_ptr(arr: *mut u8, obj: *mut u8) {
     let src: *const u8 = &obj as *const *mut u8 as *const u8;
     unsafe { eris_array_push(arr, src) };
+}
+
+/// `array_push_ptr` for a provably unpublished array (see
+/// `array_push_fresh`).
+unsafe fn array_push_ptr_fresh(arr: *mut u8, obj: *mut u8) {
+    let src: *const u8 = &obj as *const *mut u8 as *const u8;
+    unsafe { array_push_fresh(arr, src) };
 }
 
 /// Remove the last element, copying its bytes to `out`. Returns 1 if an
@@ -1613,7 +1644,7 @@ unsafe fn eris_array_slice_inner(
             let child = unsafe { read_ptr(elem, 0) };
             unsafe { eris_retain(child) };
         }
-        unsafe { eris_array_push(out, elem) };
+        unsafe { array_push_fresh(out, elem) };
     }
     out
 }
@@ -2823,7 +2854,7 @@ unsafe fn string_array(items: &[String]) -> *mut u8 {
     let arr = unsafe { eris_array_new(8, EK_STRING) };
     for item in items {
         let obj = unsafe { string_from_str(item) };
-        unsafe { array_push_ptr(arr, obj) };
+        unsafe { array_push_ptr_fresh(arr, obj) };
     }
     arr
 }
@@ -2832,7 +2863,7 @@ unsafe fn string_array(items: &[String]) -> *mut u8 {
 unsafe fn i64_array(items: &[i64]) -> *mut u8 {
     let arr = unsafe { eris_array_new(8, EK_I64) };
     for item in items {
-        unsafe { eris_array_push(arr, (item as *const i64) as *const u8) };
+        unsafe { array_push_fresh(arr, (item as *const i64) as *const u8) };
     }
     arr
 }
@@ -3684,7 +3715,7 @@ impl<'a> JsonParser<'a> {
             let child = self.value();
             if self.build {
                 let arr = unsafe { read_ptr(node, JSON_PAYLOAD) };
-                unsafe { array_push_ptr(arr, child) };
+                unsafe { array_push_ptr_fresh(arr, child) };
             }
             self.skip_ws();
             match self.peek() {
@@ -4131,7 +4162,7 @@ pub unsafe extern "C" fn eris_json_new_object() -> *mut u8 {
 pub unsafe extern "C" fn eris_json_push(node: *mut u8, child: *mut u8) {
     let arr = unsafe { read_ptr(node, JSON_PAYLOAD) };
     unsafe { eris_retain(child) };
-    unsafe { array_push_ptr(arr, child) };
+    unsafe { array_push_ptr_fresh(arr, child) };
 }
 
 /// Store `child` under a key in an object node; the object retains
@@ -4304,7 +4335,7 @@ pub unsafe extern "C" fn eris_std_regex_captures(pattern: *const u8, text: *cons
                     slot[0] = 1;
                     slot[8..16].copy_from_slice(&(obj as u64).to_le_bytes());
                 }
-                unsafe { eris_array_push(arr, slot.as_ptr()) };
+                unsafe { array_push_fresh(arr, slot.as_ptr()) };
             }
             arr
         }
@@ -4782,7 +4813,7 @@ pub unsafe extern "C" fn eris_promise_all(
     // Pre-size the results array so steps can store by index.
     let zeros = vec![0u8; esize as usize];
     for _ in 0..len {
-        unsafe { eris_array_push(results, zeros.as_ptr()) };
+        unsafe { array_push_fresh(results, zeros.as_ptr()) };
     }
     if race != 0 {
         // JS reaction ordering: an input that is already settled

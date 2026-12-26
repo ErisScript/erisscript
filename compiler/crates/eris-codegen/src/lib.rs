@@ -201,9 +201,14 @@ fn be<T>(result: Result<T, inkwell::builder::BuilderError>, span: Span) -> GResu
 const STR_LEN_OFF: u64 = 48;
 const STR_BYTES_OFF: u64 = 56;
 const ARR_LEN_OFF: u64 = 48;
+const ARR_CAP_OFF: u64 = 56;
 const ARR_ESIZE_OFF: u64 = 64;
 const ARR_EKIND_OFF: u64 = 72;
 const ARR_DATA_OFF: u64 = 80;
+/// Heap header flags word (must match the runtime crate): bit 1
+/// (`FLAG_SHARED` = 2) marks an object published to other tasks.
+const HDR_FLAGS_OFF: u64 = 40;
+const FLAG_SHARED_BIT: u64 = 2;
 const ERR_MSG_OFF: u64 = 48;
 const ERR_STACK_OFF: u64 = 56;
 // Phase 6 heap layouts (must match the runtime crate).
@@ -3053,7 +3058,6 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
             )?
             .unwrap()
             .into_pointer_value();
-        let buf = self.entry_alloca_bytes(size.max(1) as u32, "rest.buf", span)?;
         let idx_slot = self.entry_alloca(i64ty.into(), "rest.i", span)?;
         be(self.builder.build_store(idx_slot, i64ty.const_int(from as u64, true)), span)?;
         let cond_bb = self.append_block("rest.cond");
@@ -3067,9 +3071,8 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         self.builder.position_at_end(body_bb);
         let elem_ptr = self.array_elem_ptr(arr, i, elem, span)?;
         let piece = self.load_element(elem, elem_ptr, true, span)?;
-        self.store_element(elem, buf, &piece, false, span)?;
         self.consume_temp(&piece);
-        self.call_runtime("eris_array_push", None, &[pt, pt], &[out.into(), buf.into()], span)?;
+        self.array_push_fast(out, elem, &piece, span)?;
         let next = be(self.builder.build_int_add(i, i64ty.const_int(1, false), "next"), span)?;
         be(self.builder.build_store(idx_slot, next), span)?;
         be(self.builder.build_unconditional_branch(cond_bb), span)?;
@@ -4013,10 +4016,8 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                     span,
                 })?;
                 let value = self.convert(value, &elem, span)?;
-                let buf = self.entry_alloca_bytes(elem_layout(&elem).map(|(sz, _)| sz.max(1) as u32).unwrap_or(8), "push.buf", span)?;
-                self.store_element(&elem, buf, &value, false, span)?;
                 self.consume_temp(&value);
-                self.call_runtime("eris_array_push", None, &[pt, pt], &[arr.into(), buf.into()], span)?;
+                self.array_push_fast(arr, &elem, &value, span)?;
                 Ok(TVal::plain(Type::Void, Val::None))
             }
             "pop" => {
@@ -4029,10 +4030,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                     let p = self.gep_dyn(buf, self.context.i64_type().const_int((c * 8) as u64, false), span)?;
                     be(self.builder.build_store(p, i64t.const_zero()), span)?;
                 }
-                let got = self
-                    .call_runtime("eris_array_pop", Some(self.context.i8_type().into()), &[pt, pt], &[arr.into(), buf.into()], span)?
-                    .unwrap()
-                    .into_int_value();
+                let got = self.array_pop_fast(arr, size, buf, span)?;
                 let present = be(
                     self.builder.build_int_compare(IntPredicate::NE, got, self.context.i8_type().const_zero(), "pop.present"),
                     span,
@@ -8412,6 +8410,145 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
             .into_pointer_value())
     }
 
+    /// Store `value` (already converted to `elem`; its ownership is
+    /// fully prepared by the caller — a consumed temporary or a
+    /// retained reference) as the new last element of `arr`.
+    ///
+    /// Fast path, inlined: when the array is not shared and has spare
+    /// capacity, the element goes straight into the data buffer and
+    /// the length is bumped — no runtime call, no staging copy.
+    /// Otherwise the value is staged in a stack buffer and
+    /// `eris_array_push` does the whole job (growth, and the locking
+    /// / shared-marking a published array needs), exactly as before.
+    /// The shared test is the same inlined header-flag load
+    /// `mark_stored_value` uses: an array another task can reach was
+    /// marked shared at its publication point, so an unmarked array
+    /// is exclusively this thread's and needs neither the container
+    /// lock nor element marking. No call (hence no allocation and no
+    /// exception) can intervene between the flag test and the store.
+    fn array_push_fast(
+        &mut self,
+        arr: PointerValue<'ctx>,
+        elem: &Type,
+        value: &TVal<'ctx>,
+        span: Span,
+    ) -> GResult<()> {
+        let (size, _) = elem_layout(elem).unwrap_or((8, EK_HEAP));
+        let i64t = self.context.i64_type();
+        let flags = self.load_u64_at(arr, HDR_FLAGS_OFF, span)?;
+        let shared_bits = be(
+            self.builder.build_and(flags, i64t.const_int(FLAG_SHARED_BIT, false), "push.sharedbits"),
+            span,
+        )?;
+        let shared = be(
+            self.builder.build_int_compare(IntPredicate::NE, shared_bits, i64t.const_zero(), "push.shared"),
+            span,
+        )?;
+        let len = self.load_u64_at(arr, ARR_LEN_OFF, span)?;
+        let cap = self.load_u64_at(arr, ARR_CAP_OFF, span)?;
+        let has_room = be(
+            self.builder.build_int_compare(IntPredicate::SLT, len, cap, "push.room"),
+            span,
+        )?;
+        let not_shared = be(self.builder.build_not(shared, "push.notshared"), span)?;
+        let fast = be(self.builder.build_and(has_room, not_shared, "push.fast"), span)?;
+        let fast_bb = self.append_block("push.fast");
+        let slow_bb = self.append_block("push.slow");
+        let join_bb = self.append_block("push.join");
+        be(self.builder.build_conditional_branch(fast, fast_bb, slow_bb), span)?;
+        self.builder.position_at_end(fast_bb);
+        let data = self.load_ptr_at(arr, ARR_DATA_OFF, span)?;
+        let off = be(
+            self.builder.build_int_mul(len, i64t.const_int(size, false), "push.off"),
+            span,
+        )?;
+        let slot = self.gep_dyn(data, off, span)?;
+        self.store_element(elem, slot, value, false, span)?;
+        let new_len = be(
+            self.builder.build_int_add(len, i64t.const_int(1, false), "push.newlen"),
+            span,
+        )?;
+        let len_field = self.gep_bytes(arr, ARR_LEN_OFF, "push.lenfield", span)?;
+        be(self.builder.build_store(len_field, new_len), span)?;
+        be(self.builder.build_unconditional_branch(join_bb), span)?;
+        self.builder.position_at_end(slow_bb);
+        let buf = self.entry_alloca_bytes(size.max(1) as u32, "push.buf", span)?;
+        self.store_element(elem, buf, value, false, span)?;
+        let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
+        self.call_runtime("eris_array_push", None, &[pt, pt], &[arr.into(), buf.into()], span)?;
+        be(self.builder.build_unconditional_branch(join_bb), span)?;
+        self.builder.position_at_end(join_bb);
+        Ok(())
+    }
+
+    /// Pop the last element of `arr` into `buf` (already zeroed by
+    /// the caller); returns the runtime's got flag (1 = an element
+    /// was present, with its bytes in `buf` and ownership passed to
+    /// the caller). Fast path, inlined: an unshared, non-empty array
+    /// is popped by copying the slot bytes and decrementing the
+    /// length; an unshared empty array completes inline with 0 (the
+    /// runtime would return 0 without touching `buf`). A shared
+    /// array takes the runtime call, with its locking, as before.
+    fn array_pop_fast(
+        &mut self,
+        arr: PointerValue<'ctx>,
+        size: u64,
+        buf: PointerValue<'ctx>,
+        span: Span,
+    ) -> GResult<IntValue<'ctx>> {
+        let i64t = self.context.i64_type();
+        let i8t = self.context.i8_type();
+        let got_slot = self.entry_alloca(i8t.into(), "pop.got", span)?;
+        be(self.builder.build_store(got_slot, i8t.const_zero()), span)?;
+        let flags = self.load_u64_at(arr, HDR_FLAGS_OFF, span)?;
+        let shared_bits = be(
+            self.builder.build_and(flags, i64t.const_int(FLAG_SHARED_BIT, false), "pop.sharedbits"),
+            span,
+        )?;
+        let shared = be(
+            self.builder.build_int_compare(IntPredicate::NE, shared_bits, i64t.const_zero(), "pop.shared"),
+            span,
+        )?;
+        let slow_bb = self.append_block("pop.slow");
+        let test_bb = self.append_block("pop.test");
+        let fast_bb = self.append_block("pop.fast");
+        let join_bb = self.append_block("pop.join");
+        be(self.builder.build_conditional_branch(shared, slow_bb, test_bb), span)?;
+        self.builder.position_at_end(test_bb);
+        let len = self.load_u64_at(arr, ARR_LEN_OFF, span)?;
+        let empty = be(
+            self.builder.build_int_compare(IntPredicate::EQ, len, i64t.const_zero(), "pop.empty"),
+            span,
+        )?;
+        be(self.builder.build_conditional_branch(empty, join_bb, fast_bb), span)?;
+        self.builder.position_at_end(fast_bb);
+        let data = self.load_ptr_at(arr, ARR_DATA_OFF, span)?;
+        let last = be(
+            self.builder.build_int_sub(len, i64t.const_int(1, false), "pop.last"),
+            span,
+        )?;
+        let off = be(
+            self.builder.build_int_mul(last, i64t.const_int(size, false), "pop.off"),
+            span,
+        )?;
+        let src = self.gep_dyn(data, off, span)?;
+        be(self.builder.build_memcpy(buf, 1, src, 1, i64t.const_int(size, false)), span)?;
+        let len_field = self.gep_bytes(arr, ARR_LEN_OFF, "pop.lenfield", span)?;
+        be(self.builder.build_store(len_field, last), span)?;
+        be(self.builder.build_store(got_slot, i8t.const_int(1, false)), span)?;
+        be(self.builder.build_unconditional_branch(join_bb), span)?;
+        self.builder.position_at_end(slow_bb);
+        let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
+        let got = self
+            .call_runtime("eris_array_pop", Some(i8t.into()), &[pt, pt], &[arr.into(), buf.into()], span)?
+            .unwrap()
+            .into_int_value();
+        be(self.builder.build_store(got_slot, got), span)?;
+        be(self.builder.build_unconditional_branch(join_bb), span)?;
+        self.builder.position_at_end(join_bb);
+        Ok(be(self.builder.build_load(i8t, got_slot, "pop.gotv"), span)?.into_int_value())
+    }
+
     /// Push a value (converted to `elem`) onto an array; the value's
     /// temporary is consumed by the push.
     fn array_push_value(
@@ -8422,13 +8559,8 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         span: Span,
     ) -> GResult<()> {
         let converted = self.convert(value.clone(), elem, span)?;
-        let (size, _) = elem_layout(elem).unwrap_or((8, EK_HEAP));
-        let buf = self.entry_alloca_bytes(size.max(1) as u32, "push.buf", span)?;
-        self.store_element(elem, buf, &converted, false, span)?;
         self.consume_temp(&converted);
-        let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
-        self.call_runtime("eris_array_push", None, &[pt, pt], &[arr.into(), buf.into()], span)?;
-        Ok(())
+        self.array_push_fast(arr, elem, &converted, span)
     }
 
     /// Push a value onto an array while the source keeps its own
@@ -8447,16 +8579,11 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
     ) -> GResult<()> {
         let converted = self.convert(value.clone(), elem, span)?;
         self.retain_val(&converted, span)?;
-        let (size, _) = elem_layout(elem).unwrap_or((8, EK_HEAP));
-        let buf = self.entry_alloca_bytes(size.max(1) as u32, "push.buf", span)?;
-        self.store_element(elem, buf, &converted, false, span)?;
         if converted.temp.is_some() && converted.temp != value.temp {
             self.consume_temp(&converted);
             self.release_val(&converted, span)?;
         }
-        let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
-        self.call_runtime("eris_array_push", None, &[pt, pt], &[arr.into(), buf.into()], span)?;
-        Ok(())
+        self.array_push_fast(arr, elem, &converted, span)
     }
 
     /// Append all elements of `source` onto `arr` (same element type).
@@ -8467,8 +8594,6 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         elem: &Type,
         span: Span,
     ) -> GResult<()> {
-        let (size, _) = elem_layout(elem).unwrap_or((8, EK_HEAP));
-        let buf = self.entry_alloca_bytes(size.max(1) as u32, "extend.buf", span)?;
         let len = self.load_u64_at(source, ARR_LEN_OFF, span)?;
         let i64ty = self.context.i64_type();
         let idx_slot = self.entry_alloca(i64ty.into(), "extend.i", span)?;
@@ -8484,9 +8609,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         self.builder.position_at_end(body_bb);
         let elem_ptr = self.array_elem_ptr(source, i, elem, span)?;
         let piece = self.load_element(elem, elem_ptr, true, span)?;
-        self.store_element(elem, buf, &piece, false, span)?;
-        let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
-        self.call_runtime("eris_array_push", None, &[pt, pt], &[arr.into(), buf.into()], span)?;
+        self.array_push_fast(arr, elem, &piece, span)?;
         let next = be(self.builder.build_int_add(i, i64ty.const_int(1, false), "next"), span)?;
         be(self.builder.build_store(idx_slot, next), span)?;
         be(self.builder.build_unconditional_branch(cond_bb), span)?;
