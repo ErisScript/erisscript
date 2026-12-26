@@ -100,10 +100,12 @@
 //! - exceptions: `throw` / `try` / `catch` / `finally` via
 //!   setjmp/longjmp with the runtime's handler stack (see the runtime
 //!   crate docs for the design and its v1 limitation: locals in frames
-//! - diagnostics (SPEC §7.5): calls to user functions are wrapped
-//!   in `eris_frame_push`/`eris_frame_pop` so runtime exceptions
-//!   carry a stack trace; panics and runtime throws pass the source
-//!   location to the runtime (`*_at` entry points).
+//! - diagnostics (SPEC §7.5): calls to user functions push a raw
+//!   record onto the module's thread-local frame stack (inline
+//!   stores, no runtime call) so runtime exceptions carry a stack
+//!   trace; the runtime reads the stack through the emitted
+//!   `eris_frame_*` accessors. Panics and runtime throws pass the
+//!   source location to the runtime (`*_at` entry points).
 //!   an exception unwinds past without landing are not released).
 //!
 //! (The Phase 6 additions above supersede this list's original
@@ -135,9 +137,10 @@ use inkwell::targets::{
 };
 use inkwell::types::{BasicTypeEnum, FunctionType, IntType};
 use inkwell::values::{
-    BasicMetadataValueEnum, BasicValueEnum, FloatValue, FunctionValue, IntValue, PointerValue,
+    BasicMetadataValueEnum, BasicValueEnum, FloatValue, FunctionValue, GlobalValue, IntValue,
+    PointerValue,
 };
-use inkwell::{AddressSpace, FloatPredicate, IntPredicate, OptimizationLevel};
+use inkwell::{AddressSpace, FloatPredicate, IntPredicate, OptimizationLevel, ThreadLocalMode};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -496,6 +499,7 @@ fn compile_impl(
         w_main_preamble: false,
         w_poll: None,
         resume_trampoline: None,
+        frame_support: None,
     };
     gen.generate().map_err(|e| vec![e])?;
 
@@ -1088,7 +1092,31 @@ struct Gen<'ctx, 'ast> {
     w_poll: Option<PollState<'ctx>>,
     /// The program-wide promise-resume trampoline, once emitted.
     resume_trampoline: Option<FunctionValue<'ctx>>,
+    /// The call-frame stack support (SPEC §7.5), once emitted:
+    /// thread-local record buffer + the runtime accessors.
+    frame_support: Option<FrameSupport<'ctx>>,
 }
+
+/// SPEC §7.5 frame stack, emitted into the generated module: a
+/// thread-local buffer of raw records `{ ptr, i64, ptr, i64, i32 }`
+/// (callee name, call-site file, line — pointers to static string
+/// data, 40 bytes per record) with `sp`/`cap` counters, plus a grow
+/// helper. `frame_push`/`frame_pop` lower to a few inline loads and
+/// stores against these globals — no runtime call, no allocation —
+/// and the runtime reads the stack back through the emitted
+/// `eris_frame_count` / `eris_frame_at` / `eris_frame_truncate`
+/// functions when an exception is thrown.
+#[derive(Clone, Copy)]
+struct FrameSupport<'ctx> {
+    buf: GlobalValue<'ctx>,
+    sp: GlobalValue<'ctx>,
+    cap: GlobalValue<'ctx>,
+    grow: FunctionValue<'ctx>,
+    rec_ty: inkwell::types::StructType<'ctx>,
+}
+
+/// Byte size of one frame record (see `FrameSupport`).
+const FRAME_REC_SIZE: u64 = 40;
 
 /// Phase 8: the poll function's runtime state.
 #[derive(Clone)]
@@ -1538,31 +1566,214 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         Ok(())
     }
 
-    /// Push a call-frame entry (callee name + this call site) onto the
-    /// runtime frame stack; pair with `frame_pop` after the call.
+    /// Emit the frame-stack support into the module on first use:
+    /// the thread-local record buffer + counters, the grow helper,
+    /// and the three accessors the runtime reads the stack through
+    /// (`eris_frame_count` / `eris_frame_at` / `eris_frame_truncate`).
+    fn ensure_frame_support(&mut self, span: Span) -> GResult<FrameSupport<'ctx>> {
+        if let Some(fs) = self.frame_support {
+            return Ok(fs);
+        }
+        let pt = self.ptr_type();
+        let i64t = self.context.i64_type();
+        let i32t = self.context.i32_type();
+        let rec_ty = self.context.struct_type(
+            &[pt.into(), i64t.into(), pt.into(), i64t.into(), i32t.into()],
+            false,
+        );
+        let buf = self.module.add_global(pt, None, "eris.frame.buf");
+        buf.set_initializer(&pt.const_null());
+        buf.set_linkage(Linkage::Internal);
+        buf.set_thread_local_mode(Some(ThreadLocalMode::InitialExecTLSModel));
+        let sp = self.module.add_global(i64t, None, "eris.frame.sp");
+        sp.set_initializer(&i64t.const_zero());
+        sp.set_linkage(Linkage::Internal);
+        sp.set_thread_local_mode(Some(ThreadLocalMode::InitialExecTLSModel));
+        let cap = self.module.add_global(i64t, None, "eris.frame.cap");
+        cap.set_initializer(&i64t.const_zero());
+        cap.set_linkage(Linkage::Internal);
+        cap.set_thread_local_mode(Some(ThreadLocalMode::InitialExecTLSModel));
+
+        // The buffer is plain malloc'd memory (libc `realloc`).
+        let realloc = match self.module.get_function("realloc") {
+            Some(f) => f,
+            None => self.module.add_function(
+                "realloc",
+                pt.fn_type(&[pt.into(), i64t.into()], false),
+                None,
+            ),
+        };
+        let grow = self.module.add_function(
+            "__eris_frame_grow",
+            self.context.void_type().fn_type(&[], false),
+            Some(Linkage::Internal),
+        );
+        let count_fn = self.module.add_function("eris_frame_count", i64t.fn_type(&[], false), None);
+        let at_fn = self.module.add_function(
+            "eris_frame_at",
+            self.context.void_type().fn_type(&[i64t.into(), pt.into()], false),
+            None,
+        );
+        let truncate_fn = self.module.add_function(
+            "eris_frame_truncate",
+            self.context.void_type().fn_type(&[i64t.into()], false),
+            None,
+        );
+        let fs = FrameSupport { buf, sp, cap, grow, rec_ty };
+        self.frame_support = Some(fs);
+
+        // Emit the helper bodies without disturbing the body being
+        // generated (builder position save/restore, as for the
+        // resume trampoline).
+        let saved_block = self.builder.get_insert_block();
+
+        // __eris_frame_grow: double the buffer (256 records first).
+        let entry = self.context.append_basic_block(grow, "entry");
+        self.builder.position_at_end(entry);
+        let cur_cap = be(self.builder.build_load(i64t, cap.as_pointer_value(), "cap"), span)?
+            .into_int_value();
+        let doubled = be(
+            self.builder.build_int_mul(cur_cap, i64t.const_int(2, false), "cap2"),
+            span,
+        )?;
+        let is_zero = be(
+            self.builder
+                .build_int_compare(IntPredicate::EQ, cur_cap, i64t.const_zero(), "capz"),
+            span,
+        )?;
+        let new_cap = be(
+            self.builder
+                .build_select(is_zero, i64t.const_int(256, false), doubled, "newcap"),
+            span,
+        )?
+        .into_int_value();
+        let bytes = be(
+            self.builder
+                .build_int_mul(new_cap, i64t.const_int(FRAME_REC_SIZE, false), "bytes"),
+            span,
+        )?;
+        let cur_buf = be(self.builder.build_load(pt, buf.as_pointer_value(), "buf"), span)?
+            .into_pointer_value();
+        let new_buf = be(
+            self.builder.build_call(realloc, &[cur_buf.into(), bytes.into()], "newbuf"),
+            span,
+        )?
+        .try_as_basic_value()
+        .basic()
+        .unwrap()
+        .into_pointer_value();
+        be(self.builder.build_store(buf.as_pointer_value(), new_buf), span)?;
+        be(self.builder.build_store(cap.as_pointer_value(), new_cap), span)?;
+        be(self.builder.build_return(None), span)?;
+
+        // eris_frame_count: the current depth.
+        let entry = self.context.append_basic_block(count_fn, "entry");
+        self.builder.position_at_end(entry);
+        let depth = be(self.builder.build_load(i64t, sp.as_pointer_value(), "sp"), span)?;
+        be(self.builder.build_return(Some(&depth)), span)?;
+
+        // eris_frame_at(index, out): copy record `index` to `out`.
+        let entry = self.context.append_basic_block(at_fn, "entry");
+        self.builder.position_at_end(entry);
+        let index = at_fn.get_nth_param(0).unwrap().into_int_value();
+        let out = at_fn.get_nth_param(1).unwrap().into_pointer_value();
+        let base = be(self.builder.build_load(pt, buf.as_pointer_value(), "buf"), span)?
+            .into_pointer_value();
+        let off = be(
+            self.builder
+                .build_int_mul(index, i64t.const_int(FRAME_REC_SIZE, false), "off"),
+            span,
+        )?;
+        let rec_ptr = self.gep_dyn(base, off, span)?;
+        let rec = be(self.builder.build_load(rec_ty, rec_ptr, "rec"), span)?;
+        be(self.builder.build_store(out, rec), span)?;
+        be(self.builder.build_return(None), span)?;
+
+        // eris_frame_truncate(depth): drop frames above `depth`
+        // (used when a throw unwinds past skipped pops).
+        let entry = self.context.append_basic_block(truncate_fn, "entry");
+        self.builder.position_at_end(entry);
+        let depth = truncate_fn.get_nth_param(0).unwrap().into_int_value();
+        let cur = be(self.builder.build_load(i64t, sp.as_pointer_value(), "sp"), span)?
+            .into_int_value();
+        let less = be(
+            self.builder.build_int_compare(IntPredicate::ULT, depth, cur, "less"),
+            span,
+        )?;
+        let next = be(self.builder.build_select(less, depth, cur, "next"), span)?;
+        be(self.builder.build_store(sp.as_pointer_value(), next), span)?;
+        be(self.builder.build_return(None), span)?;
+
+        if let Some(block) = saved_block {
+            self.builder.position_at_end(block);
+        }
+        Ok(fs)
+    }
+
+    /// Push a call-frame entry (callee name + this call site) onto
+    /// the frame stack; pair with `frame_pop` after the call.
+    /// Emitted inline against the module's thread-local record
+    /// buffer: a capacity check (the grow call is the rare path),
+    /// five plain stores, and the depth increment — no runtime
+    /// call, no allocation.
     fn frame_push(&mut self, callee: &str, span: Span) -> GResult<()> {
+        let fs = self.ensure_frame_support(span)?;
         let name = if callee.is_empty() { "<function>" } else { callee };
         let (nptr, nlen) = self.string_literal_bytes(name);
         let (fptr, flen) = self.string_literal_bytes(&self.source_name.clone());
-        let pt = self.ptr_type().into();
-        let i64t: BasicTypeEnum<'ctx> = self.context.i64_type().into();
-        let i32t: BasicTypeEnum<'ctx> = self.context.i32_type().into();
-        let line = self.context.i32_type().const_int(span.line as u64, false);
-        let f = self.runtime_fn("eris_frame_push", None, &[pt, i64t, pt, i64t, i32t]);
-        be(
-            self.builder.build_call(
-                f,
-                &[nptr.into(), nlen.into(), fptr.into(), flen.into(), line.into()],
-                "",
-            ),
+        let i64t = self.context.i64_type();
+        let i32t = self.context.i32_type();
+        let sp = be(self.builder.build_load(i64t, fs.sp.as_pointer_value(), "fsp"), span)?
+            .into_int_value();
+        let cap = be(self.builder.build_load(i64t, fs.cap.as_pointer_value(), "fcap"), span)?
+            .into_int_value();
+        let full = be(
+            self.builder.build_int_compare(IntPredicate::SGE, sp, cap, "ffull"),
             span,
         )?;
+        let grow_bb = self.append_block("frame.grow");
+        let cont_bb = self.append_block("frame.push");
+        be(self.builder.build_conditional_branch(full, grow_bb, cont_bb), span)?;
+        self.builder.position_at_end(grow_bb);
+        be(self.builder.build_call(fs.grow, &[], ""), span)?;
+        be(self.builder.build_unconditional_branch(cont_bb), span)?;
+        self.builder.position_at_end(cont_bb);
+        let buf = be(
+            self.builder.build_load(self.ptr_type(), fs.buf.as_pointer_value(), "fbuf"),
+            span,
+        )?
+        .into_pointer_value();
+        let off = be(
+            self.builder.build_int_mul(sp, i64t.const_int(FRAME_REC_SIZE, false), "foff"),
+            span,
+        )?;
+        let rec = self.gep_dyn(buf, off, span)?;
+        self.store_ptr_at(rec, 0, nptr, span)?;
+        let slot = self.gep_bytes(rec, 8, "f.nlen", span)?;
+        be(self.builder.build_store(slot, nlen), span)?;
+        self.store_ptr_at(rec, 16, fptr, span)?;
+        let slot = self.gep_bytes(rec, 24, "f.flen", span)?;
+        be(self.builder.build_store(slot, flen), span)?;
+        let slot = self.gep_bytes(rec, 32, "f.line", span)?;
+        be(self.builder.build_store(slot, i32t.const_int(span.line as u64, false)), span)?;
+        let next = be(self.builder.build_int_add(sp, i64t.const_int(1, false), "fnext"), span)?;
+        be(self.builder.build_store(fs.sp.as_pointer_value(), next), span)?;
         Ok(())
     }
 
     fn frame_pop(&mut self, span: Span) -> GResult<()> {
-        let f = self.runtime_fn("eris_frame_pop", None, &[]);
-        be(self.builder.build_call(f, &[], ""), span)?;
+        let fs = self.ensure_frame_support(span)?;
+        let i64t = self.context.i64_type();
+        let sp = be(self.builder.build_load(i64t, fs.sp.as_pointer_value(), "fsp"), span)?
+            .into_int_value();
+        let nonzero = be(
+            self.builder
+                .build_int_compare(IntPredicate::NE, sp, i64t.const_zero(), "fnz"),
+            span,
+        )?;
+        let dec = be(self.builder.build_int_sub(sp, i64t.const_int(1, false), "fdec"), span)?;
+        let next = be(self.builder.build_select(nonzero, dec, sp, "fnext"), span)?;
+        be(self.builder.build_store(fs.sp.as_pointer_value(), next), span)?;
         Ok(())
     }
 
@@ -11225,6 +11436,13 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
 
     fn generate(&mut self) -> GResult<()> {
         self.scan_program();
+
+        // Emit the frame-stack support unconditionally: the runtime
+        // references the accessors from its exception paths, which
+        // are linked into every program — including programs whose
+        // own code contains no user-function call (and therefore no
+        // frame push) at all.
+        self.ensure_frame_support(self.mir.span)?;
 
         // Declare every plain (non-method, non-generic) function up
         // front; bodies are generated when the walk reaches their

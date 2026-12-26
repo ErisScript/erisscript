@@ -1635,52 +1635,125 @@ pub unsafe extern "C" fn eris_error_new(msg_ptr: *const u8, msg_len: usize) -> *
 // ---------------------------------------------------------------------
 // Call-frame stack (SPEC §7.5 stack traces)
 //
-// Generated code calls `eris_frame_push` immediately before calling a
-// user function (recording the *callee* name and the call-site
-// file/line) and `eris_frame_pop` right after it returns. That is two
-// extra runtime calls per function call — the price of accurate
-// traces; no work happens on the non-call path. When a callee throws,
-// the longjmp skips the pops, so each exception handler records the
-// frame depth at `eris_exc_push` time and a throw truncates the stack
-// back to the catching handler's depth after capturing the trace.
+// The frame stack lives in the *generated* module, not here: codegen
+// keeps a per-thread buffer of raw records (callee name ptr/len,
+// call-site file ptr/len, line — all pointing at static string data)
+// and emits the push/pop around each call as a handful of inline
+// stores. There is no runtime call and no allocation on the call
+// path (the previous design — a runtime `Vec<Frame>` of owned
+// Strings behind two calls per call site — cost ~270 ns per call
+// with a debug-built runtime, ~64 ns with a release one).
+//
+// The runtime reads the stack back through three small accessors
+// the generated module emits alongside the buffer:
+//   `eris_frame_count() -> usize`
+//   `eris_frame_at(index, out: *mut FrameRec)`
+//   `eris_frame_truncate(depth)`
+// When a callee throws, the longjmp skips the pops, so each
+// exception handler records the frame depth at `eris_exc_push` time
+// and a throw truncates the stack back to the catching handler's
+// depth after capturing the trace.
 // ---------------------------------------------------------------------
 
-struct Frame {
-    func: String,
-    file: String,
+/// One frame-stack record, layout-identical to the struct codegen
+/// stores into its thread-local frame buffer:
+/// `{ ptr, i64, ptr, i64, i32, i32 }` (40 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FrameRec {
+    func_ptr: *const u8,
+    func_len: usize,
+    file_ptr: *const u8,
+    file_len: usize,
     line: u32,
+    _pad: u32,
 }
 
+impl FrameRec {
+    fn func(&self) -> &str {
+        unsafe { str_of(self.func_ptr, self.func_len) }
+    }
+    fn file(&self) -> &str {
+        unsafe { str_of(self.file_ptr, self.file_len) }
+    }
+}
+
+#[cfg(not(test))]
+extern "C" {
+    fn eris_frame_count() -> usize;
+    fn eris_frame_at(index: usize, out: *mut FrameRec);
+    fn eris_frame_truncate(depth: usize);
+}
+
+fn frame_depth() -> usize {
+    unsafe { eris_frame_count() }
+}
+
+fn truncate_frames(depth: usize) {
+    unsafe { eris_frame_truncate(depth) }
+}
+
+fn frame_at(index: usize) -> FrameRec {
+    let mut rec = FrameRec {
+        func_ptr: std::ptr::null(),
+        func_len: 0,
+        file_ptr: std::ptr::null(),
+        file_len: 0,
+        line: 0,
+        _pad: 0,
+    };
+    unsafe { eris_frame_at(index, &mut rec) };
+    rec
+}
+
+// The runtime's own test binary has no generated module, so under
+// `cfg(test)` the three accessors are backed by a plain thread-local
+// Vec instead, and tests push/pop records through the helpers below.
+#[cfg(test)]
 thread_local! {
-    static FRAMES: RefCell<Vec<Frame>> = const { RefCell::new(Vec::new()) };
+    static TEST_FRAMES: std::cell::RefCell<Vec<FrameRec>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
+#[cfg(test)]
 #[no_mangle]
-pub unsafe extern "C" fn eris_frame_push(
+extern "C" fn eris_frame_count() -> usize {
+    TEST_FRAMES.with(|f| f.borrow().len())
+}
+
+#[cfg(test)]
+#[no_mangle]
+extern "C" fn eris_frame_at(index: usize, out: *mut FrameRec) {
+    TEST_FRAMES.with(|f| {
+        let frames = f.borrow();
+        unsafe { *out = frames[index] };
+    });
+}
+
+#[cfg(test)]
+#[no_mangle]
+extern "C" fn eris_frame_truncate(depth: usize) {
+    TEST_FRAMES.with(|f| f.borrow_mut().truncate(depth));
+}
+
+#[cfg(test)]
+unsafe fn test_frame_push(
     func_ptr: *const u8,
     func_len: usize,
     file_ptr: *const u8,
     file_len: usize,
     line: u32,
 ) {
-    let func = unsafe { str_of(func_ptr, func_len) }.to_string();
-    let file = unsafe { str_of(file_ptr, file_len) }.to_string();
-    FRAMES.with(|f| f.borrow_mut().push(Frame { func, file, line }));
-}
-
-#[no_mangle]
-pub extern "C" fn eris_frame_pop() {
-    FRAMES.with(|f| {
-        f.borrow_mut().pop();
+    TEST_FRAMES.with(|f| {
+        f.borrow_mut().push(FrameRec { func_ptr, func_len, file_ptr, file_len, line, _pad: 0 })
     });
 }
 
-fn frame_depth() -> usize {
-    FRAMES.with(|f| f.borrow().len())
-}
-
-fn truncate_frames(depth: usize) {
-    FRAMES.with(|f| f.borrow_mut().truncate(depth));
+#[cfg(test)]
+fn test_frame_pop() {
+    TEST_FRAMES.with(|f| {
+        f.borrow_mut().pop();
+    });
 }
 
 /// Build the JS-flavoured trace for a throw in function `func` at
@@ -1694,17 +1767,21 @@ fn capture_trace(func: &str, file: &str, line: u32) -> String {
     if line != 0 {
         out.push_str(&format!("at {func} ({file}:{line})"));
     }
-    FRAMES.with(|f| {
-        let frames = f.borrow();
-        for i in (0..frames.len()).rev() {
-            let frame = &frames[i];
-            let caller = if i == 0 { "main" } else { frames[i - 1].func.as_str() };
-            if !out.is_empty() {
-                out.push('\n');
-            }
-            out.push_str(&format!("at {caller} ({}:{})", frame.file, frame.line));
+    let depth = frame_depth();
+    for i in (0..depth).rev() {
+        let frame = frame_at(i);
+        let caller_rec;
+        let caller: &str = if i == 0 {
+            "main"
+        } else {
+            caller_rec = frame_at(i - 1);
+            caller_rec.func()
+        };
+        if !out.is_empty() {
+            out.push('\n');
         }
-    });
+        out.push_str(&format!("at {caller} ({}:{})", frame.file(), frame.line));
+    }
     out
 }
 
@@ -4707,6 +4784,45 @@ pub unsafe extern "C" fn eris_promise_all(
     for _ in 0..len {
         unsafe { eris_array_push(results, zeros.as_ptr()) };
     }
+    if race != 0 {
+        // JS reaction ordering: an input that is already settled
+        // when the race attaches settles the race ahead of every
+        // still-pending input — its reaction is queued first.
+        // Subscribing first would break that: the settled input's
+        // callback and a concurrently completing task's callback
+        // are both posted to the scheduler, and either can run
+        // first on another worker, so `race([Promise.resolve(x),
+        // task])` was observably non-deterministic (rare while
+        // calls were slow, frequent once they got cheap). Poll in
+        // argument order and take the first settled input
+        // synchronously, with the same payload handling `all_step`
+        // uses.
+        let data = unsafe { read_ptr(arr, ARR_DATA) };
+        for i in 0..len {
+            let promise = unsafe { read_ptr(data, i * 8) };
+            let mut slots = [0u64; 3];
+            let status = unsafe { eris_promise_poll(promise, slots.as_mut_ptr()) };
+            if status != PROMISE_PENDING as u32 {
+                if status == PROMISE_REJECTED as u32 {
+                    let err = slots[0] as *mut u8;
+                    unsafe { eris_retain(err) };
+                    unsafe { eris_promise_reject(out, err) };
+                } else {
+                    for j in 0..2 {
+                        if slots[2] >> j & 1 != 0 {
+                            let ptr = slots[j] as *mut u8;
+                            if !ptr.is_null() {
+                                unsafe { eris_retain(ptr) };
+                            }
+                        }
+                    }
+                    unsafe { eris_promise_resolve(out, slots[0], slots[1], slots[2]) };
+                }
+                unsafe { eris_release(results) };
+                return out;
+            }
+        }
+    }
     unsafe { eris_retain(out) };
     let state = Box::into_raw(Box::new(AllState {
         mu: Mutex::new(AllData {
@@ -5220,8 +5336,8 @@ mod tests {
         unsafe {
             // main calls `outer` at main.ers:3; `outer` calls `inner`
             // at lib.ers:7; `inner` throws at lib.ers:12.
-            eris_frame_push(b"outer".as_ptr(), 5, b"main.ers".as_ptr(), 8, 3);
-            eris_frame_push(b"inner".as_ptr(), 5, b"lib.ers".as_ptr(), 7, 7);
+            test_frame_push(b"outer".as_ptr(), 5, b"main.ers".as_ptr(), 8, 3);
+            test_frame_push(b"inner".as_ptr(), 5, b"lib.ers".as_ptr(), 7, 7);
             let e = eris_error_new(b"boom".as_ptr(), 4);
             eris_error_attach_stack(e, b"inner".as_ptr(), 5, b"lib.ers".as_ptr(), 7, 12);
             let stack = read_ptr(e, ERR_STACK);
@@ -5232,8 +5348,8 @@ mod tests {
                 "at inner (lib.ers:12)\nat outer (lib.ers:7)\nat main (main.ers:3)"
             );
             eris_release(e);
-            eris_frame_pop();
-            eris_frame_pop();
+            test_frame_pop();
+            test_frame_pop();
         }
     }
 

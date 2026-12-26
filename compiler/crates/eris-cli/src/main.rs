@@ -26,7 +26,11 @@
 //! 3. `<exe dir>/../../../runtime/target/{debug,release}/` — the repo
 //!    layout, where the executable lives in `compiler/target/<profile>/`,
 //! 4. `runtime/target/{debug,release}/` relative to the working directory.
-//! If a runtime crate directory is found (via 3 or 4) but the library is
+//! Within 3 and 4 the profile matching the build mode is preferred
+//! (`--release` links a release-built runtime: the runtime is part of
+//! every generated program, so its profile is part of the program's
+//! performance), falling back to whichever profile exists. If a
+//! runtime crate directory is found (via 3 or 4) but the library is
 //! missing, the CLI builds it once with `cargo build` and retries.
 
 mod pkg;
@@ -1383,6 +1387,14 @@ fn find_std_file(name: &str) -> Option<PathBuf> {
 }
 
 fn find_runtime() -> Option<PathBuf> {
+    // The runtime is linked into every generated program, so its own
+    // optimization profile is part of the program's performance: a
+    // `--release` build must not silently link a debug-built runtime
+    // (measured: the exception frame bookkeeping alone cost ~4x more
+    // per call from the debug build). Prefer the profile matching
+    // the build mode; fall back to whichever profile exists.
+    let release = BUILD_CFG.lock().unwrap().release;
+    let profiles: [&str; 2] = if release { ["release", "debug"] } else { ["debug", "release"] };
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(env_path) = env::var("ERIS_RUNTIME") {
         candidates.push(PathBuf::from(env_path));
@@ -1390,7 +1402,7 @@ fn find_runtime() -> Option<PathBuf> {
     if let Ok(exe) = env::current_exe() {
         if let Some(dir) = exe.parent() {
             candidates.push(dir.join("liberis_runtime.a"));
-            for profile in ["debug", "release"] {
+            for profile in profiles {
                 candidates.push(
                     dir.join("../../../runtime/target")
                         .join(profile)
@@ -1399,7 +1411,7 @@ fn find_runtime() -> Option<PathBuf> {
             }
         }
     }
-    for profile in ["debug", "release"] {
+    for profile in profiles {
         candidates.push(
             PathBuf::from("runtime/target").join(profile).join("liberis_runtime.a"),
         );
@@ -1410,7 +1422,7 @@ fn find_runtime() -> Option<PathBuf> {
         }
     }
     // Auto-build: find a runtime crate directory near the candidates and
-    // build it once, then look again.
+    // build it once (in the build mode's profile), then look again.
     let mut crate_dirs: Vec<PathBuf> = Vec::new();
     if let Ok(exe) = env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -1423,6 +1435,9 @@ fn find_runtime() -> Option<PathBuf> {
             eprintln!("eris: building the runtime library in {} ...", dir.display());
             let mut cargo = Command::new("cargo");
             cargo.arg("build").current_dir(&dir);
+            if release {
+                cargo.arg("--release");
+            }
             // `cargo` may live in ~/.cargo/bin without being on PATH.
             if let Ok(home) = env::var("HOME") {
                 let path = env::var("PATH").unwrap_or_default();
@@ -1432,7 +1447,7 @@ fn find_runtime() -> Option<PathBuf> {
                 Ok(status) if status.success() => {}
                 _ => continue,
             }
-            for profile in ["debug", "release"] {
+            for profile in profiles {
                 let lib = dir.join("target").join(profile).join("liberis_runtime.a");
                 if lib.exists() {
                     return Some(lib);
