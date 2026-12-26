@@ -1,0 +1,17 @@
+// Parallel pops from a shared global array: each element is handed
+// out exactly once — 4 tasks x 1000 pops drain the array and the
+// collected sums add up to every element exactly once.
+const arr: int[] = [];
+for (let i = 0; i < 4000; i++) { arr.push(i); }
+async function drain(): int {
+  let s = 0;
+  for (let i = 0; i < 1000; i++) {
+    const v = arr.pop();
+    if (v !== null) { s += v; }
+  }
+  return s;
+}
+const rs = await Promise.all([drain(), drain(), drain(), drain()]);
+let total = 0;
+for (const r of rs) { total += r; }
+console.log(arr.length, total);

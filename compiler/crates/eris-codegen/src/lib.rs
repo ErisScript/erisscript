@@ -4682,6 +4682,16 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
     ) -> GResult<TVal<'ctx>> {
         let elem = elem.clone();
         let arr = self.expect_heap(&obj, span)?;
+        // Sort is a compound in-place mutation emitted inline, so
+        // unlike push/pop it has no runtime entry point to lock in:
+        // take the object's own guard for the whole sort (the same
+        // `eris_op_lock` pair MIR's GuardObj emits; it locks only
+        // when the array is shared, and a comparator that throws is
+        // covered by the exception machinery's guard truncation).
+        {
+            let pt: BasicTypeEnum<'ctx> = self.ptr_type().into();
+            self.call_runtime("eris_op_lock", None, &[pt], &[arr.into()], span)?;
+        }
         let comparator = if arguments.is_empty() {
             None
         } else {
@@ -4774,6 +4784,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         be(self.builder.build_store(i_slot, next), span)?;
         be(self.builder.build_unconditional_branch(outer_cond), span)?;
         self.builder.position_at_end(end_bb);
+        self.call_runtime("eris_op_unlock", None, &[], &[], span)?;
         Ok(obj)
     }
 
@@ -13829,6 +13840,26 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                     span,
                 })?;
                 let value = self.val_of(*src, span)?;
+                // Publication: a global the shared analysis proved
+                // task-reachable must publish its heap value, exactly
+                // as async parameters / environments / promise
+                // results are published at their hand-off points.
+                // Without this the value's FLAG_SHARED never flips:
+                // container operations key their locking off that
+                // flag, so pushes/pops on a global array ran
+                // unlocked and lost elements under parallel tasks.
+                // Mark BEFORE the store so the graph is fully shared
+                // by the time another task can load the global.
+                let shared = self
+                    .mir
+                    .globals
+                    .iter()
+                    .find(|g| &g.name == name)
+                    .map(|g| g.shared)
+                    .unwrap_or(false);
+                if shared {
+                    self.mark_value_shared(&value, span)?;
+                }
                 self.store_var(&var, value, span)?;
             }
             MirStmtKind::StoreStatic { class, type_args, field, src } => {
@@ -13853,6 +13884,17 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                         span,
                     })?;
                 let value = self.val_of(*src, span)?;
+                // Publication, as for shared globals above: a static
+                // field the shared analysis proved task-reachable
+                // publishes its heap value before the store.
+                let marked = self
+                    .mir
+                    .shared_statics
+                    .iter()
+                    .any(|(c, f)| c == class && f == field);
+                if marked {
+                    self.mark_value_shared(&value, span)?;
+                }
                 self.store_var(&var, value, span)?;
             }
             MirStmtKind::Retain(local) => {
