@@ -7,6 +7,18 @@ license = "MIT"
 [lib]
 crate-type = ["staticlib", "rlib"]
 
+[profile.release]
+# The runtime is statically linked into every ErisScript program, so
+# its build profile is part of every shipped binary. One codegen unit
+# gives the optimizer the whole crate at once (and produces fewer,
+# larger archive members; the linker's --gc-sections recovers the
+# granularity). Note: cargo's `strip` setting does NOT reach a
+# staticlib's bundled objects, so symbol/debug-info stripping of
+# release programs happens in `eris` at link time instead (see
+# eris-cli's link step). The debug profile stays untouched so
+# debug-built programs remain fully debuggable.
+codegen-units = 1
+
 [dependencies]
 # Backing for std:regex (Phase 7). The `regex` crate is a
 # bootstrap-stage implementation detail; std is rewritten in

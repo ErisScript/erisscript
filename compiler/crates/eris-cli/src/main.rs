@@ -1568,9 +1568,27 @@ fn dynamic_linker_path() -> Option<PathBuf> {
 
 /// Link with ld.lld directly. Returns Err(reason) when a required
 /// piece is missing so the caller can fall back to cc.
-fn link_with_lld(obj: &Path, runtime: &Path, out: &Path, shared: bool) -> Result<(), String> {
+///
+/// Size policy (Phase 10.5): `--gc-sections` always — the runtime
+/// staticlib is one archive of per-function sections, and only the
+/// sections a program actually reaches should survive the link
+/// (without this, every program carried the whole runtime, including
+/// e.g. the regex engine, plus whatever of std the pulled objects
+/// touched). Release builds also get `--strip-all`: the runtime
+/// archive's objects carry DWARF from the precompiled
+/// std/compiler_builtins, which accounted for roughly half of a
+/// release hello-world's file size. ErisScript stack traces do not
+/// use ELF symbols (frame records carry name/file/line strings), so
+/// stripping costs nothing user-visible; `.dynsym` is kept, so
+/// `--shared` exports survive. Debug builds keep symbols and DWARF
+/// so the binaries stay debuggable.
+fn link_with_lld(obj: &Path, runtime: &Path, out: &Path, shared: bool, release: bool) -> Result<(), String> {
     let lld = find_ld_lld().ok_or("ld.lld not found")?;
     let mut cmd = Command::new(&lld);
+    cmd.arg("--gc-sections");
+    if release {
+        cmd.arg("--strip-all");
+    }
     if shared {
         cmd.arg("-shared");
     } else {
@@ -1622,10 +1640,15 @@ fn link_with_lld(obj: &Path, runtime: &Path, out: &Path, shared: bool) -> Result
     }
 }
 
-fn link_with_cc(obj: &Path, runtime: &Path, out: &Path, shared: bool) -> Result<(), String> {
+fn link_with_cc(obj: &Path, runtime: &Path, out: &Path, shared: bool, release: bool) -> Result<(), String> {
     let mut link = Command::new("cc");
     if shared {
         link.arg("-shared");
+    }
+    // Same size policy as the lld path (see link_with_lld).
+    link.arg("-Wl,--gc-sections");
+    if release {
+        link.arg("-s");
     }
     link.arg(obj).arg(runtime).arg("-o").arg(out);
     for lib in LINK_LIBS.lock().unwrap().iter() {
@@ -1641,26 +1664,27 @@ fn link_with_cc(obj: &Path, runtime: &Path, out: &Path, shared: bool) -> Result<
 /// Link the compiled object + runtime into `out`, preferring lld.
 fn link_binary(obj: &Path, runtime: &Path, out: &Path, shared: bool, linker: Option<&str>) -> bool {
     let forced = linker.map(|s| s.to_string()).or_else(|| env::var("ERIS_LINKER").ok());
+    let release = BUILD_CFG.lock().unwrap().release;
     match forced.as_deref() {
-        Some("cc") => match link_with_cc(obj, runtime, out, shared) {
+        Some("cc") => match link_with_cc(obj, runtime, out, shared, release) {
             Ok(()) => true,
             Err(e) => {
                 eprintln!("error: linking failed ({e})");
                 false
             }
         },
-        Some("lld") => match link_with_lld(obj, runtime, out, shared) {
+        Some("lld") => match link_with_lld(obj, runtime, out, shared, release) {
             Ok(()) => true,
             Err(e) => {
                 eprintln!("error: linking failed ({e})");
                 false
             }
         },
-        _ => match link_with_lld(obj, runtime, out, shared) {
+        _ => match link_with_lld(obj, runtime, out, shared, release) {
             Ok(()) => true,
             Err(e) => {
                 eprintln!("eris: lld link unavailable ({e}); falling back to cc");
-                match link_with_cc(obj, runtime, out, shared) {
+                match link_with_cc(obj, runtime, out, shared, release) {
                     Ok(()) => true,
                     Err(e2) => {
                         eprintln!("error: linking failed ({e2})");
