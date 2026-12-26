@@ -1,0 +1,398 @@
+// Diagnostic catalog and rendering (SPEC §7.5) — ErisScript port of
+// compiler/crates/eris-lexer/src/diag.rs (Phase 11, Stage 1).
+//
+// Every compiler error carries a stable, language-independent code
+// (`E1000` lex, `E2000` parse, `E3000` type, `E4000` codegen,
+// `E41xx` module/CLI). Error *sites* record the code plus named
+// arguments; the message text lives here in the catalog as a template
+// with `{name}` placeholders, in English by default and optionally in
+// another language selected with `--lang <code>` / `ERIS_LANG`.
+// Entries without a translation fall back to English. Generic codes
+// (`Ex000`) have no template: the site's own English message is used
+// verbatim in every language.
+//
+// Rendering produces the rich SPEC §7.5 format:
+//
+//   main.ers:4:15: error [E3001]: type mismatch: expected `int64`, found `string`
+//   const x: int = "hello";
+//                  ^^^^^^^
+//   help: ...
+//
+// `Span` is defined in this module (the Rust original has it in the
+// crate root) so that module imports stay one-directional:
+// lexer.ers -> diag.ers.
+
+// A byte span in a source file, with the 1-based line/column of its
+// start. Columns count bytes (the lexer's `bump` advances one byte
+// at a time), exactly as in the Rust original.
+export class Span {
+  start: int;
+  end: int;
+  line: int;
+  col: int;
+  constructor(start: int, end: int, line: int, col: int) {
+    this.start = start;
+    this.end = end;
+    this.line = line;
+    this.col = col;
+  }
+}
+
+// One named argument for a catalog template (`{name}` placeholder).
+export class DiagArg {
+  key: string;
+  value: string;
+  constructor(key: string, value: string) {
+    this.key = key;
+    this.value = value;
+  }
+}
+
+// One catalog entry: message templates per language.
+export class Entry {
+  code: string;
+  // English template (the default and the fallback).
+  en: string;
+  // Japanese template, if translated.
+  ja: string?;
+  helpEn: string?;
+  helpJa: string?;
+  constructor(code: string, en: string, ja: string?, helpEn: string?, helpJa: string?) {
+    this.code = code;
+    this.en = en;
+    this.ja = ja;
+    this.helpEn = helpEn;
+    this.helpJa = helpJa;
+  }
+}
+
+function e(code: string, en: string, ja: string?, helpEn: string?, helpJa: string?): Entry {
+  return new Entry(code, en, ja, helpEn, helpJa);
+}
+
+const CATALOG: Entry[] = [
+  e("E1001", "unterminated string literal", "文字列リテラルが閉じられていません", "add the closing quote", "閉じクォートを追加してください"),
+  e("E1002", "unterminated template literal", "テンプレートリテラルが閉じられていません", "add the closing backtick", "閉じバッククォートを追加してください"),
+  e("E1003", "unterminated block comment", "ブロックコメントが閉じられていません", "add the closing `*/`", "閉じ `*/` を追加してください"),
+  e("E1004", "invalid \\x escape", "不正な \\x エスケープです", null, null),
+  e("E1005", "invalid \\u escape", "不正な \\u エスケープです", null, null),
+  e("E1006", "invalid \\u{...} escape", "不正な \\u{...} エスケープです", null, null),
+  e("E1007", "unterminated escape sequence", "エスケープシーケンスが閉じられていません", null, null),
+  e("E1008", "unexpected character `{char}`", "予期しない文字 `{char}` です", null, null),
+  e("E2001", "`==` is not supported in ErisScript; use `===` for equality", "`==` は ErisScript にはありません。`===` を使ってください", "replace `==` with `===`", "`==` を `===` に置き換えてください"),
+  e("E2002", "`!=` is not supported in ErisScript; use `!==` for inequality", "`!=` は ErisScript にはありません。`!==` を使ってください", "replace `!=` with `!==`", "`!=` を `!==` に置き換えてください"),
+  e("E2003", "`var` is not supported in ErisScript; use `let` or `const`", "`var` は ErisScript にはありません。`let` か `const` を使ってください", "replace `var` with `let` (or `const` if it never changes)", "`var` を `let`（変わらないなら `const`）に置き換えてください"),
+  e("E2004", "expected an identifier", "識別子が必要です", null, null),
+  e("E2005", "expected `;` or a newline between statements", "文の間には `;` か改行が必要です", "insert `;` between the statements", "文の間に `;` を入れてください"),
+  e("E2006", "expected an expression", "式が必要です", null, null),
+  e("E2007", "expected a value", "値が必要です", null, null),
+  e("E3001", "{context}expected `{expected}`, found `{found}`", "{context}期待した型は `{expected}`、実際の型は `{found}` です", null, null),
+  e("E3002", "unknown name `{name}`", "名前 `{name}` は定義されていません", "declare `{name}` before use, or check the spelling", "使う前に `{name}` を宣言するか、綴りを確認してください"),
+  e("E3003", "{context} must be `bool`, found `{found}`; ErisScript has no truthy/falsy values", "{context}は `bool` でなければならず、実際の型は `{found}` です。ErisScript に truthy/falsy の値は存在しません", "compare explicitly, e.g. `x !== 0`, `x !== null`, or `x.length > 0`", "`x !== 0`、`x !== null`、`x.length > 0` のように明示的に比較してください"),
+  e("E3004", "too few arguments: expected at least {expected}, found {found}", "引数が不足しています: 少なくとも {expected} 個必要ですが、{found} 個でした", null, null),
+  e("E3005", "too many arguments: expected at most {expected}, found {found}", "引数が多すぎます: 最大で {expected} 個までですが、{found} 個でした", null, null),
+  e("E3006", "this value has type `{found}` and may be null; use `?.` or narrow it with a null check first", "この値は型 `{found}` で、null の可能性があります。`?.` を使うか、先に null でないことを確認してください", "guard it first, e.g. `if (x !== null) { ... }`, or use `x?.member`", "先に `if (x !== null) { ... }` で確認するか、`x?.member` を使ってください"),
+  e("E3007", "optional chaining (`?.`) requires a nullable (`T?`) value, found `{found}`; the value can never be null", "オプショナルチェーン（`?.`）には nullable（`T?`）な値が必要ですが、実際の型は `{found}` です", "use `.` instead: this value cannot be null", "この値は null にならないので、`.` を使ってください"),
+  e("E3008", "`??` requires a nullable (`T?`) left operand, found `{found}`; the value can never be null, so the fallback is dead code", "`??` の左辺には nullable（`T?`）な値が必要ですが、実際の型は `{found}` です", null, null),
+  e("E3009", "`??=` requires a nullable (`T?`) target, found `{found}`; the value can never be null", "`??=` の対象には nullable（`T?`）な値が必要ですが、実際の型は `{found}` です", null, null),
+  e("E3010", "cannot assign to `const {name}`", "`const {name}` には代入できません", "declare it with `let` if it needs to change", "変更する必要があるなら `let` で宣言してください"),
+  e("E3011", "`{name}` is read-only and cannot be assigned", "`{name}` は読み取り専用で、代入できません", null, null),
+  e("E3012", "`undefined` does not exist in ErisScript; use `null` (and a `T?` type) instead", "`undefined` は ErisScript には存在しません。`null`（と `T?` 型）を使ってください", null, null),
+  e("E3013", "optional call (`?.()`) requires a nullable function, found `{found}`", "オプショナル呼び出し（`?.()`）には nullable な関数が必要ですが、実際の型は `{found}` です", null, null),
+  e("E3014", "this function has type `{found}` and may be null; use `?.()` or narrow it first", "この関数は型 `{found}` で、null の可能性があります。呼び出す前に null でないことを確認してください", null, null),
+  e("E3015", "type `{ty}` has no field `{name}`", "型 `{ty}` にフィールド `{name}` はありません", null, null),
+  e("E3016", "type `{ty}` has no member `{name}`", "型 `{ty}` にメンバー `{name}` はありません", null, null),
+  e("E3017", "field `stack` of `Error` is read-only", "`Error` のフィールド `stack` は読み取り専用です", null, null),
+  e("E4001", "{what} is not supported in codegen yet", "{what} はコード生成ではまだサポートされていません", null, null),
+  e("E4002", "LLVM builder error: {detail}", "LLVM ビルダーのエラーです: {detail}", null, null),
+  e("E4101", "cannot find module `{source}` imported from `{from}`", "モジュール `{source}` が見つかりません（`{from}` から import されています）", "check the path, or add the `.ers` extension", "パスを確認するか、`.ers` 拡張子を付けてください"),
+  e("E4102", "circular import detected: {chain}", "循環 import が検出されました: {chain}", null, null),
+  e("E4103", "external modules are not available yet (Phase 7): `{source}`", "外部モジュールはまだ使えません（Phase 7）: `{source}`", null, null),
+  e("E4104", "cannot read file: {detail}", "ファイルが読めません: {detail}", null, null),
+];
+export function entry(code: string): Entry? {
+  for (const en of CATALOG) {
+    if (en.code === code) {
+      return en;
+    }
+  }
+  return null;
+}
+
+// NOTE: the catalog is a module-level table, exactly like Rust's
+// static CATALOG, and `entry` scans it. (A stage0 DEBUG-build
+// defect makes repeated catalog renders corrupt heap state — a
+// later lookup of the same code can crash or read null fields;
+// release builds run the same code correctly. The Stage 1
+// differential harness therefore builds its dump driver with
+// `eris build --release`. See the stage report for the minimal
+// repros; the defect is in stage0, not in this port.)
+
+
+// The code points of `s`, in order.
+function codePoints(s: string): int[] {
+  const out: int[] = [];
+  for (const ch of s) {
+    out.push(ch.codePoint());
+  }
+  return out;
+}
+
+// Build a string from code points in `cps[lo..hi]`.
+function stringFromCps(cps: int[], lo: int, hi: int): string {
+  let out = "";
+  for (let i = lo; i < hi; i++) {
+    out += String.fromCodePoint(cps[i]);
+  }
+  return out;
+}
+
+// Placeholder name characters: ASCII alphanumeric or `_`.
+function isNameChar(cp: int): bool {
+  return (cp >= 0x30 && cp <= 0x39) || (cp >= 0x41 && cp <= 0x5a) ||
+    (cp >= 0x61 && cp <= 0x7a) || cp === 0x5f;
+}
+
+// Substitute `{name}` placeholders from `args`. Returns null when
+// an argument is missing (the caller then falls back to the site's
+// stored English message).
+// The index of the next `{` in `cps` at or after `from`, or -1.
+function findOpenBrace(cps: int[], startAt: int): int {
+  for (let j = startAt; j < cps.length; j++) {
+    if (cps[j] === 0x7b) {
+      return j;
+    }
+  }
+  return -1;
+}
+
+function substitute(template: string, args: DiagArg[]): string? {
+  const cps = codePoints(template);
+  let out = "";
+  let rest = 0; // char index where the unprocessed tail starts
+  while (true) {
+    const open = findOpenBrace(cps, rest);
+    if (open < 0) {
+      break;
+    }
+    let nameLen = 0;
+    while (open + 1 + nameLen < cps.length && isNameChar(cps[open + 1 + nameLen])) {
+      nameLen++;
+    }
+    const isPlaceholder = nameLen > 0 && open + 1 + nameLen < cps.length &&
+      cps[open + 1 + nameLen] === 0x7d;
+    if (!isPlaceholder) {
+      // A literal brace (e.g. `{ ... }` inside a help text):
+      // copy it verbatim and continue after it.
+      out += stringFromCps(cps, rest, open + 1);
+      rest = open + 1;
+      continue;
+    }
+    out += stringFromCps(cps, rest, open);
+    const name = stringFromCps(cps, open + 1, open + 1 + nameLen);
+    let value: string? = null;
+    for (const a of args) {
+      if (a.key === name) {
+        value = a.value;
+        break;
+      }
+    }
+    if (value === null) {
+      return null;
+    }
+    out += value;
+    rest = open + 1 + nameLen + 1;
+  }
+  out += stringFromCps(cps, rest, cps.length);
+  const result: string? = out;
+  return result;
+}
+
+// The message for `code` in language `lang`, rendered from the
+// catalog template and `args`. Falls back to the English template
+// when `lang` has no translation. Null when the code/args cannot
+// render.
+export function messageFor(code: string, args: DiagArg[], lang: string): string? {
+  const en = entry(code);
+  if (en === null) {
+    return null;
+  }
+  const template = lang === "ja" ? (en.ja ?? en.en) : en.en;
+  return substitute(template, args);
+}
+
+// The `help:` text for `code` in language `lang`, if the catalog has
+// one (with argument substitution applied).
+export function helpFor(code: string, args: DiagArg[], lang: string): string? {
+  const en = entry(code);
+  if (en === null) {
+    return null;
+  }
+  const template = lang === "ja" ? (en.helpJa ?? en.helpEn) : en.helpEn;
+  if (template === null) {
+    return null;
+  }
+  return substitute(template, args);
+}
+
+// Normalise a `--lang` / `ERIS_LANG` value. Unknown codes fall back
+// to English silently (the caller renders with "en").
+export function normalizeLang(raw: string): string {
+  const t = raw.trim().toLowerCase();
+  if (t === "ja" || t === "ja-jp" || t === "japanese") {
+    return "ja";
+  }
+  return "en";
+}
+
+function repeatStr(s: string, n: int): string {
+  let out = "";
+  for (let i = 0; i < n; i++) {
+    out += s;
+  }
+  return out;
+}
+
+// `str::lines` in Rust: lines split at `\n` (a trailing `\r` is
+// stripped from each line), and a final trailing newline does not
+// produce an extra empty line. An empty string has no lines.
+function rustLines(source: string): string[] {
+  if (source === "") {
+    return [];
+  }
+  const parts = source.split("\n");
+  if (source.endsWith("\n")) {
+    parts.pop();
+  }
+  const out: string[] = [];
+  for (const p of parts) {
+    if (p.endsWith("\r")) {
+      out.push(p.slice(0, p.length - 1));
+    } else {
+      out.push(p);
+    }
+  }
+  return out;
+}
+
+// Render one diagnostic in the rich SPEC §7.5 format. `source` is
+// the full text of the file `span` belongs to.
+export function renderRich(
+  file: string,
+  source: string,
+  span: Span,
+  code: string,
+  message: string,
+  help: string?,
+  note: string?,
+): string {
+  let out = `${file}:${span.line}:${span.col}: error [${code}]: ${message}\n`;
+  // The source line containing span.start.
+  const lines = rustLines(source);
+  const lineIdx = span.line >= 1 ? span.line - 1 : 0;
+  const lineText = lineIdx < lines.length ? lines[lineIdx] : "";
+  out += lineText;
+  out += "\n";
+  // Caret row: (col-1) spaces, then carets covering the span within
+  // this line (at least one caret).
+  const startCol = span.col >= 1 ? span.col - 1 : 0;
+  let spanChars = span.end - span.start;
+  if (spanChars < 1) {
+    spanChars = 1;
+  }
+  const lineChars = lineText.length;
+  let room = lineChars - startCol;
+  if (room < 1) {
+    room = 1;
+  }
+  let caretLen = spanChars < room ? spanChars : room;
+  if (caretLen < 1) {
+    caretLen = 1;
+  }
+  out += repeatStr(" ", startCol);
+  out += repeatStr("^", caretLen);
+  out += "\n";
+  if (help !== null) {
+    out += `help: ${help}\n`;
+  }
+  if (note !== null) {
+    out += `note: ${note}\n`;
+  }
+  return out;
+}
+
+// The one-line fallback format (no reliable source snippet):
+// `file:line:col: error [CODE]: message` plus an optional help line.
+export function renderOneline(
+  file: string,
+  span: Span,
+  code: string,
+  message: string,
+  help: string?,
+): string {
+  let out = `${file}:${span.line}:${span.col}: error [${code}]: ${message}\n`;
+  if (help !== null) {
+    out += `help: ${help}\n`;
+  }
+  return out;
+}
+
+// The UTF-8 byte length of one code point.
+function utf8Len(cp: int): int {
+  if (cp < 0x80) {
+    return 1;
+  }
+  if (cp < 0x800) {
+    return 2;
+  }
+  if (cp < 0x10000) {
+    return 3;
+  }
+  return 4;
+}
+
+// Does `span` plausibly belong to `source`? Checks that the span is
+// in bounds and that the line/column computed from the source at
+// span.start matches the span's recorded line/column. Used by the
+// CLI to pick the right file out of a merged multi-module program;
+// a mismatch means the snippet would be wrong, so callers fall back
+// to the one-line format.
+export function spanMatchesSource(source: string, span: Span): bool {
+  let byteLen = 0;
+  for (const ch of source) {
+    byteLen += utf8Len(ch.codePoint());
+  }
+  if (span.start > byteLen || span.end > byteLen) {
+    return false;
+  }
+  // Walk the source up to byte offset span.start, tracking the line
+  // and the tail (text since the last newline) in chars and bytes.
+  let bytePos = 0;
+  let line = 1;
+  let tailChars = 0;
+  let tailBytes = 0;
+  for (const ch of source) {
+    if (bytePos >= span.start) {
+      break;
+    }
+    const cp = ch.codePoint();
+    const bl = utf8Len(cp);
+    if (cp === 0x0a) {
+      line++;
+      tailChars = 0;
+      tailBytes = 0;
+    } else {
+      tailChars++;
+      tailBytes += bl;
+    }
+    bytePos += bl;
+  }
+  if (line !== span.line) {
+    return false;
+  }
+  // The lexer counts columns in bytes for non-ASCII text; accept
+  // the recorded column when it equals either the char or byte
+  // count.
+  return tailChars + 1 === span.col || tailBytes + 1 === span.col;
+}
+

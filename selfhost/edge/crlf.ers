@@ -1,0 +1,7 @@
+let a = 1;
+// comment
+let b = "x
+y";
+/* block
+*/ let c = `t
+u`;

@@ -1,0 +1,4 @@
+const a = `line1
+line2 ${x} tail`;
+const b = `no subs`;
+const c = ``;

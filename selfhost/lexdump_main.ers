@@ -1,0 +1,99 @@
+// Canonical lexer dump driver for the Phase 11 Stage 1
+// differential harness — the ErisScript counterpart of the Rust
+// example `compiler/crates/eris-lexer/examples/lexdump.rs`.
+//
+// Usage: `lexdump <file> <display-name>`
+//
+// Tokenizes `<file>` with the ported lexer and prints the canonical
+// dump (see the Rust example for the format definition); the harness
+// diffs the two outputs byte-for-byte.
+
+import { readFileSync } from "std:fs";
+import { writeStdout, writeStderr } from "std:io";
+import { args, exit } from "std:process";
+import { DiagArg, Span, messageFor, helpFor, renderRich } from "./diag.ers";
+import { Token, LexError, KIND_NAMES, kindHasPayload, tokenize } from "./lexer.ers";
+
+// Canonical escaping: backslash, \n, \r, \t are escaped; other
+// control characters (below U+0020, and U+007F) become `\u{hex}`
+// with lowercase hex and no leading zeros; everything else is
+// emitted raw.
+function hexLower(cp: int): string {
+  const digits = "0123456789abcdef";
+  if (cp === 0) {
+    return "0";
+  }
+  let out = "";
+  let v = cp;
+  while (v > 0) {
+    out = digits.charAt(v % 16) + out;
+    v = v / 16;
+  }
+  return out;
+}
+
+function esc(s: string): string {
+  let out = "";
+  for (const ch of s) {
+    const cp = ch.codePoint();
+    if (cp === 0x5c) {
+      out += "\\\\";
+    } else if (cp === 0x0a) {
+      out += "\\n";
+    } else if (cp === 0x0d) {
+      out += "\\r";
+    } else if (cp === 0x09) {
+      out += "\\t";
+    } else if (cp < 0x20 || cp === 0x7f) {
+      out += "\\u{" + hexLower(cp) + "}";
+    } else {
+      out += String.fromCodePoint(cp);
+    }
+  }
+  return out;
+}
+
+// The CLI's localization rule (eris-cli `localized`): catalog
+// message for `lang`, else the stored message; catalog help for
+// `lang`, else the stored help. Returns [message, help].
+function localized(err: LexError, lang: string): [string, string?] {
+  const message = messageFor(err.code, err.args, lang) ?? err.msg;
+  const help = helpFor(err.code, err.args, lang) ?? err.help;
+  return [message, help];
+}
+
+function main(): void {
+  if (args.length !== 2) {
+    writeStderr("usage: lexdump <file> <display-name>\n");
+    exit(2);
+  }
+  const path = args[0];
+  const display = args[1];
+  const source = readFileSync(path);
+  const result = tokenize(source);
+  const tokens = result[0];
+  const errors = result[1];
+  let out = "";
+  for (const t of tokens) {
+    out += `T ${KIND_NAMES[t.kind]} ${t.span.start} ${t.span.end} ${t.span.line} ${t.span.col} ${t.newlineBefore ? 1 : 0}`;
+    if (kindHasPayload(t.kind)) {
+      out += " " + esc(t.text);
+    }
+    out += "\n";
+  }
+  out += `ERRORS ${errors.length}\n`;
+  for (const e of errors) {
+    const argParts: string[] = [];
+    for (const a of e.args) {
+      argParts.push(`${a.key}=${esc(a.value)}`);
+    }
+    const en = localized(e, "en");
+    const ja = localized(e, "ja");
+    const richEn = renderRich(display, source, e.span, e.code, en[0], en[1], e.note);
+    const richJa = renderRich(display, source, e.span, e.code, ja[0], ja[1], e.note);
+    out += `E ${e.code} ${e.span.start} ${e.span.end} ${e.span.line} ${e.span.col} args=[${argParts.join(",")}] msg=${esc(e.msg)} msgja=${esc(ja[0])} help=${en[1] !== null ? esc(en[1] ?? "") : "-"} helpja=${ja[1] !== null ? esc(ja[1] ?? "") : "-"} rich=${esc(richEn)} richja=${esc(richJa)}\n`;
+  }
+  writeStdout(out);
+}
+
+main();

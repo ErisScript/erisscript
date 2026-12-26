@@ -1,0 +1,846 @@
+// ErisScript lexer — ErisScript port of
+// compiler/crates/eris-lexer/src/lib.rs (Phase 11, Stage 1).
+//
+// Turns source text into a token stream. Every token carries a byte
+// span and a 1-based line/column so later phases can point errors at
+// the source. `newlineBefore` records whether a line break preceded
+// the token; the parser's simplified ASI (automatic semicolon
+// insertion) relies on it.
+//
+// Notes (from the Rust original):
+// - Regex literals are NOT lexed here: `/` is always an operator
+//   token. Deciding regex-vs-division needs parser context.
+// - Template literals are lexed as TemplateHead / TemplateMiddle /
+//   TemplateTail with `${` emitted as TemplateSubStart; the matching
+//   `}` of a substitution is emitted as TemplateSubEnd (tracked with
+//   a stack).
+//
+// Port representation (PORT-PLAN Stage 1 / GAPS C-2): `TokenKind`
+// (101 variants, almost all payload-free) is an enum-like int kind
+// (class `K`) on the `Token` class, with the payload of the seven
+// payload-carrying kinds (Ident, IntLit, FloatLit, StringLit,
+// TemplateHead/Middle/Tail) in the single `text` field ("" for all
+// other kinds). The lexer stays byte-based like the original: the
+// source's UTF-8 bytes come from std:encoding's TextEncoder, and a
+// parallel code-point table (built once in the constructor) answers
+// `current_char` and text slicing at the char boundaries the lexer
+// itself produces.
+
+import { Span, DiagArg, messageFor } from "./diag.ers";
+import { TextEncoder } from "std:encoding";
+
+// Token kinds, numbered in the Rust enum's declaration order.
+export class K {
+  static Ident: int = 0;
+  static Let: int = 1;
+  static Const: int = 2;
+  static Var: int = 3;
+  static Function: int = 4;
+  static Return: int = 5;
+  static If: int = 6;
+  static Else: int = 7;
+  static For: int = 8;
+  static While: int = 9;
+  static Do: int = 10;
+  static Break: int = 11;
+  static Continue: int = 12;
+  static Class: int = 13;
+  static Interface: int = 14;
+  static Extends: int = 15;
+  static Import: int = 16;
+  static Export: int = 17;
+  static From: int = 18;
+  static Async: int = 19;
+  static Await: int = 20;
+  static Try: int = 21;
+  static Catch: int = 22;
+  static Finally: int = 23;
+  static Throw: int = 24;
+  static New: int = 25;
+  static This: int = 26;
+  static Super: int = 27;
+  static Switch: int = 28;
+  static Case: int = 29;
+  static Default: int = 30;
+  static Type: int = 31;
+  static Of: int = 32;
+  static In: int = 33;
+  static Instanceof: int = 34;
+  static Typeof: int = 35;
+  static Static: int = 36;
+  static True: int = 37;
+  static False: int = 38;
+  static Null: int = 39;
+  static IntLit: int = 40;
+  static FloatLit: int = 41;
+  static StringLit: int = 42;
+  static TemplateHead: int = 43;
+  static TemplateMiddle: int = 44;
+  static TemplateTail: int = 45;
+  static TemplateSubStart: int = 46;
+  static TemplateSubEnd: int = 47;
+  static LParen: int = 48;
+  static RParen: int = 49;
+  static LBrace: int = 50;
+  static RBrace: int = 51;
+  static LBracket: int = 52;
+  static RBracket: int = 53;
+  static Semicolon: int = 54;
+  static Comma: int = 55;
+  static Dot: int = 56;
+  static Spread: int = 57;
+  static OptionalChain: int = 58;
+  static Question: int = 59;
+  static Nullish: int = 60;
+  static NullishAssign: int = 61;
+  static Colon: int = 62;
+  static Arrow: int = 63;
+  static Assign: int = 64;
+  static EqEq: int = 65;
+  static NotEq: int = 66;
+  static StrictEq: int = 67;
+  static StrictNotEq: int = 68;
+  static Lt: int = 69;
+  static Gt: int = 70;
+  static LtEq: int = 71;
+  static GtEq: int = 72;
+  static Plus: int = 73;
+  static Minus: int = 74;
+  static Star: int = 75;
+  static Slash: int = 76;
+  static Percent: int = 77;
+  static StarStar: int = 78;
+  static PlusPlus: int = 79;
+  static MinusMinus: int = 80;
+  static PlusAssign: int = 81;
+  static MinusAssign: int = 82;
+  static StarAssign: int = 83;
+  static SlashAssign: int = 84;
+  static PercentAssign: int = 85;
+  static StarStarAssign: int = 86;
+  static AndAnd: int = 87;
+  static OrOr: int = 88;
+  static Bang: int = 89;
+  static Tilde: int = 90;
+  static Amp: int = 91;
+  static Pipe: int = 92;
+  static Caret: int = 93;
+  static ShiftLeft: int = 94;
+  static ShiftRight: int = 95;
+  static UShiftRight: int = 96;
+  static AmpAssign: int = 97;
+  static PipeAssign: int = 98;
+  static CaretAssign: int = 99;
+  static Eof: int = 100;
+}
+
+// Kind names in kind order (used by the differential harness dump).
+export const KIND_NAMES: string[] = [
+  "Ident", "Let", "Const", "Var", "Function", "Return", "If", "Else",
+  "For", "While", "Do", "Break", "Continue", "Class", "Interface",
+  "Extends", "Import", "Export", "From", "Async", "Await", "Try",
+  "Catch", "Finally", "Throw", "New", "This", "Super", "Switch",
+  "Case", "Default", "Type", "Of", "In", "Instanceof", "Typeof",
+  "Static", "True", "False", "Null", "IntLit", "FloatLit",
+  "StringLit", "TemplateHead", "TemplateMiddle", "TemplateTail",
+  "TemplateSubStart", "TemplateSubEnd", "LParen", "RParen", "LBrace",
+  "RBrace", "LBracket", "RBracket", "Semicolon", "Comma", "Dot",
+  "Spread", "OptionalChain", "Question", "Nullish", "NullishAssign",
+  "Colon", "Arrow", "Assign", "EqEq", "NotEq", "StrictEq",
+  "StrictNotEq", "Lt", "Gt", "LtEq", "GtEq", "Plus", "Minus", "Star",
+  "Slash", "Percent", "StarStar", "PlusPlus", "MinusMinus",
+  "PlusAssign", "MinusAssign", "StarAssign", "SlashAssign",
+  "PercentAssign", "StarStarAssign", "AndAnd", "OrOr", "Bang",
+  "Tilde", "Amp", "Pipe", "Caret", "ShiftLeft", "ShiftRight",
+  "UShiftRight", "AmpAssign", "PipeAssign", "CaretAssign", "Eof",
+];
+
+// Whether `kind` carries a string payload (in `Token.text`).
+export function kindHasPayload(kind: int): bool {
+  return kind === K.Ident || kind === K.IntLit || kind === K.FloatLit ||
+    kind === K.StringLit || kind === K.TemplateHead ||
+    kind === K.TemplateMiddle || kind === K.TemplateTail;
+}
+
+export class Token {
+  kind: int;
+  // Payload text for payload-carrying kinds; "" otherwise.
+  text: string;
+  span: Span;
+  newlineBefore: bool;
+  constructor(kind: int, text: string, span: Span, newlineBefore: bool) {
+    this.kind = kind;
+    this.text = text;
+    this.span = span;
+    this.newlineBefore = newlineBefore;
+  }
+}
+
+export class LexError {
+  // The diagnostic message. (The Rust field is `message`; it is
+  // named `msg` here because stage0's MIR lowerer routes every
+  // `.message` assignment to the Error-message path and rejects it
+  // for non-Error classes — eris-mir/src/lower.rs:5122. The data
+  // shape is otherwise exactly the Rust one.)
+  msg: string;
+  span: Span;
+  // Stable diagnostic code (SPEC §7.5), e.g. "E1001".
+  code: string;
+  // Named arguments for the catalog template of `code`.
+  args: DiagArg[];
+  help: string?;
+  note: string?;
+  constructor(message: string, span: Span, code: string, args: DiagArg[], help: string?, note: string?) {
+    this.msg = message;
+    this.span = span;
+    this.code = code;
+    this.args = args;
+    this.help = help;
+    this.note = note;
+  }
+
+  // The Rust `LexError::new` (`new` is a keyword here): a generic
+  // E1000 error with the site's own message.
+  static create(message: string, span: Span): LexError {
+    return new LexError(message, span, "E1000", [], null, null);
+  }
+
+  // The Rust `LexError::coded`: the message is rendered from the
+  // catalog (English), falling back to the code itself when the
+  // catalog cannot render it.
+  static coded(code: string, args: DiagArg[], span: Span): LexError {
+    const message = messageFor(code, args, "en") ?? code;
+    return new LexError(message, span, code, args, null, null);
+  }
+}
+
+// The UTF-8 byte length of one code point.
+function utf8LenCp(cp: int): int {
+  if (cp < 0x80) {
+    return 1;
+  }
+  if (cp < 0x800) {
+    return 2;
+  }
+  if (cp < 0x10000) {
+    return 3;
+  }
+  return 4;
+}
+
+function isAsciiDigit(b: int): bool {
+  return b >= 0x30 && b <= 0x39;
+}
+
+function isAsciiAlphanumeric(b: int): bool {
+  return isAsciiDigit(b) || (b >= 0x41 && b <= 0x5a) || (b >= 0x61 && b <= 0x7a);
+}
+
+// Classification of one code point via the char32 predicates (the
+// Stage 0 A-3 surface, exactly Rust's char::is_alphabetic /
+// char::is_alphanumeric).
+function cpIsAlphabetic(cp: int): bool {
+  for (const ch of String.fromCodePoint(cp)) {
+    return ch.isAlphabetic();
+  }
+  return false;
+}
+
+function cpIsAlphanumeric(cp: int): bool {
+  for (const ch of String.fromCodePoint(cp)) {
+    return ch.isAlphanumeric();
+  }
+  return false;
+}
+
+function isIdentStartCp(cp: int): bool {
+  return cpIsAlphabetic(cp) || cp === 0x5f || cp === 0x24;
+}
+
+function isIdentContinueCp(cp: int): bool {
+  return cpIsAlphanumeric(cp) || cp === 0x5f || cp === 0x24;
+}
+
+function hexDigitValue(cp: int): int {
+  if (cp >= 0x30 && cp <= 0x39) {
+    return cp - 0x30;
+  }
+  if (cp >= 0x61 && cp <= 0x66) {
+    return cp - 0x61 + 10;
+  }
+  if (cp >= 0x41 && cp <= 0x46) {
+    return cp - 0x41 + 10;
+  }
+  return -1;
+}
+
+// Rust's `u32::from_str_radix(s, 16)`: an optional leading `+`,
+// then one or more hex digits; fails (-1 here) on an empty string,
+// any non-digit, or overflow past u32.
+function parseHexU32(s: string): int {
+  if (s.length === 0) {
+    return -1;
+  }
+  let i = 0;
+  if (s.charAt(0) === "+") {
+    if (s.length === 1) {
+      return -1;
+    }
+    i = 1;
+  }
+  let v = 0;
+  for (; i < s.length; i++) {
+    const d = hexDigitValue(s.charAt(i).codePointAt(0) ?? -1);
+    if (d < 0) {
+      return -1;
+    }
+    v = v * 16 + d;
+    if (v > 0xffffffff) {
+      return -1;
+    }
+  }
+  return v;
+}
+
+// Rust's `char::from_u32(v) is Some`: a valid Unicode scalar value.
+function isValidCharValue(v: int): bool {
+  return v >= 0 && v <= 0x10ffff && !(v >= 0xd800 && v <= 0xdfff);
+}
+
+// The keyword for `word`, or -1 when it is an identifier.
+function keywordKind(word: string): int {
+  if (word === "let") return K.Let;
+  if (word === "const") return K.Const;
+  if (word === "var") return K.Var;
+  if (word === "function") return K.Function;
+  if (word === "return") return K.Return;
+  if (word === "if") return K.If;
+  if (word === "else") return K.Else;
+  if (word === "for") return K.For;
+  if (word === "while") return K.While;
+  if (word === "do") return K.Do;
+  if (word === "break") return K.Break;
+  if (word === "continue") return K.Continue;
+  if (word === "class") return K.Class;
+  if (word === "interface") return K.Interface;
+  if (word === "extends") return K.Extends;
+  if (word === "import") return K.Import;
+  if (word === "export") return K.Export;
+  if (word === "from") return K.From;
+  if (word === "async") return K.Async;
+  if (word === "await") return K.Await;
+  if (word === "try") return K.Try;
+  if (word === "catch") return K.Catch;
+  if (word === "finally") return K.Finally;
+  if (word === "throw") return K.Throw;
+  if (word === "new") return K.New;
+  if (word === "this") return K.This;
+  if (word === "super") return K.Super;
+  if (word === "switch") return K.Switch;
+  if (word === "case") return K.Case;
+  if (word === "default") return K.Default;
+  if (word === "type") return K.Type;
+  if (word === "of") return K.Of;
+  if (word === "in") return K.In;
+  if (word === "instanceof") return K.Instanceof;
+  if (word === "typeof") return K.Typeof;
+  if (word === "static") return K.Static;
+  if (word === "true") return K.True;
+  if (word === "false") return K.False;
+  if (word === "null") return K.Null;
+  return -1;
+}
+
+class Lexer {
+  src: uint8[];
+  text: string;
+  // Code point per char index of `text`.
+  cps: int[];
+  // Char index per byte offset (the char the offset falls in);
+  // `byteToChar[byteLength]` is the char count.
+  byteToChar: int[];
+  pos: int;
+  line: int;
+  col: int;
+  tokens: Token[] = [];
+  errors: LexError[] = [];
+  // Brace depth at each open template substitution; when a `}`
+  // returns the current depth to the recorded value it closes the
+  // substitution.
+  templateStack: int[] = [];
+  braceDepth: int = 0;
+  // Punctuator table, in the Rust original's longest-match order.
+  opsText: string[] = [];
+  opsKind: int[] = [];
+
+  constructor(source: string) {
+    this.text = source;
+    this.src = new TextEncoder().encode(source);
+    this.cps = [];
+    this.byteToChar = [];
+    let ci = 0;
+    for (const ch of source) {
+      const cp = ch.codePoint();
+      this.cps.push(cp);
+      const bl = utf8LenCp(cp);
+      for (let k = 0; k < bl; k++) {
+        this.byteToChar.push(ci);
+      }
+      ci++;
+    }
+    this.byteToChar.push(ci);
+    this.pos = 0;
+    this.line = 1;
+    this.col = 1;
+    this.opsText = [
+      "...", "===", "!==", ">>>", "**=", "??=",
+      "<<", ">>", "**", "??", "?.", "=>", "==", "!=", "<=", ">=",
+      "++", "--", "+=", "-=", "*=", "/=", "%=", "&&", "||",
+      "&=", "|=", "^=",
+      "(", ")", "{", "}", "[", "]", ";", ",", ".", "?", ":", "=",
+      "<", ">", "+", "-", "*", "/", "%", "!", "~", "&", "|", "^",
+    ];
+    this.opsKind = [
+      K.Spread, K.StrictEq, K.StrictNotEq, K.UShiftRight,
+      K.StarStarAssign, K.NullishAssign,
+      K.ShiftLeft, K.ShiftRight, K.StarStar, K.Nullish,
+      K.OptionalChain, K.Arrow, K.EqEq, K.NotEq, K.LtEq, K.GtEq,
+      K.PlusPlus, K.MinusMinus, K.PlusAssign, K.MinusAssign,
+      K.StarAssign, K.SlashAssign, K.PercentAssign, K.AndAnd,
+      K.OrOr, K.AmpAssign, K.PipeAssign, K.CaretAssign,
+      K.LParen, K.RParen, K.LBrace, K.RBrace, K.LBracket, K.RBracket,
+      K.Semicolon, K.Comma, K.Dot, K.Question, K.Colon, K.Assign,
+      K.Lt, K.Gt, K.Plus, K.Minus, K.Star, K.Slash, K.Percent,
+      K.Bang, K.Tilde, K.Amp, K.Pipe, K.Caret,
+    ];
+  }
+
+  spanFrom(start: int, line: int, col: int): Span {
+    return new Span(start, this.pos, line, col);
+  }
+
+  errorCoded(code: string, args: DiagArg[], start: int, line: int, col: int): void {
+    const span = this.spanFrom(start, line, col);
+    this.errors.push(LexError.coded(code, args, span));
+  }
+
+  // The byte at `pos`, or -1 at end of input (Rust's Option<u8>).
+  // (`+ 0` widens the uint8 element to int.)
+  peek(): int {
+    if (this.pos < this.src.length) {
+      return this.src[this.pos] + 0;
+    }
+    return -1;
+  }
+
+  peekAt(n: int): int {
+    if (this.pos + n < this.src.length) {
+      return this.src[this.pos + n] + 0;
+    }
+    return -1;
+  }
+
+  bump(): int {
+    const b = this.peek();
+    if (b === -1) {
+      return -1;
+    }
+    this.pos++;
+    if (b === 0x0a) {
+      this.line++;
+      this.col = 1;
+    } else {
+      this.col++;
+    }
+    return b;
+  }
+
+  bumpStr(s: string): void {
+    for (let i = 0; i < s.length; i++) {
+      this.bump();
+    }
+  }
+
+  emit(kind: int, text: string, start: int, line: int, col: int, newlineBefore: bool): void {
+    const span = this.spanFrom(start, line, col);
+    this.tokens.push(new Token(kind, text, span, newlineBefore));
+  }
+
+  // The code point of the char at the current byte position
+  // (Rust's `current_char`, with '\0' at end of input).
+  currentCp(): int {
+    if (this.pos >= this.src.length) {
+      return 0;
+    }
+    return this.cps[this.byteToChar[this.pos]];
+  }
+
+  // The source text between two byte offsets (both are char
+  // boundaries the lexer produced).
+  textSlice(startByte: int, endByte: int): string {
+    return this.text.slice(this.byteToChar[startByte], this.byteToChar[endByte]);
+  }
+
+  run(): void {
+    let newlineBefore = false;
+    while (true) {
+      // Skip whitespace and comments, tracking newlines.
+      while (true) {
+        const b = this.peek();
+        if (b === 0x20 || b === 0x09 || b === 0x0d) {
+          this.bump();
+        } else if (b === 0x0a) {
+          this.bump();
+          newlineBefore = true;
+        } else if (b === 0x2f && this.peekAt(1) === 0x2f) {
+          while (true) {
+            const c = this.peek();
+            if (c === -1 || c === 0x0a) {
+              break;
+            }
+            this.bump();
+          }
+        } else if (b === 0x2f && this.peekAt(1) === 0x2a) {
+          const s = this.pos;
+          const l = this.line;
+          const c0 = this.col;
+          this.bump();
+          this.bump();
+          let closed = false;
+          while (true) {
+            const c = this.peek();
+            if (c === -1) {
+              break;
+            }
+            if (c === 0x0a) {
+              newlineBefore = true;
+            }
+            if (c === 0x2a && this.peekAt(1) === 0x2f) {
+              this.bump();
+              this.bump();
+              closed = true;
+              break;
+            }
+            this.bump();
+          }
+          if (!closed) {
+            this.errorCoded("E1003", [], s, l, c0);
+          }
+        } else {
+          break;
+        }
+      }
+      const b = this.peek();
+      if (b === -1) {
+        const s = this.pos;
+        const l = this.line;
+        const c = this.col;
+        this.emit(K.Eof, "", s, l, c, newlineBefore);
+        return;
+      }
+      const start = this.pos;
+      const line = this.line;
+      const col = this.col;
+      const nb = newlineBefore;
+      newlineBefore = false;
+      if (isAsciiDigit(b)) {
+        this.lexNumber(start, line, col, nb);
+      } else if (b === 0x27 || b === 0x22) {
+        this.lexString(start, line, col, nb);
+      } else if (b === 0x60) {
+        this.lexTemplate(start, line, col, nb, true);
+      } else if (isIdentStartCp(this.currentCp())) {
+        this.lexIdentOrKeyword(start, line, col, nb);
+      } else {
+        this.lexPunct(start, line, col, nb);
+      }
+    }
+  }
+
+  lexNumber(start: int, line: int, col: int, nb: bool): void {
+    let isFloat = false;
+    const p1 = this.peekAt(1);
+    if (this.peek() === 0x30 &&
+      (p1 === 0x78 || p1 === 0x58 || p1 === 0x62 || p1 === 0x42 || p1 === 0x6f || p1 === 0x4f)) {
+      this.bump();
+      this.bump();
+      while (true) {
+        const b = this.peek();
+        if (b !== -1 && (isAsciiAlphanumeric(b) || b === 0x5f)) {
+          this.bump();
+        } else {
+          break;
+        }
+      }
+      this.emit(K.IntLit, this.textSlice(start, this.pos), start, line, col, nb);
+      return;
+    }
+    while (true) {
+      const b = this.peek();
+      if (b !== -1 && (isAsciiDigit(b) || b === 0x5f)) {
+        this.bump();
+      } else {
+        break;
+      }
+    }
+    // Fraction: '.' must be followed by a digit (else it's member
+    // access).
+    const f1 = this.peekAt(1);
+    if (this.peek() === 0x2e && f1 !== -1 && isAsciiDigit(f1)) {
+      isFloat = true;
+      this.bump();
+      while (true) {
+        const b = this.peek();
+        if (b !== -1 && (isAsciiDigit(b) || b === 0x5f)) {
+          this.bump();
+        } else {
+          break;
+        }
+      }
+    }
+    // Exponent
+    const pk = this.peek();
+    if (pk === 0x65 || pk === 0x45) {
+      const savePos = this.pos;
+      const saveLine = this.line;
+      const saveCol = this.col;
+      this.bump();
+      const ps = this.peek();
+      if (ps === 0x2b || ps === 0x2d) {
+        this.bump();
+      }
+      const pd = this.peek();
+      if (pd !== -1 && isAsciiDigit(pd)) {
+        isFloat = true;
+        while (true) {
+          const b = this.peek();
+          if (b !== -1 && (isAsciiDigit(b) || b === 0x5f)) {
+            this.bump();
+          } else {
+            break;
+          }
+        }
+      } else {
+        this.pos = savePos;
+        this.line = saveLine;
+        this.col = saveCol;
+      }
+    }
+    const raw = this.textSlice(start, this.pos);
+    this.emit(isFloat ? K.FloatLit : K.IntLit, raw, start, line, col, nb);
+  }
+
+  lexString(start: int, line: int, col: int, nb: bool): void {
+    const quote = this.bump();
+    let out = "";
+    while (true) {
+      const b = this.peek();
+      if (b === -1) {
+        this.errorCoded("E1001", [], start, line, col);
+        break;
+      }
+      if (b === 0x0a) {
+        this.errorCoded("E1001", [], start, line, col);
+        break;
+      }
+      if (b === quote) {
+        this.bump();
+        break;
+      }
+      if (b === 0x5c) {
+        this.bump();
+        out += this.escapeText(start, line, col);
+        continue;
+      }
+      const cp = this.currentCp();
+      out += String.fromCodePoint(cp);
+      const n = utf8LenCp(cp);
+      for (let k = 0; k < n; k++) {
+        this.bump();
+      }
+    }
+    this.emit(K.StringLit, out, start, line, col, nb);
+  }
+
+  // One escape sequence (the `\` is already consumed); returns the
+  // text it contributes ("" for a line continuation and for invalid
+  // escapes, which record an error instead).
+  escapeText(start: int, line: int, col: int): string {
+    const b = this.bump();
+    if (b === -1) {
+      this.errorCoded("E1007", [], start, line, col);
+      return "";
+    }
+    if (b === 0x6e) return "\n";
+    if (b === 0x74) return "\t";
+    if (b === 0x72) return "\r";
+    if (b === 0x30) return "\0";
+    if (b === 0x5c) return "\\";
+    if (b === 0x27) return "'";
+    if (b === 0x22) return "\"";
+    if (b === 0x60) return "`";
+    if (b === 0x0a) return ""; // line continuation
+    if (b === 0x78) {
+      // \xHH: exactly two bump()s, keeping the ones that exist.
+      let hex = "";
+      for (let k = 0; k < 2; k++) {
+        const bb = this.bump();
+        if (bb !== -1) {
+          hex += String.fromCodePoint(bb);
+        }
+      }
+      const v = parseHexU32(hex);
+      if (v >= 0 && isValidCharValue(v)) {
+        return String.fromCodePoint(v);
+      }
+      this.errorCoded("E1004", [], start, line, col);
+      return "";
+    }
+    if (b === 0x75) {
+      if (this.peek() === 0x7b) {
+        // \u{...}
+        this.bump();
+        let hex = "";
+        while (true) {
+          const c = this.peek();
+          if (c === -1 || c === 0x7d) {
+            break;
+          }
+          hex += String.fromCodePoint(c);
+          this.bump();
+        }
+        this.bump(); // }
+        const v = parseHexU32(hex);
+        if (v >= 0 && isValidCharValue(v)) {
+          return String.fromCodePoint(v);
+        }
+        this.errorCoded("E1006", [], start, line, col);
+        return "";
+      }
+      // \uHHHH: exactly four bump()s, keeping the ones that exist.
+      let hex = "";
+      for (let k = 0; k < 4; k++) {
+        const bb = this.bump();
+        if (bb !== -1) {
+          hex += String.fromCodePoint(bb);
+        }
+      }
+      const v = parseHexU32(hex);
+      if (v >= 0 && isValidCharValue(v)) {
+        return String.fromCodePoint(v);
+      }
+      this.errorCoded("E1005", [], start, line, col);
+      return "";
+    }
+    // Unknown escape: keep the character (the escaped byte read as
+    // a char, as in the Rust original), as JS does for most.
+    return String.fromCodePoint(b);
+  }
+
+  // Lexes one chunk of a template literal. With `first` true the
+  // opening backtick is at the cursor; otherwise we resume after a
+  // substitution's closing `}`.
+  lexTemplate(start: int, line: int, col: int, nb: bool, first: bool): void {
+    if (first) {
+      this.bump(); // opening backtick
+    }
+    let out = "";
+    while (true) {
+      const b = this.peek();
+      if (b === -1) {
+        this.errorCoded("E1002", [], start, line, col);
+        this.emit(K.TemplateTail, out, start, line, col, nb);
+        return;
+      }
+      if (b === 0x60) {
+        this.bump();
+        this.emit(K.TemplateTail, out, start, line, col, nb);
+        return;
+      }
+      if (b === 0x24 && this.peekAt(1) === 0x7b) {
+        this.bump();
+        this.bump();
+        this.emit(first ? K.TemplateHead : K.TemplateMiddle, out, start, line, col, nb);
+        const s = this.pos;
+        const l = this.line;
+        const c = this.col;
+        this.emit(K.TemplateSubStart, "", s, l, c, false);
+        this.templateStack.push(this.braceDepth);
+        return;
+      }
+      if (b === 0x5c) {
+        this.bump();
+        out += this.escapeText(start, line, col);
+        continue;
+      }
+      const cp = this.currentCp();
+      out += String.fromCodePoint(cp);
+      const n = utf8LenCp(cp);
+      for (let k = 0; k < n; k++) {
+        this.bump();
+      }
+    }
+  }
+
+  lexIdentOrKeyword(start: int, line: int, col: int, nb: bool): void {
+    while (this.pos < this.src.length) {
+      const cp = this.currentCp();
+      if (!isIdentContinueCp(cp)) {
+        break;
+      }
+      const n = utf8LenCp(cp);
+      for (let k = 0; k < n; k++) {
+        this.bump();
+      }
+    }
+    const word = this.textSlice(start, this.pos);
+    const kw = keywordKind(word);
+    if (kw >= 0) {
+      this.emit(kw, "", start, line, col, nb);
+    } else {
+      this.emit(K.Ident, word, start, line, col, nb);
+    }
+  }
+
+  lexPunct(start: int, line: int, col: int, nb: bool): void {
+    // `}` closing a template substitution resumes template lexing.
+    if (this.peek() === 0x7d && this.templateStack.length > 0 &&
+      this.braceDepth === this.templateStack[this.templateStack.length - 1]) {
+      this.templateStack.pop();
+      this.bump(); // }
+      this.emit(K.TemplateSubEnd, "", start, line, col, nb);
+      const s = this.pos;
+      const l = this.line;
+      const c = this.col;
+      this.lexTemplate(s, l, c, false, false);
+      return;
+    }
+    const rest = this.text.slice(this.byteToChar[this.pos]);
+    for (let i = 0; i < this.opsText.length; i++) {
+      const text = this.opsText[i];
+      if (rest.startsWith(text)) {
+        if (text === "{") {
+          this.braceDepth++;
+        } else if (text === "}") {
+          this.braceDepth = this.braceDepth > 0 ? this.braceDepth - 1 : 0;
+        }
+        this.bumpStr(text);
+        this.emit(this.opsKind[i], "", start, line, col, nb);
+        return;
+      }
+    }
+    const cp = this.currentCp();
+    this.errorCoded("E1008", [new DiagArg("char", String.fromCodePoint(cp))], start, line, col);
+    const n = utf8LenCp(cp);
+    for (let k = 0; k < n; k++) {
+      this.bump();
+    }
+  }
+}
+
+export function tokenize(source: string): [Token[], LexError[]] {
+  const lx = new Lexer(source);
+  lx.run();
+  return [lx.tokens, lx.errors];
+}
+
