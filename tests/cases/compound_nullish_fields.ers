@@ -1,0 +1,77 @@
+// Regression: `??=` on member fields and array elements used to
+// fall into the generic Compound path, which rejects the operator
+// with an internal error ("not a compound assignment"). Locals and
+// globals had dedicated nullish arms; fields, statics and elements
+// now have them too. The RHS must run only when the target is
+// absent, and the assignment's value is the field's final value.
+
+class Profile {
+  nick: string? = null;
+  city: string? = "Kyoto";
+}
+
+let calls = 0;
+function rhs(): string {
+  calls++;
+  return "R";
+}
+
+const p = new Profile();
+p.nick ??= rhs();
+console.log(p.nick);            // R
+console.log(calls);             // 1
+p.nick ??= rhs();
+console.log(p.nick);            // R (kept)
+console.log(calls);             // 1 (RHS not evaluated)
+p.city ??= rhs();
+console.log(p.city);            // Kyoto (kept)
+console.log(calls);             // 1
+console.log(p.nick ??= "zzz");  // R (expression value = final value)
+
+// Object-literal field.
+const o: { tag: string? } = { tag: null };
+o.tag ??= "t1";
+console.log(o.tag);             // t1
+o.tag ??= "t2";
+console.log(o.tag);             // t1
+
+// Static field.
+class Defaults {
+  static mode: string? = null;
+}
+Defaults.mode ??= "auto";
+console.log(Defaults.mode);     // auto
+Defaults.mode ??= "manual";
+console.log(Defaults.mode);     // auto
+
+// Array elements.
+const a: (string?)[] = ["kept", null];
+a[0] ??= "nope";
+console.log(a[0]);              // kept
+console.log(a[1] ??= "filled"); // filled
+console.log(a[1]);              // filled
+
+// Function scope: the present-case paths below once released a
+// never-produced RHS temporary in the merge block (its slot is
+// uninitialized), corrupting the refcount of whatever the slot
+// happened to hold. All three target kinds are pinned here.
+function elementCase(): string {
+  const arr: (string?)[] = ["kept", null];
+  arr[0] ??= "nope";
+  return arr[0] ?? "null";
+}
+console.log(elementCase());     // kept
+
+function fieldCase(): string {
+  const prof = new Profile();
+  prof.city ??= "Osaka";
+  return prof.city ?? "null";
+}
+console.log(fieldCase());       // Kyoto
+
+function localCase(): string {
+  let t: string? = "kept";
+  t ??= "other";
+  return t;
+}
+console.log(localCase());       // kept

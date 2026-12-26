@@ -4094,8 +4094,12 @@ impl<'a> Lowerer<'a> {
                     );
                 }
                 b.switch_to(eval_bb);
+                // Branch-local temps: see the global `??=` arm
+                // below.
+                let mark = b.temps.len();
                 let (v, _) = self.expr(b, value)?;
                 self.store_global(b, &name, &var_ty, v, span);
+                b.release_temps_from(mark, span);
                 b.goto(end_bb, span);
                 b.switch_to(end_bb);
                 b.unguard(span);
@@ -4120,8 +4124,15 @@ impl<'a> Lowerer<'a> {
                     span,
                 );
                 b.switch_to(eval_bb);
+                // Branch-local temps: released here, not by
+                // statement cleanup in the merge block (a temp this
+                // branch never produced has an uninitialized slot).
+                // See the named-field `??=` arm in
+                // `gen_named_assignment`.
+                let mark = b.temps.len();
                 let (v, _) = self.expr(b, value)?;
                 self.store_global(b, &name, &var_ty, v, span);
+                b.release_temps_from(mark, span);
                 b.goto(end_bb, span);
                 b.switch_to(end_bb);
                 b.unguard(span);
@@ -4469,8 +4480,15 @@ impl<'a> Lowerer<'a> {
                             );
                         }
                         b.switch_to(eval_bb);
+                        // Branch-local temps: released here, not by
+                        // statement cleanup in the merge block (a
+                        // temp this branch never produced has an
+                        // uninitialized slot). See the named-field
+                        // `??=` arm in `gen_named_assignment`.
+                        let mark = b.temps.len();
                         let (v, _) = self.expr(b, value)?;
                         self.store_local(b, var, v, span);
+                        b.release_temps_from(mark, span);
                         b.goto(end_bb, span);
                         b.switch_to(end_bb);
                         if guarded {
@@ -4497,8 +4515,15 @@ impl<'a> Lowerer<'a> {
                             span,
                         );
                         b.switch_to(eval_bb);
+                        // Branch-local temps: released here, not by
+                        // statement cleanup in the merge block (a
+                        // temp this branch never produced has an
+                        // uninitialized slot). See the named-field
+                        // `??=` arm in `gen_named_assignment`.
+                        let mark = b.temps.len();
                         let (v, _) = self.expr(b, value)?;
                         self.store_local(b, var, v, span);
+                        b.release_temps_from(mark, span);
                         b.goto(end_bb, span);
                         b.switch_to(end_bb);
                         if guarded {
@@ -4941,6 +4966,79 @@ impl<'a> Lowerer<'a> {
                                 b.unguard(span);
                                 Ok((result, elem))
                             }
+                            NullishAssign => {
+                                // Element `??=`: the element form of
+                                // the global/local nullish arms —
+                                // the value expression runs only
+                                // when the element is absent. (The
+                                // generic Compound path below
+                                // rejects this operator outright.)
+                                // The reload is kept even in discard
+                                // position: with two control-flow
+                                // paths there is no single stored
+                                // local to return instead.
+                                b.emit(MirStmtKind::GuardObj(obj), span);
+                                let old = b.produce_reg(
+                                    &elem,
+                                    MirOp::LoadElement {
+                                        arr: obj,
+                                        index: idx,
+                                        elem_ty: elem.clone(),
+                                        retain: true,
+                                    },
+                                    span,
+                                    false,
+                                );
+                                let present = b.produce_reg(
+                                    &Type::Bool,
+                                    MirOp::NullablePresent { src: old },
+                                    span,
+                                    false,
+                                );
+                                b.emit(MirStmtKind::Release(old), span);
+                                let eval_bb = b.new_block();
+                                let end_bb = b.new_block();
+                                b.set_term(
+                                    MirTermKind::Branch {
+                                        cond: present,
+                                        then_b: end_bb,
+                                        else_b: eval_bb,
+                                    },
+                                    span,
+                                );
+                                b.switch_to(eval_bb);
+                                // Branch-local temps: see the
+                                // named-field `??=` arm.
+                                let mark = b.temps.len();
+                                let (v, _) = self.expr(b, value)?;
+                                let v = self.convert(b, v, &elem, span);
+                                b.emit(
+                                    MirStmtKind::Op(MirOp::StoreElement {
+                                        arr: obj,
+                                        index: idx,
+                                        value: v,
+                                        elem_ty: elem.clone(),
+                                        release_old: true,
+                                    }),
+                                    span,
+                                );
+                                b.consume_temp(v);
+                                b.release_temps_from(mark, span);
+                                b.goto(end_bb, span);
+                                b.switch_to(end_bb);
+                                let result = b.produce(
+                                    &elem,
+                                    MirOp::LoadElement {
+                                        arr: obj,
+                                        index: idx,
+                                        elem_ty: elem.clone(),
+                                        retain: true,
+                                    },
+                                    span,
+                                );
+                                b.unguard(span);
+                                Ok((result, elem))
+                            }
                             _ => {
                                 b.emit(MirStmtKind::GuardObj(obj), span);
                                 let old = b.produce_reg(
@@ -5075,6 +5173,125 @@ impl<'a> Lowerer<'a> {
                             );
                             Ok((result, field_ty))
                         }
+                        AddAssign if types::is_stringy(&field_ty) => {
+                            // String static field `+=`: the static
+                            // form of the global string arm — load,
+                            // concat, store. (The generic Compound
+                            // path below cannot do strings.)
+                            b.emit(
+                                MirStmtKind::GuardStatic {
+                                    class: ns.name.clone(),
+                                    field: name.name.clone(),
+                                },
+                                span,
+                            );
+                            let old = b.produce(
+                                &field_ty,
+                                MirOp::LoadStaticField {
+                                    class: ns.name.clone(),
+                                    field: name.name.clone(),
+                                },
+                                span,
+                            );
+                            let (v, _) = self.expr(b, value)?;
+                            let vs = b.produce(&Type::String, MirOp::ToString { src: v }, span);
+                            let joined = b.produce(
+                                &Type::String,
+                                MirOp::StrConcat { l: old, r: vs },
+                                span,
+                            );
+                            let joined = self.convert(b, joined, &field_ty, span);
+                            b.consume_temp(joined);
+                            b.emit(
+                                MirStmtKind::StoreStatic {
+                                    class: ns.name.clone(),
+                                    type_args: Vec::new(),
+                                    field: name.name.clone(),
+                                    src: joined,
+                                },
+                                span,
+                            );
+                            b.consume_temp(old);
+                            b.emit(MirStmtKind::Release(old), span);
+                            let result = b.produce(
+                                &field_ty,
+                                MirOp::LoadStaticField {
+                                    class: ns.name.clone(),
+                                    field: name.name.clone(),
+                                },
+                                span,
+                            );
+                            b.unguard(span);
+                            Ok((result, field_ty))
+                        }
+                        NullishAssign => {
+                            // Static field `??=`: the static form
+                            // of the global nullish arm — the value
+                            // expression runs only when the field
+                            // is absent.
+                            b.emit(
+                                MirStmtKind::GuardStatic {
+                                    class: ns.name.clone(),
+                                    field: name.name.clone(),
+                                },
+                                span,
+                            );
+                            let current = b.produce(
+                                &field_ty,
+                                MirOp::LoadStaticField {
+                                    class: ns.name.clone(),
+                                    field: name.name.clone(),
+                                },
+                                span,
+                            );
+                            let present = b.produce_reg(
+                                &Type::Bool,
+                                MirOp::NullablePresent { src: current },
+                                span,
+                                false,
+                            );
+                            b.consume_temp(current);
+                            b.emit(MirStmtKind::Release(current), span);
+                            let eval_bb = b.new_block();
+                            let end_bb = b.new_block();
+                            b.set_term(
+                                MirTermKind::Branch {
+                                    cond: present,
+                                    then_b: end_bb,
+                                    else_b: eval_bb,
+                                },
+                                span,
+                            );
+                            b.switch_to(eval_bb);
+                            // Branch-local temps: see the named-
+                            // field `??=` arm.
+                            let mark = b.temps.len();
+                            let (v, _) = self.expr(b, value)?;
+                            let v = self.convert(b, v, &field_ty, span);
+                            b.consume_temp(v);
+                            b.emit(
+                                MirStmtKind::StoreStatic {
+                                    class: ns.name.clone(),
+                                    type_args: Vec::new(),
+                                    field: name.name.clone(),
+                                    src: v,
+                                },
+                                span,
+                            );
+                            b.release_temps_from(mark, span);
+                            b.goto(end_bb, span);
+                            b.switch_to(end_bb);
+                            b.unguard(span);
+                            let result = b.produce(
+                                &field_ty,
+                                MirOp::LoadStaticField {
+                                    class: ns.name.clone(),
+                                    field: name.name.clone(),
+                                },
+                                span,
+                            );
+                            Ok((result, field_ty))
+                        }
                         _ => {
                             b.emit(
                                 MirStmtKind::GuardStatic {
@@ -5146,6 +5363,100 @@ impl<'a> Lowerer<'a> {
                             span,
                         );
                         b.consume_temp(v);
+                        let result = b.produce(
+                            &field_ty,
+                            MirOp::LoadNamedField { obj, name: name.name.clone() },
+                            span,
+                        );
+                        Ok((result, field_ty))
+                    }
+                    AddAssign if types::is_stringy(&field_ty) => {
+                        // String field `+=`: the field form of the
+                        // array-element string arm in
+                        // `gen_member_assignment` — load, concat,
+                        // store. (The generic Compound path below
+                        // cannot do strings: codegen's arithmetic
+                        // expects scalars.)
+                        b.emit(MirStmtKind::GuardObj(obj), span);
+                        let old = b.produce_reg(
+                            &field_ty,
+                            MirOp::LoadNamedField { obj, name: name.name.clone() },
+                            span,
+                            false,
+                        );
+                        let (v, _) = self.expr(b, value)?;
+                        let vs = b.produce(&Type::String, MirOp::ToString { src: v }, span);
+                        let joined = b.produce(
+                            &Type::String,
+                            MirOp::StrConcat { l: old, r: vs },
+                            span,
+                        );
+                        b.emit(
+                            MirStmtKind::Op(MirOp::StoreNamedField {
+                                obj,
+                                name: name.name.clone(),
+                                value: joined,
+                            }),
+                            span,
+                        );
+                        b.consume_temp(joined);
+                        b.emit(MirStmtKind::Release(old), span);
+                        let result = b.produce(
+                            &field_ty,
+                            MirOp::LoadNamedField { obj, name: name.name.clone() },
+                            span,
+                        );
+                        b.unguard(span);
+                        Ok((result, field_ty))
+                    }
+                    NullishAssign => {
+                        // Field `??=`: the field form of the
+                        // global/local nullish arms — the value
+                        // expression runs only when the field is
+                        // absent. (The generic Compound path below
+                        // rejects this operator outright.)
+                        b.emit(MirStmtKind::GuardObj(obj), span);
+                        let current = b.produce(
+                            &field_ty,
+                            MirOp::LoadNamedField { obj, name: name.name.clone() },
+                            span,
+                        );
+                        let present = b.produce_reg(
+                            &Type::Bool,
+                            MirOp::NullablePresent { src: current },
+                            span,
+                            false,
+                        );
+                        b.consume_temp(current);
+                        b.emit(MirStmtKind::Release(current), span);
+                        let eval_bb = b.new_block();
+                        let end_bb = b.new_block();
+                        b.set_term(
+                            MirTermKind::Branch { cond: present, then_b: end_bb, else_b: eval_bb },
+                            span,
+                        );
+                        b.switch_to(eval_bb);
+                        // Temps created by the value expression are
+                        // released at the end of this block (the
+                        // `expr_releasing` pattern): statement-level
+                        // cleanup runs in the merge block, where a
+                        // release of a temp this branch never
+                        // produced would read an uninitialized slot.
+                        let mark = b.temps.len();
+                        let (v, _) = self.expr(b, value)?;
+                        b.emit(
+                            MirStmtKind::Op(MirOp::StoreNamedField {
+                                obj,
+                                name: name.name.clone(),
+                                value: v,
+                            }),
+                            span,
+                        );
+                        b.consume_temp(v);
+                        b.release_temps_from(mark, span);
+                        b.goto(end_bb, span);
+                        b.switch_to(end_bb);
+                        b.unguard(span);
                         let result = b.produce(
                             &field_ty,
                             MirOp::LoadNamedField { obj, name: name.name.clone() },

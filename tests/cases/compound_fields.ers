@@ -1,0 +1,98 @@
+// Regression: compound assignment on member fields. String fields
+// used to fall into the generic Compound path, whose codegen only
+// handles scalars, and failed with E4000 "expected a scalar value
+// of type `string`" — for class fields, object-literal fields,
+// interface-typed receivers, static fields and nested chains alike.
+// Numeric field compound ops always worked and are pinned here too.
+
+class Box {
+  text: string = "hi";
+  n: int = 10;
+
+  append(): void {
+    this.text += "!";
+  }
+  bump(): void {
+    this.n += 5;
+  }
+}
+
+const b = new Box();
+b.text += "!";
+console.log(b.text);            // hi!
+b.append();
+console.log(b.text);            // hi!!
+console.log(b.text += "?");     // hi!!? (assignment value = new value)
+console.log(b.text);            // hi!!?
+
+// Object-literal field.
+const o = { text: "obj" };
+o.text += "+";
+console.log(o.text);            // obj+
+
+// Non-string RHS is stringified, like the other `+=` targets.
+b.text = "n=";
+b.text += 42;
+console.log(b.text);            // n=42
+
+// The RHS reads the field's pre-update value.
+function readText(): string {
+  return b.text;
+}
+b.text += readText();
+console.log(b.text);            // n=42n=42
+b.text += b.text;
+console.log(b.text.length);     // 16
+
+// Interface-typed receiver.
+interface HasText {
+  text: string;
+}
+class Impl {
+  text: string = "iface";
+}
+const h: HasText = new Impl();
+h.text += "!";
+console.log(h.text);            // iface!
+
+// Nested member chain.
+class Inner {
+  text: string = "a";
+}
+class Outer {
+  inner: Inner = new Inner();
+}
+const outer = new Outer();
+outer.inner.text += "b";
+console.log(outer.inner.text);  // ab
+
+// Array element holding an object: field through an index.
+const boxes: Box[] = [new Box()];
+boxes[0].text += "@";
+console.log(boxes[0].text);     // hi@
+
+// Numeric field compound ops (always worked; pinned).
+const c = new Box();
+c.n += 5;
+console.log(c.n);               // 15
+c.n -= 3;
+console.log(c.n);               // 12
+c.n *= 4;
+console.log(c.n);               // 48
+c.n /= 2;
+console.log(c.n);               // 24
+c.n %= 7;
+console.log(c.n);               // 3
+c.bump();
+console.log(c.n);               // 8
+
+// Static fields: numeric and string.
+class Config {
+  static count: int = 1;
+  static label: string = "cfg";
+}
+Config.count += 41;
+console.log(Config.count);      // 42
+Config.label += "-v2";
+console.log(Config.label);      // cfg-v2
+console.log(Config.label += "!"); // cfg-v2!
