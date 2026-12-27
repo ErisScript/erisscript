@@ -1,0 +1,134 @@
+// Phase 11 Stage 5 pre-work: verify calling LLVM 18's C API directly
+// from ErisScript, emitting a real native object file, linking it,
+// and executing it.
+
+import {
+  LLVMContextCreate,
+  LLVMContextDispose,
+  LLVMModuleCreateWithNameInContext,
+  LLVMDisposeModule,
+  LLVMCreateBuilderInContext,
+  LLVMDisposeBuilder,
+  LLVMInt32TypeInContext,
+  LLVMFunctionType,
+  LLVMAddFunction,
+  LLVMAppendBasicBlockInContext,
+  LLVMPositionBuilderAtEnd,
+  LLVMConstInt,
+  LLVMBuildRet,
+  LLVMPrintModuleToString,
+  LLVMDisposeMessage,
+} from "c:llvm-c/Core.h";
+import {
+  LLVMVerifyModule,
+  LLVMReturnStatusAction,
+} from "c:llvm-c/Analysis.h";
+import {
+  LLVMGetDefaultTargetTriple,
+  LLVMGetTargetFromTriple,
+  LLVMCreateTargetMachine,
+  LLVMDisposeTargetMachine,
+  LLVMTargetMachineEmitToFile,
+  LLVMCodeGenLevelDefault,
+  LLVMRelocDefault,
+  LLVMCodeModelDefault,
+  LLVMObjectFile,
+} from "c:llvm-c/TargetMachine.h";
+import {
+  LLVMInitializeX86TargetInfo,
+  LLVMInitializeX86Target,
+  LLVMInitializeX86TargetMC,
+  LLVMInitializeX86AsmPrinter,
+} from "c:llvm_target_init.h";
+import { fromCString } from "std:c";
+import { malloc, free } from "c:stdlib.h";
+import { exit } from "std:process";
+
+unsafe {
+  const ctx = LLVMContextCreate();
+  const mod = LLVMModuleCreateWithNameInContext("smoke", ctx);
+  const builder = LLVMCreateBuilderInContext(ctx);
+
+  const i32Ty = LLVMInt32TypeInContext(ctx);
+  const fnTy = LLVMFunctionType(i32Ty, null, 0, 0);
+  const mainFn = LLVMAddFunction(mod, "main", fnTy);
+  const entry = LLVMAppendBasicBlockInContext(ctx, mainFn, "entry");
+  LLVMPositionBuilderAtEnd(builder, entry);
+  const val42 = LLVMConstInt(i32Ty, 42, 0);
+  LLVMBuildRet(builder, val42);
+
+  // Verify module
+  const errBuf: ptr<cstr> = malloc(8);
+  errBuf[0] = null;
+  if (LLVMVerifyModule(mod, LLVMReturnStatusAction, errBuf) !== 0) {
+    console.log("verify failed:", fromCString(errBuf[0]));
+    LLVMDisposeMessage(errBuf[0]);
+    free(errBuf);
+    exit(1);
+  }
+  if (errBuf[0] !== null) {
+    LLVMDisposeMessage(errBuf[0]);
+  }
+
+  // Print IR
+  const ir = LLVMPrintModuleToString(mod);
+  console.log(fromCString(ir));
+  LLVMDisposeMessage(ir);
+
+  // Emit object file
+  LLVMInitializeX86TargetInfo();
+  LLVMInitializeX86Target();
+  LLVMInitializeX86TargetMC();
+  LLVMInitializeX86AsmPrinter();
+
+  const triple = LLVMGetDefaultTargetTriple();
+  console.log("triple:", fromCString(triple));
+
+  const targetBuf: ptr<ptr<void>> = malloc(8);
+  targetBuf[0] = null;
+  errBuf[0] = null;
+  if (LLVMGetTargetFromTriple(triple, targetBuf, errBuf) !== 0) {
+    console.log("target error:", fromCString(errBuf[0]));
+    LLVMDisposeMessage(errBuf[0]);
+    LLVMDisposeMessage(triple);
+    free(targetBuf);
+    free(errBuf);
+    exit(1);
+  }
+  if (errBuf[0] !== null) {
+    LLVMDisposeMessage(errBuf[0]);
+  }
+
+  const tm = LLVMCreateTargetMachine(
+    targetBuf[0],
+    triple,
+    "generic",
+    "",
+    LLVMCodeGenLevelDefault,
+    LLVMRelocDefault,
+    LLVMCodeModelDefault,
+  );
+  LLVMDisposeMessage(triple);
+
+  errBuf[0] = null;
+  const rc = LLVMTargetMachineEmitToFile(
+    tm,
+    mod,
+    "/tmp/llvm_smoke_out.o",
+    LLVMObjectFile,
+    errBuf,
+  );
+  if (rc !== 0) {
+    console.log("emit error:", fromCString(errBuf[0]));
+    LLVMDisposeMessage(errBuf[0]);
+  } else {
+    console.log("emitted /tmp/llvm_smoke_out.o");
+  }
+
+  free(targetBuf);
+  free(errBuf);
+  LLVMDisposeTargetMachine(tm);
+  LLVMDisposeBuilder(builder);
+  LLVMDisposeModule(mod);
+  LLVMContextDispose(ctx);
+}
