@@ -1771,7 +1771,7 @@ class Codegen {
       case OP.StrAppendGlobal: {
         const g = this.globals.get(op.s1);
         if (g === null) { throw failCG(span, `unknown global ${op.s1}`); }
-        const r = this.loadRawSlot(this.wLocals[op.a]);
+        const r = this.loadRawSlot(this.wLocals[op.b]);
         const rb = this.strBytes(r, span);
         const old = this.loadRawSlot(g);
         const pt = this.ll.ptrTy();
