@@ -401,7 +401,7 @@ npm 互換はしないので、最初から公式で揃える。書式は全部 
 | `std:ws` | WebSocket クライアント／サーバー（Discord 例で必須） | 準核 |
 | `std:json` | `JSON` グローバルの実体＋大きめデータ向けの逐次読み | 核 |
 | `std:crypto` | ハッシュ（SHA-256 等）、乱数（暗号用）、HMAC、暗号化 | 準核 |
-| `std:encoding` | Base64、16進、URL エンコード、文字コード変換 | 準核 |
+| `std:encoding` | TextEncoder/TextDecoder（UTF-8、検証付き）は実装済み（2026-12-26）。Base64、16進、URL エンコードは未実装 | 準核 |
 | `std:url` | URL の解釈・組み立て | 準核 |
 | `std:regex` | 正規表現（JS の `/.../` リテラルの実体） | 核 |
 | `std:channel` | `Channel<T>`（§7.2、流れ続ける値の受け渡し） | 準核 |

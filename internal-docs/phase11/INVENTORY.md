@@ -1,3 +1,5 @@
+> 注: これは 2026-12-26 時点の棚卸しスナップショット。以後の進捗・現況は PLAN.md と GAPS.md の現況注記が正。
+
 # Phase 11 Step 1 — Inventory of the Rust compiler source
 
 Measured 2026-12-26 against `~/workspace/js-native-language` HEAD (post Phase 10.5).
