@@ -2322,7 +2322,19 @@ class Codegen {
       case OP.ConstInt: {
         const it = isInt(dstTy) ? this.scalarLlvmTy(dstTy) : this.ll.i64Ty();
         const ty = isInt(dstTy) ? dstTy : tySimple(TY.Int64);
-        const v = this.ll.constIntFromStr(it, op.s1, 10);
+        let raw = op.s1.replaceAll("_", "");
+        let radix = 10;
+        if (raw.startsWith("0x") || raw.startsWith("0X")) {
+          raw = raw.slice(2);
+          radix = 16;
+        } else if (raw.startsWith("0b") || raw.startsWith("0B")) {
+          raw = raw.slice(2);
+          radix = 2;
+        } else if (raw.startsWith("0o") || raw.startsWith("0O")) {
+          raw = raw.slice(2);
+          radix = 8;
+        }
+        const v = this.ll.constIntFromStr(it, raw, radix);
         return tvScalar(ty, v);
       }
       case OP.ConstFloat: {
