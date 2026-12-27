@@ -556,6 +556,9 @@ static C_INCLUDE_DIRS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 /// Extra libraries for the final link, from `--link <name>`
 /// options (`-l<name>`), e.g. `--link SDL2` for the SDL demo.
 static LINK_LIBS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// Extra library search directories for the final link, from
+/// `--link-dir <dir>` / `-L <dir>` options.
+static LINK_DIRS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
 /// Phase 10 build configuration, from `--release` / `--debug` /
 /// `-O<n>` / `--target` / `--linker` options.
@@ -591,10 +594,10 @@ impl BuildCfg {
 
 fn c_include_dirs() -> Vec<PathBuf> {
     let mut dirs = C_INCLUDE_DIRS.lock().unwrap().clone();
-    if let Ok(env_dirs) = env::var("ERIS_C_INCLUDE") {
-        for part in env_dirs.split(':') {
-            if !part.is_empty() {
-                dirs.push(PathBuf::from(part));
+    if let Some(env_dirs) = env::var_os("ERIS_C_INCLUDE") {
+        for part in env::split_paths(&env_dirs) {
+            if !part.as_os_str().is_empty() {
+                dirs.push(part);
             }
         }
     }
@@ -1841,6 +1844,17 @@ fn find_std_file(name: &str) -> Option<PathBuf> {
     None
 }
 
+fn runtime_lib_names() -> &'static [&'static str] {
+    #[cfg(windows)]
+    {
+        &["eris_runtime.lib", "liberis_runtime.a"]
+    }
+    #[cfg(not(windows))]
+    {
+        &["liberis_runtime.a"]
+    }
+}
+
 fn find_runtime() -> Option<PathBuf> {
     // The runtime is linked into every generated program, so its own
     // optimization profile is part of the program's performance: a
@@ -1850,26 +1864,33 @@ fn find_runtime() -> Option<PathBuf> {
     // the build mode; fall back to whichever profile exists.
     let release = BUILD_CFG.lock().unwrap().release;
     let profiles: [&str; 2] = if release { ["release", "debug"] } else { ["debug", "release"] };
+    let lib_names = runtime_lib_names();
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(env_path) = env::var("ERIS_RUNTIME") {
         candidates.push(PathBuf::from(env_path));
     }
     if let Ok(exe) = env::current_exe() {
         if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("liberis_runtime.a"));
+            for lib_name in lib_names {
+                candidates.push(dir.join(lib_name));
+            }
             for profile in profiles {
-                candidates.push(
-                    dir.join("../../../runtime/target")
-                        .join(profile)
-                        .join("liberis_runtime.a"),
-                );
+                for lib_name in lib_names {
+                    candidates.push(
+                        dir.join("../../../runtime/target")
+                            .join(profile)
+                            .join(lib_name),
+                    );
+                }
             }
         }
     }
     for profile in profiles {
-        candidates.push(
-            PathBuf::from("runtime/target").join(profile).join("liberis_runtime.a"),
-        );
+        for lib_name in lib_names {
+            candidates.push(
+                PathBuf::from("runtime/target").join(profile).join(lib_name),
+            );
+        }
     }
     for candidate in &candidates {
         if candidate.exists() {
@@ -1894,18 +1915,26 @@ fn find_runtime() -> Option<PathBuf> {
                 cargo.arg("--release");
             }
             // `cargo` may live in ~/.cargo/bin without being on PATH.
+            #[cfg(not(windows))]
             if let Ok(home) = env::var("HOME") {
                 let path = env::var("PATH").unwrap_or_default();
                 cargo.env("PATH", format!("{home}/.cargo/bin:{path}"));
+            }
+            #[cfg(windows)]
+            if let Ok(profile_dir) = env::var("USERPROFILE") {
+                let path = env::var("PATH").unwrap_or_default();
+                cargo.env("PATH", format!("{profile_dir}\\.cargo\\bin;{path}"));
             }
             match cargo.status() {
                 Ok(status) if status.success() => {}
                 _ => continue,
             }
             for profile in profiles {
-                let lib = dir.join("target").join(profile).join("liberis_runtime.a");
-                if lib.exists() {
-                    return Some(lib);
+                for lib_name in lib_names {
+                    let lib = dir.join("target").join(profile).join(lib_name);
+                    if lib.exists() {
+                        return Some(lib);
+                    }
                 }
             }
         }
@@ -1946,6 +1975,7 @@ fn lower(path: &Path, front: &Frontend) -> Option<eris_mir::MirProgram> {
 // ---------------------------------------------------------------------
 
 /// Directories searched for C runtime startup files and libraries.
+#[cfg(not(windows))]
 const SYS_LIB_DIRS: &[&str] = &[
     "/usr/lib/x86_64-linux-gnu",
     "/lib/x86_64-linux-gnu",
@@ -1956,6 +1986,7 @@ const SYS_LIB_DIRS: &[&str] = &[
     "/lib",
 ];
 
+#[cfg(not(windows))]
 fn find_sys_file(name: &str) -> Option<PathBuf> {
     SYS_LIB_DIRS.iter().map(|d| Path::new(d).join(name)).find(|p| p.exists())
 }
@@ -1963,6 +1994,7 @@ fn find_sys_file(name: &str) -> Option<PathBuf> {
 /// The gcc-private library directory (e.g.
 /// `/usr/lib/gcc/x86_64-linux-gnu/13`) holding `libgcc_s.so`,
 /// used only when the versioned runtime library is absent.
+#[cfg(not(windows))]
 fn find_gcc_lib_dir() -> Option<PathBuf> {
     for base in ["/usr/lib/gcc/x86_64-linux-gnu", "/usr/lib/gcc/aarch64-linux-gnu"] {
         let Ok(entries) = std::fs::read_dir(base) else { continue };
@@ -1979,6 +2011,7 @@ fn find_gcc_lib_dir() -> Option<PathBuf> {
     None
 }
 
+#[cfg(not(windows))]
 fn find_ld_lld() -> Option<PathBuf> {
     if let Ok(p) = env::var("ERIS_LLD") {
         let p = PathBuf::from(p);
@@ -2001,6 +2034,7 @@ fn find_ld_lld() -> Option<PathBuf> {
     None
 }
 
+#[cfg(not(windows))]
 fn dynamic_linker_path() -> Option<PathBuf> {
     let triple = eris_codegen::host_triple();
     let names: &[&str] = if triple.contains("aarch64") {
@@ -2037,6 +2071,7 @@ fn dynamic_linker_path() -> Option<PathBuf> {
 /// stripping costs nothing user-visible; `.dynsym` is kept, so
 /// `--shared` exports survive. Debug builds keep symbols and DWARF
 /// so the binaries stay debuggable.
+#[cfg(not(windows))]
 fn link_with_lld(obj: &Path, runtime: &Path, out: &Path, shared: bool, release: bool) -> Result<(), String> {
     let lld = find_ld_lld().ok_or("ld.lld not found")?;
     let mut cmd = Command::new(&lld);
@@ -2071,11 +2106,18 @@ fn link_with_lld(obj: &Path, runtime: &Path, out: &Path, shared: bool, release: 
         cmd.arg(obj).arg(runtime);
     }
     cmd.arg("-o").arg(out);
+    for dir in LINK_DIRS.lock().unwrap().iter() {
+        cmd.arg(format!("-L{}", dir.display()));
+    }
     for dir in SYS_LIB_DIRS {
         cmd.arg(format!("-L{dir}"));
     }
     for lib in LINK_LIBS.lock().unwrap().iter() {
-        cmd.arg(format!("-l{lib}"));
+        if lib.contains('/') || lib.ends_with(".a") || lib.ends_with(".so") {
+            cmd.arg(lib);
+        } else {
+            cmd.arg(format!("-l{lib}"));
+        }
     }
     cmd.arg("-lpthread").arg("-ldl").arg("-lm").arg("-lc");
     // The Rust-built runtime references the _Unwind_* personality
@@ -2095,6 +2137,7 @@ fn link_with_lld(obj: &Path, runtime: &Path, out: &Path, shared: bool, release: 
     }
 }
 
+#[cfg(not(windows))]
 fn link_with_cc(obj: &Path, runtime: &Path, out: &Path, shared: bool, release: bool) -> Result<(), String> {
     let mut link = Command::new("cc");
     if shared {
@@ -2106,8 +2149,15 @@ fn link_with_cc(obj: &Path, runtime: &Path, out: &Path, shared: bool, release: b
         link.arg("-s");
     }
     link.arg(obj).arg(runtime).arg("-o").arg(out);
+    for dir in LINK_DIRS.lock().unwrap().iter() {
+        link.arg(format!("-L{}", dir.display()));
+    }
     for lib in LINK_LIBS.lock().unwrap().iter() {
-        link.arg(format!("-l{lib}"));
+        if lib.contains('/') || lib.ends_with(".a") || lib.ends_with(".so") {
+            link.arg(lib);
+        } else {
+            link.arg(format!("-l{lib}"));
+        }
     }
     match link.arg("-lpthread").arg("-ldl").arg("-lm").status() {
         Ok(status) if status.success() => Ok(()),
@@ -2116,12 +2166,253 @@ fn link_with_cc(obj: &Path, runtime: &Path, out: &Path, shared: bool, release: b
     }
 }
 
+#[cfg(windows)]
+fn sorted_subdirs(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut subs: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    subs.sort();
+    subs
+}
+
+#[cfg(windows)]
+fn find_msvc_tool_dirs() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let vs_roots = [
+        r"C:\Program Files\Microsoft Visual Studio",
+        r"C:\Program Files (x86)\Microsoft Visual Studio",
+    ];
+    for root in vs_roots {
+        for year in sorted_subdirs(Path::new(root)).into_iter().rev() {
+            for edition in sorted_subdirs(&year) {
+                let msvc_base = edition.join("VC").join("Tools").join("MSVC");
+                if let Some(latest) = sorted_subdirs(&msvc_base).pop() {
+                    out.push(latest);
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(windows)]
+fn find_windows_lib_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(lib_env) = env::var_os("LIB") {
+        for p in env::split_paths(&lib_env) {
+            if !p.as_os_str().is_empty() && p.is_dir() {
+                dirs.push(p);
+            }
+        }
+    }
+    if !dirs.is_empty() {
+        return dirs;
+    }
+    for msvc in find_msvc_tool_dirs() {
+        let lib_x64 = msvc.join("lib").join("x64");
+        if lib_x64.is_dir() {
+            dirs.push(lib_x64);
+            break;
+        }
+    }
+    let kits_base = Path::new(r"C:\Program Files (x86)\Windows Kits\10\Lib");
+    if let Some(latest_kit) = sorted_subdirs(kits_base).pop() {
+        let ucrt = latest_kit.join("ucrt").join("x64");
+        let um = latest_kit.join("um").join("x64");
+        if ucrt.is_dir() {
+            dirs.push(ucrt);
+        }
+        if um.is_dir() {
+            dirs.push(um);
+        }
+    }
+    dirs
+}
+
+#[cfg(windows)]
+fn find_lld_link() -> Option<PathBuf> {
+    if let Ok(p) = env::var("ERIS_LLD") {
+        let p = PathBuf::from(p);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    for env_key in ["LLVM_SYS_180_PREFIX", "LIBCLANG_PATH"] {
+        if let Ok(base) = env::var(env_key) {
+            let b = PathBuf::from(base);
+            for rel in ["bin/lld-link.exe", "Library/bin/lld-link.exe", "lld-link.exe", "../bin/lld-link.exe"] {
+                let cand = b.join(rel);
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+    for name in ["lld-link", "lld-link.exe"] {
+        if Command::new(name).arg("--version").output().is_ok_and(|o| o.status.success()) {
+            return Some(PathBuf::from(name));
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn find_msvc_link() -> Option<PathBuf> {
+    for msvc in find_msvc_tool_dirs() {
+        let cand = msvc.join("bin").join("Hostx64").join("x64").join("link.exe");
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn find_cc_windows() -> Option<PathBuf> {
+    if let Ok(p) = env::var("ERIS_CC") {
+        let p = PathBuf::from(p);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    for env_key in ["LLVM_SYS_180_PREFIX", "LIBCLANG_PATH"] {
+        if let Ok(base) = env::var(env_key) {
+            let b = PathBuf::from(base);
+            for rel in ["bin/clang.exe", "Library/bin/clang.exe", "clang.exe", "../bin/clang.exe"] {
+                let cand = b.join(rel);
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+    for name in ["clang", "gcc", "cc"] {
+        if Command::new(name).arg("--version").output().is_ok_and(|o| o.status.success()) {
+            return Some(PathBuf::from(name));
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn link_with_msvc_linker(
+    linker: &Path,
+    obj: &Path,
+    runtime: &Path,
+    out: &Path,
+    shared: bool,
+    release: bool,
+) -> Result<(), String> {
+    let mut cmd = Command::new(linker);
+    cmd.arg("/NOLOGO");
+    if shared {
+        cmd.arg("/DLL");
+    } else {
+        cmd.arg("/SUBSYSTEM:CONSOLE");
+    }
+    cmd.arg("/OPT:REF");
+    if release {
+        cmd.arg("/OPT:ICF");
+    }
+    cmd.arg("/NODEFAULTLIB:libcmt");
+    cmd.arg(format!("/OUT:{}", out.display()));
+    for dir in LINK_DIRS.lock().unwrap().iter() {
+        cmd.arg(format!("/LIBPATH:{}", dir.display()));
+    }
+    for dir in find_windows_lib_dirs() {
+        cmd.arg(format!("/LIBPATH:{}", dir.display()));
+    }
+    cmd.arg(obj).arg(runtime);
+    for lib in LINK_LIBS.lock().unwrap().iter() {
+        let lower = lib.to_ascii_lowercase();
+        if lib.contains('\\') || lib.contains('/') || lower.ends_with(".lib") || lower.ends_with(".obj") {
+            cmd.arg(lib);
+        } else {
+            cmd.arg(format!("{lib}.lib"));
+        }
+    }
+    for sys_lib in [
+        "msvcrt.lib",
+        "ucrt.lib",
+        "vcruntime.lib",
+        "legacy_stdio_definitions.lib",
+        "kernel32.lib",
+        "advapi32.lib",
+        "bcrypt.lib",
+        "ntdll.lib",
+        "userenv.lib",
+        "ws2_32.lib",
+        "dbghelp.lib",
+        "shell32.lib",
+        "ole32.lib",
+        "user32.lib",
+    ] {
+        cmd.arg(sys_lib);
+    }
+    match cmd.status() {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(format!("{} exited with {status}", linker.display())),
+        Err(e) => Err(format!("cannot run {}: {e}", linker.display())),
+    }
+}
+
+#[cfg(windows)]
+fn link_with_lld(obj: &Path, runtime: &Path, out: &Path, shared: bool, release: bool) -> Result<(), String> {
+    let lld = find_lld_link().ok_or("lld-link not found")?;
+    link_with_msvc_linker(&lld, obj, runtime, out, shared, release)
+}
+
+#[cfg(windows)]
+fn link_with_cc(obj: &Path, runtime: &Path, out: &Path, shared: bool, _release: bool) -> Result<(), String> {
+    let cc = find_cc_windows().ok_or("clang/cc not found")?;
+    let mut link = Command::new(&cc);
+    if shared {
+        link.arg("-shared");
+    }
+    link.arg(obj).arg(runtime).arg("-o").arg(out);
+    for dir in LINK_DIRS.lock().unwrap().iter() {
+        link.arg(format!("-L{}", dir.display()));
+    }
+    for lib in LINK_LIBS.lock().unwrap().iter() {
+        let lower = lib.to_ascii_lowercase();
+        if lib.contains('\\') || lib.contains('/') || lower.ends_with(".lib") || lower.ends_with(".a") {
+            link.arg(lib);
+        } else {
+            link.arg(format!("-l{lib}"));
+        }
+    }
+    for sys_lib in [
+        "-lkernel32",
+        "-ladvapi32",
+        "-lbcrypt",
+        "-lntdll",
+        "-luserenv",
+        "-lws2_32",
+        "-ldbghelp",
+        "-lshell32",
+        "-lole32",
+        "-luser32",
+    ] {
+        link.arg(sys_lib);
+    }
+    match link.status() {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(format!("{} exited with {status}", cc.display())),
+        Err(e) => Err(format!("cannot run {}: {e}", cc.display())),
+    }
+}
+
 /// Link the compiled object + runtime into `out`, preferring lld.
 fn link_binary(obj: &Path, runtime: &Path, out: &Path, shared: bool, linker: Option<&str>) -> bool {
     let forced = linker.map(|s| s.to_string()).or_else(|| env::var("ERIS_LINKER").ok());
     let release = BUILD_CFG.lock().unwrap().release;
     match forced.as_deref() {
-        Some("cc") => match link_with_cc(obj, runtime, out, shared, release) {
+        Some("cc") | Some("clang") => match link_with_cc(obj, runtime, out, shared, release) {
             Ok(()) => true,
             Err(e) => {
                 eprintln!("error: linking failed ({e})");
@@ -2135,9 +2426,32 @@ fn link_binary(obj: &Path, runtime: &Path, out: &Path, shared: bool, linker: Opt
                 false
             }
         },
+        #[cfg(windows)]
+        Some("link") | Some("msvc") => match find_msvc_link() {
+            Some(exe) => match link_with_msvc_linker(&exe, obj, runtime, out, shared, release) {
+                Ok(()) => true,
+                Err(e) => {
+                    eprintln!("error: linking failed ({e})");
+                    false
+                }
+            },
+            None => {
+                eprintln!("error: linking failed (MSVC link.exe not found)");
+                false
+            }
+        },
         _ => match link_with_lld(obj, runtime, out, shared, release) {
             Ok(()) => true,
             Err(e) => {
+                #[cfg(windows)]
+                {
+                    if let Some(exe) = find_msvc_link() {
+                        eprintln!("eris: lld-link unavailable ({e}); falling back to MSVC link.exe");
+                        if let Ok(()) = link_with_msvc_linker(&exe, obj, runtime, out, shared, release) {
+                            return true;
+                        }
+                    }
+                }
                 eprintln!("eris: lld link unavailable ({e}); falling back to cc");
                 match link_with_cc(obj, runtime, out, shared, release) {
                     Ok(()) => true,
@@ -2211,7 +2525,8 @@ fn build_to(path: &Path, out: &Path, shared: bool) -> bool {
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "eris_out".to_string());
-    let obj = env::temp_dir().join(format!("eris-{}-{stem}.o", std::process::id()));
+    let obj_ext = if cfg!(windows) { "obj" } else { "o" };
+    let obj = env::temp_dir().join(format!("eris-{}-{stem}.{obj_ext}", std::process::id()));
     // Phase 9: in --shared mode, the entry module's exported plain
     // functions get C-ABI wrappers under their exported names.
     let compiled = if shared {
@@ -2236,8 +2551,9 @@ fn build_to(path: &Path, out: &Path, shared: bool) -> bool {
         return false;
     }
     let Some(runtime) = find_runtime() else {
+        let expected = runtime_lib_names()[0];
         eprintln!(
-            "error: liberis_runtime.a not found; build it with `cargo build` in the \
+            "error: {expected} not found; build it with `cargo build` in the \
              runtime/ directory or set ERIS_RUNTIME to its path"
         );
         let _ = std::fs::remove_file(&obj);
@@ -2311,6 +2627,16 @@ fn main() -> ExitCode {
             }
         } else if let Some(value) = arg.strip_prefix("--link=") {
             LINK_LIBS.lock().unwrap().push(value.to_string());
+        } else if arg == "--link-dir" || arg == "-L" {
+            if let Some(dir) = raw.next() {
+                LINK_DIRS.lock().unwrap().push(PathBuf::from(dir));
+            }
+        } else if let Some(value) = arg.strip_prefix("--link-dir=") {
+            LINK_DIRS.lock().unwrap().push(PathBuf::from(value));
+        } else if let Some(value) = arg.strip_prefix("-L") {
+            if !value.is_empty() {
+                LINK_DIRS.lock().unwrap().push(PathBuf::from(value));
+            }
         } else {
             args.push(arg);
         }
@@ -2370,15 +2696,20 @@ fn main() -> ExitCode {
                 print!("{}", mir.dump());
                 return ExitCode::SUCCESS;
             }
+            let default_ext = if cfg!(windows) {
+                if shared { "dll" } else { "exe" }
+            } else {
+                ""
+            };
             let out = if args.len() >= 4 && args[2] == "-o" {
                 PathBuf::from(&args[3])
             } else if args.len() == 1 {
                 // Bare `eris build` in a project directory: output
                 // is <project root>/<package name>.
                 pkg::project_output(Path::new("."))
-                    .unwrap_or_else(|| file.with_extension(""))
+                    .unwrap_or_else(|| file.with_extension(default_ext))
             } else if args.len() == 2 {
-                file.with_extension("")
+                file.with_extension(default_ext)
             } else {
                 usage();
                 return ExitCode::FAILURE;
@@ -2394,7 +2725,12 @@ fn main() -> ExitCode {
                 eprintln!("error: --target cannot be used with `eris run` (the binary would not run on this machine)");
                 return ExitCode::FAILURE;
             }
-            let bin = env::temp_dir().join(format!("eris-run-{}", std::process::id()));
+            let bin_name = if cfg!(windows) {
+                format!("eris-run-{}.exe", std::process::id())
+            } else {
+                format!("eris-run-{}", std::process::id())
+            };
+            let bin = env::temp_dir().join(bin_name);
             if !build_to(&file, &bin, false) {
                 return ExitCode::FAILURE;
             }

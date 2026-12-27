@@ -2,15 +2,208 @@
 // Usage:
 //   codegen_main <input.ers> <out.o> [--release] [--ir] [--run <out_bin>]
 
-import { readFileSync } from "std:fs";
+import { readFileSync, existsSync, readdirSync, statSync } from "std:fs";
 import { writeStdout, writeStderr } from "std:io";
-import { args, exit, spawnSync, runSync } from "std:process";
+import { platform } from "std:os";
+import { args, env, exit, spawnSync, runSync } from "std:process";
 import { parse } from "./parser.ers";
 import { checkWithOutput } from "./checker.ers";
 import { lowerProgramRaw } from "./mir_lower.ers";
 import { markShared, transformProgram } from "./mir_async_lower.ers";
 import { optimizeProgram } from "./mir_rc_opt.ers";
 import { CompileOptions, compileToIr, compileToObject } from "./codegen.ers";
+
+function findRuntimeLib(release: bool, isWin: bool): string {
+  const envRt = env("ERIS_RUNTIME");
+  if (envRt !== null && envRt.length > 0 && existsSync(envRt)) {
+    return envRt;
+  }
+  const profiles: string[] = release ? ["release", "debug"] : ["debug", "release"];
+  const names: string[] = isWin
+    ? ["eris_runtime.lib", "liberis_runtime.a"]
+    : ["liberis_runtime.a"];
+  for (const prof of profiles) {
+    for (const name of names) {
+      const cand = `runtime/target/${prof}/${name}`;
+      if (existsSync(cand)) {
+        return cand;
+      }
+    }
+  }
+  const fallbackProf = release ? "release" : "debug";
+  const fallbackName = isWin ? "eris_runtime.lib" : "liberis_runtime.a";
+  return `runtime/target/${fallbackProf}/${fallbackName}`;
+}
+
+function sortedSubdirs(dir: string): string[] {
+  const out: string[] = [];
+  if (!existsSync(dir)) {
+    return out;
+  }
+  try {
+    const entries = readdirSync(dir);
+    for (const entry of entries) {
+      const full = `${dir}\\${entry}`;
+      try {
+        if (statSync(full).isDirectory) {
+          out.push(full);
+        }
+      } catch (e) {}
+    }
+  } catch (e) {}
+  return out;
+}
+
+function findMsvcToolDirs(): string[] {
+  const out: string[] = [];
+  const roots: string[] = [
+    "C:\\Program Files\\Microsoft Visual Studio",
+    "C:\\Program Files (x86)\\Microsoft Visual Studio",
+  ];
+  for (const root of roots) {
+    const years = sortedSubdirs(root);
+    for (let i = years.length - 1; i >= 0; i--) {
+      const editions = sortedSubdirs(years[i]);
+      for (const ed of editions) {
+        const vers = sortedSubdirs(`${ed}\\VC\\Tools\\MSVC`);
+        if (vers.length > 0) {
+          out.push(vers[vers.length - 1]);
+        }
+      }
+    }
+  }
+  return out;
+}
+
+function findWindowsLibDirs(): string[] {
+  const dirs: string[] = [];
+  const libEnv = env("LIB");
+  if (libEnv !== null && libEnv.length > 0) {
+    for (const part of libEnv.split(";")) {
+      if (part.length > 0 && existsSync(part)) {
+        dirs.push(part);
+      }
+    }
+  }
+  if (dirs.length > 0) {
+    return dirs;
+  }
+  const msvcDirs = findMsvcToolDirs();
+  for (const msvc of msvcDirs) {
+    const libX64 = `${msvc}\\lib\\x64`;
+    if (existsSync(libX64)) {
+      dirs.push(libX64);
+      break;
+    }
+  }
+  const kits = sortedSubdirs("C:\\Program Files (x86)\\Windows Kits\\10\\Lib");
+  if (kits.length > 0) {
+    const latest = kits[kits.length - 1];
+    const ucrt = `${latest}\\ucrt\\x64`;
+    const um = `${latest}\\um\\x64`;
+    if (existsSync(ucrt)) {
+      dirs.push(ucrt);
+    }
+    if (existsSync(um)) {
+      dirs.push(um);
+    }
+  }
+  return dirs;
+}
+
+function findWindowsLinker(): string? {
+  const envLld = env("ERIS_LLD");
+  if (envLld !== null && envLld.length > 0 && existsSync(envLld)) {
+    return envLld;
+  }
+  const envKeys: string[] = ["LLVM_SYS_180_PREFIX", "LIBCLANG_PATH"];
+  const rels: string[] = [
+    "\\bin\\lld-link.exe",
+    "\\Library\\bin\\lld-link.exe",
+    "\\lld-link.exe",
+    "\\..\\bin\\lld-link.exe",
+  ];
+  for (const key of envKeys) {
+    const base = env(key);
+    if (base !== null && base.length > 0) {
+      for (const rel of rels) {
+        const cand = `${base}${rel}`;
+        if (existsSync(cand)) {
+          return cand;
+        }
+      }
+    }
+  }
+  try {
+    const probe = spawnSync("lld-link", ["--version"]);
+    if (probe.status === 0) {
+      return "lld-link";
+    }
+  } catch (e) {}
+  for (const msvc of findMsvcToolDirs()) {
+    const cand = `${msvc}\\bin\\Hostx64\\x64\\link.exe`;
+    if (existsSync(cand)) {
+      return cand;
+    }
+  }
+  return null;
+}
+
+function linkExecutable(outPath: string, rtLib: string, runBin: string, release: bool, isWin: bool): void {
+  if (!isWin) {
+    const linkRes = spawnSync("cc", [outPath, rtLib, "-lm", "-lpthread", "-ldl", "-o", runBin]);
+    if (linkRes.status !== 0) {
+      writeStderr(`link failed:\n${linkRes.stderr}\n`);
+      exit(1);
+    }
+    return;
+  }
+  const linker = findWindowsLinker();
+  if (linker === null) {
+    writeStderr("link failed: neither lld-link nor MSVC link.exe was found\n");
+    exit(1);
+    return;
+  }
+  const linkArgs: string[] = [
+    "/NOLOGO",
+    "/SUBSYSTEM:CONSOLE",
+    "/OPT:REF",
+  ];
+  if (release) {
+    linkArgs.push("/OPT:ICF");
+  }
+  linkArgs.push("/NODEFAULTLIB:libcmt");
+  linkArgs.push(`/OUT:${runBin}`);
+  for (const dir of findWindowsLibDirs()) {
+    linkArgs.push(`/LIBPATH:${dir}`);
+  }
+  linkArgs.push(outPath);
+  linkArgs.push(rtLib);
+  const sysLibs: string[] = [
+    "msvcrt.lib",
+    "ucrt.lib",
+    "vcruntime.lib",
+    "legacy_stdio_definitions.lib",
+    "kernel32.lib",
+    "advapi32.lib",
+    "bcrypt.lib",
+    "ntdll.lib",
+    "userenv.lib",
+    "ws2_32.lib",
+    "dbghelp.lib",
+    "shell32.lib",
+    "ole32.lib",
+    "user32.lib",
+  ];
+  for (const lib of sysLibs) {
+    linkArgs.push(lib);
+  }
+  const linkRes = spawnSync(linker, linkArgs);
+  if (linkRes.status !== 0) {
+    writeStderr(`link failed:\n${linkRes.stdout}${linkRes.stderr}\n`);
+    exit(1);
+  }
+}
 
 function main(): void {
   if (args.length < 2) {
@@ -42,6 +235,7 @@ function main(): void {
       writeStderr(`${inputPath}:${e.span.line}:${e.span.col}: ${e.code}: ${e.message}\n`);
     }
     exit(1);
+    return;
   }
   const checkOut = checkWithOutput(program);
   if (checkOut.errors.length > 0) {
@@ -50,6 +244,7 @@ function main(): void {
       writeStderr(`${inputPath}:${e.span.line}:${e.span.col}: ${e.code}: ${e.message}\n`);
     }
     exit(1);
+    return;
   }
   const [mir, mirErrs] = lowerProgramRaw(program, checkOut);
   if (mirErrs.length > 0 || mir === null) {
@@ -58,6 +253,7 @@ function main(): void {
       writeStderr(`${inputPath}:${e.span.line}:${e.span.col}: ${e.message}\n`);
     }
     exit(1);
+    return;
   }
   markShared(mir);
   transformProgram(mir);
@@ -76,14 +272,9 @@ function main(): void {
   }
 
   if (runBin.length > 0) {
-    const rtLib = release
-      ? "runtime/target/release/liberis_runtime.a"
-      : "runtime/target/debug/liberis_runtime.a";
-    const linkRes = spawnSync("cc", [outPath, rtLib, "-lm", "-lpthread", "-ldl", "-o", runBin]);
-    if (linkRes.status !== 0) {
-      writeStderr(`link failed:\n${linkRes.stderr}\n`);
-      exit(1);
-    }
+    const isWin = platform() === "win32";
+    const rtLib = findRuntimeLib(release, isWin);
+    linkExecutable(outPath, rtLib, runBin, release, isWin);
     const rc = runSync(runBin, []);
     exit(rc);
   }

@@ -9,7 +9,7 @@
 // Stage 5b/5c ops throw a clear CodegenError naming the OP kind.
 
 import { Span } from "./diag.ers";
-import { BOP, UOP, AOP, TypeExpr } from "./parser.ers";
+import { BOP, UOP, AOP, TypeExpr, TypeAlias } from "./parser.ers";
 import {
   Ty, TY, TyField, typeToString, typeEquals,
   tySimple, tyInner,
@@ -327,7 +327,7 @@ class Codegen {
   fnInfos: Map<int, FnInfo> = new Map<int, FnInfo>();
   classDecls: Map<string, MirClass> = new Map<string, MirClass>();
   classLayouts: Map<string, ClassLayout> = new Map<string, ClassLayout>();
-  aliases: Map<string, TypeExpr> = new Map<string, TypeExpr>();
+  aliases: Map<string, TypeAlias> = new Map<string, TypeAlias>();
   frameSupport: FrameSupport? = null;
   strCounter: int = 0;
   bbCounter: int = 0;
@@ -355,20 +355,18 @@ class Codegen {
   scalarLlvmTy(ty: Ty): ptr<void> {
     switch (ty.kind) {
       case TY.Int8:
-      case TY.Uint8: return this.ll.i8Ty();
+      case TY.UInt8: return this.ll.i8Ty();
       case TY.Int16:
-      case TY.Uint16: return this.ll.i16Ty();
+      case TY.UInt16: return this.ll.i16Ty();
       case TY.Int32:
-      case TY.Uint32:
+      case TY.UInt32:
       case TY.Char32: return this.ll.i32Ty();
       case TY.Int64:
-      case TY.Uint64:
-      case TY.IntLit: return this.ll.i64Ty();
+      case TY.UInt64: return this.ll.i64Ty();
       case TY.Int128:
-      case TY.Uint128: return this.ll.i128Ty();
+      case TY.UInt128: return this.ll.i128Ty();
       case TY.Float32: return this.ll.f32Ty();
-      case TY.Float64:
-      case TY.FloatLit: return this.ll.f64Ty();
+      case TY.Float64: return this.ll.f64Ty();
       case TY.Bool:
       case TY.BoolLit: return this.ll.i8Ty();
       case TY.Null:
@@ -514,7 +512,7 @@ class Codegen {
   // ---- String literals ----
   stringLiteral(s: string): ptr<void> {
     const encoded = this.encoder.encode(s);
-    const bytes: uint8[] = [];
+    const bytes: int[] = [];
     // refcount: u64::MAX (immortal)
     for (let i = 0; i < 8; i++) { bytes.push(255); }
     // tag: 1 (TAG_STRING)
@@ -536,7 +534,7 @@ class Codegen {
     }
     // UTF-8 bytes
     for (let i = 0; i < encoded.length; i++) {
-      bytes.push(encoded[i]);
+      bytes.push(encoded[i] + 0);
     }
     // trailing NUL byte matching Inkwell const_string(&bytes, false)
     bytes.push(0);
@@ -865,21 +863,11 @@ class Codegen {
       return tvVoid(target);
     }
     // Literal -> base type
-    if (val.ty.kind === TY.IntLit && isInt(target)) {
-      const tw = intWidth(target);
-      if (tw === 64) { return tvScalar(target, val.v0); }
-      if (tw < 64) { return tvScalar(target, this.ll.buildTrunc(val.v0, this.scalarLlvmTy(target), "trunc")); }
-      return tvScalar(target, this.ll.buildSExt(val.v0, this.scalarLlvmTy(target), "sext"));
-    }
     if (val.ty.kind === TY.StrLit && target.kind === TY.String) {
       return tvHeap(target, val.v0);
     }
     if (val.ty.kind === TY.BoolLit && target.kind === TY.Bool) {
       return tvScalar(target, val.v0);
-    }
-    if (val.ty.kind === TY.FloatLit && isFloat(target)) {
-      if (target.kind === TY.Float64) { return tvScalar(target, val.v0); }
-      return tvScalar(target, this.ll.buildFPTrunc(val.v0, this.ll.f32Ty(), "ftrunc"));
     }
     // Null -> T?
     if (val.ty.kind === TY.Null && target.kind === TY.Nullable) {
@@ -957,7 +945,7 @@ class Codegen {
       return tvScalar(target, this.ll.buildZExt(val.v0, this.ll.i32Ty(), "zext"));
     }
     // Literal union -> member (string/bool/int literal already has same repr as base)
-    if (target.kind === TY.Union && (val.ty.kind === TY.StrLit || val.ty.kind === TY.String || val.ty.kind === TY.IntLit || val.ty.kind === TY.BoolLit)) {
+    if (target.kind === TY.Union && (val.ty.kind === TY.StrLit || val.ty.kind === TY.String || isInt(val.ty) || val.ty.kind === TY.BoolLit)) {
       return new TVal(target, val.kind, val.v0, val.v1);
     }
     if (val.ty.kind === TY.Union && (target.kind === TY.String || target.kind === TY.StrLit)) {
@@ -1211,7 +1199,7 @@ class Codegen {
         const v64 = this.convert(val, tySimple(TY.Int64), span);
         return tvHeap(tySimple(TY.String), this.callRuntime("eris_i64_to_string", pt, [i64t], [v64.v0]));
       }
-      const v64 = this.convert(val, tySimple(TY.Uint64), span);
+      const v64 = this.convert(val, tySimple(TY.UInt64), span);
       return tvHeap(tySimple(TY.String), this.callRuntime("eris_i64_to_string", pt, [i64t], [v64.v0]));
     }
     if (isFloat(val.ty)) {
@@ -1287,10 +1275,7 @@ class Codegen {
     if (te === null) {
       return tySimple(TY.Void);
     }
-    const classes = new Set<string>();
-    for (const k of this.classDecls.keys()) { classes.add(k); }
-    const ifaces = new Set<string>();
-    return resolveTypeExprAs(te, this.aliases, classes, ifaces, new Map<string, Ty>());
+    return resolveTypeExprAs(te, this.aliases, new Map<string, Ty>());
   }
 
   ensureClassLayout(name: string, span: Span): ClassLayout {
@@ -1413,7 +1398,7 @@ class Codegen {
       this.classDecls.set(c.name, c);
     }
     for (const a of this.mir.aliases) {
-      this.aliases.set(a.name.name, a.target);
+      this.aliases.set(a.name.name, a);
     }
     this.ensureFrameSupport();
 
@@ -1429,10 +1414,9 @@ class Codegen {
       this.declareFn(i);
     }
 
-    for (const name of this.classDecls.keys()) {
-      const c = this.classDecls.get(name);
-      if (c !== null && c.typeParams.length === 0 && !c.isValue) {
-        this.ensureClassLayout(name, c.span);
+    for (const c of this.mir.classes) {
+      if (c.typeParams.length === 0 && !c.isValue) {
+        this.ensureClassLayout(c.name, c.span);
       }
     }
 
@@ -1488,8 +1472,18 @@ class Codegen {
 
     // Bind incoming LLVM params into the body's parameter locals.
     let llvmParamIdx = 0;
-    for (let p = 0; p < body.params.length; p++) {
-      const localId = body.params[p];
+    let firstParam = 0;
+    if (body.prefix === BP.Env) {
+      firstParam = body.captureCount;
+    } else if (body.prefix === BP.This) {
+      const thisId = body.thisLocal >= 0 ? body.thisLocal : 0;
+      const thisSlot = this.wLocals[thisId];
+      const thisVal = this.ll.getParam(info.llvmFn, llvmParamIdx++);
+      this.ll.buildStore(thisVal, thisSlot.slots[0]);
+      firstParam = 1;
+    }
+    for (let p = 0; p < body.paramCount; p++) {
+      const localId = firstParam + p;
       const slot = this.wLocals[localId];
       const lts = this.leafTypes(slot.ty);
       if (lts.length === 1) {
@@ -1680,7 +1674,7 @@ class Codegen {
     switch (op.kind) {
       case OP.ConstInt: {
         const it = isInt(dstTy) ? this.scalarLlvmTy(dstTy) : this.ll.i64Ty();
-        const ty = isInt(dstTy) ? dstTy : tySimple(TY.IntLit);
+        const ty = isInt(dstTy) ? dstTy : tySimple(TY.Int64);
         const v = this.ll.constIntFromStr(it, op.s1, 10);
         return tvScalar(ty, v);
       }
@@ -1782,7 +1776,7 @@ class Codegen {
         const v = this.loadRawSlot(this.wLocals[op.a]);
         if (isFloat(v.ty)) {
           const ft = this.scalarLlvmTy(v.ty);
-          return tvScalar(v.ty, this.ll.buildFAdd(v.v0, this.ll.constReal(ft, op.num), "fbump"));
+          return tvScalar(v.ty, this.ll.buildFAdd(v.v0, this.ll.constReal(ft, op.num + 0.0), "fbump"));
         }
         const one = this.ll.constInt(this.scalarLlvmTy(v.ty), op.num, true);
         return tvScalar(v.ty, this.emitIntMath(BOP.Add, v.v0, one, v.ty, span));

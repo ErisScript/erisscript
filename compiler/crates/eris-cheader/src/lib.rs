@@ -130,6 +130,18 @@ fn children(cursor: CXCursor) -> Vec<CXCursor> {
     out
 }
 
+fn normalize_path_str(raw: &str) -> String {
+    let s = raw.strip_prefix(r"\\?\").unwrap_or(raw).replace('\\', "/");
+    #[cfg(windows)]
+    {
+        s.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        s
+    }
+}
+
 fn cursor_file(cursor: CXCursor) -> Option<String> {
     unsafe {
         let loc = clang_getCursorLocation(cursor);
@@ -210,11 +222,14 @@ impl Cx {
     fn in_scope(&self, cursor: CXCursor) -> bool {
         match cursor_file(cursor) {
             Some(file) => {
-                file == self.target_file
-                    || Path::new(&file)
-                        .parent()
-                        .map(|p| p == Path::new(&self.target_dir))
-                        .unwrap_or(false)
+                let norm = normalize_path_str(&file);
+                if norm == self.target_file {
+                    return true;
+                }
+                Path::new(&norm)
+                    .parent()
+                    .map(|p| p.to_string_lossy() == self.target_dir)
+                    .unwrap_or(false)
             }
             None => false,
         }
@@ -684,10 +699,10 @@ pub fn parse_header(path: &Path, include_dirs: &[PathBuf]) -> Result<CHeaderModu
     load_libclang()?;
     let canon = std::fs::canonicalize(path)
         .map_err(|e| format!("cannot read header {}: {e}", path.display()))?;
-    let target_file = canon.to_string_lossy().into_owned();
+    let target_file = normalize_path_str(&canon.to_string_lossy());
     let target_dir = canon
         .parent()
-        .map(|p| p.to_string_lossy().into_owned())
+        .map(|p| normalize_path_str(&p.to_string_lossy()))
         .unwrap_or_default();
 
     let mut args: Vec<CString> = Vec::new();

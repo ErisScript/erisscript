@@ -165,29 +165,31 @@ import { fromCString } from "std:c";
 import { TextEncoder } from "std:encoding";
 
 // Re-export commonly used LLVM constants so codegen only imports ./llvm.ers.
-export const LINK_EXTERNAL: uint32 = LLVMExternalLinkage;
-export const LINK_INTERNAL: uint32 = LLVMInternalLinkage;
-export const LINK_PRIVATE: uint32 = LLVMPrivateLinkage;
-export const TLS_INITIAL_EXEC: uint32 = LLVMInitialExecTLSModel;
+// Promote via `+ 0` to `int` (int64) so both SysV (`uint32`) and MSVC (`int32`)
+// C enum underlying types match identically.
+export const LINK_EXTERNAL: int = LLVMExternalLinkage + 0;
+export const LINK_INTERNAL: int = LLVMInternalLinkage + 0;
+export const LINK_PRIVATE: int = LLVMPrivateLinkage + 0;
+export const TLS_INITIAL_EXEC: int = LLVMInitialExecTLSModel + 0;
 
-export const ICMP_EQ: uint32 = LLVMIntEQ;
-export const ICMP_NE: uint32 = LLVMIntNE;
-export const ICMP_UGT: uint32 = LLVMIntUGT;
-export const ICMP_UGE: uint32 = LLVMIntUGE;
-export const ICMP_ULT: uint32 = LLVMIntULT;
-export const ICMP_ULE: uint32 = LLVMIntULE;
-export const ICMP_SGT: uint32 = LLVMIntSGT;
-export const ICMP_SGE: uint32 = LLVMIntSGE;
-export const ICMP_SLT: uint32 = LLVMIntSLT;
-export const ICMP_SLE: uint32 = LLVMIntSLE;
+export const ICMP_EQ: int = LLVMIntEQ + 0;
+export const ICMP_NE: int = LLVMIntNE + 0;
+export const ICMP_UGT: int = LLVMIntUGT + 0;
+export const ICMP_UGE: int = LLVMIntUGE + 0;
+export const ICMP_ULT: int = LLVMIntULT + 0;
+export const ICMP_ULE: int = LLVMIntULE + 0;
+export const ICMP_SGT: int = LLVMIntSGT + 0;
+export const ICMP_SGE: int = LLVMIntSGE + 0;
+export const ICMP_SLT: int = LLVMIntSLT + 0;
+export const ICMP_SLE: int = LLVMIntSLE + 0;
 
-export const FCMP_OEQ: uint32 = LLVMRealOEQ;
-export const FCMP_OGT: uint32 = LLVMRealOGT;
-export const FCMP_OGE: uint32 = LLVMRealOGE;
-export const FCMP_OLT: uint32 = LLVMRealOLT;
-export const FCMP_OLE: uint32 = LLVMRealOLE;
-export const FCMP_ONE: uint32 = LLVMRealONE;
-export const FCMP_UNE: uint32 = LLVMRealUNE;
+export const FCMP_OEQ: int = LLVMRealOEQ + 0;
+export const FCMP_OGT: int = LLVMRealOGT + 0;
+export const FCMP_OGE: int = LLVMRealOGE + 0;
+export const FCMP_OLT: int = LLVMRealOLT + 0;
+export const FCMP_OLE: int = LLVMRealOLE + 0;
+export const FCMP_ONE: int = LLVMRealONE + 0;
+export const FCMP_UNE: int = LLVMRealUNE + 0;
 
 function allocPtrArr(items: ptr<void>[]): ptr<ptr<void>> {
   if (items.length === 0) {
@@ -331,7 +333,7 @@ export class Llvm {
   constReal(ty: ptr<void>, val: float64): ptr<void> {
     unsafe { return LLVMConstReal(ty, val); }
   }
-  constByteArray(bytes: uint8[]): ptr<void> {
+  constByteArray(bytes: int[]): ptr<void> {
     const i8t = this.i8Ty();
     if (bytes.length === 0) {
       return this.constArray(i8t, []);
@@ -339,7 +341,7 @@ export class Llvm {
     unsafe {
       const p: ptr<ptr<void>> = malloc(bytes.length * 8);
       for (let i = 0; i < bytes.length; i++) {
-        p[i] = LLVMConstInt(i8t, bytes[i] + 0, 0);
+        p[i] = LLVMConstInt(i8t, bytes[i], 0);
       }
       const arr = LLVMConstArray2(i8t, p, bytes.length);
       free(p);
@@ -382,7 +384,7 @@ export class Llvm {
   setInitializer(g: ptr<void>, init: ptr<void>): void {
     unsafe { LLVMSetInitializer(g, init); }
   }
-  setLinkage(g: ptr<void>, link: uint32): void {
+  setLinkage(g: ptr<void>, link: int): void {
     unsafe { LLVMSetLinkage(g, link); }
   }
   setGlobalConstant(g: ptr<void>, isConst: bool): void {
@@ -391,7 +393,7 @@ export class Llvm {
   setAlignment(v: ptr<void>, align: int): void {
     unsafe { LLVMSetAlignment(v, align); }
   }
-  setThreadLocalMode(g: ptr<void>, mode: uint32): void {
+  setThreadLocalMode(g: ptr<void>, mode: int): void {
     unsafe { LLVMSetThreadLocalMode(g, mode); }
   }
 
@@ -502,10 +504,10 @@ export class Llvm {
   buildLShr(l: ptr<void>, r: ptr<void>, name: string): ptr<void> { unsafe { return LLVMBuildLShr(this.builder, l, r, name); } }
   buildAShr(l: ptr<void>, r: ptr<void>, name: string): ptr<void> { unsafe { return LLVMBuildAShr(this.builder, l, r, name); } }
 
-  buildICmp(pred: uint32, l: ptr<void>, r: ptr<void>, name: string): ptr<void> {
+  buildICmp(pred: int, l: ptr<void>, r: ptr<void>, name: string): ptr<void> {
     unsafe { return LLVMBuildICmp(this.builder, pred, l, r, name); }
   }
-  buildFCmp(pred: uint32, l: ptr<void>, r: ptr<void>, name: string): ptr<void> {
+  buildFCmp(pred: int, l: ptr<void>, r: ptr<void>, name: string): ptr<void> {
     unsafe { return LLVMBuildFCmp(this.builder, pred, l, r, name); }
   }
   buildSelect(cond: ptr<void>, tVal: ptr<void>, fVal: ptr<void>, name: string): ptr<void> {
@@ -564,8 +566,11 @@ export class Llvm {
       errBuf[0] = null;
       targetBuf[0] = null;
       if (LLVMGetTargetFromTriple(tripleStr, targetBuf, errBuf) !== 0) {
-        const msg = errBuf[0] !== null ? fromCString(errBuf[0]) : "LLVM target lookup failed";
-        if (errBuf[0] !== null) { LLVMDisposeMessage(errBuf[0]); }
+        let msg: string = "LLVM target lookup failed";
+        if (errBuf[0] !== null) {
+          msg = fromCString(errBuf[0]);
+          LLVMDisposeMessage(errBuf[0]);
+        }
         if (ownedTriple !== null) { LLVMDisposeMessage(ownedTriple); }
         free(targetBuf);
         free(errBuf);
@@ -609,7 +614,11 @@ export class Llvm {
       const rc = LLVMTargetMachineEmitToFile(tm, this.mod, outPath, LLVMObjectFile, errBuf);
       let emitErr: string? = null;
       if (rc !== 0) {
-        emitErr = errBuf[0] !== null ? fromCString(errBuf[0]) : "LLVM emit object failed";
+        if (errBuf[0] !== null) {
+          emitErr = fromCString(errBuf[0]);
+        } else {
+          emitErr = "LLVM emit object failed";
+        }
       }
       if (errBuf[0] !== null) { LLVMDisposeMessage(errBuf[0]); }
       LLVMDisposeTargetMachine(tm);
