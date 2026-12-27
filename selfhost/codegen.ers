@@ -1408,8 +1408,11 @@ class Codegen {
         continue;
       }
       const bIdx = d.body;
-      if (bIdx !== null && this.mir.bodies[bIdx].prefix === BP.Env) {
-        continue;
+      if (bIdx !== null) {
+        const bi: int = bIdx;
+        if (this.mir.bodies[bi].prefix === BP.Env) {
+          continue;
+        }
       }
       this.declareFn(i);
     }
@@ -1515,7 +1518,8 @@ class Codegen {
       for (const st of blk.stmts) {
         this.emitStmt(st);
       }
-      if (this.ll.getBBTerminator(this.wBlocks[i]) === null) {
+      const curBB = this.ll.getInsertBlock();
+      if (curBB !== null && this.ll.getBBTerminator(curBB) === null) {
         this.emitTerm(blk.term);
       }
     }
@@ -1546,7 +1550,7 @@ class Codegen {
       case MSK.Assign: {
         const op = k.op;
         if (op === null) { return; }
-        const dstSlot = this.wLocals[k.local];
+        const dstSlot = this.wLocals[k.dst];
         const v = this.emitOp(op, dstSlot.ty, st.span);
         if (dstSlot.ty.kind !== TY.Void) {
           this.storeRawSlot(dstSlot, v);
