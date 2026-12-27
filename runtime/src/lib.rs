@@ -440,6 +440,7 @@ pub extern "C" fn eris_debug_live_objects() -> u64 {
 // ---------------------------------------------------------------------
 
 static ALLOC_COUNT: AtomicU64 = AtomicU64::new(0);
+static NEXT_CC_AT: AtomicU64 = AtomicU64::new(4096);
 
 unsafe fn alloc_obj(total: usize, tag: u64) -> *mut u8 {
     let size = total.max(HDR_SIZE);
@@ -459,9 +460,14 @@ unsafe fn alloc_obj(total: usize, tag: u64) -> *mut u8 {
     // scheduler has started, other threads may be mutating the heap
     // and a trial-deletion pass would not be sound (Phase 8 v1
     // limitation, see the crate docs).
-    let n = ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
-    if n % 4096 == 4095 && !MULTITHREADED.load(Ordering::Relaxed) {
-        unsafe { collect_cycles_inner() };
+    //
+    // The next threshold grows with surviving live objects so
+    // amortized GC cost stays O(1) per allocation instead of O(N^2)
+    // on large heaps.
+    let n = ALLOC_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    if n >= NEXT_CC_AT.load(Ordering::Relaxed) && !MULTITHREADED.load(Ordering::Relaxed) {
+        let live = unsafe { collect_cycles_inner() };
+        NEXT_CC_AT.store(n.saturating_add((live as u64).max(4096)), Ordering::Relaxed);
     }
     p
 }
@@ -1108,10 +1114,10 @@ unsafe fn for_each_child(obj: *mut u8, mut f: impl FnMut(*mut u8)) {
 
 #[no_mangle]
 pub extern "C" fn eris_collect_cycles() {
-    unsafe { collect_cycles_inner() };
+    let _ = unsafe { collect_cycles_inner() };
 }
 
-unsafe fn collect_cycles_inner() {
+unsafe fn collect_cycles_inner() -> usize {
     // Snapshot the registry.
     let mut objs: Vec<*mut u8> = Vec::new();
     {
@@ -1130,7 +1136,7 @@ unsafe fn collect_cycles_inner() {
         }
     }
     if objs.is_empty() {
-        return;
+        return 0;
     }
     // External count = refcount - references from other heap objects.
     // The flags word's bit 0 is this pass's mark; bit 1 (shared) is
@@ -1178,7 +1184,7 @@ unsafe fn collect_cycles_inner() {
         .filter(|&o| unsafe { read_u64(o, OFF_FLAGS) & FLAG_REACHED == 0 })
         .collect();
     if garbage.is_empty() {
-        return;
+        return objs.len();
     }
     for &g in &garbage {
         unsafe {
@@ -1194,6 +1200,7 @@ unsafe fn collect_cycles_inner() {
         unsafe { registry_remove(g) };
         unsafe { free_payload_and_object(g, false) };
     }
+    objs.len() - garbage.len()
 }
 
 // =====================================================================
@@ -1446,21 +1453,73 @@ pub unsafe extern "C" fn eris_str_len_chars(ptr: *const u8, len: usize) -> i64 {
 /// Convert a possibly-negative, possibly-overflowing code-point index
 /// pair to a byte range, following JS `slice` semantics.
 fn slice_range(s: &str, start: Option<i64>, end: Option<i64>) -> (usize, usize) {
+    if s.is_ascii() {
+        let n = s.len() as i64;
+        let from = match start.unwrap_or(0) {
+            idx if idx < 0 => (n + idx).max(0),
+            idx => idx.min(n),
+        };
+        let to = match end.unwrap_or(n) {
+            idx if idx < 0 => (n + idx).max(0),
+            idx => idx.min(n),
+        };
+        if to <= from {
+            return (0, 0);
+        }
+        return (from as usize, to as usize);
+    }
+    let start_neg = matches!(start, Some(i) if i < 0);
+    let end_neg = matches!(end, Some(i) if i < 0);
+    if !start_neg && !end_neg {
+        let from = start.unwrap_or(0) as usize;
+        let to = end.map(|i| i as usize);
+        if let Some(t) = to {
+            if t <= from {
+                return (0, 0);
+            }
+        }
+        let mut byte_from = s.len();
+        let mut byte_to = s.len();
+        for (ci, (b, _)) in s.char_indices().enumerate() {
+            if ci == from {
+                byte_from = b;
+            }
+            if let Some(t) = to {
+                if ci == t {
+                    byte_to = b;
+                    break;
+                }
+            }
+        }
+        if byte_to <= byte_from {
+            return (0, 0);
+        }
+        return (byte_from, byte_to);
+    }
     let n = s.chars().count() as i64;
-    let norm = |idx: i64, default: i64| -> i64 {
+    let norm = |idx: i64| -> i64 {
         if idx < 0 {
             (n + idx).max(0)
         } else {
             idx.min(n)
         }
     };
-    let from = norm(start.unwrap_or(0), 0);
-    let to = norm(end.unwrap_or(n), n);
+    let from = norm(start.unwrap_or(0)) as usize;
+    let to = norm(end.unwrap_or(n)) as usize;
     if to <= from {
         return (0, 0);
     }
-    let byte_from = s.char_indices().nth(from as usize).map(|(b, _)| b).unwrap_or(s.len());
-    let byte_to = s.char_indices().nth(to as usize).map(|(b, _)| b).unwrap_or(s.len());
+    let mut byte_from = s.len();
+    let mut byte_to = s.len();
+    for (ci, (b, _)) in s.char_indices().enumerate() {
+        if ci == from {
+            byte_from = b;
+        }
+        if ci == to {
+            byte_to = b;
+            break;
+        }
+    }
     (byte_from, byte_to)
 }
 

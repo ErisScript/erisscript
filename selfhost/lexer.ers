@@ -27,7 +27,7 @@
 // itself produces.
 
 import { Span, DiagArg, messageFor } from "./diag.ers";
-import { TextEncoder } from "std:encoding";
+import { TextEncoder, TextDecoder } from "std:encoding";
 
 // Token kinds, numbered in the Rust enum's declaration order.
 export class K {
@@ -354,6 +354,7 @@ function keywordKind(word: string): int {
 class Lexer {
   src: uint8[];
   text: string;
+  decoder: TextDecoder = new TextDecoder();
   // Code point per char index of `text`.
   cps: int[];
   // Char index per byte offset (the char the offset falls in);
@@ -371,11 +372,13 @@ class Lexer {
   braceDepth: int = 0;
   // Punctuator table, in the Rust original's longest-match order.
   opsText: string[] = [];
+  opsBytes: uint8[][] = [];
   opsKind: int[] = [];
 
   constructor(source: string) {
     this.text = source;
-    this.src = new TextEncoder().encode(source);
+    const enc = new TextEncoder();
+    this.src = enc.encode(source);
     this.cps = [];
     this.byteToChar = [];
     let ci = 0;
@@ -400,6 +403,9 @@ class Lexer {
       "(", ")", "{", "}", "[", "]", ";", ",", ".", "?", ":", "=",
       "<", ">", "+", "-", "*", "/", "%", "!", "~", "&", "|", "^",
     ];
+    for (const op of this.opsText) {
+      this.opsBytes.push(enc.encode(op));
+    }
     this.opsKind = [
       K.Spread, K.StrictEq, K.StrictNotEq, K.UShiftRight,
       K.StarStarAssign, K.NullishAssign,
@@ -478,7 +484,10 @@ class Lexer {
   // The source text between two byte offsets (both are char
   // boundaries the lexer produced).
   textSlice(startByte: int, endByte: int): string {
-    return this.text.slice(this.byteToChar[startByte], this.byteToChar[endByte]);
+    if (startByte >= endByte) {
+      return "";
+    }
+    return this.decoder.decode(this.src.slice(startByte, endByte));
   }
 
   run(): void {
@@ -815,10 +824,20 @@ class Lexer {
       this.lexTemplate(s, l, c, false, false);
       return;
     }
-    const rest = this.text.slice(this.byteToChar[this.pos]);
-    for (let i = 0; i < this.opsText.length; i++) {
-      const text = this.opsText[i];
-      if (rest.startsWith(text)) {
+    for (let i = 0; i < this.opsBytes.length; i++) {
+      const ob = this.opsBytes[i];
+      if (this.pos + ob.length > this.src.length) {
+        continue;
+      }
+      let matched = true;
+      for (let k = 0; k < ob.length; k++) {
+        if (this.src[this.pos + k] !== ob[k]) {
+          matched = false;
+          break;
+        }
+      }
+      if (matched) {
+        const text = this.opsText[i];
         if (text === "{") {
           this.braceDepth++;
         } else if (text === "}") {
