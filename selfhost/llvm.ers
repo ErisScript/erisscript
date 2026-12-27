@@ -1,0 +1,629 @@
+// selfhost/llvm.ers — Thin wrapper over LLVM 18's C API for Phase 11 Stage 5.
+// Encapsulates `unsafe` C calls, `ptr<ptr<void>>` array allocation, and
+// string conversion so selfhost/codegen.ers can stay clean and readable.
+
+import {
+  LLVMContextCreate,
+  LLVMContextDispose,
+  LLVMModuleCreateWithNameInContext,
+  LLVMDisposeModule,
+  LLVMCreateBuilderInContext,
+  LLVMDisposeBuilder,
+  LLVMSetTarget,
+  LLVMPrintModuleToString,
+  LLVMDisposeMessage,
+  LLVMInt1TypeInContext,
+  LLVMInt8TypeInContext,
+  LLVMInt16TypeInContext,
+  LLVMInt32TypeInContext,
+  LLVMInt64TypeInContext,
+  LLVMInt128TypeInContext,
+  LLVMIntTypeInContext,
+  LLVMFloatTypeInContext,
+  LLVMDoubleTypeInContext,
+  LLVMVoidTypeInContext,
+  LLVMPointerTypeInContext,
+  LLVMStructTypeInContext,
+  LLVMStructCreateNamed,
+  LLVMStructSetBody,
+  LLVMArrayType2,
+  LLVMFunctionType,
+  LLVMTypeOf,
+  LLVMConstNull,
+  LLVMGetUndef,
+  LLVMConstInt,
+  LLVMConstIntOfStringAndSize,
+  LLVMConstReal,
+  LLVMConstStringInContext,
+  LLVMConstStructInContext,
+  LLVMConstArray2,
+  LLVMConstIntToPtr,
+  LLVMAddGlobal,
+  LLVMGetNamedGlobal,
+  LLVMSetInitializer,
+  LLVMSetLinkage,
+  LLVMSetGlobalConstant,
+  LLVMSetAlignment,
+  LLVMSetThreadLocalMode,
+  LLVMAddFunction,
+  LLVMGetNamedFunction,
+  LLVMGetParam,
+  LLVMAppendBasicBlockInContext,
+  LLVMGetEntryBasicBlock,
+  LLVMGetInsertBlock,
+  LLVMGetFirstInstruction,
+  LLVMPositionBuilderAtEnd,
+  LLVMPositionBuilderBefore,
+  LLVMGetBasicBlockTerminator,
+  LLVMGetEnumAttributeKindForName,
+  LLVMCreateEnumAttribute,
+  LLVMAddAttributeAtIndex,
+  LLVMBuildRetVoid,
+  LLVMBuildRet,
+  LLVMBuildBr,
+  LLVMBuildCondBr,
+  LLVMBuildSwitch,
+  LLVMAddCase,
+  LLVMBuildUnreachable,
+  LLVMBuildAlloca,
+  LLVMBuildLoad2,
+  LLVMBuildStore,
+  LLVMBuildGEP2,
+  LLVMBuildInBoundsGEP2,
+  LLVMBuildAdd,
+  LLVMBuildSub,
+  LLVMBuildMul,
+  LLVMBuildSDiv,
+  LLVMBuildUDiv,
+  LLVMBuildSRem,
+  LLVMBuildURem,
+  LLVMBuildNeg,
+  LLVMBuildFAdd,
+  LLVMBuildFSub,
+  LLVMBuildFMul,
+  LLVMBuildFDiv,
+  LLVMBuildFRem,
+  LLVMBuildFNeg,
+  LLVMBuildAnd,
+  LLVMBuildOr,
+  LLVMBuildXor,
+  LLVMBuildNot,
+  LLVMBuildShl,
+  LLVMBuildLShr,
+  LLVMBuildAShr,
+  LLVMBuildICmp,
+  LLVMBuildFCmp,
+  LLVMBuildSelect,
+  LLVMBuildZExt,
+  LLVMBuildSExt,
+  LLVMBuildTrunc,
+  LLVMBuildFPTrunc,
+  LLVMBuildFPExt,
+  LLVMBuildSIToFP,
+  LLVMBuildUIToFP,
+  LLVMBuildFPToSI,
+  LLVMBuildFPToUI,
+  LLVMBuildPtrToInt,
+  LLVMBuildIntToPtr,
+  LLVMBuildBitCast,
+  LLVMBuildCall2,
+  LLVMBuildExtractValue,
+  LLVMBuildInsertValue,
+  LLVMBuildMemCpy,
+  LLVMExternalLinkage,
+  LLVMInternalLinkage,
+  LLVMPrivateLinkage,
+  LLVMInitialExecTLSModel,
+  LLVMIntEQ,
+  LLVMIntNE,
+  LLVMIntUGT,
+  LLVMIntUGE,
+  LLVMIntULT,
+  LLVMIntULE,
+  LLVMIntSGT,
+  LLVMIntSGE,
+  LLVMIntSLT,
+  LLVMIntSLE,
+  LLVMRealOEQ,
+  LLVMRealOGT,
+  LLVMRealOGE,
+  LLVMRealOLT,
+  LLVMRealOLE,
+  LLVMRealONE,
+  LLVMRealUNE,
+} from "c:llvm-c/Core.h";
+import {
+  LLVMVerifyModule,
+  LLVMReturnStatusAction,
+} from "c:llvm-c/Analysis.h";
+import {
+  LLVMGetDefaultTargetTriple,
+  LLVMGetTargetFromTriple,
+  LLVMCreateTargetMachine,
+  LLVMDisposeTargetMachine,
+  LLVMTargetMachineEmitToFile,
+  LLVMCodeGenLevelDefault,
+  LLVMCodeGenLevelAggressive,
+  LLVMRelocDefault,
+  LLVMRelocPIC,
+  LLVMCodeModelDefault,
+  LLVMObjectFile,
+} from "c:llvm-c/TargetMachine.h";
+import {
+  LLVMCreatePassBuilderOptions,
+  LLVMDisposePassBuilderOptions,
+  LLVMRunPasses,
+} from "c:llvm-c/Transforms/PassBuilder.h";
+import {
+  LLVMInitializeX86TargetInfo,
+  LLVMInitializeX86Target,
+  LLVMInitializeX86TargetMC,
+  LLVMInitializeX86AsmPrinter,
+} from "c:llvm_target_init.h";
+import { malloc, free } from "c:stdlib.h";
+import { fromCString } from "std:c";
+import { TextEncoder } from "std:encoding";
+
+// Re-export commonly used LLVM constants so codegen only imports ./llvm.ers.
+export const LINK_EXTERNAL: uint32 = LLVMExternalLinkage;
+export const LINK_INTERNAL: uint32 = LLVMInternalLinkage;
+export const LINK_PRIVATE: uint32 = LLVMPrivateLinkage;
+export const TLS_INITIAL_EXEC: uint32 = LLVMInitialExecTLSModel;
+
+export const ICMP_EQ: uint32 = LLVMIntEQ;
+export const ICMP_NE: uint32 = LLVMIntNE;
+export const ICMP_UGT: uint32 = LLVMIntUGT;
+export const ICMP_UGE: uint32 = LLVMIntUGE;
+export const ICMP_ULT: uint32 = LLVMIntULT;
+export const ICMP_ULE: uint32 = LLVMIntULE;
+export const ICMP_SGT: uint32 = LLVMIntSGT;
+export const ICMP_SGE: uint32 = LLVMIntSGE;
+export const ICMP_SLT: uint32 = LLVMIntSLT;
+export const ICMP_SLE: uint32 = LLVMIntSLE;
+
+export const FCMP_OEQ: uint32 = LLVMRealOEQ;
+export const FCMP_OGT: uint32 = LLVMRealOGT;
+export const FCMP_OGE: uint32 = LLVMRealOGE;
+export const FCMP_OLT: uint32 = LLVMRealOLT;
+export const FCMP_OLE: uint32 = LLVMRealOLE;
+export const FCMP_ONE: uint32 = LLVMRealONE;
+export const FCMP_UNE: uint32 = LLVMRealUNE;
+
+function allocPtrArr(items: ptr<void>[]): ptr<ptr<void>> {
+  if (items.length === 0) {
+    return null;
+  }
+  unsafe {
+    const p: ptr<ptr<void>> = malloc(items.length * 8);
+    for (let i = 0; i < items.length; i++) {
+      p[i] = items[i];
+    }
+    return p;
+  }
+}
+
+function freePtrArr(p: ptr<ptr<void>>): void {
+  if (p !== null) {
+    unsafe {
+      free(p);
+    }
+  }
+}
+
+export class Llvm {
+  ctx: ptr<void>;
+  mod: ptr<void>;
+  builder: ptr<void>;
+  encoder: TextEncoder = new TextEncoder();
+
+  constructor(moduleName: string) {
+    unsafe {
+      this.ctx = LLVMContextCreate();
+      this.mod = LLVMModuleCreateWithNameInContext(moduleName, this.ctx);
+      this.builder = LLVMCreateBuilderInContext(this.ctx);
+    }
+  }
+
+  dispose(): void {
+    unsafe {
+      LLVMDisposeBuilder(this.builder);
+      LLVMDisposeModule(this.mod);
+      LLVMContextDispose(this.ctx);
+    }
+  }
+
+  setTarget(triple: string): void {
+    unsafe {
+      LLVMSetTarget(this.mod, triple);
+    }
+  }
+
+  printModule(): string {
+    unsafe {
+      const c = LLVMPrintModuleToString(this.mod);
+      const s = fromCString(c);
+      LLVMDisposeMessage(c);
+      return s;
+    }
+  }
+
+  verifyModule(): string? {
+    unsafe {
+      const errBuf: ptr<cstr> = malloc(8);
+      errBuf[0] = null;
+      const bad = LLVMVerifyModule(this.mod, LLVMReturnStatusAction, errBuf);
+      let msg: string? = null;
+      if (bad !== 0) {
+        if (errBuf[0] !== null) {
+          msg = fromCString(errBuf[0]);
+        } else {
+          msg = "LLVM verification failed";
+        }
+      }
+      if (errBuf[0] !== null) {
+        LLVMDisposeMessage(errBuf[0]);
+      }
+      free(errBuf);
+      return msg;
+    }
+  }
+
+  // ---- Types ----
+  i1Ty(): ptr<void> { unsafe { return LLVMInt1TypeInContext(this.ctx); } }
+  i8Ty(): ptr<void> { unsafe { return LLVMInt8TypeInContext(this.ctx); } }
+  i16Ty(): ptr<void> { unsafe { return LLVMInt16TypeInContext(this.ctx); } }
+  i32Ty(): ptr<void> { unsafe { return LLVMInt32TypeInContext(this.ctx); } }
+  i64Ty(): ptr<void> { unsafe { return LLVMInt64TypeInContext(this.ctx); } }
+  i128Ty(): ptr<void> { unsafe { return LLVMInt128TypeInContext(this.ctx); } }
+  intTy(bits: int): ptr<void> { unsafe { return LLVMIntTypeInContext(this.ctx, bits); } }
+  f32Ty(): ptr<void> { unsafe { return LLVMFloatTypeInContext(this.ctx); } }
+  f64Ty(): ptr<void> { unsafe { return LLVMDoubleTypeInContext(this.ctx); } }
+  voidTy(): ptr<void> { unsafe { return LLVMVoidTypeInContext(this.ctx); } }
+  ptrTy(): ptr<void> { unsafe { return LLVMPointerTypeInContext(this.ctx, 0); } }
+  typeOf(val: ptr<void>): ptr<void> { unsafe { return LLVMTypeOf(val); } }
+
+  structTy(fields: ptr<void>[], packed: bool): ptr<void> {
+    const p = allocPtrArr(fields);
+    unsafe {
+      const ty = LLVMStructTypeInContext(this.ctx, p, fields.length, packed ? 1 : 0);
+      freePtrArr(p);
+      return ty;
+    }
+  }
+
+  namedStructTy(name: string): ptr<void> {
+    unsafe { return LLVMStructCreateNamed(this.ctx, name); }
+  }
+
+  structSetBody(sty: ptr<void>, fields: ptr<void>[], packed: bool): void {
+    const p = allocPtrArr(fields);
+    unsafe {
+      LLVMStructSetBody(sty, p, fields.length, packed ? 1 : 0);
+      freePtrArr(p);
+    }
+  }
+
+  arrayTy(elem: ptr<void>, count: int): ptr<void> {
+    unsafe { return LLVMArrayType2(elem, count); }
+  }
+
+  fnTy(ret: ptr<void>, params: ptr<void>[], isVarArg: bool): ptr<void> {
+    const p = allocPtrArr(params);
+    unsafe {
+      const ty = LLVMFunctionType(ret, p, params.length, isVarArg ? 1 : 0);
+      freePtrArr(p);
+      return ty;
+    }
+  }
+
+  // ---- Constants ----
+  constNull(ty: ptr<void>): ptr<void> { unsafe { return LLVMConstNull(ty); } }
+  undef(ty: ptr<void>): ptr<void> { unsafe { return LLVMGetUndef(ty); } }
+  constInt(ty: ptr<void>, val: int, signExtend: bool): ptr<void> {
+    unsafe { return LLVMConstInt(ty, val, signExtend ? 1 : 0); }
+  }
+  constIntU64(ty: ptr<void>, val: uint64): ptr<void> {
+    unsafe { return LLVMConstInt(ty, val, 0); }
+  }
+  constIntFromStr(ty: ptr<void>, text: string, radix: int): ptr<void> {
+    unsafe { return LLVMConstIntOfStringAndSize(ty, text, text.length, radix); }
+  }
+  constReal(ty: ptr<void>, val: float64): ptr<void> {
+    unsafe { return LLVMConstReal(ty, val); }
+  }
+  constByteArray(bytes: uint8[]): ptr<void> {
+    const i8t = this.i8Ty();
+    if (bytes.length === 0) {
+      return this.constArray(i8t, []);
+    }
+    unsafe {
+      const p: ptr<ptr<void>> = malloc(bytes.length * 8);
+      for (let i = 0; i < bytes.length; i++) {
+        p[i] = LLVMConstInt(i8t, bytes[i] + 0, 0);
+      }
+      const arr = LLVMConstArray2(i8t, p, bytes.length);
+      free(p);
+      return arr;
+    }
+  }
+  constStringBytes(text: string, nullTerminate: bool): ptr<void> {
+    unsafe {
+      const b = this.encoder.encode(text);
+      return LLVMConstStringInContext(this.ctx, text, b.length, nullTerminate ? 0 : 1);
+    }
+  }
+  constStruct(vals: ptr<void>[], packed: bool): ptr<void> {
+    const p = allocPtrArr(vals);
+    unsafe {
+      const v = LLVMConstStructInContext(this.ctx, p, vals.length, packed ? 1 : 0);
+      freePtrArr(p);
+      return v;
+    }
+  }
+  constArray(elemTy: ptr<void>, vals: ptr<void>[]): ptr<void> {
+    const p = allocPtrArr(vals);
+    unsafe {
+      const v = LLVMConstArray2(elemTy, p, vals.length);
+      freePtrArr(p);
+      return v;
+    }
+  }
+  constIntToPtr(val: ptr<void>, toTy: ptr<void>): ptr<void> {
+    unsafe { return LLVMConstIntToPtr(val, toTy); }
+  }
+
+  // ---- Globals & Functions ----
+  addGlobal(ty: ptr<void>, name: string): ptr<void> {
+    unsafe { return LLVMAddGlobal(this.mod, ty, name); }
+  }
+  getNamedGlobal(name: string): ptr<void> {
+    unsafe { return LLVMGetNamedGlobal(this.mod, name); }
+  }
+  setInitializer(g: ptr<void>, init: ptr<void>): void {
+    unsafe { LLVMSetInitializer(g, init); }
+  }
+  setLinkage(g: ptr<void>, link: uint32): void {
+    unsafe { LLVMSetLinkage(g, link); }
+  }
+  setGlobalConstant(g: ptr<void>, isConst: bool): void {
+    unsafe { LLVMSetGlobalConstant(g, isConst ? 1 : 0); }
+  }
+  setAlignment(v: ptr<void>, align: int): void {
+    unsafe { LLVMSetAlignment(v, align); }
+  }
+  setThreadLocalMode(g: ptr<void>, mode: uint32): void {
+    unsafe { LLVMSetThreadLocalMode(g, mode); }
+  }
+
+  addFunction(name: string, fnTy: ptr<void>): ptr<void> {
+    unsafe { return LLVMAddFunction(this.mod, name, fnTy); }
+  }
+  getNamedFunction(name: string): ptr<void> {
+    unsafe { return LLVMGetNamedFunction(this.mod, name); }
+  }
+  getParam(fn: ptr<void>, idx: int): ptr<void> {
+    unsafe { return LLVMGetParam(fn, idx); }
+  }
+  addFnEnumAttr(fn: ptr<void>, attrName: string, val: uint64): void {
+    unsafe {
+      const kind = LLVMGetEnumAttributeKindForName(attrName, attrName.length);
+      if (kind !== 0) {
+        const attr = LLVMCreateEnumAttribute(this.ctx, kind, val);
+        LLVMAddAttributeAtIndex(fn, 4294967295, attr); // LLVMAttributeFunctionIndex = ~0u
+      }
+    }
+  }
+
+  // ---- Basic blocks & positioning ----
+  appendBB(fn: ptr<void>, name: string): ptr<void> {
+    unsafe { return LLVMAppendBasicBlockInContext(this.ctx, fn, name); }
+  }
+  getEntryBB(fn: ptr<void>): ptr<void> {
+    unsafe { return LLVMGetEntryBasicBlock(fn); }
+  }
+  getInsertBlock(): ptr<void> {
+    unsafe { return LLVMGetInsertBlock(this.builder); }
+  }
+  positionAtEnd(bb: ptr<void>): void {
+    unsafe { LLVMPositionBuilderAtEnd(this.builder, bb); }
+  }
+  positionBefore(inst: ptr<void>): void {
+    unsafe { LLVMPositionBuilderBefore(this.builder, inst); }
+  }
+  getFirstInst(bb: ptr<void>): ptr<void> {
+    unsafe { return LLVMGetFirstInstruction(bb); }
+  }
+  getBBTerminator(bb: ptr<void>): ptr<void> {
+    unsafe { return LLVMGetBasicBlockTerminator(bb); }
+  }
+
+  // ---- Instructions ----
+  buildRetVoid(): ptr<void> { unsafe { return LLVMBuildRetVoid(this.builder); } }
+  buildRet(v: ptr<void>): ptr<void> { unsafe { return LLVMBuildRet(this.builder, v); } }
+  buildBr(dest: ptr<void>): ptr<void> { unsafe { return LLVMBuildBr(this.builder, dest); } }
+  buildCondBr(cond: ptr<void>, thenBB: ptr<void>, elseBB: ptr<void>): ptr<void> {
+    unsafe { return LLVMBuildCondBr(this.builder, cond, thenBB, elseBB); }
+  }
+  buildSwitch(v: ptr<void>, elseBB: ptr<void>, numCases: int): ptr<void> {
+    unsafe { return LLVMBuildSwitch(this.builder, v, elseBB, numCases); }
+  }
+  addSwitchCase(sw: ptr<void>, onVal: ptr<void>, dest: ptr<void>): void {
+    unsafe { LLVMAddCase(sw, onVal, dest); }
+  }
+  buildUnreachable(): ptr<void> { unsafe { return LLVMBuildUnreachable(this.builder); } }
+
+  buildAlloca(ty: ptr<void>, name: string): ptr<void> {
+    unsafe { return LLVMBuildAlloca(this.builder, ty, name); }
+  }
+  buildLoad(ty: ptr<void>, p: ptr<void>, name: string): ptr<void> {
+    unsafe { return LLVMBuildLoad2(this.builder, ty, p, name); }
+  }
+  buildStore(val: ptr<void>, p: ptr<void>): ptr<void> {
+    unsafe { return LLVMBuildStore(this.builder, val, p); }
+  }
+  buildGEP(ty: ptr<void>, p: ptr<void>, indices: ptr<void>[], name: string): ptr<void> {
+    const arr = allocPtrArr(indices);
+    unsafe {
+      const r = LLVMBuildGEP2(this.builder, ty, p, arr, indices.length, name);
+      freePtrArr(arr);
+      return r;
+    }
+  }
+  buildInBoundsGEP(ty: ptr<void>, p: ptr<void>, indices: ptr<void>[], name: string): ptr<void> {
+    const arr = allocPtrArr(indices);
+    unsafe {
+      const r = LLVMBuildInBoundsGEP2(this.builder, ty, p, arr, indices.length, name);
+      freePtrArr(arr);
+      return r;
+    }
+  }
+
+  buildAdd(l: ptr<void>, r: ptr<void>, name: string): ptr<void> { unsafe { return LLVMBuildAdd(this.builder, l, r, name); } }
+  buildSub(l: ptr<void>, r: ptr<void>, name: string): ptr<void> { unsafe { return LLVMBuildSub(this.builder, l, r, name); } }
+  buildMul(l: ptr<void>, r: ptr<void>, name: string): ptr<void> { unsafe { return LLVMBuildMul(this.builder, l, r, name); } }
+  buildSDiv(l: ptr<void>, r: ptr<void>, name: string): ptr<void> { unsafe { return LLVMBuildSDiv(this.builder, l, r, name); } }
+  buildUDiv(l: ptr<void>, r: ptr<void>, name: string): ptr<void> { unsafe { return LLVMBuildUDiv(this.builder, l, r, name); } }
+  buildSRem(l: ptr<void>, r: ptr<void>, name: string): ptr<void> { unsafe { return LLVMBuildSRem(this.builder, l, r, name); } }
+  buildURem(l: ptr<void>, r: ptr<void>, name: string): ptr<void> { unsafe { return LLVMBuildURem(this.builder, l, r, name); } }
+  buildNeg(v: ptr<void>, name: string): ptr<void> { unsafe { return LLVMBuildNeg(this.builder, v, name); } }
+
+  buildFAdd(l: ptr<void>, r: ptr<void>, name: string): ptr<void> { unsafe { return LLVMBuildFAdd(this.builder, l, r, name); } }
+  buildFSub(l: ptr<void>, r: ptr<void>, name: string): ptr<void> { unsafe { return LLVMBuildFSub(this.builder, l, r, name); } }
+  buildFMul(l: ptr<void>, r: ptr<void>, name: string): ptr<void> { unsafe { return LLVMBuildFMul(this.builder, l, r, name); } }
+  buildFDiv(l: ptr<void>, r: ptr<void>, name: string): ptr<void> { unsafe { return LLVMBuildFDiv(this.builder, l, r, name); } }
+  buildFRem(l: ptr<void>, r: ptr<void>, name: string): ptr<void> { unsafe { return LLVMBuildFRem(this.builder, l, r, name); } }
+  buildFNeg(v: ptr<void>, name: string): ptr<void> { unsafe { return LLVMBuildFNeg(this.builder, v, name); } }
+
+  buildAnd(l: ptr<void>, r: ptr<void>, name: string): ptr<void> { unsafe { return LLVMBuildAnd(this.builder, l, r, name); } }
+  buildOr(l: ptr<void>, r: ptr<void>, name: string): ptr<void> { unsafe { return LLVMBuildOr(this.builder, l, r, name); } }
+  buildXor(l: ptr<void>, r: ptr<void>, name: string): ptr<void> { unsafe { return LLVMBuildXor(this.builder, l, r, name); } }
+  buildNot(v: ptr<void>, name: string): ptr<void> { unsafe { return LLVMBuildNot(this.builder, v, name); } }
+  buildShl(l: ptr<void>, r: ptr<void>, name: string): ptr<void> { unsafe { return LLVMBuildShl(this.builder, l, r, name); } }
+  buildLShr(l: ptr<void>, r: ptr<void>, name: string): ptr<void> { unsafe { return LLVMBuildLShr(this.builder, l, r, name); } }
+  buildAShr(l: ptr<void>, r: ptr<void>, name: string): ptr<void> { unsafe { return LLVMBuildAShr(this.builder, l, r, name); } }
+
+  buildICmp(pred: uint32, l: ptr<void>, r: ptr<void>, name: string): ptr<void> {
+    unsafe { return LLVMBuildICmp(this.builder, pred, l, r, name); }
+  }
+  buildFCmp(pred: uint32, l: ptr<void>, r: ptr<void>, name: string): ptr<void> {
+    unsafe { return LLVMBuildFCmp(this.builder, pred, l, r, name); }
+  }
+  buildSelect(cond: ptr<void>, tVal: ptr<void>, fVal: ptr<void>, name: string): ptr<void> {
+    unsafe { return LLVMBuildSelect(this.builder, cond, tVal, fVal, name); }
+  }
+
+  buildZExt(v: ptr<void>, ty: ptr<void>, name: string): ptr<void> { unsafe { return LLVMBuildZExt(this.builder, v, ty, name); } }
+  buildSExt(v: ptr<void>, ty: ptr<void>, name: string): ptr<void> { unsafe { return LLVMBuildSExt(this.builder, v, ty, name); } }
+  buildTrunc(v: ptr<void>, ty: ptr<void>, name: string): ptr<void> { unsafe { return LLVMBuildTrunc(this.builder, v, ty, name); } }
+  buildFPTrunc(v: ptr<void>, ty: ptr<void>, name: string): ptr<void> { unsafe { return LLVMBuildFPTrunc(this.builder, v, ty, name); } }
+  buildFPExt(v: ptr<void>, ty: ptr<void>, name: string): ptr<void> { unsafe { return LLVMBuildFPExt(this.builder, v, ty, name); } }
+  buildSIToFP(v: ptr<void>, ty: ptr<void>, name: string): ptr<void> { unsafe { return LLVMBuildSIToFP(this.builder, v, ty, name); } }
+  buildUIToFP(v: ptr<void>, ty: ptr<void>, name: string): ptr<void> { unsafe { return LLVMBuildUIToFP(this.builder, v, ty, name); } }
+  buildFPToSI(v: ptr<void>, ty: ptr<void>, name: string): ptr<void> { unsafe { return LLVMBuildFPToSI(this.builder, v, ty, name); } }
+  buildFPToUI(v: ptr<void>, ty: ptr<void>, name: string): ptr<void> { unsafe { return LLVMBuildFPToUI(this.builder, v, ty, name); } }
+  buildPtrToInt(v: ptr<void>, ty: ptr<void>, name: string): ptr<void> { unsafe { return LLVMBuildPtrToInt(this.builder, v, ty, name); } }
+  buildIntToPtr(v: ptr<void>, ty: ptr<void>, name: string): ptr<void> { unsafe { return LLVMBuildIntToPtr(this.builder, v, ty, name); } }
+  buildBitCast(v: ptr<void>, ty: ptr<void>, name: string): ptr<void> { unsafe { return LLVMBuildBitCast(this.builder, v, ty, name); } }
+
+  buildCall(fnTy: ptr<void>, fn: ptr<void>, args: ptr<void>[], name: string): ptr<void> {
+    const arr = allocPtrArr(args);
+    unsafe {
+      const r = LLVMBuildCall2(this.builder, fnTy, fn, arr, args.length, name);
+      freePtrArr(arr);
+      return r;
+    }
+  }
+  buildExtractValue(agg: ptr<void>, idx: int, name: string): ptr<void> {
+    unsafe { return LLVMBuildExtractValue(this.builder, agg, idx, name); }
+  }
+  buildInsertValue(agg: ptr<void>, elt: ptr<void>, idx: int, name: string): ptr<void> {
+    unsafe { return LLVMBuildInsertValue(this.builder, agg, elt, idx, name); }
+  }
+  buildMemCpy(dst: ptr<void>, dstAlign: int, src: ptr<void>, srcAlign: int, size: ptr<void>): ptr<void> {
+    unsafe { return LLVMBuildMemCpy(this.builder, dst, dstAlign, src, srcAlign, size); }
+  }
+
+  // ---- Target & Emission ----
+  emitObject(outPath: string, optLevel: int, targetTriple: string): string? {
+    unsafe {
+      LLVMInitializeX86TargetInfo();
+      LLVMInitializeX86Target();
+      LLVMInitializeX86TargetMC();
+      LLVMInitializeX86AsmPrinter();
+
+      let tripleStr = targetTriple;
+      let ownedTriple: cstr = null;
+      if (tripleStr.length === 0) {
+        ownedTriple = LLVMGetDefaultTargetTriple();
+        tripleStr = fromCString(ownedTriple);
+      }
+      this.setTarget(tripleStr);
+
+      const errBuf: ptr<cstr> = malloc(8);
+      const targetBuf: ptr<ptr<void>> = malloc(8);
+      errBuf[0] = null;
+      targetBuf[0] = null;
+      if (LLVMGetTargetFromTriple(tripleStr, targetBuf, errBuf) !== 0) {
+        const msg = errBuf[0] !== null ? fromCString(errBuf[0]) : "LLVM target lookup failed";
+        if (errBuf[0] !== null) { LLVMDisposeMessage(errBuf[0]); }
+        if (ownedTriple !== null) { LLVMDisposeMessage(ownedTriple); }
+        free(targetBuf);
+        free(errBuf);
+        return msg;
+      }
+      if (errBuf[0] !== null) { LLVMDisposeMessage(errBuf[0]); }
+
+      const level = optLevel <= 2 ? LLVMCodeGenLevelDefault : LLVMCodeGenLevelAggressive;
+      const reloc = (tripleStr.includes("windows") || tripleStr.includes("darwin"))
+        ? LLVMRelocDefault
+        : LLVMRelocPIC;
+      const tm = LLVMCreateTargetMachine(
+        targetBuf[0],
+        tripleStr,
+        "generic",
+        "",
+        level,
+        reloc,
+        LLVMCodeModelDefault,
+      );
+      if (ownedTriple !== null) { LLVMDisposeMessage(ownedTriple); }
+      free(targetBuf);
+      if (tm === null) {
+        free(errBuf);
+        return "LLVM target machine creation failed";
+      }
+
+      if (optLevel > 0) {
+        const passName = optLevel === 1 ? "default<O1>" : (optLevel === 2 ? "default<O2>" : "default<O3>");
+        const opts = LLVMCreatePassBuilderOptions();
+        const perr = LLVMRunPasses(this.mod, passName, tm, opts);
+        LLVMDisposePassBuilderOptions(opts);
+        if (perr !== null) {
+          LLVMDisposeTargetMachine(tm);
+          free(errBuf);
+          return `LLVM pass pipeline failed for ${passName}`;
+        }
+      }
+
+      errBuf[0] = null;
+      const rc = LLVMTargetMachineEmitToFile(tm, this.mod, outPath, LLVMObjectFile, errBuf);
+      let emitErr: string? = null;
+      if (rc !== 0) {
+        emitErr = errBuf[0] !== null ? fromCString(errBuf[0]) : "LLVM emit object failed";
+      }
+      if (errBuf[0] !== null) { LLVMDisposeMessage(errBuf[0]); }
+      LLVMDisposeTargetMachine(tm);
+      free(errBuf);
+      return emitErr;
+    }
+  }
+}
+
+export function getDefaultTriple(): string {
+  unsafe {
+    const c = LLVMGetDefaultTargetTriple();
+    const s = fromCString(c);
+    LLVMDisposeMessage(c);
+    return s;
+  }
+}

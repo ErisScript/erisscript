@@ -944,6 +944,7 @@ export function stmtUsesThis(stmt: Stmt): bool {
       return false;
     }
     case SK.Block:
+    case SK.Unsafe:
       for (const s of stmt.body) {
         if (stmtUsesThis(s)) {
           return true;
@@ -1086,6 +1087,7 @@ export function definiteAssignments(
         break;
       }
       case SK.Block:
+      case SK.Unsafe:
         definiteAssignments(stmt.body, required, assigned);
         break;
       case SK.VariableDeclaration: {
@@ -1303,6 +1305,7 @@ function stmtReturns(stmt: Stmt): bool {
     case SK.Throw:
       return true;
     case SK.Block:
+    case SK.Unsafe:
       return blockDefinitelyReturns(stmt.body);
     case SK.If: {
       const cons = stmt.consequent;
@@ -4851,6 +4854,7 @@ export class Checker {
       case SK.Continue:
         return true;
       case SK.Block:
+      case SK.Unsafe:
         for (const s of stmt.body) {
           if (this.statementExits(s)) {
             return true;

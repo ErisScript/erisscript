@@ -4547,7 +4547,9 @@ impl Checker {
             | StmtKind::Throw(_)
             | StmtKind::Break(_)
             | StmtKind::Continue(_) => true,
-            StmtKind::Block(statements) => statements.iter().any(|s| self.statement_exits(s)),
+            StmtKind::Block(statements) | StmtKind::Unsafe(statements) => {
+                statements.iter().any(|s| self.statement_exits(s))
+            }
             StmtKind::If { consequent, alternate, .. } => {
                 self.statement_exits(consequent)
                     && alternate
@@ -4635,7 +4637,9 @@ fn stmt_uses_this(stmt: &Stmt) -> bool {
             .declarations
             .iter()
             .any(|declarator| declarator.init.as_ref().map(expr_uses_this).unwrap_or(false)),
-        StmtKind::Block(statements) => statements.iter().any(stmt_uses_this),
+        StmtKind::Block(statements) | StmtKind::Unsafe(statements) => {
+            statements.iter().any(stmt_uses_this)
+        }
         StmtKind::If { condition, consequent, alternate } => {
             expr_uses_this(condition)
                 || stmt_uses_this(consequent)
@@ -4661,7 +4665,9 @@ fn definite_assignments(
     for stmt in statements {
         match &stmt.kind {
             StmtKind::Expression(expr) => scan_assignments(expr, required, assigned),
-            StmtKind::Block(body) => definite_assignments(body, required, assigned),
+            StmtKind::Block(body) | StmtKind::Unsafe(body) => {
+                definite_assignments(body, required, assigned)
+            }
             StmtKind::VariableDeclaration(decl) => {
                 for declarator in &decl.declarations {
                     if let Some(init) = &declarator.init {
@@ -4812,7 +4818,9 @@ fn block_definitely_returns(statements: &[Stmt]) -> bool {
     fn stmt_returns(stmt: &Stmt) -> bool {
         match &stmt.kind {
             StmtKind::Return(_) | StmtKind::Throw(_) => true,
-            StmtKind::Block(statements) => block_definitely_returns(statements),
+            StmtKind::Block(statements) | StmtKind::Unsafe(statements) => {
+                block_definitely_returns(statements)
+            }
             StmtKind::If { consequent, alternate, .. } => {
                 stmt_returns(consequent)
                     && alternate.as_ref().map(|alt| stmt_returns(alt)).unwrap_or(false)
