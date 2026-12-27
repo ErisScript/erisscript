@@ -81,7 +81,7 @@ fn usage() {
 // ---------------------------------------------------------------------
 
 static LANG: OnceLock<String> = OnceLock::new();
-static SOURCES: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+static SOURCES: Mutex<Vec<(String, String, usize)>> = Mutex::new(Vec::new());
 
 fn set_lang(raw: Option<String>) {
     let raw = raw.or_else(|| env::var("ERIS_LANG").ok()).unwrap_or_else(|| "en".to_string());
@@ -94,8 +94,15 @@ fn lang() -> &'static str {
 
 fn register_source(display: &str, source: &str) {
     let mut sources = SOURCES.lock().unwrap();
-    if !sources.iter().any(|(d, _)| d == display) {
-        sources.push((display.to_string(), source.to_string()));
+    if !sources.iter().any(|(d, _, _)| d == display) {
+        sources.push((display.to_string(), source.to_string(), 0));
+    }
+}
+
+fn set_source_offset(display: &str, offset: usize) {
+    let mut sources = SOURCES.lock().unwrap();
+    if let Some((_, _, base)) = sources.iter_mut().find(|(d, _, _)| d == display) {
+        *base = offset;
     }
 }
 
@@ -127,23 +134,43 @@ fn report_with_source(display: &str, source: &str, span: Span, view: &DiagView) 
 }
 
 /// Render with an ambiguous file: pick the registered source the span
-/// unambiguously belongs to, else fall back to the one-line format
-/// against `hint`.
+/// unambiguously belongs to (translating back from any merged-module
+/// base offset), else fall back to the one-line format against `hint`.
 fn report(hint: &Path, span: Span, view: &DiagView) {
     let (message, help) = localized(view);
-    let candidates: Vec<(String, String)> = {
+    let candidates: Vec<(String, String, Span)> = {
         let sources = SOURCES.lock().unwrap();
         sources
             .iter()
-            .filter(|(_, source)| diag::span_matches_source(source, span))
-            .cloned()
+            .filter_map(|(display, source, base)| {
+                if span.start >= *base && span.end >= *base {
+                    let local_span = Span {
+                        start: span.start - *base,
+                        end: span.end - *base,
+                        line: span.line,
+                        col: span.col,
+                    };
+                    if diag::span_matches_source(source, local_span) {
+                        return Some((display.clone(), source.clone(), local_span));
+                    }
+                }
+                None
+            })
             .collect()
     };
     if candidates.len() == 1 {
-        let (display, source) = &candidates[0];
+        let (display, source, local_span) = &candidates[0];
         eprint!(
             "{}",
-            diag::render_rich(display, source, span, view.code, &message, help.as_deref(), view.note)
+            diag::render_rich(
+                display,
+                source,
+                *local_span,
+                view.code,
+                &message,
+                help.as_deref(),
+                view.note
+            )
         );
     } else {
         eprint!(
@@ -219,6 +246,7 @@ use std::collections::{HashMap, HashSet};
 
 struct LoadedModule {
     display: PathBuf,
+    source_len: usize,
     program: Program,
     /// Top-level names this module declares, in declaration order.
     top_names: Vec<String>,
@@ -317,6 +345,7 @@ impl Loader {
         let imports = program.imports.clone();
         self.modules.push(LoadedModule {
             display: display.to_path_buf(),
+            source_len: source.len(),
             program,
             top_names,
             deps: Vec::new(),
@@ -505,6 +534,7 @@ impl Loader {
             .collect();
         self.modules.push(LoadedModule {
             display: file.to_path_buf(),
+            source_len: module.source.len(),
             program,
             top_names,
             deps: Vec::new(),
@@ -1243,6 +1273,418 @@ impl Renamer<'_> {
     }
 }
 
+fn rebase_span(span: &mut Span, offset: usize) {
+    span.start += offset;
+    span.end += offset;
+}
+
+fn rebase_ident(ident: &mut Ident, offset: usize) {
+    rebase_span(&mut ident.span, offset);
+}
+
+fn rebase_pattern(pattern: &mut Pattern, offset: usize) {
+    match pattern {
+        Pattern::Identifier(ident) => rebase_ident(ident, offset),
+        Pattern::Array(elements) => {
+            for elem in elements {
+                match elem {
+                    PatternElem::Pattern { pattern, default } => {
+                        rebase_pattern(pattern, offset);
+                        if let Some(d) = default {
+                            rebase_expr(d, offset);
+                        }
+                    }
+                    PatternElem::Rest(inner) => rebase_pattern(inner, offset),
+                    PatternElem::Hole => {}
+                }
+            }
+        }
+        Pattern::Object(props) => {
+            for prop in props {
+                match prop {
+                    PatternProp::Field { key_span, pattern, default, .. } => {
+                        rebase_span(key_span, offset);
+                        rebase_pattern(pattern, offset);
+                        if let Some(d) = default {
+                            rebase_expr(d, offset);
+                        }
+                    }
+                    PatternProp::Rest(ident) => rebase_ident(ident, offset),
+                }
+            }
+        }
+    }
+}
+
+fn rebase_type_expr(ty: &mut TypeExpr, offset: usize) {
+    rebase_span(&mut ty.span, offset);
+    match &mut ty.kind {
+        TypeExprKind::Named { args, .. } => {
+            for arg in args {
+                rebase_type_expr(arg, offset);
+            }
+        }
+        TypeExprKind::Literal(_) => {}
+        TypeExprKind::Array(inner) | TypeExprKind::Nullable(inner) => {
+            rebase_type_expr(inner, offset);
+        }
+        TypeExprKind::Union(members) | TypeExprKind::Tuple(members) => {
+            for m in members {
+                rebase_type_expr(m, offset);
+            }
+        }
+        TypeExprKind::Object(members) => {
+            for m in members {
+                rebase_span(&mut m.span, offset);
+                rebase_type_expr(&mut m.ty, offset);
+            }
+        }
+        TypeExprKind::Function { params, return_type } => {
+            for p in params {
+                if let Some(name) = &mut p.name {
+                    rebase_ident(name, offset);
+                }
+                rebase_type_expr(&mut p.ty, offset);
+            }
+            rebase_type_expr(return_type, offset);
+        }
+    }
+}
+
+fn rebase_param(param: &mut Param, offset: usize) {
+    rebase_span(&mut param.span, offset);
+    rebase_pattern(&mut param.pattern, offset);
+    if let Some(t) = &mut param.ty {
+        rebase_type_expr(t, offset);
+    }
+    if let Some(d) = &mut param.default {
+        rebase_expr(d, offset);
+    }
+}
+
+fn rebase_function(f: &mut Function, offset: usize) {
+    rebase_span(&mut f.span, offset);
+    if let Some(name) = &mut f.name {
+        rebase_ident(name, offset);
+    }
+    for tp in &mut f.type_params {
+        rebase_ident(tp, offset);
+    }
+    for param in &mut f.params {
+        rebase_param(param, offset);
+    }
+    if let Some(ret) = &mut f.return_type {
+        rebase_type_expr(ret, offset);
+    }
+    for stmt in &mut f.body {
+        rebase_stmt(stmt, offset);
+    }
+}
+
+fn rebase_var_decl(decl: &mut VariableDeclaration, offset: usize) {
+    rebase_span(&mut decl.span, offset);
+    for d in &mut decl.declarations {
+        rebase_span(&mut d.span, offset);
+        rebase_pattern(&mut d.pattern, offset);
+        if let Some(t) = &mut d.ty {
+            rebase_type_expr(t, offset);
+        }
+        if let Some(init) = &mut d.init {
+            rebase_expr(init, offset);
+        }
+    }
+}
+
+fn rebase_object_key(key: &mut ObjectKey, offset: usize) {
+    match key {
+        ObjectKey::Identifier(_, s)
+        | ObjectKey::String(_, s)
+        | ObjectKey::Number(_, s) => rebase_span(s, offset),
+        ObjectKey::Computed(e) => rebase_expr(e, offset),
+    }
+}
+
+fn rebase_call_arg(arg: &mut CallArgument, offset: usize) {
+    match arg {
+        CallArgument::Expression(e) | CallArgument::Spread(e) => rebase_expr(e, offset),
+    }
+}
+
+fn rebase_stmt(stmt: &mut Stmt, offset: usize) {
+    rebase_span(&mut stmt.span, offset);
+    match &mut stmt.kind {
+        StmtKind::Empty => {}
+        StmtKind::Block(stmts) | StmtKind::Unsafe(stmts) => {
+            for s in stmts {
+                rebase_stmt(s, offset);
+            }
+        }
+        StmtKind::Expression(e) | StmtKind::Throw(e) => rebase_expr(e, offset),
+        StmtKind::VariableDeclaration(decl) => rebase_var_decl(decl, offset),
+        StmtKind::FunctionDeclaration(f) => rebase_function(f, offset),
+        StmtKind::Return(e) => {
+            if let Some(e) = e {
+                rebase_expr(e, offset);
+            }
+        }
+        StmtKind::If { condition, consequent, alternate } => {
+            rebase_expr(condition, offset);
+            rebase_stmt(consequent, offset);
+            if let Some(alt) = alternate {
+                rebase_stmt(alt, offset);
+            }
+        }
+        StmtKind::While { condition, body } => {
+            rebase_expr(condition, offset);
+            rebase_stmt(body, offset);
+        }
+        StmtKind::DoWhile { body, condition } => {
+            rebase_stmt(body, offset);
+            rebase_expr(condition, offset);
+        }
+        StmtKind::For { init, condition, update, body } => {
+            if let Some(init) = init {
+                match &mut **init {
+                    ForInit::VariableDeclaration(decl) => rebase_var_decl(decl, offset),
+                    ForInit::Expression(e) => rebase_expr(e, offset),
+                }
+            }
+            if let Some(c) = condition {
+                rebase_expr(c, offset);
+            }
+            if let Some(u) = update {
+                rebase_expr(u, offset);
+            }
+            rebase_stmt(body, offset);
+        }
+        StmtKind::ForEach { head, iterable, body, .. } => {
+            match head {
+                ForEachHead::Declaration { pattern, ty, .. } => {
+                    rebase_pattern(pattern, offset);
+                    if let Some(t) = ty {
+                        rebase_type_expr(t, offset);
+                    }
+                }
+                ForEachHead::Expression(e) => rebase_expr(e, offset),
+            }
+            rebase_expr(iterable, offset);
+            rebase_stmt(body, offset);
+        }
+        StmtKind::Break(label) | StmtKind::Continue(label) => {
+            if let Some(ident) = label {
+                rebase_ident(ident, offset);
+            }
+        }
+        StmtKind::Try { block, handler, finalizer } => {
+            for s in block {
+                rebase_stmt(s, offset);
+            }
+            if let Some(h) = handler {
+                rebase_span(&mut h.span, offset);
+                if let Some(p) = &mut h.param {
+                    rebase_pattern(p, offset);
+                }
+                for s in &mut h.body {
+                    rebase_stmt(s, offset);
+                }
+            }
+            if let Some(fin) = finalizer {
+                for s in fin {
+                    rebase_stmt(s, offset);
+                }
+            }
+        }
+        StmtKind::ClassDeclaration(decl) => {
+            rebase_span(&mut decl.span, offset);
+            rebase_ident(&mut decl.name, offset);
+            for tp in &mut decl.type_params {
+                rebase_ident(tp, offset);
+            }
+            if let Some(ext) = &mut decl.extends {
+                rebase_type_expr(ext, offset);
+            }
+            for imp in &mut decl.implements {
+                rebase_type_expr(imp, offset);
+            }
+            for member in &mut decl.members {
+                match member {
+                    ClassMember::Field { name, ty, init, span, .. } => {
+                        rebase_span(span, offset);
+                        rebase_ident(name, offset);
+                        if let Some(t) = ty {
+                            rebase_type_expr(t, offset);
+                        }
+                        if let Some(i) = init {
+                            rebase_expr(i, offset);
+                        }
+                    }
+                    ClassMember::Method { function, .. } => rebase_function(function, offset),
+                }
+            }
+        }
+        StmtKind::InterfaceDeclaration(decl) => {
+            rebase_span(&mut decl.span, offset);
+            rebase_ident(&mut decl.name, offset);
+            for tp in &mut decl.type_params {
+                rebase_ident(tp, offset);
+            }
+            for ext in &mut decl.extends {
+                rebase_type_expr(ext, offset);
+            }
+            for member in &mut decl.members {
+                match member {
+                    InterfaceMember::Field { ty, span, .. } => {
+                        rebase_span(span, offset);
+                        rebase_type_expr(ty, offset);
+                    }
+                    InterfaceMember::Method { name, params, return_type, span } => {
+                        rebase_span(span, offset);
+                        rebase_ident(name, offset);
+                        for p in params {
+                            rebase_param(p, offset);
+                        }
+                        if let Some(r) = return_type {
+                            rebase_type_expr(r, offset);
+                        }
+                    }
+                }
+            }
+        }
+        StmtKind::TypeAliasDeclaration(decl) => {
+            rebase_span(&mut decl.span, offset);
+            rebase_ident(&mut decl.name, offset);
+            for tp in &mut decl.type_params {
+                rebase_ident(tp, offset);
+            }
+            rebase_type_expr(&mut decl.target, offset);
+        }
+        StmtKind::Switch { discriminant, cases } => {
+            rebase_expr(discriminant, offset);
+            for case in cases {
+                rebase_span(&mut case.span, offset);
+                if let Some(t) = &mut case.test {
+                    rebase_expr(t, offset);
+                }
+                for s in &mut case.body {
+                    rebase_stmt(s, offset);
+                }
+            }
+        }
+    }
+}
+
+fn rebase_expr(expr: &mut Expr, offset: usize) {
+    rebase_span(&mut expr.span, offset);
+    match &mut expr.kind {
+        ExprKind::Literal(_) | ExprKind::This | ExprKind::Super => {}
+        ExprKind::Identifier(ident) => rebase_ident(ident, offset),
+        ExprKind::Array(elements) => {
+            for elem in elements {
+                match elem {
+                    ArrayElement::Expression(e) | ArrayElement::Spread(e) => {
+                        rebase_expr(e, offset);
+                    }
+                }
+            }
+        }
+        ExprKind::Object(properties) => {
+            for prop in properties {
+                match prop {
+                    ObjectProperty::KeyValue { key, value } => {
+                        rebase_object_key(key, offset);
+                        rebase_expr(value, offset);
+                    }
+                    ObjectProperty::Shorthand(ident) => rebase_ident(ident, offset),
+                    ObjectProperty::Spread(e) => rebase_expr(e, offset),
+                    ObjectProperty::Method { key, function } => {
+                        rebase_object_key(key, offset);
+                        rebase_function(function, offset);
+                    }
+                }
+            }
+        }
+        ExprKind::Function(f) => rebase_function(f, offset),
+        ExprKind::ArrowFunction { params, return_type, body, .. } => {
+            for p in params {
+                rebase_param(p, offset);
+            }
+            if let Some(r) = return_type {
+                rebase_type_expr(r, offset);
+            }
+            match body {
+                ArrowBody::Expression(e) => rebase_expr(e, offset),
+                ArrowBody::Block(stmts) => {
+                    for s in stmts {
+                        rebase_stmt(s, offset);
+                    }
+                }
+            }
+        }
+        ExprKind::Template { expressions, .. } => {
+            for e in expressions {
+                rebase_expr(e, offset);
+            }
+        }
+        ExprKind::Unary { argument, .. }
+        | ExprKind::AddressOf(argument)
+        | ExprKind::Deref(argument)
+        | ExprKind::Update { argument, .. } => rebase_expr(argument, offset),
+        ExprKind::Binary { left, right, .. } | ExprKind::Logical { left, right, .. } => {
+            rebase_expr(left, offset);
+            rebase_expr(right, offset);
+        }
+        ExprKind::Assignment { target, value, .. } => {
+            rebase_expr(target, offset);
+            rebase_expr(value, offset);
+        }
+        ExprKind::Conditional { condition, consequent, alternate } => {
+            rebase_expr(condition, offset);
+            rebase_expr(consequent, offset);
+            rebase_expr(alternate, offset);
+        }
+        ExprKind::Call { callee, type_args, arguments, .. } => {
+            rebase_expr(callee, offset);
+            for t in type_args {
+                rebase_type_expr(t, offset);
+            }
+            for a in arguments {
+                rebase_call_arg(a, offset);
+            }
+        }
+        ExprKind::Member { object, property, .. } => {
+            rebase_expr(object, offset);
+            match property {
+                MemberProperty::Identifier(ident) => rebase_ident(ident, offset),
+                MemberProperty::Computed(e) => rebase_expr(e, offset),
+            }
+        }
+        ExprKind::New { callee, type_args, arguments } => {
+            rebase_expr(callee, offset);
+            for t in type_args {
+                rebase_type_expr(t, offset);
+            }
+            if let Some(args) = arguments {
+                for a in args {
+                    rebase_call_arg(a, offset);
+                }
+            }
+        }
+    }
+}
+
+fn rebase_program_spans(program: &mut Program, offset: usize) {
+    if offset == 0 {
+        return;
+    }
+    rebase_span(&mut program.span, offset);
+    for import in &mut program.imports {
+        rebase_span(&mut import.span, offset);
+    }
+    for stmt in &mut program.body {
+        rebase_stmt(stmt, offset);
+    }
+}
+
 /// Load the entry file and its relative imports, rename and merge
 /// them into one program (dependencies first, entry last).
 fn link_modules(entry: &Path) -> Option<(Program, Vec<(String, String)>)> {
@@ -1346,6 +1788,18 @@ fn link_modules(entry: &Path) -> Option<(Program, Vec<(String, String)>)> {
         .iter()
         .map(|(exported, final_name)| (exported.clone(), final_name.clone()))
         .collect();
+    // Rebase each module's byte spans into disjoint ranges so the
+    // checker's `expr_types` map (keyed by span.start) cannot collide
+    // across merged modules.
+    let mut next_offset: usize = 0;
+    for &idx in &order {
+        let base = next_offset;
+        if base > 0 {
+            rebase_program_spans(&mut loader.modules[idx].program, base);
+            set_source_offset(&loader.modules[idx].display.display().to_string(), base);
+        }
+        next_offset += loader.modules[idx].source_len + 16;
+    }
     let mut body: Vec<Stmt> = Vec::new();
     for &idx in &order {
         body.append(&mut loader.modules[idx].program.body);
