@@ -954,6 +954,10 @@ class Codegen {
     if (val.ty.kind === TY.Union && (isInt(target) || target.kind === TY.Bool)) {
       return tvScalar(target, val.v0);
     }
+    // Scalar / null -> string
+    if (target.kind === TY.String && (isInt(val.ty) || isFloat(val.ty) || val.ty.kind === TY.Bool || val.ty.kind === TY.BoolLit || val.ty.kind === TY.Null)) {
+      return this.emitToString(val, span);
+    }
     // Same-shape fallback for identical LLVM leaf count.
     const fl = this.leafTypes(val.ty);
     const tl = this.leafTypes(target);
@@ -1200,7 +1204,7 @@ class Codegen {
         return tvHeap(tySimple(TY.String), this.callRuntime("eris_i64_to_string", pt, [i64t], [v64.v0]));
       }
       const v64 = this.convert(val, tySimple(TY.UInt64), span);
-      return tvHeap(tySimple(TY.String), this.callRuntime("eris_i64_to_string", pt, [i64t], [v64.v0]));
+      return tvHeap(tySimple(TY.String), this.callRuntime("eris_u64_to_string", pt, [i64t], [v64.v0]));
     }
     if (isFloat(val.ty)) {
       const f64t = this.ll.f64Ty();
@@ -1876,6 +1880,12 @@ class Codegen {
         const prop = op.prop;
         if (prop === null || prop.kind !== PRK.Named) {
           throw failCG(span, "Stage 5a member_get supports named class fields only");
+        }
+        if (isStringy(obj.ty) && prop.name === "length") {
+          const [sptr, slen] = this.strBytes(obj, span);
+          const i64t = this.ll.i64Ty();
+          const pt = this.ll.ptrTy();
+          return tvScalar(tySimple(TY.Int64), this.callRuntime("eris_str_len_chars", i64t, [pt, i64t], [sptr, slen]));
         }
         if (obj.ty.kind === TY.Named) {
           const fl = this.fieldLayout(obj.ty.name, prop.name, span);
