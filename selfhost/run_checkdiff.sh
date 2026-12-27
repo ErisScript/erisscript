@@ -27,15 +27,8 @@
 # family around closure captures (see the port-around note in
 # selfhost/checker.ers); the Stage 1 harness made the same choice.
 # The Rust dump tool is a normal debug cargo build.
-#
-# NOTE (stage0 span-collision hazard): stage0's checker keys
-# expr_types by span.start alone and module spans are not rebased
-# when the CLI merges modules, so expressions in different merged
-# modules at the same byte offset collide. The selfhost modules
-# carry load-bearing header padding that pushes their expression
-# offsets past the other merged modules' ranges; if a build of the
-# driver fails inside another module with an impossible type error,
-# check the padding notes in those files before suspecting the port.
+# (Module spans are rebased by eris-cli::link_modules so merged
+# modules have disjoint byte offsets.)
 #
 # Usage: selfhost/run_checkdiff.sh [workdir]
 # Exit code: 0 when every corpus file matches (rust-crash files

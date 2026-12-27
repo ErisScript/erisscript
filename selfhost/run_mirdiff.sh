@@ -42,15 +42,8 @@
 # selfhost modules need far more than the old 300 s on this VM;
 # a timeout classifies as a crash on that side — read it as
 # "too slow here", not as a divergence.
-#
-# NOTE (stage0 span-collision hazard): stage0's checker keys
-# expr_types by span.start alone and module spans are not rebased
-# when the CLI merges modules, so expressions in different merged
-# modules at the same byte offset collide. The selfhost modules
-# carry load-bearing header padding that pushes their expression
-# offsets past the other merged modules' ranges; if a build of the
-# driver fails inside another module with an impossible type error,
-# check the padding notes in those files before suspecting the port.
+# (Module spans are rebased by eris-cli::link_modules so merged
+# modules have disjoint byte offsets.)
 #
 # Usage: [MIR_MODE=raw|full] [TIMEOUT=1800] [LIST=<file>]
 #        selfhost/run_mirdiff.sh [workdir]
