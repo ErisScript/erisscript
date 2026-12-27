@@ -22,7 +22,7 @@ import {
 import {
   MirProgram, MirGlobal, MirFnDecl, MirParam, MirClass, MirMember,
   MMK, MirBody, MirBlock, MirStmt, MirStmtKind, MSK, MirTerm,
-  MirTermKind, MTK, MirLocal, LOK, MirOp, OP, MirCallArg, CAK,
+  MirTermKind, MTK, MirLocal, LOK, MirOp, OP, MirCallArg, CAK, AEK,
   MirProp, PRK, BP,
 } from "./mir.ers";
 import {
@@ -35,6 +35,32 @@ import { TextEncoder } from "std:encoding";
 
 // Header offsets matching runtime/src/lib.rs.
 const STR_LEN_OFF: int = 48;
+const ARR_LEN_OFF: int = 48;
+const ARR_CAP_OFF: int = 56;
+const ARR_ESIZE_OFF: int = 64;
+const ARR_EKIND_OFF: int = 72;
+const ARR_DATA_OFF: int = 80;
+const EK_I8: int = 1;
+const EK_I16: int = 2;
+const EK_I32: int = 3;
+const EK_I64: int = 4;
+const EK_I128: int = 5;
+const EK_U8: int = 6;
+const EK_U16: int = 7;
+const EK_U32: int = 8;
+const EK_U64: int = 9;
+const EK_U128: int = 10;
+const EK_F32: int = 11;
+const EK_F64: int = 12;
+const EK_BOOL: int = 13;
+const EK_CHAR: int = 14;
+const EK_STRING: int = 15;
+const EK_ARRAY: int = 16;
+const EK_ERROR: int = 17;
+const EK_STRVIEW: int = 18;
+const EK_HEAP: int = 19;
+const EK_BLOB: int = 20;
+const EK_NULLABLE: int = 256;
 const STR_BYTES_OFF: int = 64;
 const STRUCT_DESC_OFF: int = 48;
 const STRUCT_FIELDS_OFF: int = 56;
@@ -168,6 +194,15 @@ function nativeSymbol(merged: string): string? {
 
 function isSimpleHeap(ty: Ty): bool {
   return isHeapType(ty);
+}
+
+function isHeapOrNullableHeap(ty: Ty): bool {
+  if (isHeapType(ty)) { return true; }
+  if (ty.kind === TY.Nullable) {
+    const inner = innerOf(ty);
+    return isHeapType(inner) || inner.kind === TY.StringView || inner.kind === TY.Pointer || inner.kind === TY.CString;
+  }
+  return false;
 }
 
 // Value representation mirroring eris-codegen's Val/TVal.
@@ -797,7 +832,7 @@ class Codegen {
     }
     if (lts.length === 1) {
       const val = this.ll.buildLoad(lts[0], v.slots[0], "ld");
-      return isHeapType(v.ty) ? tvHeap(v.ty, val) : tvScalar(v.ty, val);
+      return isHeapOrNullableHeap(v.ty) ? tvHeap(v.ty, val) : tvScalar(v.ty, val);
     }
     const l0 = this.ll.buildLoad(lts[0], v.slots[0], "ld0");
     const l1 = this.ll.buildLoad(lts[1], v.slots[1], "ld1");
@@ -831,7 +866,7 @@ class Codegen {
     if (val.ty.kind !== TY.Nullable) {
       return this.ll.constInt(this.ll.i1Ty(), 1, false);
     }
-    if (val.kind === VK.Heap) {
+    if (val.kind === VK.Heap || (val.kind === VK.Scalar && isHeapOrNullableHeap(val.ty))) {
       return this.ll.buildICmp(ICMP_NE, val.v0, this.ll.constNull(this.ll.ptrTy()), "not_null");
     }
     if (val.kind === VK.Pair) {
@@ -1721,11 +1756,160 @@ class Codegen {
     }
     const lts = this.leafTypes(info.retTy);
     if (lts.length === 0) { return tvVoid(info.retTy); }
-    if (lts.length === 1) { return isHeapType(info.retTy) ? tvHeap(info.retTy, res) : tvScalar(info.retTy, res); }
+    if (lts.length === 1) { return isHeapOrNullableHeap(info.retTy) ? tvHeap(info.retTy, res) : tvScalar(info.retTy, res); }
     const l0 = this.ll.buildExtractValue(res, 0, "e0");
     const l1 = this.ll.buildExtractValue(res, 1, "e1");
     if (info.retTy.kind === TY.StringView) { return tvStr(info.retTy, l0, l1); }
     return tvPair(info.retTy, l0, l1);
+  }
+
+  // ---- Array helpers ----
+  elemKind(ty: Ty): int {
+    if (ty.kind === TY.Nullable) {
+      return EK_NULLABLE + this.elemKind(innerOf(ty));
+    }
+    switch (ty.kind) {
+      case TY.Int8: return EK_I8;
+      case TY.Int16: return EK_I16;
+      case TY.Int32: return EK_I32;
+      case TY.Int64: return EK_I64;
+      case TY.Int128: return EK_I128;
+      case TY.UInt8: return EK_U8;
+      case TY.UInt16: return EK_U16;
+      case TY.UInt32: return EK_U32;
+      case TY.UInt64: return EK_U64;
+      case TY.UInt128: return EK_U128;
+      case TY.Float32: return EK_F32;
+      case TY.Float64: return EK_F64;
+      case TY.Bool: return EK_BOOL;
+      case TY.String:
+      case TY.StrLit: return EK_STRING;
+      case TY.StringView: return EK_STRVIEW;
+      case TY.Array: return EK_ARRAY;
+      case TY.Error: return EK_ERROR;
+      case TY.Pointer:
+      case TY.CString: return EK_BLOB;
+      default:
+        return isHeapType(ty) ? EK_HEAP : EK_BLOB;
+    }
+  }
+
+  elemSize(ty: Ty): int {
+    if (ty.kind === TY.Nullable) {
+      return 8 + this.elemSize(innerOf(ty));
+    }
+    switch (ty.kind) {
+      case TY.Int8:
+      case TY.UInt8:
+      case TY.Bool: return 1;
+      case TY.Int16:
+      case TY.UInt16: return 2;
+      case TY.Int32:
+      case TY.UInt32:
+      case TY.Float32:
+      case TY.Int64:
+      case TY.UInt64:
+      case TY.Float64:
+      case TY.Pointer:
+      case TY.CString: return 8;
+      case TY.Int128:
+      case TY.UInt128:
+      case TY.StringView: return 16;
+      default:
+        return isHeapType(ty) ? 8 : 8;
+    }
+  }
+
+  newArray(elemTy: Ty): ptr<void> {
+    const i64t = this.ll.i64Ty();
+    const pt = this.ll.ptrTy();
+    const es = this.ll.constInt(i64t, this.elemSize(elemTy), false);
+    const ek = this.ll.constInt(i64t, this.elemKind(elemTy), false);
+    return this.callRuntime("eris_array_new", pt, [i64t, i64t], [es, ek]);
+  }
+
+  arrayElemPtr(arrPtr: ptr<void>, idx: ptr<void>, elemTy: Ty): ptr<void> {
+    const i64t = this.ll.i64Ty();
+    const dataPtr = this.loadPtrAt(arrPtr, ARR_DATA_OFF);
+    const es = this.ll.constInt(i64t, this.elemSize(elemTy), false);
+    const off = this.ll.buildMul(idx, es, "a.off");
+    return this.gepDyn(dataPtr, off);
+  }
+
+  arrayBoundsCheck(arrPtr: ptr<void>, idx: ptr<void>, span: Span): void {
+    const i64t = this.ll.i64Ty();
+    const len = this.loadU64At(arrPtr, ARR_LEN_OFF);
+    const neg = this.ll.buildICmp(ICMP_SLT, idx, this.ll.constInt(i64t, 0, false), "idx.neg");
+    const big = this.ll.buildICmp(ICMP_SGE, idx, len, "idx.big");
+    const oob = this.ll.buildOr(neg, big, "idx.oob");
+    const ok = this.ll.buildICmp(ICMP_EQ, oob, this.ll.constInt(this.ll.i1Ty(), 0, false), "idx.ok");
+    this.panicUnless(ok, () => { this.callPanicMsg("index out of bounds", span); });
+  }
+
+  storeElementAt(elemTy: Ty, elemPtr: ptr<void>, val: TVal, releaseOld: bool, span: Span): void {
+    const conv = this.convert(val, elemTy, span);
+    if (releaseOld) {
+      const old = this.loadElementAt(elemTy, elemPtr, false, span);
+      this.releaseVal(old);
+    }
+    if (elemTy.kind === TY.Nullable) {
+      const inner = innerOf(elemTy);
+      const present = this.nullablePresent(conv, span);
+      const p8 = this.ll.buildZExt(present, this.ll.i8Ty(), "np");
+      this.ll.buildStore(p8, elemPtr);
+      const vPtr = this.gepBytes(elemPtr, 8, "nv");
+      if (isHeapOrNullableHeap(elemTy)) {
+        const innerPtr = conv.v0;
+        this.ll.buildStore(innerPtr, vPtr);
+      } else {
+        this.ll.buildStore(conv.v1, vPtr);
+      }
+      return;
+    }
+    if (elemTy.kind === TY.StringView) {
+      this.ll.buildStore(conv.v0, elemPtr);
+      this.ll.buildStore(conv.v1, this.gepBytes(elemPtr, 8, "sv.l"));
+      return;
+    }
+    const leaves = valLeaves(conv);
+    if (leaves.length === 1) {
+      this.ll.buildStore(leaves[0], elemPtr);
+    }
+  }
+
+  loadElementAt(elemTy: Ty, elemPtr: ptr<void>, retain: bool, span: Span): TVal {
+    if (elemTy.kind === TY.Nullable) {
+      const inner = innerOf(elemTy);
+      const p8 = this.ll.buildLoad(this.ll.i8Ty(), elemPtr, "np");
+      const vPtr = this.gepBytes(elemPtr, 8, "nv");
+      if (isHeapOrNullableHeap(elemTy)) {
+        const ptrVal = this.ll.buildLoad(this.ll.ptrTy(), vPtr, "nptr");
+        const res = tvHeap(elemTy, ptrVal);
+        if (retain) { this.retainVal(res); }
+        return res;
+      }
+      const val = this.ll.buildLoad(this.scalarLlvmTy(inner), vPtr, "ns");
+      return tvPair(elemTy, p8, val);
+    }
+    if (elemTy.kind === TY.StringView) {
+      const p0 = this.ll.buildLoad(this.ll.ptrTy(), elemPtr, "sv.p");
+      const p1 = this.ll.buildLoad(this.ll.i64Ty(), this.gepBytes(elemPtr, 8, "sv.l"), "sv.len");
+      return tvStr(elemTy, p0, p1);
+    }
+    const lts = this.leafTypes(elemTy);
+    const v = this.ll.buildLoad(lts[0], elemPtr, "elem");
+    const res = isHeapOrNullableHeap(elemTy) ? tvHeap(elemTy, v) : tvScalar(elemTy, v);
+    if (retain) { this.retainVal(res); }
+    return res;
+  }
+
+  arrayPushValue(arrPtr: ptr<void>, elemTy: Ty, val: TVal, span: Span): void {
+    const i64t = this.ll.i64Ty();
+    const pt = this.ll.ptrTy();
+    const es = this.elemSize(elemTy);
+    const tmp = this.entryAlloca(this.ll.arrayTy(this.ll.i8Ty(), es), "apush.tmp");
+    this.storeElementAt(elemTy, tmp, val, false, span);
+    this.callRuntime("eris_array_push", null, [pt, pt], [arrPtr, tmp]);
   }
 
   emitOp(op: MirOp, dstTy: Ty, span: Span): TVal {
@@ -1925,6 +2109,79 @@ class Codegen {
         ty.name = op.s1;
         return tvHeap(ty, obj);
       }
+      case OP.ArrayLiteral: {
+        if (op.tuple !== null) {
+          throw failCG(span, "Stage 5a tuple literal unsupported");
+        }
+        let elemTy: Ty? = dstTy.kind === TY.Array ? innerOf(dstTy) : null;
+        if (elemTy === null && op.elems.length > 0) {
+          const first = this.loadRawSlot(this.wLocals[op.elems[0].local]);
+          if (op.elems[0].kind === AEK.Spread && first.ty.kind === TY.Array) {
+            elemTy = innerOf(first.ty);
+          } else {
+            elemTy = first.ty;
+          }
+        }
+        const et = elemTy !== null ? elemTy : tySimple(TY.Int64);
+        const arr = this.newArray(et);
+        for (const e of op.elems) {
+          const v = this.loadRawSlot(this.wLocals[e.local]);
+          if (e.kind === AEK.Single) {
+            this.arrayPushValue(arr, et, v, span);
+          } else {
+            const srcElem = v.ty.kind === TY.Array ? innerOf(v.ty) : et;
+            const len = this.loadU64At(v.v0, ARR_LEN_OFF);
+            const i64t = this.ll.i64Ty();
+            const idxSlot = this.entryAlloca(i64t, "spread.i");
+            this.ll.buildStore(this.ll.constInt(i64t, 0, false), idxSlot);
+            const condBB = this.ll.appendBB(this.currentFn, `sp.c${this.bbCounter++}`);
+            const bodyBB = this.ll.appendBB(this.currentFn, `sp.b${this.bbCounter++}`);
+            const endBB = this.ll.appendBB(this.currentFn, `sp.e${this.bbCounter++}`);
+            this.ll.buildBr(condBB);
+            this.ll.positionAtEnd(condBB);
+            const i = this.ll.buildLoad(i64t, idxSlot, "i");
+            const has = this.ll.buildICmp(ICMP_SLT, i, len, "sp.has");
+            this.ll.buildCondBr(has, bodyBB, endBB);
+            this.ll.positionAtEnd(bodyBB);
+            const ep = this.arrayElemPtr(v.v0, i, srcElem);
+            const piece = this.loadElementAt(srcElem, ep, true, span);
+            this.arrayPushValue(arr, et, piece, span);
+            this.releaseVal(piece);
+            const next = this.ll.buildAdd(i, this.ll.constInt(i64t, 1, false), "i1");
+            this.ll.buildStore(next, idxSlot);
+            this.ll.buildBr(condBB);
+            this.ll.positionAtEnd(endBB);
+          }
+        }
+        const outTy = dstTy.kind === TY.Array ? dstTy : tySimple(TY.Array);
+        return tvHeap(outTy, arr);
+      }
+      case OP.ArrayLength: {
+        const arr = this.loadRawSlot(this.wLocals[op.a]);
+        return tvScalar(tySimple(TY.Int64), this.loadU64At(arr.v0, ARR_LEN_OFF));
+      }
+      case OP.BoundsCheck: {
+        const arr = this.loadRawSlot(this.wLocals[op.a]);
+        const idx = this.convert(this.loadRawSlot(this.wLocals[op.b]), tySimple(TY.Int64), span).v0;
+        this.arrayBoundsCheck(arr.v0, idx, span);
+        return tvVoid(tySimple(TY.Void));
+      }
+      case OP.LoadElement: {
+        const arr = this.loadRawSlot(this.wLocals[op.a]);
+        const idx = this.convert(this.loadRawSlot(this.wLocals[op.b]), tySimple(TY.Int64), span).v0;
+        const et = op.ty ?? dstTy;
+        const ep = this.arrayElemPtr(arr.v0, idx, et);
+        return this.loadElementAt(et, ep, op.flag, span);
+      }
+      case OP.StoreElement: {
+        const arr = this.loadRawSlot(this.wLocals[op.a]);
+        const idx = this.convert(this.loadRawSlot(this.wLocals[op.b]), tySimple(TY.Int64), span).v0;
+        const val = this.loadRawSlot(this.wLocals[op.c]);
+        const et = op.ty ?? val.ty;
+        const ep = this.arrayElemPtr(arr.v0, idx, et);
+        this.storeElementAt(et, ep, val, op.flag, span);
+        return tvVoid(tySimple(TY.Void));
+      }
       case OP.MemberGet: {
         const obj = this.loadRawSlot(this.wLocals[op.a]);
         const prop = op.prop;
@@ -1937,12 +2194,15 @@ class Codegen {
           const pt = this.ll.ptrTy();
           return tvScalar(tySimple(TY.Int64), this.callRuntime("eris_str_len_chars", i64t, [pt, i64t], [sptr, slen]));
         }
+        if (obj.ty.kind === TY.Array && prop.name === "length") {
+          return tvScalar(tySimple(TY.Int64), this.loadU64At(obj.v0, ARR_LEN_OFF));
+        }
         if (obj.ty.kind === TY.Named) {
           const fl = this.fieldLayout(obj.ty.name, prop.name, span);
           const p = this.gepBytes(obj.v0, fl.offset, "fld");
           const lts = this.leafTypes(fl.ty);
           const val = this.ll.buildLoad(lts[0], p, "fval");
-          const res = isHeapType(fl.ty) ? tvHeap(fl.ty, val) : tvScalar(fl.ty, val);
+          const res = isHeapOrNullableHeap(fl.ty) ? tvHeap(fl.ty, val) : tvScalar(fl.ty, val);
           this.retainVal(res);
           return res;
         }
