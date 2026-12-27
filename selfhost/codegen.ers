@@ -993,7 +993,7 @@ class Codegen {
       return tvScalar(target, val.v0);
     }
     // Scalar / null -> string
-    if (target.kind === TY.String && (isInt(val.ty) || isFloat(val.ty) || val.ty.kind === TY.Bool || val.ty.kind === TY.BoolLit || val.ty.kind === TY.Null)) {
+    if (target.kind === TY.String && (isInt(val.ty) || isFloat(val.ty) || val.ty.kind === TY.Bool || val.ty.kind === TY.BoolLit || val.ty.kind === TY.Null || val.ty.kind === TY.Char32)) {
       return this.emitToString(val, span);
     }
     // Same-shape fallback for identical LLVM leaf count.
@@ -1087,6 +1087,15 @@ class Codegen {
   }
 
   emitBinary(op: int, lRaw: TVal, rRaw: TVal, span: Span): TVal {
+    if (op === BOP.Add && (isStringy(lRaw.ty) || isStringy(rRaw.ty))) {
+      const l = isStringy(lRaw.ty) ? lRaw : this.emitToString(lRaw, span);
+      const r = isStringy(rRaw.ty) ? rRaw : this.emitToString(rRaw, span);
+      const lb = this.strBytes(l, span);
+      const rb = this.strBytes(r, span);
+      const pt = this.ll.ptrTy();
+      const i64t = this.ll.i64Ty();
+      return tvHeap(tySimple(TY.String), this.callRuntime("eris_str_concat", pt, [pt, i64t, pt, i64t], [lb[0], lb[1], rb[0], rb[1]]));
+    }
     // String concatenation / comparison
     if (isStringy(lRaw.ty) && isStringy(rRaw.ty)) {
       const lb = this.strBytes(lRaw, span);
@@ -1234,6 +1243,10 @@ class Codegen {
     }
     if (val.ty.kind === TY.StringView) {
       return this.convert(val, tySimple(TY.String), span);
+    }
+    if (val.ty.kind === TY.Char32) {
+      const cp64 = this.ll.buildZExt(val.v0, this.ll.i64Ty(), "cp64");
+      return tvHeap(tySimple(TY.String), this.callRuntime("eris_str_from_code_point", pt, [this.ll.i64Ty()], [cp64]));
     }
     if (isInt(val.ty)) {
       const i64t = this.ll.i64Ty();
@@ -1890,6 +1903,7 @@ class Codegen {
       case TY.Float32: return EK_F32;
       case TY.Float64: return EK_F64;
       case TY.Bool: return EK_BOOL;
+      case TY.Char32: return EK_CHAR;
       case TY.String:
       case TY.StrLit: return EK_STRING;
       case TY.StringView: return EK_STRVIEW;
@@ -1915,6 +1929,7 @@ class Codegen {
       case TY.Int32:
       case TY.UInt32:
       case TY.Float32:
+      case TY.Char32: return 4;
       case TY.Int64:
       case TY.UInt64:
       case TY.Float64:
@@ -2225,7 +2240,12 @@ class Codegen {
           end = this.convert(this.loadRawSlot(this.wLocals[args[1].local]), tySimple(TY.Int64), span).v0;
           hasEnd = this.ll.constInt(i8t, 1, false);
         }
-        return tvHeap(tySimple(TY.String), this.callRuntime("eris_str_slice", pt, [pt, i64t, i64t, i8t, i64t, i8t], [sptr, slen, start, hasStart, end, hasEnd]));
+        const outP = this.entryAlloca(pt, "ssl.p");
+        const outL = this.entryAlloca(i64t, "ssl.l");
+        this.callRuntime("eris_str_slice", null, [pt, i64t, i64t, i8t, i64t, i8t, pt, pt], [sptr, slen, start, hasStart, end, hasEnd, outP, outL]);
+        const sp = this.ll.buildLoad(pt, outP, "ssl.ptr");
+        const sl = this.ll.buildLoad(i64t, outL, "ssl.len");
+        return tvStr(tySimple(TY.StringView), sp, sl);
       }
       if (name === "charAt") {
         const idx = this.convert(this.loadRawSlot(this.wLocals[args[0].local]), tySimple(TY.Int64), span).v0;
@@ -2283,6 +2303,12 @@ class Codegen {
       if (name === "toString") {
         const cp64 = this.ll.buildZExt(obj.v0, i64t, "cp64");
         return tvHeap(tySimple(TY.String), this.callRuntime("eris_str_from_code_point", pt, [i64t], [cp64]));
+      }
+      if (name === "isAlphabetic") {
+        return tvScalar(tySimple(TY.Bool), this.callRuntime("eris_char_is_alphabetic", i8t, [this.ll.i32Ty()], [obj.v0]));
+      }
+      if (name === "isAlphanumeric") {
+        return tvScalar(tySimple(TY.Bool), this.callRuntime("eris_char_is_alphanumeric", i8t, [this.ll.i32Ty()], [obj.v0]));
       }
     }
     if ((isInt(obj.ty) || isFloat(obj.ty) || obj.ty.kind === TY.Bool || obj.ty.kind === TY.BoolLit) && name === "toString") {
@@ -2361,8 +2387,10 @@ class Codegen {
         return this.emitToString(arg, span);
       }
       case OP.StrConcat: {
-        const l = this.loadRawSlot(this.wLocals[op.a]);
-        const r = this.loadRawSlot(this.wLocals[op.b]);
+        let l = this.loadRawSlot(this.wLocals[op.a]);
+        let r = this.loadRawSlot(this.wLocals[op.b]);
+        if (!isStringy(l.ty)) { l = this.emitToString(l, span); }
+        if (!isStringy(r.ty)) { r = this.emitToString(r, span); }
         const lb = this.strBytes(l, span);
         const rb = this.strBytes(r, span);
         const pt = this.ll.ptrTy();
@@ -2589,6 +2617,11 @@ class Codegen {
             const et = innerOf(obj.ty);
             const ep = this.arrayElemPtr(obj.v0, idx, et);
             return this.loadElementAt(et, ep, true, span);
+          }
+          if (isStringy(obj.ty)) {
+            const [sptr, slen] = this.strBytes(obj, span);
+            const idx = this.convert(this.loadRawSlot(this.wLocals[prop.local]), tySimple(TY.Int64), span).v0;
+            return tvHeap(tySimple(TY.String), this.callRuntime("eris_str_char_at", this.ll.ptrTy(), [this.ll.ptrTy(), this.ll.i64Ty(), this.ll.i64Ty()], [sptr, slen, idx]));
           }
           throw failCG(span, `Stage 5a computed member_get unsupported for ${typeToString(obj.ty)}`);
         }
