@@ -1258,6 +1258,18 @@ class Codegen {
     if (val.ty.kind === TY.Null) {
       return tvHeap(tySimple(TY.String), this.stringLiteral("null"));
     }
+    if (val.ty.kind === TY.Object || val.ty.kind === TY.Named) {
+      return tvHeap(tySimple(TY.String), this.stringLiteral("[object Object]"));
+    }
+    if (val.ty.kind === TY.Map) {
+      return tvHeap(tySimple(TY.String), this.stringLiteral("[object Map]"));
+    }
+    if (val.ty.kind === TY.Set) {
+      return tvHeap(tySimple(TY.String), this.stringLiteral("[object Set]"));
+    }
+    if (val.ty.kind === TY.Function) {
+      return tvHeap(tySimple(TY.String), this.stringLiteral("function"));
+    }
     throw failCG(span, `Stage 5a toString unsupported for ${typeToString(val.ty)}`);
   }
 
@@ -1661,7 +1673,8 @@ class Codegen {
         const dstSlot = this.wLocals[k.dst];
         const v = this.emitOp(op, dstSlot.ty, st.span);
         if (dstSlot.ty.kind !== TY.Void) {
-          this.storeRawSlot(dstSlot, v);
+          const cv = valLeaves(v).length === dstSlot.slots.length ? v : this.convert(v, dstSlot.ty, st.span);
+          this.storeRawSlot(dstSlot, cv);
         }
         break;
       }
@@ -2118,6 +2131,41 @@ class Codegen {
         }
         const res = this.callRuntime("eris_array_slice", pt, [pt, i64t, i8t, i64t, i8t], [obj.v0, start, hasStart, end, hasEnd]);
         return tvHeap(obj.ty, res);
+      }
+      if (name === "indexOf" || name === "includes") {
+        const needle = this.convert(this.loadRawSlot(this.wLocals[args[0].local]), et, span);
+        const len = this.loadU64At(obj.v0, ARR_LEN_OFF);
+        const idxSlot = this.entryAlloca(i64t, "ai.i");
+        this.ll.buildStore(this.ll.constInt(i64t, 0, false), idxSlot);
+        const resSlot = this.entryAlloca(i64t, "ai.r");
+        this.ll.buildStore(this.ll.constInt(i64t, -1, true), resSlot);
+        const condBB = this.ll.appendBB(this.currentFn, `ai.c${this.bbCounter++}`);
+        const bodyBB = this.ll.appendBB(this.currentFn, `ai.b${this.bbCounter++}`);
+        const hitBB = this.ll.appendBB(this.currentFn, `ai.h${this.bbCounter++}`);
+        const stepBB = this.ll.appendBB(this.currentFn, `ai.s${this.bbCounter++}`);
+        const endBB = this.ll.appendBB(this.currentFn, `ai.e${this.bbCounter++}`);
+        this.ll.buildBr(condBB);
+        this.ll.positionAtEnd(condBB);
+        const i = this.ll.buildLoad(i64t, idxSlot, "i");
+        this.ll.buildCondBr(this.ll.buildICmp(ICMP_SLT, i, len, "ai.has"), bodyBB, endBB);
+        this.ll.positionAtEnd(bodyBB);
+        const ep = this.arrayElemPtr(obj.v0, i, et);
+        const ev = this.loadElementAt(et, ep, false, span);
+        const eq = this.emitBinary(BOP.StrictEqual, ev, needle, span);
+        this.ll.buildCondBr(this.ll.buildICmp(ICMP_NE, eq.v0, this.ll.constInt(i8t, 0, false), "ai.eq"), hitBB, stepBB);
+        this.ll.positionAtEnd(hitBB);
+        this.ll.buildStore(i, resSlot);
+        this.ll.buildBr(endBB);
+        this.ll.positionAtEnd(stepBB);
+        this.ll.buildStore(this.ll.buildAdd(i, this.ll.constInt(i64t, 1, false), "i1"), idxSlot);
+        this.ll.buildBr(condBB);
+        this.ll.positionAtEnd(endBB);
+        const found = this.ll.buildLoad(i64t, resSlot, "ai.res");
+        if (name === "includes") {
+          const b = this.ll.buildZExt(this.ll.buildICmp(ICMP_SGE, found, this.ll.constInt(i64t, 0, false), "ai.inc"), i8t, "ai.b");
+          return tvScalar(tySimple(TY.Bool), b);
+        }
+        return tvScalar(tySimple(TY.Int64), found);
       }
       throw failCG(span, `Stage 5a array method unsupported: ${name}`);
     }
