@@ -1,0 +1,1977 @@
+// selfhost/codegen.ers — Phase 11 Stage 5a: MIR -> LLVM 18 code generator,
+// ported from compiler/crates/eris-codegen/src/lib.rs.
+//
+// Stage 5a covers the M1 core (scalars, arithmetic w/ overflow checks &
+// wrapping mode, floats, bitwise, shifts, comparisons, strings, literals,
+// console.log, locals/globals, control flow, direct user/native calls,
+// nullable wrapping/unwrapping, literal unions, simple classes with fields
+// & constructors, Math/parse helpers, and frame-stack runtime accessors).
+// Stage 5b/5c ops throw a clear CodegenError naming the OP kind.
+
+import { Span } from "./diag.ers";
+import { BOP, UOP, AOP, TypeExpr } from "./parser.ers";
+import {
+  Ty, TY, TyField, typeToString, typeEquals,
+  tySimple, tyInner,
+} from "./checker.ers";
+import {
+  isStringy, isHeapType, isHeapOwning, isSignedInt, isUnsignedInt,
+  isInt, isFloat, isNumeric, intWidth, promoteNumeric, alignUp,
+  resolveTypeExprAs, innerOf,
+} from "./mir_types.ers";
+import {
+  MirProgram, MirGlobal, MirFnDecl, MirParam, MirClass, MirMember,
+  MMK, MirBody, MirBlock, MirStmt, MirStmtKind, MSK, MirTerm,
+  MirTermKind, MTK, MirLocal, LOK, MirOp, OP, MirCallArg, CAK,
+  MirProp, PRK, BP,
+} from "./mir.ers";
+import {
+  Llvm, LINK_EXTERNAL, LINK_INTERNAL, LINK_PRIVATE, TLS_INITIAL_EXEC,
+  ICMP_EQ, ICMP_NE, ICMP_UGT, ICMP_UGE, ICMP_ULT, ICMP_ULE,
+  ICMP_SGT, ICMP_SGE, ICMP_SLT, ICMP_SLE,
+  FCMP_OEQ, FCMP_OGT, FCMP_OGE, FCMP_OLT, FCMP_OLE, FCMP_ONE, FCMP_UNE,
+} from "./llvm.ers";
+import { TextEncoder } from "std:encoding";
+
+// Header offsets matching runtime/src/lib.rs.
+const STR_LEN_OFF: int = 48;
+const STR_BYTES_OFF: int = 64;
+const STRUCT_DESC_OFF: int = 48;
+const STRUCT_FIELDS_OFF: int = 56;
+const FRAME_REC_SIZE: int = 40;
+const TAG_STRING: int = 1;
+
+export class CompileOptions {
+  checked: bool = true;
+  optLevel: int = 0;
+  targetTriple: string = "";
+  constructor(checked: bool, optLevel: int, targetTriple: string) {
+    this.checked = checked;
+    this.optLevel = optLevel;
+    this.targetTriple = targetTriple;
+  }
+}
+
+export class CodegenError {
+  message: string;
+  span: Span;
+  code: string = "E4000";
+  constructor(message: string, span: Span) {
+    this.message = message;
+    this.span = span;
+  }
+}
+
+function failCG(span: Span, msg: string): Error {
+  return new Error(`error [E4000] @${span.line}:${span.col}: ${msg}`);
+}
+
+function nativeSymbol(merged: string): string? {
+  if (!merged.startsWith("std$")) {
+    return null;
+  }
+  const rest = merged.slice(4);
+  const idx = rest.indexOf("$");
+  if (idx < 0) {
+    return null;
+  }
+  const mod = rest.slice(0, idx);
+  const fname = rest.slice(idx + 1);
+  if (mod === "fs") {
+    switch (fname) {
+      case "readFileSync": return "eris_std_fs_read";
+      case "writeFileSync": return "eris_std_fs_write";
+      case "readFileBytes": return "eris_std_fs_read_bytes";
+      case "writeFileBytes": return "eris_std_fs_write_bytes";
+      case "appendFileSync": return "eris_std_fs_append";
+      case "existsSync": return "eris_std_fs_exists";
+      case "mkdirSync": return "eris_std_fs_mkdir";
+      case "readdirSync": return "eris_std_fs_readdir";
+      case "_statRaw": return "eris_std_fs_stat";
+      case "removeSync": return "eris_std_fs_remove";
+      case "removeDirSync": return "eris_std_fs_rmdir";
+      case "copyFileSync": return "eris_std_fs_copy";
+      case "renameSync": return "eris_std_fs_rename";
+      default: return null;
+    }
+  }
+  if (mod === "path" && fname === "canonicalize") {
+    return "eris_std_path_canonicalize";
+  }
+  if (mod === "io") {
+    switch (fname) {
+      case "_readLine": return "eris_std_io_read_line";
+      case "_readAll": return "eris_std_io_read_all";
+      case "_write": return "eris_std_io_write";
+      default: return null;
+    }
+  }
+  if (mod === "os") {
+    switch (fname) {
+      case "platform": return "eris_std_os_platform";
+      case "arch": return "eris_std_os_arch";
+      case "homeDir": return "eris_std_os_home";
+      case "tmpDir": return "eris_std_os_tmp";
+      case "cpuCount": return "eris_std_os_cpus";
+      default: return null;
+    }
+  }
+  if (mod === "process") {
+    switch (fname) {
+      case "_args": return "eris_std_process_args";
+      case "env": return "eris_std_process_env";
+      case "cwd": return "eris_std_process_cwd";
+      case "exit": return "eris_std_process_exit";
+      case "pid": return "eris_std_process_pid";
+      case "_spawnSync": return "eris_std_process_spawn_sync";
+      default: return null;
+    }
+  }
+  if (mod === "time") {
+    switch (fname) {
+      case "now": return "eris_std_time_now";
+      case "sleep": return "eris_std_time_sleep";
+      case "_partsRaw": return "eris_std_time_parts";
+      default: return null;
+    }
+  }
+  if (mod === "c") {
+    switch (fname) {
+      case "_toCstrRaw": return "eris_std_c_to_cstr";
+      case "_freeCstr": return "eris_free_cstr";
+      case "_cstrToString": return "eris_cstr_to_string";
+      default: return null;
+    }
+  }
+  if (mod === "json" && fname === "_isValid") {
+    return "eris_json_is_valid";
+  }
+  if (mod === "regex") {
+    switch (fname) {
+      case "_test": return "eris_std_regex_test";
+      case "_match": return "eris_std_regex_match";
+      case "_captures": return "eris_std_regex_captures";
+      case "_replace": return "eris_std_regex_replace";
+      case "_split": return "eris_std_regex_split";
+      default: return null;
+    }
+  }
+  if (mod === "encoding") {
+    switch (fname) {
+      case "_encodeUtf8": return "eris_std_encoding_encode";
+      case "_decodeUtf8": return "eris_std_encoding_decode";
+      default: return null;
+    }
+  }
+  return null;
+}
+
+function isSimpleHeap(ty: Ty): bool {
+  return isHeapType(ty);
+}
+
+// Value representation mirroring eris-codegen's Val/TVal.
+class VK {
+  static Void: int = 0;
+  static Scalar: int = 1;
+  static Str: int = 2;    // (ptr, len) borrowed StringView
+  static Heap: int = 3;   // single owned/borrowed heap pointer
+  static Pair: int = 4;   // (present: i8, value: leaf) for nullable non-heap
+}
+
+class TVal {
+  ty: Ty;
+  kind: int;
+  v0: ptr<void>;
+  v1: ptr<void>;
+  constructor(ty: Ty, kind: int, v0: ptr<void>, v1: ptr<void>) {
+    this.ty = ty;
+    this.kind = kind;
+    this.v0 = v0;
+    this.v1 = v1;
+  }
+}
+
+function tvVoid(ty: Ty): TVal {
+  return new TVal(ty, VK.Void, null, null);
+}
+function tvScalar(ty: Ty, v: ptr<void>): TVal {
+  return new TVal(ty, VK.Scalar, v, null);
+}
+function tvHeap(ty: Ty, p: ptr<void>): TVal {
+  return new TVal(ty, VK.Heap, p, null);
+}
+function tvStr(ty: Ty, p: ptr<void>, len: ptr<void>): TVal {
+  return new TVal(ty, VK.Str, p, len);
+}
+function tvPair(ty: Ty, present: ptr<void>, val: ptr<void>): TVal {
+  return new TVal(ty, VK.Pair, present, val);
+}
+
+function valLeaves(v: TVal): ptr<void>[] {
+  switch (v.kind) {
+    case VK.Void: return [];
+    case VK.Scalar:
+    case VK.Heap: return [v.v0];
+    case VK.Str:
+    case VK.Pair: return [v.v0, v.v1];
+    default: return [];
+  }
+}
+
+class VarSlot {
+  ty: Ty;
+  slots: ptr<void>[];
+  isCell: bool = false;
+  constructor(ty: Ty, slots: ptr<void>[], isCell: bool) {
+    this.ty = ty;
+    this.slots = slots;
+    this.isCell = isCell;
+  }
+}
+
+class FnInfo {
+  llvmFn: ptr<void>;
+  fnTy: ptr<void>;
+  name: string;
+  paramTys: Ty[];
+  paramNames: string[];
+  retTy: Ty;
+  isNative: bool;
+  constructor(
+    llvmFn: ptr<void>,
+    fnTy: ptr<void>,
+    name: string,
+    paramTys: Ty[],
+    paramNames: string[],
+    retTy: Ty,
+    isNative: bool,
+  ) {
+    this.llvmFn = llvmFn;
+    this.fnTy = fnTy;
+    this.name = name;
+    this.paramTys = paramTys;
+    this.paramNames = paramNames;
+    this.retTy = retTy;
+    this.isNative = isNative;
+  }
+}
+
+class RtFn {
+  fn: ptr<void>;
+  fnTy: ptr<void>;
+  constructor(fn: ptr<void>, fnTy: ptr<void>) {
+    this.fn = fn;
+    this.fnTy = fnTy;
+  }
+}
+
+class ClassFieldLayout {
+  name: string;
+  ty: Ty;
+  offset: int;
+  constructor(name: string, ty: Ty, offset: int) {
+    this.name = name;
+    this.ty = ty;
+    this.offset = offset;
+  }
+}
+
+class ClassLayout {
+  name: string;
+  classId: int;
+  totalSize: int;
+  fields: ClassFieldLayout[];
+  descGlobal: ptr<void>;
+  ctorFn: FnInfo?;
+  ctorBody: int;
+  ctorInitBody: int;
+  constructor(name: string, classId: int, totalSize: int, fields: ClassFieldLayout[], descGlobal: ptr<void>) {
+    this.name = name;
+    this.classId = classId;
+    this.totalSize = totalSize;
+    this.fields = fields;
+    this.descGlobal = descGlobal;
+    this.ctorFn = null;
+    this.ctorBody = -1;
+    this.ctorInitBody = -1;
+  }
+}
+
+class FrameSupport {
+  buf: ptr<void>;
+  sp: ptr<void>;
+  cap: ptr<void>;
+  grow: ptr<void>;
+  growTy: ptr<void>;
+  recTy: ptr<void>;
+  constructor(buf: ptr<void>, sp: ptr<void>, cap: ptr<void>, grow: ptr<void>, growTy: ptr<void>, recTy: ptr<void>) {
+    this.buf = buf;
+    this.sp = sp;
+    this.cap = cap;
+    this.grow = grow;
+    this.growTy = growTy;
+    this.recTy = recTy;
+  }
+}
+
+class Codegen {
+  ll: Llvm;
+  mir: MirProgram;
+  sourceName: string;
+  checked: bool;
+  encoder: TextEncoder = new TextEncoder();
+
+  globals: Map<string, VarSlot> = new Map<string, VarSlot>();
+  rtFns: Map<string, RtFn> = new Map<string, RtFn>();
+  fnInfos: Map<int, FnInfo> = new Map<int, FnInfo>();
+  classDecls: Map<string, MirClass> = new Map<string, MirClass>();
+  classLayouts: Map<string, ClassLayout> = new Map<string, ClassLayout>();
+  aliases: Map<string, TypeExpr> = new Map<string, TypeExpr>();
+  frameSupport: FrameSupport? = null;
+  strCounter: int = 0;
+  bbCounter: int = 0;
+  tmpCounter: int = 0;
+  nextClassId: int = 1;
+
+  // Current function/body state.
+  currentFn: ptr<void> = null;
+  currentFnName: string = "main";
+  retTy: Ty = tySimple(TY.Void);
+  isMainPreamble: bool = false;
+  wLocals: VarSlot[] = [];
+  wBlocks: ptr<void>[] = [];
+  wBodiesDone: Set<int> = new Set<int>();
+  wClassesDone: Set<string> = new Set<string>();
+
+  constructor(ll: Llvm, mir: MirProgram, sourceName: string, opts: CompileOptions) {
+    this.ll = ll;
+    this.mir = mir;
+    this.sourceName = sourceName;
+    this.checked = opts.checked;
+  }
+
+  // ---- Types ----
+  scalarLlvmTy(ty: Ty): ptr<void> {
+    switch (ty.kind) {
+      case TY.Int8:
+      case TY.Uint8: return this.ll.i8Ty();
+      case TY.Int16:
+      case TY.Uint16: return this.ll.i16Ty();
+      case TY.Int32:
+      case TY.Uint32:
+      case TY.Char32: return this.ll.i32Ty();
+      case TY.Int64:
+      case TY.Uint64:
+      case TY.IntLit: return this.ll.i64Ty();
+      case TY.Int128:
+      case TY.Uint128: return this.ll.i128Ty();
+      case TY.Float32: return this.ll.f32Ty();
+      case TY.Float64:
+      case TY.FloatLit: return this.ll.f64Ty();
+      case TY.Bool:
+      case TY.BoolLit: return this.ll.i8Ty();
+      case TY.Null:
+      case TY.Pointer:
+      case TY.CString: return this.ll.ptrTy();
+      default:
+        return this.ll.ptrTy();
+    }
+  }
+
+  leafTypes(ty: Ty): ptr<void>[] {
+    switch (ty.kind) {
+      case TY.Void:
+      case TY.Never:
+        return [];
+      case TY.StringView:
+        return [this.ll.ptrTy(), this.ll.i64Ty()];
+      case TY.Nullable: {
+        const inner = innerOf(ty);
+        if (isHeapType(inner) || inner.kind === TY.StringView || inner.kind === TY.Pointer || inner.kind === TY.CString) {
+          return [this.ll.ptrTy()];
+        }
+        return [this.ll.i8Ty(), this.scalarLlvmTy(inner)];
+      }
+      case TY.String:
+      case TY.StrLit:
+      case TY.Array:
+      case TY.Map:
+      case TY.Set:
+      case TY.Tuple:
+      case TY.Object:
+      case TY.Named:
+      case TY.Union:
+      case TY.Function:
+      case TY.Error:
+        return [this.ll.ptrTy()];
+      default:
+        return [this.scalarLlvmTy(ty)];
+    }
+  }
+
+  llvmFnType(paramTys: Ty[], retTy: Ty): ptr<void> {
+    const params: ptr<void>[] = [];
+    for (const pt of paramTys) {
+      for (const lt of this.leafTypes(pt)) {
+        params.push(lt);
+      }
+    }
+    const retLeaves = this.leafTypes(retTy);
+    if (retLeaves.length === 0) {
+      return this.ll.fnTy(this.ll.voidTy(), params, false);
+    }
+    if (retLeaves.length === 1) {
+      return this.ll.fnTy(retLeaves[0], params, false);
+    }
+    return this.ll.fnTy(this.ll.structTy(retLeaves, false), params, false);
+  }
+
+  zeroVal(ty: Ty): TVal {
+    switch (ty.kind) {
+      case TY.Void:
+      case TY.Never:
+        return tvVoid(ty);
+      case TY.StringView:
+        return tvStr(ty, this.ll.constNull(this.ll.ptrTy()), this.ll.constInt(this.ll.i64Ty(), 0, false));
+      case TY.Nullable: {
+        const inner = innerOf(ty);
+        if (isHeapType(inner)) {
+          return tvHeap(ty, this.ll.constNull(this.ll.ptrTy()));
+        }
+        const st = this.scalarLlvmTy(inner);
+        return tvPair(ty, this.ll.constInt(this.ll.i8Ty(), 0, false), this.ll.constNull(st));
+      }
+      case TY.String:
+      case TY.StrLit:
+      case TY.Array:
+      case TY.Map:
+      case TY.Set:
+      case TY.Tuple:
+      case TY.Object:
+      case TY.Named:
+      case TY.Union:
+      case TY.Function:
+      case TY.Error:
+        return tvHeap(ty, this.ll.constNull(this.ll.ptrTy()));
+      default: {
+        const st = this.scalarLlvmTy(ty);
+        return tvScalar(ty, this.ll.constNull(st));
+      }
+    }
+  }
+
+  // ---- Runtime functions ----
+  runtimeFn(name: string, retTy: ptr<void>?, paramTys: ptr<void>[]): RtFn {
+    const existing = this.rtFns.get(name);
+    if (existing !== null) {
+      return existing;
+    }
+    const rty = retTy !== null ? retTy : this.ll.voidTy();
+    const fty = this.ll.fnTy(rty, paramTys, false);
+    let fn = this.ll.getNamedFunction(name);
+    if (fn === null) {
+      fn = this.ll.addFunction(name, fty);
+    }
+    const rt = new RtFn(fn, fty);
+    this.rtFns.set(name, rt);
+    return rt;
+  }
+
+  callRuntime(name: string, retTy: ptr<void>?, paramTys: ptr<void>[], args: ptr<void>[]): ptr<void> {
+    const rt = this.runtimeFn(name, retTy, paramTys);
+    const rname = retTy !== null ? `rt${this.tmpCounter++}` : "";
+    return this.ll.buildCall(rt.fnTy, rt.fn, args, rname);
+  }
+
+  // ---- GEP & memory ----
+  gepBytes(base: ptr<void>, offset: int, name: string): ptr<void> {
+    if (offset === 0) {
+      return base;
+    }
+    return this.ll.buildInBoundsGEP(this.ll.i8Ty(), base, [this.ll.constInt(this.ll.i64Ty(), offset, false)], name);
+  }
+
+  gepDyn(base: ptr<void>, offset: ptr<void>): ptr<void> {
+    return this.ll.buildInBoundsGEP(this.ll.i8Ty(), base, [offset], "gep");
+  }
+
+  loadU64At(base: ptr<void>, offset: int): ptr<void> {
+    const p = this.gepBytes(base, offset, "off");
+    return this.ll.buildLoad(this.ll.i64Ty(), p, "u64");
+  }
+
+  storePtrAt(base: ptr<void>, offset: int, val: ptr<void>): void {
+    const p = this.gepBytes(base, offset, "off");
+    this.ll.buildStore(val, p);
+  }
+
+  loadPtrAt(base: ptr<void>, offset: int): ptr<void> {
+    const p = this.gepBytes(base, offset, "off");
+    return this.ll.buildLoad(this.ll.ptrTy(), p, "ptr");
+  }
+
+  // ---- String literals ----
+  stringLiteral(s: string): ptr<void> {
+    const encoded = this.encoder.encode(s);
+    const bytes: uint8[] = [];
+    // refcount: u64::MAX (immortal)
+    for (let i = 0; i < 8; i++) { bytes.push(255); }
+    // tag: 1 (TAG_STRING)
+    bytes.push(TAG_STRING);
+    for (let i = 1; i < 8; i++) { bytes.push(0); }
+    // next (8), prev (8), scratch (8), flags (8) = 32 zero bytes
+    for (let i = 0; i < 32; i++) { bytes.push(0); }
+    // len (8 bytes LE)
+    let v = encoded.length;
+    for (let i = 0; i < 8; i++) {
+      bytes.push(v & 255);
+      v = v >> 8;
+    }
+    // cap (8 bytes LE)
+    v = encoded.length;
+    for (let i = 0; i < 8; i++) {
+      bytes.push(v & 255);
+      v = v >> 8;
+    }
+    // UTF-8 bytes
+    for (let i = 0; i < encoded.length; i++) {
+      bytes.push(encoded[i]);
+    }
+    // trailing NUL byte matching Inkwell const_string(&bytes, false)
+    bytes.push(0);
+    const init = this.ll.constByteArray(bytes);
+    const arrTy = this.ll.arrayTy(this.ll.i8Ty(), bytes.length);
+    const g = this.ll.addGlobal(arrTy, `.strobj.${this.strCounter++}`);
+    this.ll.setInitializer(g, init);
+    this.ll.setLinkage(g, LINK_PRIVATE);
+    this.ll.setAlignment(g, 16);
+    return g;
+  }
+
+  stringLiteralBytes(s: string): [ptr<void>, ptr<void>] {
+    const obj = this.stringLiteral(s);
+    const data = this.gepBytes(obj, STR_BYTES_OFF, "lit.bytes");
+    const len = this.encoder.encode(s).length;
+    return [data, this.ll.constInt(this.ll.i64Ty(), len, false)];
+  }
+
+  strBytes(v: TVal, span: Span): [ptr<void>, ptr<void>] {
+    if (v.kind === VK.Str) {
+      return [v.v0, v.v1];
+    }
+    if (v.kind === VK.Heap) {
+      const len = this.loadU64At(v.v0, STR_LEN_OFF);
+      const data = this.gepBytes(v.v0, STR_BYTES_OFF, "str.bytes");
+      return [data, len];
+    }
+    throw failCG(span, `internal: expected string value, got ${typeToString(v.ty)}`);
+  }
+
+  // ---- Ownership ----
+  callRetain(obj: ptr<void>): void {
+    this.callRuntime("eris_retain", null, [this.ll.ptrTy()], [obj]);
+  }
+  callRelease(obj: ptr<void>): void {
+    this.callRuntime("eris_release", null, [this.ll.ptrTy()], [obj]);
+  }
+  retainVal(v: TVal): void {
+    if (v.kind === VK.Heap && isHeapOwning(v.ty)) {
+      this.callRetain(v.v0);
+    }
+  }
+  releaseVal(v: TVal): void {
+    if (v.kind === VK.Heap && isHeapOwning(v.ty)) {
+      this.callRelease(v.v0);
+    }
+  }
+
+  // ---- Panics & throws ----
+  callPanic(name: string, span: Span): void {
+    const fl = this.stringLiteralBytes(this.sourceName);
+    this.callRuntime(
+      `${name}_at`,
+      null,
+      [this.ll.ptrTy(), this.ll.i64Ty(), this.ll.i32Ty(), this.ll.i32Ty()],
+      [fl[0], fl[1], this.ll.constInt(this.ll.i32Ty(), span.line, false), this.ll.constInt(this.ll.i32Ty(), span.col, false)],
+    );
+    this.ll.buildUnreachable();
+  }
+
+  callPanicMsg(msg: string, span: Span): void {
+    const ml = this.stringLiteralBytes(msg);
+    const fl = this.stringLiteralBytes(this.sourceName);
+    this.callRuntime(
+      "eris_panic_at",
+      null,
+      [this.ll.ptrTy(), this.ll.i64Ty(), this.ll.ptrTy(), this.ll.i64Ty(), this.ll.i32Ty(), this.ll.i32Ty()],
+      [ml[0], ml[1], fl[0], fl[1], this.ll.constInt(this.ll.i32Ty(), span.line, false), this.ll.constInt(this.ll.i32Ty(), span.col, false)],
+    );
+    this.ll.buildUnreachable();
+  }
+
+  panicUnless(cond: ptr<void>, panicFn: () => void): void {
+    const okBB = this.ll.appendBB(this.currentFn, `ok${this.bbCounter++}`);
+    const badBB = this.ll.appendBB(this.currentFn, `panic${this.bbCounter++}`);
+    this.ll.buildCondBr(cond, okBB, badBB);
+    this.ll.positionAtEnd(badBB);
+    panicFn();
+    this.ll.positionAtEnd(okBB);
+  }
+
+  // ---- Frame stack runtime support (required by liberis_runtime.a) ----
+  ensureFrameSupport(): FrameSupport {
+    const existing = this.frameSupport;
+    if (existing !== null) {
+      return existing;
+    }
+    const pt = this.ll.ptrTy();
+    const i64t = this.ll.i64Ty();
+    const i32t = this.ll.i32Ty();
+    const recTy = this.ll.structTy([pt, i64t, pt, i64t, i32t], false);
+
+    const buf = this.ll.addGlobal(pt, "eris.frame.buf");
+    this.ll.setInitializer(buf, this.ll.constNull(pt));
+    this.ll.setLinkage(buf, LINK_INTERNAL);
+    this.ll.setThreadLocalMode(buf, TLS_INITIAL_EXEC);
+
+    const sp = this.ll.addGlobal(i64t, "eris.frame.sp");
+    this.ll.setInitializer(sp, this.ll.constInt(i64t, 0, false));
+    this.ll.setLinkage(sp, LINK_INTERNAL);
+    this.ll.setThreadLocalMode(sp, TLS_INITIAL_EXEC);
+
+    const cap = this.ll.addGlobal(i64t, "eris.frame.cap");
+    this.ll.setInitializer(cap, this.ll.constInt(i64t, 0, false));
+    this.ll.setLinkage(cap, LINK_INTERNAL);
+    this.ll.setThreadLocalMode(cap, TLS_INITIAL_EXEC);
+
+    const reallocTy = this.ll.fnTy(pt, [pt, i64t], false);
+    let reallocFn = this.ll.getNamedFunction("realloc");
+    if (reallocFn === null) {
+      reallocFn = this.ll.addFunction("realloc", reallocTy);
+    }
+    const growTy = this.ll.fnTy(this.ll.voidTy(), [], false);
+    const grow = this.ll.addFunction("__eris_frame_grow", growTy);
+    this.ll.setLinkage(grow, LINK_INTERNAL);
+
+    const countFn = this.ll.addFunction("eris_frame_count", this.ll.fnTy(i64t, [], false));
+    const atFn = this.ll.addFunction("eris_frame_at", this.ll.fnTy(this.ll.voidTy(), [i64t, pt], false));
+    const truncFn = this.ll.addFunction("eris_frame_truncate", this.ll.fnTy(this.ll.voidTy(), [i64t], false));
+
+    const fs = new FrameSupport(buf, sp, cap, grow, growTy, recTy);
+    this.frameSupport = fs;
+
+    const saved = this.ll.getInsertBlock();
+
+    // __eris_frame_grow
+    const gEntry = this.ll.appendBB(grow, "entry");
+    this.ll.positionAtEnd(gEntry);
+    const curCap = this.ll.buildLoad(i64t, cap, "cap");
+    const doubled = this.ll.buildMul(curCap, this.ll.constInt(i64t, 2, false), "cap2");
+    const isZero = this.ll.buildICmp(ICMP_EQ, curCap, this.ll.constInt(i64t, 0, false), "capz");
+    const newCap = this.ll.buildSelect(isZero, this.ll.constInt(i64t, 256, false), doubled, "newcap");
+    const bytes = this.ll.buildMul(newCap, this.ll.constInt(i64t, FRAME_REC_SIZE, false), "bytes");
+    const curBuf = this.ll.buildLoad(pt, buf, "buf");
+    const newBuf = this.ll.buildCall(reallocTy, reallocFn, [curBuf, bytes], "newbuf");
+    this.ll.buildStore(newBuf, buf);
+    this.ll.buildStore(newCap, cap);
+    this.ll.buildRetVoid();
+
+    // eris_frame_count
+    const cEntry = this.ll.appendBB(countFn, "entry");
+    this.ll.positionAtEnd(cEntry);
+    const depth = this.ll.buildLoad(i64t, sp, "sp");
+    this.ll.buildRet(depth);
+
+    // eris_frame_at(index, out)
+    const aEntry = this.ll.appendBB(atFn, "entry");
+    this.ll.positionAtEnd(aEntry);
+    const idx = this.ll.getParam(atFn, 0);
+    const out = this.ll.getParam(atFn, 1);
+    const base = this.ll.buildLoad(pt, buf, "buf");
+    const off = this.ll.buildMul(idx, this.ll.constInt(i64t, FRAME_REC_SIZE, false), "off");
+    const recPtr = this.gepDyn(base, off);
+    const rec = this.ll.buildLoad(recTy, recPtr, "rec");
+    this.ll.buildStore(rec, out);
+    this.ll.buildRetVoid();
+
+    // eris_frame_truncate(depth)
+    const tEntry = this.ll.appendBB(truncFn, "entry");
+    this.ll.positionAtEnd(tEntry);
+    const tDepth = this.ll.getParam(truncFn, 0);
+    const cur = this.ll.buildLoad(i64t, sp, "sp");
+    const less = this.ll.buildICmp(ICMP_ULT, tDepth, cur, "less");
+    const next = this.ll.buildSelect(less, tDepth, cur, "next");
+    this.ll.buildStore(next, sp);
+    this.ll.buildRetVoid();
+
+    if (saved !== null) {
+      this.ll.positionAtEnd(saved);
+    }
+    return fs;
+  }
+
+  framePush(callee: string, span: Span): void {
+    const fs = this.ensureFrameSupport();
+    const i64t = this.ll.i64Ty();
+    const i32t = this.ll.i32Ty();
+    const pt = this.ll.ptrTy();
+    const sp = this.ll.buildLoad(i64t, fs.sp, "f.sp");
+    const cap = this.ll.buildLoad(i64t, fs.cap, "f.cap");
+    const full = this.ll.buildICmp(ICMP_UGE, sp, cap, "f.full");
+    const growBB = this.ll.appendBB(this.currentFn, `fgrow${this.bbCounter++}`);
+    const contBB = this.ll.appendBB(this.currentFn, `fcont${this.bbCounter++}`);
+    this.ll.buildCondBr(full, growBB, contBB);
+    this.ll.positionAtEnd(growBB);
+    this.ll.buildCall(fs.growTy, fs.grow, [], "");
+    this.ll.buildBr(contBB);
+    this.ll.positionAtEnd(contBB);
+
+    const buf = this.ll.buildLoad(pt, fs.buf, "f.buf");
+    const off = this.ll.buildMul(sp, this.ll.constInt(i64t, FRAME_REC_SIZE, false), "f.off");
+    const rec = this.gepDyn(buf, off);
+    const cn = this.stringLiteralBytes(callee);
+    const fn = this.stringLiteralBytes(this.sourceName);
+    this.ll.buildStore(cn[0], this.gepBytes(rec, 0, "f.np"));
+    this.ll.buildStore(cn[1], this.gepBytes(rec, 8, "f.nl"));
+    this.ll.buildStore(fn[0], this.gepBytes(rec, 16, "f.fp"));
+    this.ll.buildStore(fn[1], this.gepBytes(rec, 24, "f.fl"));
+    this.ll.buildStore(this.ll.constInt(i32t, span.line, false), this.gepBytes(rec, 32, "f.ln"));
+    const next = this.ll.buildAdd(sp, this.ll.constInt(i64t, 1, false), "f.sp1");
+    this.ll.buildStore(next, fs.sp);
+  }
+
+  framePop(): void {
+    const fs = this.ensureFrameSupport();
+    const i64t = this.ll.i64Ty();
+    const sp = this.ll.buildLoad(i64t, fs.sp, "f.sp");
+    const prev = this.ll.buildSub(sp, this.ll.constInt(i64t, 1, false), "f.sp0");
+    this.ll.buildStore(prev, fs.sp);
+  }
+
+  // ---- Entry-block allocas & variable slots ----
+  entryAlloca(ty: ptr<void>, name: string): ptr<void> {
+    const saved = this.ll.getInsertBlock();
+    const entry = this.ll.getEntryBB(this.currentFn);
+    const first = this.ll.getFirstInst(entry);
+    if (first !== null) {
+      this.ll.positionBefore(first);
+    } else {
+      this.ll.positionAtEnd(entry);
+    }
+    const slot = this.ll.buildAlloca(ty, name);
+    if (saved !== null) {
+      this.ll.positionAtEnd(saved);
+    }
+    return slot;
+  }
+
+  makeVarSlots(ty: Ty, name: string, globalName: string?): VarSlot {
+    const lts = this.leafTypes(ty);
+    const slots: ptr<void>[] = [];
+    for (let i = 0; i < lts.length; i++) {
+      if (globalName !== null) {
+        const g = this.ll.addGlobal(lts[i], `${globalName}.${i}`);
+        this.ll.setInitializer(g, this.ll.constNull(lts[i]));
+        this.ll.setLinkage(g, LINK_INTERNAL);
+        slots.push(g);
+      } else {
+        slots.push(this.entryAlloca(lts[i], `${name}.${i}`));
+      }
+    }
+    return new VarSlot(ty, slots, false);
+  }
+
+  storeRawSlot(v: VarSlot, val: TVal): void {
+    const leaves = valLeaves(val);
+    for (let i = 0; i < v.slots.length; i++) {
+      this.ll.buildStore(leaves[i], v.slots[i]);
+    }
+  }
+
+  loadRawSlot(v: VarSlot): TVal {
+    const lts = this.leafTypes(v.ty);
+    if (lts.length === 0) {
+      return tvVoid(v.ty);
+    }
+    if (lts.length === 1) {
+      const val = this.ll.buildLoad(lts[0], v.slots[0], "ld");
+      return isHeapType(v.ty) ? tvHeap(v.ty, val) : tvScalar(v.ty, val);
+    }
+    const l0 = this.ll.buildLoad(lts[0], v.slots[0], "ld0");
+    const l1 = this.ll.buildLoad(lts[1], v.slots[1], "ld1");
+    if (v.ty.kind === TY.StringView) {
+      return tvStr(v.ty, l0, l1);
+    }
+    return tvPair(v.ty, l0, l1);
+  }
+
+  loadCopySlot(v: VarSlot): TVal {
+    const val = this.loadRawSlot(v);
+    this.retainVal(val);
+    return val;
+  }
+
+  storeOwnedSlot(v: VarSlot, val: TVal): void {
+    if (isHeapOwning(v.ty)) {
+      const old = this.loadRawSlot(v);
+      this.storeRawSlot(v, val);
+      this.releaseVal(old);
+      return;
+    }
+    this.storeRawSlot(v, val);
+  }
+
+  // ---- Nullable & Conversions ----
+  nullablePresent(val: TVal, span: Span): ptr<void> {
+    if (val.ty.kind === TY.Null) {
+      return this.ll.constInt(this.ll.i1Ty(), 0, false);
+    }
+    if (val.ty.kind !== TY.Nullable) {
+      return this.ll.constInt(this.ll.i1Ty(), 1, false);
+    }
+    if (val.kind === VK.Heap) {
+      return this.ll.buildICmp(ICMP_NE, val.v0, this.ll.constNull(this.ll.ptrTy()), "not_null");
+    }
+    if (val.kind === VK.Pair) {
+      return this.ll.buildICmp(ICMP_NE, val.v0, this.ll.constInt(this.ll.i8Ty(), 0, false), "present");
+    }
+    throw failCG(span, `internal: unexpected nullable representation for ${typeToString(val.ty)}`);
+  }
+
+  unwrapNullable(val: TVal, inner: Ty): TVal {
+    if (val.ty.kind !== TY.Nullable) {
+      return val;
+    }
+    if (val.kind === VK.Heap) {
+      return tvHeap(inner, val.v0);
+    }
+    return tvScalar(inner, val.v1);
+  }
+
+  wrapNullable(val: TVal, target: Ty): TVal {
+    const inner = innerOf(target);
+    if (isHeapType(inner)) {
+      return tvHeap(target, val.v0);
+    }
+    return tvPair(target, this.ll.constInt(this.ll.i8Ty(), 1, false), val.v0);
+  }
+
+  convert(val: TVal, target: Ty, span: Span): TVal {
+    if (typeEquals(val.ty, target)) {
+      return val;
+    }
+    if (target.kind === TY.Void) {
+      return tvVoid(target);
+    }
+    // Literal -> base type
+    if (val.ty.kind === TY.IntLit && isInt(target)) {
+      const tw = intWidth(target);
+      if (tw === 64) { return tvScalar(target, val.v0); }
+      if (tw < 64) { return tvScalar(target, this.ll.buildTrunc(val.v0, this.scalarLlvmTy(target), "trunc")); }
+      return tvScalar(target, this.ll.buildSExt(val.v0, this.scalarLlvmTy(target), "sext"));
+    }
+    if (val.ty.kind === TY.StrLit && target.kind === TY.String) {
+      return tvHeap(target, val.v0);
+    }
+    if (val.ty.kind === TY.BoolLit && target.kind === TY.Bool) {
+      return tvScalar(target, val.v0);
+    }
+    if (val.ty.kind === TY.FloatLit && isFloat(target)) {
+      if (target.kind === TY.Float64) { return tvScalar(target, val.v0); }
+      return tvScalar(target, this.ll.buildFPTrunc(val.v0, this.ll.f32Ty(), "ftrunc"));
+    }
+    // Null -> T?
+    if (val.ty.kind === TY.Null && target.kind === TY.Nullable) {
+      return this.zeroVal(target);
+    }
+    // T -> T?
+    if (target.kind === TY.Nullable && val.ty.kind !== TY.Nullable) {
+      const inner = innerOf(target);
+      const innerVal = this.convert(val, inner, span);
+      return this.wrapNullable(innerVal, target);
+    }
+    // T? -> T (narrowed)
+    if (val.ty.kind === TY.Nullable && target.kind !== TY.Nullable) {
+      const inner = innerOf(val.ty);
+      const unwrapped = this.unwrapNullable(val, inner);
+      return this.convert(unwrapped, target, span);
+    }
+    // String -> StringView
+    if ((val.ty.kind === TY.String || val.ty.kind === TY.StrLit) && target.kind === TY.StringView) {
+      const sb = this.strBytes(val, span);
+      return tvStr(target, sb[0], sb[1]);
+    }
+    // StringView -> String (allocates fresh owned string)
+    if (val.ty.kind === TY.StringView && target.kind === TY.String) {
+      const pt = this.ll.ptrTy();
+      const i64t = this.ll.i64Ty();
+      const obj = this.callRuntime("eris_str_concat", pt, [pt, i64t, pt, i64t], [val.v0, val.v1, this.ll.constNull(pt), this.ll.constInt(i64t, 0, false)]);
+      return tvHeap(target, obj);
+    }
+    // Int <-> Int
+    if (isInt(val.ty) && isInt(target)) {
+      const fw = intWidth(val.ty);
+      const tw = intWidth(target);
+      const tt = this.scalarLlvmTy(target);
+      if (fw === tw) { return tvScalar(target, val.v0); }
+      if (tw < fw) { return tvScalar(target, this.ll.buildTrunc(val.v0, tt, "trunc")); }
+      if (isSignedInt(val.ty)) { return tvScalar(target, this.ll.buildSExt(val.v0, tt, "sext")); }
+      return tvScalar(target, this.ll.buildZExt(val.v0, tt, "zext"));
+    }
+    // Int -> Float
+    if (isInt(val.ty) && isFloat(target)) {
+      const tt = this.scalarLlvmTy(target);
+      if (isSignedInt(val.ty)) { return tvScalar(target, this.ll.buildSIToFP(val.v0, tt, "sitofp")); }
+      return tvScalar(target, this.ll.buildUIToFP(val.v0, tt, "uitofp"));
+    }
+    // Float -> Float
+    if (isFloat(val.ty) && isFloat(target)) {
+      const tt = this.scalarLlvmTy(target);
+      if (val.ty.kind === TY.Float32 && target.kind === TY.Float64) {
+        return tvScalar(target, this.ll.buildFPExt(val.v0, tt, "fpext"));
+      }
+      if (val.ty.kind === TY.Float64 && target.kind === TY.Float32) {
+        return tvScalar(target, this.ll.buildFPTrunc(val.v0, tt, "fptrunc"));
+      }
+      return tvScalar(target, val.v0);
+    }
+    // Float -> Int
+    if (isFloat(val.ty) && isInt(target)) {
+      const tt = this.scalarLlvmTy(target);
+      if (isSignedInt(target)) { return tvScalar(target, this.ll.buildFPToSI(val.v0, tt, "fptosi")); }
+      return tvScalar(target, this.ll.buildFPToUI(val.v0, tt, "fptoui"));
+    }
+    // Char32 <-> int
+    if (val.ty.kind === TY.Char32 && isInt(target)) {
+      const tw = intWidth(target);
+      const tt = this.scalarLlvmTy(target);
+      if (tw === 32) { return tvScalar(target, val.v0); }
+      if (tw < 32) { return tvScalar(target, this.ll.buildTrunc(val.v0, tt, "trunc")); }
+      return tvScalar(target, this.ll.buildZExt(val.v0, tt, "zext"));
+    }
+    if (isInt(val.ty) && target.kind === TY.Char32) {
+      const fw = intWidth(val.ty);
+      if (fw === 32) { return tvScalar(target, val.v0); }
+      if (fw > 32) { return tvScalar(target, this.ll.buildTrunc(val.v0, this.ll.i32Ty(), "trunc")); }
+      return tvScalar(target, this.ll.buildZExt(val.v0, this.ll.i32Ty(), "zext"));
+    }
+    // Literal union -> member (string/bool/int literal already has same repr as base)
+    if (target.kind === TY.Union && (val.ty.kind === TY.StrLit || val.ty.kind === TY.String || val.ty.kind === TY.IntLit || val.ty.kind === TY.BoolLit)) {
+      return new TVal(target, val.kind, val.v0, val.v1);
+    }
+    if (val.ty.kind === TY.Union && (target.kind === TY.String || target.kind === TY.StrLit)) {
+      return tvHeap(target, val.v0);
+    }
+    if (val.ty.kind === TY.Union && (isInt(target) || target.kind === TY.Bool)) {
+      return tvScalar(target, val.v0);
+    }
+    // Same-shape fallback for identical LLVM leaf count.
+    const fl = this.leafTypes(val.ty);
+    const tl = this.leafTypes(target);
+    if (fl.length === tl.length && val.kind === VK.Heap && isHeapType(target)) {
+      return tvHeap(target, val.v0);
+    }
+    throw failCG(span, `Stage 5a convert unsupported: ${typeToString(val.ty)} -> ${typeToString(target)}`);
+  }
+
+  // ---- Arithmetic & comparisons ----
+  overflowIntrinsic(op: string, width: int): RtFn {
+    const name = `llvm.${op}.with.overflow.i${width}`;
+    const it = this.ll.intTy(width);
+    const ret = this.ll.structTy([it, this.ll.i1Ty()], false);
+    return this.runtimeFn(name, ret, [it, it]);
+  }
+
+  emitIntMath(op: int, l: ptr<void>, r: ptr<void>, ty: Ty, span: Span): ptr<void> {
+    const w = intWidth(ty);
+    const signed = isSignedInt(ty);
+    const it = this.ll.intTy(w);
+    if (op === BOP.Add || op === BOP.Subtract || op === BOP.Multiply) {
+      if (this.checked) {
+        let name = signed ? "sadd" : "uadd";
+        if (op === BOP.Subtract) { name = signed ? "ssub" : "usub"; }
+        if (op === BOP.Multiply) { name = signed ? "smul" : "umul"; }
+        const intr = this.overflowIntrinsic(name, w);
+        const pair = this.ll.buildCall(intr.fnTy, intr.fn, [l, r], "ovf");
+        const val = this.ll.buildExtractValue(pair, 0, "res");
+        const didOvf = this.ll.buildExtractValue(pair, 1, "bad");
+        const ok = this.ll.buildNot(didOvf, "ok");
+        this.panicUnless(ok, () => { this.callPanic("eris_panic_overflow", span); });
+        return val;
+      }
+      if (op === BOP.Add) { return this.ll.buildAdd(l, r, "add"); }
+      if (op === BOP.Subtract) { return this.ll.buildSub(l, r, "sub"); }
+      return this.ll.buildMul(l, r, "mul");
+    }
+    if (op === BOP.Divide || op === BOP.Remainder) {
+      const nz = this.ll.buildICmp(ICMP_NE, r, this.ll.constInt(it, 0, false), "nz");
+      this.panicUnless(nz, () => { this.callPanic("eris_panic_div_zero", span); });
+      if (signed) {
+        const minStr = w === 8 ? "-128" : (w === 16 ? "-32768" : (w === 32 ? "-2147483648" : (w === 64 ? "-9223372036854775808" : "-170141183460469231731687303715884105728")));
+        const minVal = this.ll.constIntFromStr(it, minStr, 10);
+        const neg1 = this.ll.constInt(it, -1, true);
+        const isMin = this.ll.buildICmp(ICMP_EQ, l, minVal, "ismin");
+        const isNeg1 = this.ll.buildICmp(ICMP_EQ, r, neg1, "ism1");
+        const both = this.ll.buildAnd(isMin, isNeg1, "ovf");
+        if (this.checked) {
+          this.panicUnless(this.ll.buildNot(both, "ok"), () => { this.callPanic("eris_panic_overflow", span); });
+          return op === BOP.Divide ? this.ll.buildSDiv(l, r, "sdiv") : this.ll.buildSRem(l, r, "srem");
+        }
+        const safeR = this.ll.buildSelect(both, this.ll.constInt(it, 1, false), r, "sr");
+        const raw = op === BOP.Divide ? this.ll.buildSDiv(l, safeR, "sdiv") : this.ll.buildSRem(l, safeR, "srem");
+        const wrapped = op === BOP.Divide ? minVal : this.ll.constInt(it, 0, false);
+        return this.ll.buildSelect(both, wrapped, raw, "divw");
+      }
+      return op === BOP.Divide ? this.ll.buildUDiv(l, r, "udiv") : this.ll.buildURem(l, r, "urem");
+    }
+    if (op === BOP.Exponent) {
+      // Integer exponentiation via small loop matching Rust u/i pow.
+      const acc = this.entryAlloca(it, "pow.acc");
+      const base = this.entryAlloca(it, "pow.b");
+      const exp = this.entryAlloca(it, "pow.e");
+      this.ll.buildStore(this.ll.constInt(it, 1, false), acc);
+      this.ll.buildStore(l, base);
+      this.ll.buildStore(r, exp);
+      const condBB = this.ll.appendBB(this.currentFn, `powc${this.bbCounter++}`);
+      const bodyBB = this.ll.appendBB(this.currentFn, `powb${this.bbCounter++}`);
+      const doneBB = this.ll.appendBB(this.currentFn, `powd${this.bbCounter++}`);
+      this.ll.buildBr(condBB);
+      this.ll.positionAtEnd(condBB);
+      const curE = this.ll.buildLoad(it, exp, "e");
+      const gt0 = this.ll.buildICmp(ICMP_SGT, curE, this.ll.constInt(it, 0, false), "gt0");
+      this.ll.buildCondBr(gt0, bodyBB, doneBB);
+      this.ll.positionAtEnd(bodyBB);
+      const curA = this.ll.buildLoad(it, acc, "a");
+      const curB = this.ll.buildLoad(it, base, "b");
+      const isOdd = this.ll.buildICmp(ICMP_NE, this.ll.buildAnd(curE, this.ll.constInt(it, 1, false), "odd"), this.ll.constInt(it, 0, false), "odd?");
+      const nextA = this.ll.buildSelect(isOdd, this.ll.buildMul(curA, curB, "amul"), curA, "na");
+      this.ll.buildStore(nextA, acc);
+      this.ll.buildStore(this.ll.buildMul(curB, curB, "bmul"), base);
+      this.ll.buildStore(this.ll.buildLShr(curE, this.ll.constInt(it, 1, false), "ehalf"), exp);
+      this.ll.buildBr(condBB);
+      this.ll.positionAtEnd(doneBB);
+      return this.ll.buildLoad(it, acc, "pow.res");
+    }
+    throw failCG(span, `unsupported int math op ${op}`);
+  }
+
+  emitBinary(op: int, lRaw: TVal, rRaw: TVal, span: Span): TVal {
+    // String concatenation / comparison
+    if (isStringy(lRaw.ty) && isStringy(rRaw.ty)) {
+      const lb = this.strBytes(lRaw, span);
+      const rb = this.strBytes(rRaw, span);
+      const pt = this.ll.ptrTy();
+      const i64t = this.ll.i64Ty();
+      if (op === BOP.Add) {
+        const obj = this.callRuntime("eris_str_concat", pt, [pt, i64t, pt, i64t], [lb[0], lb[1], rb[0], rb[1]]);
+        return tvHeap(tySimple(TY.String), obj);
+      }
+      if (op === BOP.StrictEqual || op === BOP.StrictNotEqual) {
+        const eq = this.callRuntime("eris_str_eq", this.ll.i8Ty(), [pt, i64t, pt, i64t], [lb[0], lb[1], rb[0], rb[1]]);
+        const b = this.ll.buildICmp(op === BOP.StrictEqual ? ICMP_NE : ICMP_EQ, eq, this.ll.constInt(this.ll.i8Ty(), 0, false), "seq");
+        return tvScalar(tySimple(TY.Bool), this.ll.buildZExt(b, this.ll.i8Ty(), "bool"));
+      }
+      if (op === BOP.LessThan || op === BOP.LessThanOrEqual || op === BOP.GreaterThan || op === BOP.GreaterThanOrEqual) {
+        const cmp = this.callRuntime("eris_str_cmp", this.ll.i32Ty(), [pt, i64t, pt, i64t], [lb[0], lb[1], rb[0], rb[1]]);
+        const z = this.ll.constInt(this.ll.i32Ty(), 0, false);
+        let pred = ICMP_SLT;
+        if (op === BOP.LessThanOrEqual) { pred = ICMP_SLE; }
+        else if (op === BOP.GreaterThan) { pred = ICMP_SGT; }
+        else if (op === BOP.GreaterThanOrEqual) { pred = ICMP_SGE; }
+        const b = this.ll.buildICmp(pred, cmp, z, "scmp");
+        return tvScalar(tySimple(TY.Bool), this.ll.buildZExt(b, this.ll.i8Ty(), "bool"));
+      }
+    }
+
+    // Null checks / heap identity equality
+    if (op === BOP.StrictEqual || op === BOP.StrictNotEqual) {
+      if (lRaw.ty.kind === TY.Null || rRaw.ty.kind === TY.Null) {
+        const nonNull = lRaw.ty.kind === TY.Null ? rRaw : lRaw;
+        const present = this.nullablePresent(nonNull, span);
+        const res = op === BOP.StrictEqual ? this.ll.buildNot(present, "isnull") : present;
+        return tvScalar(tySimple(TY.Bool), this.ll.buildZExt(res, this.ll.i8Ty(), "bool"));
+      }
+      if (lRaw.ty.kind === TY.Bool && rRaw.ty.kind === TY.Bool) {
+        const pred = op === BOP.StrictEqual ? ICMP_EQ : ICMP_NE;
+        const b = this.ll.buildICmp(pred, lRaw.v0, rRaw.v0, "beq");
+        return tvScalar(tySimple(TY.Bool), this.ll.buildZExt(b, this.ll.i8Ty(), "bool"));
+      }
+      if (lRaw.kind === VK.Heap && rRaw.kind === VK.Heap) {
+        const pred = op === BOP.StrictEqual ? ICMP_EQ : ICMP_NE;
+        const b = this.ll.buildICmp(pred, lRaw.v0, rRaw.v0, "peq");
+        return tvScalar(tySimple(TY.Bool), this.ll.buildZExt(b, this.ll.i8Ty(), "bool"));
+      }
+    }
+
+    // Numeric arithmetic
+    if (op === BOP.Add || op === BOP.Subtract || op === BOP.Multiply || op === BOP.Divide || op === BOP.Remainder || op === BOP.Exponent) {
+      const target = typeEquals(lRaw.ty, rRaw.ty) ? lRaw.ty : (promoteNumeric(lRaw.ty, rRaw.ty) ?? lRaw.ty);
+      const l = this.convert(lRaw, target, span);
+      const r = this.convert(rRaw, target, span);
+      if (isFloat(target)) {
+        let v: ptr<void> = null;
+        if (op === BOP.Add) { v = this.ll.buildFAdd(l.v0, r.v0, "fadd"); }
+        else if (op === BOP.Subtract) { v = this.ll.buildFSub(l.v0, r.v0, "fsub"); }
+        else if (op === BOP.Multiply) { v = this.ll.buildFMul(l.v0, r.v0, "fmul"); }
+        else if (op === BOP.Divide) { v = this.ll.buildFDiv(l.v0, r.v0, "fdiv"); }
+        else if (op === BOP.Remainder) { v = this.ll.buildFRem(l.v0, r.v0, "frem"); }
+        else {
+          const f64t = this.ll.f64Ty();
+          const lf = target.kind === TY.Float32 ? this.ll.buildFPExt(l.v0, f64t, "fe") : l.v0;
+          const rf = target.kind === TY.Float32 ? this.ll.buildFPExt(r.v0, f64t, "fe") : r.v0;
+          const res = this.callRuntime("llvm.pow.f64", f64t, [f64t, f64t], [lf, rf]);
+          v = target.kind === TY.Float32 ? this.ll.buildFPTrunc(res, this.ll.f32Ty(), "ft") : res;
+        }
+        return tvScalar(target, v);
+      }
+      return tvScalar(target, this.emitIntMath(op, l.v0, r.v0, target, span));
+    }
+
+    // Numeric comparisons
+    if (op === BOP.StrictEqual || op === BOP.StrictNotEqual || op === BOP.LessThan || op === BOP.LessThanOrEqual || op === BOP.GreaterThan || op === BOP.GreaterThanOrEqual) {
+      const target = typeEquals(lRaw.ty, rRaw.ty) ? lRaw.ty : (promoteNumeric(lRaw.ty, rRaw.ty) ?? lRaw.ty);
+      const l = this.convert(lRaw, target, span);
+      const r = this.convert(rRaw, target, span);
+      let b: ptr<void> = null;
+      if (isFloat(target)) {
+        let pred = FCMP_OEQ;
+        if (op === BOP.StrictNotEqual) { pred = FCMP_UNE; }
+        else if (op === BOP.LessThan) { pred = FCMP_OLT; }
+        else if (op === BOP.LessThanOrEqual) { pred = FCMP_OLE; }
+        else if (op === BOP.GreaterThan) { pred = FCMP_OGT; }
+        else if (op === BOP.GreaterThanOrEqual) { pred = FCMP_OGE; }
+        b = this.ll.buildFCmp(pred, l.v0, r.v0, "fcmp");
+      } else {
+        const s = isSignedInt(target);
+        let pred = ICMP_EQ;
+        if (op === BOP.StrictNotEqual) { pred = ICMP_NE; }
+        else if (op === BOP.LessThan) { pred = s ? ICMP_SLT : ICMP_ULT; }
+        else if (op === BOP.LessThanOrEqual) { pred = s ? ICMP_SLE : ICMP_ULE; }
+        else if (op === BOP.GreaterThan) { pred = s ? ICMP_SGT : ICMP_UGT; }
+        else if (op === BOP.GreaterThanOrEqual) { pred = s ? ICMP_SGE : ICMP_UGE; }
+        b = this.ll.buildICmp(pred, l.v0, r.v0, "icmp");
+      }
+      return tvScalar(tySimple(TY.Bool), this.ll.buildZExt(b, this.ll.i8Ty(), "bool"));
+    }
+
+    // Bitwise & shifts
+    if (op === BOP.BitAnd || op === BOP.BitOr || op === BOP.BitXor || op === BOP.ShiftLeft || op === BOP.ShiftRight || op === BOP.UnsignedShiftRight) {
+      const target = lRaw.ty;
+      const r = this.convert(rRaw, target, span);
+      if (op === BOP.BitAnd) { return tvScalar(target, this.ll.buildAnd(lRaw.v0, r.v0, "and")); }
+      if (op === BOP.BitOr) { return tvScalar(target, this.ll.buildOr(lRaw.v0, r.v0, "or")); }
+      if (op === BOP.BitXor) { return tvScalar(target, this.ll.buildXor(lRaw.v0, r.v0, "xor")); }
+      const w = intWidth(target);
+      const mask = this.ll.constInt(this.ll.intTy(w), w - 1, false);
+      const sh = this.checked ? r.v0 : this.ll.buildAnd(r.v0, mask, "shmask");
+      if (this.checked) {
+        const ok = this.ll.buildICmp(ICMP_ULT, r.v0, this.ll.constInt(this.ll.intTy(w), w, false), "shok");
+        this.panicUnless(ok, () => { this.callPanic("eris_panic_overflow", span); });
+      }
+      if (op === BOP.ShiftLeft) { return tvScalar(target, this.ll.buildShl(lRaw.v0, sh, "shl")); }
+      if (op === BOP.ShiftRight) { return tvScalar(target, isSignedInt(target) ? this.ll.buildAShr(lRaw.v0, sh, "ashr") : this.ll.buildLShr(lRaw.v0, sh, "lshr")); }
+      return tvScalar(target, this.ll.buildLShr(lRaw.v0, sh, "lshr"));
+    }
+    throw failCG(span, `Stage 5a binary op unsupported: ${op}`);
+  }
+
+  emitUnary(op: int, arg: TVal, span: Span): TVal {
+    switch (op) {
+      case UOP.Negate:
+        if (isFloat(arg.ty)) {
+          return tvScalar(arg.ty, this.ll.buildFNeg(arg.v0, "fneg"));
+        }
+        return tvScalar(arg.ty, this.ll.buildNeg(arg.v0, "neg"));
+      case UOP.Positive:
+        return arg;
+      case UOP.Not: {
+        const z = this.ll.buildICmp(ICMP_EQ, arg.v0, this.ll.constInt(this.ll.i8Ty(), 0, false), "not");
+        return tvScalar(tySimple(TY.Bool), this.ll.buildZExt(z, this.ll.i8Ty(), "bool"));
+      }
+      case UOP.BitNot:
+        return tvScalar(arg.ty, this.ll.buildNot(arg.v0, "bnot"));
+      default:
+        throw failCG(span, `Stage 5a unary op unsupported: ${op}`);
+    }
+  }
+
+  emitToString(val: TVal, span: Span): TVal {
+    const pt = this.ll.ptrTy();
+    if (val.ty.kind === TY.String || val.ty.kind === TY.StrLit) {
+      this.retainVal(val);
+      return tvHeap(tySimple(TY.String), val.v0);
+    }
+    if (val.ty.kind === TY.StringView) {
+      return this.convert(val, tySimple(TY.String), span);
+    }
+    if (isInt(val.ty)) {
+      const i64t = this.ll.i64Ty();
+      if (isSignedInt(val.ty)) {
+        const v64 = this.convert(val, tySimple(TY.Int64), span);
+        return tvHeap(tySimple(TY.String), this.callRuntime("eris_i64_to_string", pt, [i64t], [v64.v0]));
+      }
+      const v64 = this.convert(val, tySimple(TY.Uint64), span);
+      return tvHeap(tySimple(TY.String), this.callRuntime("eris_i64_to_string", pt, [i64t], [v64.v0]));
+    }
+    if (isFloat(val.ty)) {
+      const f64t = this.ll.f64Ty();
+      const vf = this.convert(val, tySimple(TY.Float64), span);
+      return tvHeap(tySimple(TY.String), this.callRuntime("eris_f64_to_string", pt, [f64t], [vf.v0]));
+    }
+    if (val.ty.kind === TY.Bool || val.ty.kind === TY.BoolLit) {
+      const tObj = this.stringLiteral("true");
+      const fObj = this.stringLiteral("false");
+      const cond = this.ll.buildICmp(ICMP_NE, val.v0, this.ll.constInt(this.ll.i8Ty(), 0, false), "b");
+      return tvHeap(tySimple(TY.String), this.ll.buildSelect(cond, tObj, fObj, "bstr"));
+    }
+    if (val.ty.kind === TY.Null) {
+      return tvHeap(tySimple(TY.String), this.stringLiteral("null"));
+    }
+    throw failCG(span, `Stage 5a toString unsupported for ${typeToString(val.ty)}`);
+  }
+
+  emitConsolePrint(val: TVal, span: Span): void {
+    const pt = this.ll.ptrTy();
+    const i64t = this.ll.i64Ty();
+    const i8t = this.ll.i8Ty();
+    const i32t = this.ll.i32Ty();
+    const i128t = this.ll.i128Ty();
+    const f64t = this.ll.f64Ty();
+    if (val.ty.kind === TY.String || val.ty.kind === TY.StrLit || val.ty.kind === TY.StringView) {
+      const sb = this.strBytes(val, span);
+      this.callRuntime("eris_print_str", null, [pt, i64t], [sb[0], sb[1]]);
+      return;
+    }
+    if (val.ty.kind === TY.Null) {
+      this.callRuntime("eris_print_null", null, [], []);
+      return;
+    }
+    if (val.ty.kind === TY.Bool || val.ty.kind === TY.BoolLit) {
+      this.callRuntime("eris_print_bool", null, [i8t], [val.v0]);
+      return;
+    }
+    if (val.ty.kind === TY.Char32) {
+      this.callRuntime("eris_print_char", null, [i32t], [val.v0]);
+      return;
+    }
+    if (isInt(val.ty)) {
+      const w = intWidth(val.ty);
+      if (isSignedInt(val.ty)) {
+        if (w > 64) {
+          this.callRuntime("eris_print_i128", null, [i128t], [val.v0]);
+        } else {
+          const v64 = w === 64 ? val.v0 : this.ll.buildSExt(val.v0, i64t, "sext");
+          this.callRuntime("eris_print_i64", null, [i64t], [v64]);
+        }
+      } else {
+        if (w > 64) {
+          this.callRuntime("eris_print_u128", null, [i128t], [val.v0]);
+        } else {
+          const v64 = w === 64 ? val.v0 : this.ll.buildZExt(val.v0, i64t, "zext");
+          this.callRuntime("eris_print_u64", null, [i64t], [v64]);
+        }
+      }
+      return;
+    }
+    if (isFloat(val.ty)) {
+      const vf = val.ty.kind === TY.Float32 ? this.ll.buildFPExt(val.v0, f64t, "fext") : val.v0;
+      this.callRuntime("eris_print_f64", null, [f64t], [vf]);
+      return;
+    }
+    throw failCG(span, `Stage 5a console.print unsupported for ${typeToString(val.ty)}`);
+  }
+
+  // ---- Simple class layout & descriptors (Stage 5a: Box in branches.ers) ----
+  resolveTe(te: TypeExpr?): Ty {
+    if (te === null) {
+      return tySimple(TY.Void);
+    }
+    const classes = new Set<string>();
+    for (const k of this.classDecls.keys()) { classes.add(k); }
+    const ifaces = new Set<string>();
+    return resolveTypeExprAs(te, this.aliases, classes, ifaces, new Map<string, Ty>());
+  }
+
+  ensureClassLayout(name: string, span: Span): ClassLayout {
+    const existing = this.classLayouts.get(name);
+    if (existing !== null) {
+      return existing;
+    }
+    const decl = this.classDecls.get(name);
+    if (decl === null) {
+      throw failCG(span, `unknown class ${name}`);
+    }
+    const fields: ClassFieldLayout[] = [];
+    const childOffsets: int[] = [];
+    let off = STRUCT_FIELDS_OFF;
+    let ctorBody = -1;
+    let ctorDeclIdx = -1;
+    for (const m of decl.members) {
+      if (m.kind === MMK.Field && !m.isStatic) {
+        const fty = this.resolveTe(m.ty);
+        off = alignUp(off, 8);
+        fields.push(new ClassFieldLayout(m.name, fty, off));
+        if (isHeapOwning(fty)) {
+          childOffsets.push(off);
+        }
+        off += 8;
+      } else if (m.kind === MMK.Method && !m.isStatic) {
+        const fd = this.mir.fnDecls[m.decl];
+        if (fd.name === "constructor") {
+          ctorDeclIdx = m.decl;
+          ctorBody = fd.body ?? -1;
+        }
+      }
+    }
+    const totalSize = alignUp(off, 8);
+    const classId = this.nextClassId++;
+    const i64t = this.ll.i64Ty();
+    const descVals: ptr<void>[] = [
+      this.ll.constInt(i64t, totalSize, false),
+      this.ll.constInt(i64t, classId, false),
+      this.ll.constInt(i64t, childOffsets.length, false),
+    ];
+    for (const co of childOffsets) {
+      descVals.push(this.ll.constInt(i64t, co, false));
+    }
+    const descArr = this.ll.constArray(i64t, descVals);
+    const descTy = this.ll.arrayTy(i64t, descVals.length);
+    const descG = this.ll.addGlobal(descTy, `eris_desc_${name}`);
+    this.ll.setInitializer(descG, descArr);
+    this.ll.setGlobalConstant(descG, true);
+    this.ll.setLinkage(descG, LINK_INTERNAL);
+    const layout = new ClassLayout(name, classId, totalSize, fields, descG);
+    layout.ctorBody = ctorBody;
+    layout.ctorInitBody = decl.ctorInit;
+    this.classLayouts.set(name, layout);
+
+    if (ctorDeclIdx >= 0) {
+      const fd = this.mir.fnDecls[ctorDeclIdx];
+      const selfTy = new Ty(TY.Named);
+      selfTy.name = name;
+      const pTys: Ty[] = [selfTy];
+      const pNames: string[] = ["this"];
+      for (const p of fd.params) {
+        pTys.push(this.resolveTe(p.ty));
+        pNames.push(p.bindName);
+      }
+      const fty = this.llvmFnType(pTys, tySimple(TY.Void));
+      const fn = this.ll.addFunction(`eris_ctor_${name}`, fty);
+      layout.ctorFn = new FnInfo(fn, fty, `new ${name}`, pTys, pNames, tySimple(TY.Void), false);
+    }
+    return layout;
+  }
+
+  fieldLayout(className: string, fieldName: string, span: Span): ClassFieldLayout {
+    const cl = this.ensureClassLayout(className, span);
+    for (const f of cl.fields) {
+      if (f.name === fieldName) {
+        return f;
+      }
+    }
+    throw failCG(span, `class ${className} has no field ${fieldName}`);
+  }
+
+  // ---- Function declaration ----
+  declareFn(declIdx: int): FnInfo {
+    const existing = this.fnInfos.get(declIdx);
+    if (existing !== null) {
+      return existing;
+    }
+    const decl = this.mir.fnDecls[declIdx];
+    const name = decl.name ?? `anon_${declIdx}`;
+    const paramTys: Ty[] = [];
+    const paramNames: string[] = [];
+    for (const p of decl.params) {
+      paramTys.push(this.resolveTe(p.ty));
+      paramNames.push(p.bindName);
+    }
+    const retTy = this.resolveTe(decl.returnType);
+    let sym = name;
+    let traceName = name;
+    if (decl.isNative) {
+      const ns = nativeSymbol(name);
+      if (ns === null) {
+        throw failCG(decl.span, `no native implementation bound to ${name}`);
+      }
+      sym = ns;
+    }
+    const fty = this.llvmFnType(paramTys, retTy);
+    let fn = this.ll.getNamedFunction(sym);
+    if (fn === null) {
+      fn = this.ll.addFunction(sym, fty);
+    }
+    const info = new FnInfo(fn, fty, traceName, paramTys, paramNames, retTy, decl.isNative);
+    this.fnInfos.set(declIdx, info);
+    return info;
+  }
+
+  // ---- Program generation ----
+  generate(): void {
+    for (const c of this.mir.classes) {
+      this.classDecls.set(c.name, c);
+    }
+    for (const a of this.mir.aliases) {
+      this.aliases.set(a.name.name, a.target);
+    }
+    this.ensureFrameSupport();
+
+    for (let i = 0; i < this.mir.fnDecls.length; i++) {
+      const d = this.mir.fnDecls[i];
+      if (d.isMethod || d.typeParams.length > 0) {
+        continue;
+      }
+      const bIdx = d.body;
+      if (bIdx !== null && this.mir.bodies[bIdx].prefix === BP.Env) {
+        continue;
+      }
+      this.declareFn(i);
+    }
+
+    for (const name of this.classDecls.keys()) {
+      const c = this.classDecls.get(name);
+      if (c !== null && c.typeParams.length === 0 && !c.isValue) {
+        this.ensureClassLayout(name, c.span);
+      }
+    }
+
+    for (const g of this.mir.globals) {
+      const slot = this.makeVarSlots(g.ty, g.name, `eris_global_${g.name}`);
+      this.globals.set(g.name, slot);
+    }
+
+    const i32t = this.ll.i32Ty();
+    const pt = this.ll.ptrTy();
+    const mainTy = this.ll.fnTy(i32t, [i32t, pt], false);
+    const mainFn = this.ll.addFunction("main", mainTy);
+    const mainInfo = new FnInfo(mainFn, mainTy, "main", [], [], tySimple(TY.Int32), false);
+
+    this.isMainPreamble = true;
+    this.emitMirBody(this.mir.main, mainInfo);
+  }
+
+  // ---- MIR body walker ----
+  emitMirBody(bodyId: int, info: FnInfo): void {
+    if (this.wBodiesDone.has(bodyId)) {
+      return;
+    }
+    this.wBodiesDone.add(bodyId);
+    const body = this.mir.bodies[bodyId];
+    const savedFn = this.currentFn;
+    const savedName = this.currentFnName;
+    const savedRet = this.retTy;
+    const savedLocals = this.wLocals;
+    const savedBlocks = this.wBlocks;
+    const savedBB = this.ll.getInsertBlock();
+
+    this.currentFn = info.llvmFn;
+    this.currentFnName = info.name;
+    this.retTy = info.retTy;
+    this.wLocals = [];
+    this.wBlocks = [];
+
+    const entry = this.ll.appendBB(info.llvmFn, "entry");
+    this.ll.positionAtEnd(entry);
+
+    if (this.isMainPreamble) {
+      this.isMainPreamble = false;
+      const argc = this.ll.getParam(info.llvmFn, 0);
+      const argv = this.ll.getParam(info.llvmFn, 1);
+      this.callRuntime("eris_process_init_args", null, [this.ll.i32Ty(), this.ll.ptrTy()], [argc, argv]);
+    }
+
+    for (let i = 0; i < body.locals.length; i++) {
+      const loc = body.locals[i];
+      this.wLocals.push(this.makeVarSlots(loc.ty, `l${i}`, null));
+    }
+
+    // Bind incoming LLVM params into the body's parameter locals.
+    let llvmParamIdx = 0;
+    for (let p = 0; p < body.params.length; p++) {
+      const localId = body.params[p];
+      const slot = this.wLocals[localId];
+      const lts = this.leafTypes(slot.ty);
+      if (lts.length === 1) {
+        const pv = this.ll.getParam(info.llvmFn, llvmParamIdx++);
+        this.ll.buildStore(pv, slot.slots[0]);
+        if (isHeapOwning(slot.ty)) {
+          this.callRetain(pv);
+        }
+      } else if (lts.length === 2) {
+        const p0 = this.ll.getParam(info.llvmFn, llvmParamIdx++);
+        const p1 = this.ll.getParam(info.llvmFn, llvmParamIdx++);
+        this.ll.buildStore(p0, slot.slots[0]);
+        this.ll.buildStore(p1, slot.slots[1]);
+      }
+    }
+
+    for (let i = 0; i < body.blocks.length; i++) {
+      this.wBlocks.push(this.ll.appendBB(info.llvmFn, `bb${i}`));
+    }
+    if (body.blocks.length > 0) {
+      this.ll.buildBr(this.wBlocks[0]);
+    } else {
+      this.emitEmptyReturn();
+    }
+
+    for (let i = 0; i < body.blocks.length; i++) {
+      const blk = body.blocks[i];
+      this.ll.positionAtEnd(this.wBlocks[i]);
+      for (const st of blk.stmts) {
+        this.emitStmt(st);
+      }
+      if (this.ll.getBBTerminator(this.wBlocks[i]) === null) {
+        this.emitTerm(blk.term);
+      }
+    }
+
+    this.currentFn = savedFn;
+    this.currentFnName = savedName;
+    this.retTy = savedRet;
+    this.wLocals = savedLocals;
+    this.wBlocks = savedBlocks;
+    if (savedBB !== null) {
+      this.ll.positionAtEnd(savedBB);
+    }
+  }
+
+  emitEmptyReturn(): void {
+    if (this.retTy.kind === TY.Void) {
+      this.ll.buildRetVoid();
+    } else {
+      const z = this.zeroVal(this.retTy);
+      const ls = valLeaves(z);
+      this.ll.buildRet(ls[0]);
+    }
+  }
+
+  emitStmt(st: MirStmt): void {
+    const k = st.kind;
+    switch (k.kind) {
+      case MSK.Assign: {
+        const op = k.op;
+        if (op === null) { return; }
+        const dstSlot = this.wLocals[k.local];
+        const v = this.emitOp(op, dstSlot.ty, st.span);
+        if (dstSlot.ty.kind !== TY.Void) {
+          this.storeRawSlot(dstSlot, v);
+        }
+        break;
+      }
+      case MSK.Op: {
+        const op = k.op;
+        if (op === null) { return; }
+        this.emitOp(op, tySimple(TY.Void), st.span);
+        break;
+      }
+      case MSK.StoreLocal: {
+        const dst = this.wLocals[k.local];
+        const src = this.loadRawSlot(this.wLocals[k.src]);
+        this.storeOwnedSlot(dst, src);
+        break;
+      }
+      case MSK.StoreGlobal: {
+        const g = this.globals.get(k.name);
+        if (g === null) {
+          throw failCG(st.span, `internal: unknown global ${k.name}`);
+        }
+        const src = this.loadRawSlot(this.wLocals[k.src]);
+        this.storeOwnedSlot(g, src);
+        break;
+      }
+      case MSK.Retain: {
+        const v = this.loadRawSlot(this.wLocals[k.local]);
+        this.retainVal(v);
+        break;
+      }
+      case MSK.Release: {
+        const v = this.loadRawSlot(this.wLocals[k.local]);
+        this.releaseVal(v);
+        break;
+      }
+      case MSK.DeclareLocal: {
+        const slot = this.wLocals[k.local];
+        this.storeRawSlot(slot, this.zeroVal(slot.ty));
+        break;
+      }
+      default:
+        throw failCG(st.span, `Stage 5a stmt kind unsupported: ${k.kind}`);
+    }
+  }
+
+  emitTerm(term: MirTerm): void {
+    const k = term.kind;
+    switch (k.kind) {
+      case MTK.Goto:
+        this.ll.buildBr(this.wBlocks[k.target]);
+        break;
+      case MTK.Branch: {
+        const c = this.loadRawSlot(this.wLocals[k.cond]);
+        const c1 = this.ll.buildICmp(ICMP_NE, c.v0, this.ll.constInt(this.ll.i8Ty(), 0, false), "cond");
+        this.ll.buildCondBr(c1, this.wBlocks[k.thenB], this.wBlocks[k.elseB]);
+        break;
+      }
+      case MTK.Return: {
+        if (this.currentFnName === "main" && this.retTy.kind === TY.Int32 && k.value < 0) {
+          this.ll.buildRet(this.ll.constInt(this.ll.i32Ty(), 0, false));
+          break;
+        }
+        if (k.value < 0 || this.retTy.kind === TY.Void) {
+          this.ll.buildRetVoid();
+          break;
+        }
+        const raw = this.loadRawSlot(this.wLocals[k.value]);
+        const conv = this.convert(raw, this.retTy, term.span);
+        const ls = valLeaves(conv);
+        if (ls.length === 0) {
+          this.ll.buildRetVoid();
+        } else if (ls.length === 1) {
+          this.ll.buildRet(ls[0]);
+        } else {
+          const stTy = this.ll.structTy(this.leafTypes(this.retTy), false);
+          let agg = this.ll.undef(stTy);
+          agg = this.ll.buildInsertValue(agg, ls[0], 0, "r0");
+          agg = this.ll.buildInsertValue(agg, ls[1], 1, "r1");
+          this.ll.buildRet(agg);
+        }
+        break;
+      }
+      case MTK.Unreachable:
+        this.ll.buildUnreachable();
+        break;
+      default:
+        throw failCG(term.span, `Stage 5a terminator kind unsupported: ${k.kind}`);
+    }
+  }
+
+  emitCallWithArgs(info: FnInfo, args: MirCallArg[], span: Span): TVal {
+    const llvmArgs: ptr<void>[] = [];
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i];
+      if (a.kind === CAK.Spread) {
+        throw failCG(span, "Stage 5a spread call arg unsupported");
+      }
+      const val = this.loadRawSlot(this.wLocals[a.local]);
+      const targetTy = i < info.paramTys.length ? info.paramTys[i] : val.ty;
+      const conv = this.convert(val, targetTy, span);
+      for (const leaf of valLeaves(conv)) {
+        llvmArgs.push(leaf);
+      }
+    }
+    if (!info.isNative) {
+      this.framePush(info.name, span);
+    }
+    const rname = info.retTy.kind === TY.Void ? "" : `c${this.tmpCounter++}`;
+    const res = this.ll.buildCall(info.fnTy, info.llvmFn, llvmArgs, rname);
+    if (!info.isNative) {
+      this.framePop();
+    }
+    const lts = this.leafTypes(info.retTy);
+    if (lts.length === 0) { return tvVoid(info.retTy); }
+    if (lts.length === 1) { return isHeapType(info.retTy) ? tvHeap(info.retTy, res) : tvScalar(info.retTy, res); }
+    const l0 = this.ll.buildExtractValue(res, 0, "e0");
+    const l1 = this.ll.buildExtractValue(res, 1, "e1");
+    if (info.retTy.kind === TY.StringView) { return tvStr(info.retTy, l0, l1); }
+    return tvPair(info.retTy, l0, l1);
+  }
+
+  emitOp(op: MirOp, dstTy: Ty, span: Span): TVal {
+    switch (op.kind) {
+      case OP.ConstInt: {
+        const it = isInt(dstTy) ? this.scalarLlvmTy(dstTy) : this.ll.i64Ty();
+        const ty = isInt(dstTy) ? dstTy : tySimple(TY.IntLit);
+        const v = this.ll.constIntFromStr(it, op.s1, 10);
+        return tvScalar(ty, v);
+      }
+      case OP.ConstFloat: {
+        const ft = dstTy.kind === TY.Float32 ? this.ll.f32Ty() : this.ll.f64Ty();
+        const ty = dstTy.kind === TY.Float32 ? dstTy : tySimple(TY.Float64);
+        return tvScalar(ty, this.ll.constReal(ft, op.f));
+      }
+      case OP.ConstBool:
+        return tvScalar(tySimple(TY.Bool), this.ll.constInt(this.ll.i8Ty(), op.flag ? 1 : 0, false));
+      case OP.ConstNull:
+        return tvScalar(tySimple(TY.Null), this.ll.constNull(this.ll.ptrTy()));
+      case OP.ConstString:
+        return tvHeap(tySimple(TY.String), this.stringLiteral(op.s1));
+      case OP.Zero:
+        return this.zeroVal(dstTy);
+      case OP.Copy:
+        return this.loadCopySlot(this.wLocals[op.a]);
+      case OP.RawLoad:
+        return this.loadRawSlot(this.wLocals[op.a]);
+      case OP.LoadGlobal: {
+        const g = this.globals.get(op.s1);
+        if (g === null) { throw failCG(span, `unknown global ${op.s1}`); }
+        return this.loadCopySlot(g);
+      }
+      case OP.RawLoadGlobal: {
+        const g = this.globals.get(op.s1);
+        if (g === null) { throw failCG(span, `unknown global ${op.s1}`); }
+        return this.loadRawSlot(g);
+      }
+      case OP.Convert:
+      case OP.AdjustStatic: {
+        const src = this.loadRawSlot(this.wLocals[op.a]);
+        const target = op.ty ?? dstTy;
+        return this.convert(src, target, span);
+      }
+      case OP.NullablePresent: {
+        const src = this.loadRawSlot(this.wLocals[op.a]);
+        const p = this.nullablePresent(src, span);
+        return tvScalar(tySimple(TY.Bool), this.ll.buildZExt(p, this.ll.i8Ty(), "bool"));
+      }
+      case OP.UnwrapNullable: {
+        const src = this.loadRawSlot(this.wLocals[op.a]);
+        const inner = op.ty ?? dstTy;
+        return this.unwrapNullable(src, inner);
+      }
+      case OP.UnwrapLiteralUnion: {
+        const src = this.loadRawSlot(this.wLocals[op.a]);
+        const target = op.ty ?? dstTy;
+        return this.convert(src, target, span);
+      }
+      case OP.Binary: {
+        const l = this.loadRawSlot(this.wLocals[op.a]);
+        const r = this.loadRawSlot(this.wLocals[op.b]);
+        return this.emitBinary(op.op2, l, r, span);
+      }
+      case OP.Unary: {
+        const arg = this.loadRawSlot(this.wLocals[op.a]);
+        return this.emitUnary(op.op2, arg, span);
+      }
+      case OP.ToString: {
+        const arg = this.loadRawSlot(this.wLocals[op.a]);
+        return this.emitToString(arg, span);
+      }
+      case OP.StrConcat: {
+        const l = this.loadRawSlot(this.wLocals[op.a]);
+        const r = this.loadRawSlot(this.wLocals[op.b]);
+        const lb = this.strBytes(l, span);
+        const rb = this.strBytes(r, span);
+        const pt = this.ll.ptrTy();
+        const i64t = this.ll.i64Ty();
+        const obj = this.callRuntime("eris_str_concat", pt, [pt, i64t, pt, i64t], [lb[0], lb[1], rb[0], rb[1]]);
+        return tvHeap(tySimple(TY.String), obj);
+      }
+      case OP.StrAppendLocal: {
+        const slot = this.wLocals[op.a];
+        const r = this.loadRawSlot(this.wLocals[op.b]);
+        const rb = this.strBytes(r, span);
+        const old = this.loadRawSlot(slot);
+        const pt = this.ll.ptrTy();
+        const i64t = this.ll.i64Ty();
+        const out = this.callRuntime("eris_str_append", pt, [pt, pt, i64t], [old.v0, rb[0], rb[1]]);
+        this.storeRawSlot(slot, tvHeap(slot.ty, out));
+        return tvVoid(tySimple(TY.Void));
+      }
+      case OP.StrAppendGlobal: {
+        const g = this.globals.get(op.s1);
+        if (g === null) { throw failCG(span, `unknown global ${op.s1}`); }
+        const r = this.loadRawSlot(this.wLocals[op.a]);
+        const rb = this.strBytes(r, span);
+        const old = this.loadRawSlot(g);
+        const pt = this.ll.ptrTy();
+        const i64t = this.ll.i64Ty();
+        const out = this.callRuntime("eris_str_append", pt, [pt, pt, i64t], [old.v0, rb[0], rb[1]]);
+        this.storeRawSlot(g, tvHeap(g.ty, out));
+        return tvVoid(tySimple(TY.Void));
+      }
+      case OP.Bump: {
+        const v = this.loadRawSlot(this.wLocals[op.a]);
+        if (isFloat(v.ty)) {
+          const ft = this.scalarLlvmTy(v.ty);
+          return tvScalar(v.ty, this.ll.buildFAdd(v.v0, this.ll.constReal(ft, op.num), "fbump"));
+        }
+        const one = this.ll.constInt(this.scalarLlvmTy(v.ty), op.num, true);
+        return tvScalar(v.ty, this.emitIntMath(BOP.Add, v.v0, one, v.ty, span));
+      }
+      case OP.Compound: {
+        const l = this.loadRawSlot(this.wLocals[op.a]);
+        const r = this.loadRawSlot(this.wLocals[op.b]);
+        let binop = BOP.Add;
+        switch (op.op2) {
+          case AOP.AddAssign: binop = BOP.Add; break;
+          case AOP.SubtractAssign: binop = BOP.Subtract; break;
+          case AOP.MultiplyAssign: binop = BOP.Multiply; break;
+          case AOP.DivideAssign: binop = BOP.Divide; break;
+          case AOP.RemainderAssign: binop = BOP.Remainder; break;
+          case AOP.ExponentAssign: binop = BOP.Exponent; break;
+          case AOP.BitAndAssign: binop = BOP.BitAnd; break;
+          case AOP.BitOrAssign: binop = BOP.BitOr; break;
+          case AOP.BitXorAssign: binop = BOP.BitXor; break;
+          case AOP.ShiftLeftAssign: binop = BOP.ShiftLeft; break;
+          case AOP.ShiftRightAssign: binop = BOP.ShiftRight; break;
+          case AOP.UnsignedShiftRightAssign: binop = BOP.UnsignedShiftRight; break;
+          default: throw failCG(span, `Stage 5a compound op unsupported: ${op.op2}`);
+        }
+        const res = this.emitBinary(binop, l, r, span);
+        const target = op.ty ?? dstTy;
+        return this.convert(res, target, span);
+      }
+      case OP.ValuesEqual: {
+        const l = this.loadRawSlot(this.wLocals[op.a]);
+        const r = this.loadRawSlot(this.wLocals[op.b]);
+        return this.emitBinary(BOP.StrictEqual, l, r, span);
+      }
+      case OP.ConsoleBegin:
+        this.callRuntime("eris_print_set_stream", null, [this.ll.i8Ty()], [this.ll.constInt(this.ll.i8Ty(), op.flag ? 1 : 0, false)]);
+        return tvVoid(tySimple(TY.Void));
+      case OP.ConsoleSpace:
+        this.callRuntime("eris_print_space", null, [], []);
+        return tvVoid(tySimple(TY.Void));
+      case OP.ConsolePrint: {
+        const arg = this.loadRawSlot(this.wLocals[op.a]);
+        this.emitConsolePrint(arg, span);
+        return tvVoid(tySimple(TY.Void));
+      }
+      case OP.ConsoleEnd:
+        this.callRuntime("eris_print_newline", null, [], []);
+        return tvVoid(tySimple(TY.Void));
+      case OP.CallPlain: {
+        const info = this.declareFn(op.num);
+        return this.emitCallWithArgs(info, op.args, span);
+      }
+      case OP.CallNative: {
+        const sym = op.s1;
+        const paramTys: ptr<void>[] = [];
+        const callArgs: ptr<void>[] = [];
+        for (const a of op.args) {
+          const val = this.loadRawSlot(this.wLocals[a.local]);
+          for (const lf of valLeaves(val)) {
+            paramTys.push(this.ll.typeOf(lf));
+            callArgs.push(lf);
+          }
+        }
+        const retLeaves = this.leafTypes(dstTy);
+        const retLl = retLeaves.length === 1 ? retLeaves[0] : null;
+        const res = this.callRuntime(sym, retLl, paramTys, callArgs);
+        if (retLeaves.length === 0) { return tvVoid(dstTy); }
+        return isHeapType(dstTy) ? tvHeap(dstTy, res) : tvScalar(dstTy, res);
+      }
+      case OP.New: {
+        const cl = this.ensureClassLayout(op.s1, span);
+        const pt = this.ll.ptrTy();
+        const obj = this.callRuntime("eris_struct_new", pt, [pt], [cl.descGlobal]);
+        const ctor = cl.ctorFn;
+        if (ctor !== null) {
+          const llvmArgs: ptr<void>[] = [obj];
+          for (let i = 0; i < op.args.length; i++) {
+            const val = this.loadRawSlot(this.wLocals[op.args[i].local]);
+            const tTy = i + 1 < ctor.paramTys.length ? ctor.paramTys[i + 1] : val.ty;
+            const conv = this.convert(val, tTy, span);
+            for (const lf of valLeaves(conv)) {
+              llvmArgs.push(lf);
+            }
+          }
+          this.framePush(ctor.name, span);
+          this.ll.buildCall(ctor.fnTy, ctor.llvmFn, llvmArgs, "");
+          this.framePop();
+        }
+        const ty = new Ty(TY.Named);
+        ty.name = op.s1;
+        return tvHeap(ty, obj);
+      }
+      case OP.MemberGet: {
+        const obj = this.loadRawSlot(this.wLocals[op.a]);
+        const prop = op.prop;
+        if (prop === null || prop.kind !== PRK.Named) {
+          throw failCG(span, "Stage 5a member_get supports named class fields only");
+        }
+        if (obj.ty.kind === TY.Named) {
+          const fl = this.fieldLayout(obj.ty.name, prop.name, span);
+          const p = this.gepBytes(obj.v0, fl.offset, "fld");
+          const lts = this.leafTypes(fl.ty);
+          const val = this.ll.buildLoad(lts[0], p, "fval");
+          const res = isHeapType(fl.ty) ? tvHeap(fl.ty, val) : tvScalar(fl.ty, val);
+          this.retainVal(res);
+          return res;
+        }
+        throw failCG(span, `Stage 5a member_get unsupported for ${typeToString(obj.ty)}.${prop.name}`);
+      }
+      case OP.LoadNamedField: {
+        const obj = this.loadRawSlot(this.wLocals[op.a]);
+        const fl = this.fieldLayout(obj.ty.name, op.s1, span);
+        const p = this.gepBytes(obj.v0, fl.offset, "fld");
+        const lts = this.leafTypes(fl.ty);
+        const val = this.ll.buildLoad(lts[0], p, "fval");
+        return isHeapType(fl.ty) ? tvHeap(fl.ty, val) : tvScalar(fl.ty, val);
+      }
+      case OP.StoreNamedField: {
+        const obj = this.loadRawSlot(this.wLocals[op.a]);
+        const val = this.loadRawSlot(this.wLocals[op.b]);
+        const fl = this.fieldLayout(obj.ty.name, op.s1, span);
+        const p = this.gepBytes(obj.v0, fl.offset, "fld");
+        const conv = this.convert(val, fl.ty, span);
+        if (isHeapOwning(fl.ty)) {
+          const old = this.ll.buildLoad(this.ll.ptrTy(), p, "old");
+          this.ll.buildStore(conv.v0, p);
+          this.callRelease(old);
+        } else {
+          this.ll.buildStore(conv.v0, p);
+        }
+        return tvVoid(tySimple(TY.Void));
+      }
+      case OP.GenFnBody: {
+        const info = this.declareFn(op.num);
+        const decl = this.mir.fnDecls[op.num];
+        const bIdx = decl.body;
+        if (bIdx !== null) {
+          this.emitMirBody(bIdx, info);
+        }
+        return tvVoid(tySimple(TY.Void));
+      }
+      case OP.DeclareFn: {
+        this.declareFn(op.num);
+        return tvVoid(tySimple(TY.Void));
+      }
+      case OP.GenClassBodies: {
+        if (!this.wClassesDone.has(op.s1)) {
+          this.wClassesDone.add(op.s1);
+          const cl = this.ensureClassLayout(op.s1, span);
+          const ctor = cl.ctorFn;
+          if (ctor !== null && cl.ctorBody >= 0) {
+            this.emitMirBody(cl.ctorBody, ctor);
+          }
+        }
+        return tvVoid(tySimple(TY.Void));
+      }
+      default:
+        throw failCG(span, `Stage 5a op unsupported: OP#${op.kind}`);
+    }
+  }
+}
+
+export function compileToIr(mir: MirProgram, moduleName: string, opts: CompileOptions): string {
+  const ll = new Llvm(moduleName);
+  try {
+    const cg = new Codegen(ll, mir, moduleName, opts);
+    cg.generate();
+    const err = ll.verifyModule();
+    if (err !== null) {
+      throw new Error(`LLVM verification failed: ${err}\n${ll.printModule()}`);
+    }
+    return ll.printModule();
+  } finally {
+    ll.dispose();
+  }
+}
+
+export function compileToObject(mir: MirProgram, moduleName: string, outPath: string, opts: CompileOptions): void {
+  const ll = new Llvm(moduleName);
+  try {
+    const cg = new Codegen(ll, mir, moduleName, opts);
+    cg.generate();
+    const verr = ll.verifyModule();
+    if (verr !== null) {
+      throw new Error(`LLVM verification failed: ${verr}`);
+    }
+    const eerr = ll.emitObject(outPath, opts.optLevel, opts.targetTriple);
+    if (eerr !== null) {
+      throw new Error(`LLVM emit object failed: ${eerr}`);
+    }
+  } finally {
+    ll.dispose();
+  }
+}

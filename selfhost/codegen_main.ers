@@ -1,0 +1,92 @@
+// selfhost/codegen_main.ers — Phase 11 Stage 5 driver.
+// Usage:
+//   codegen_main <input.ers> <out.o> [--release] [--ir] [--run <out_bin>]
+
+import { readFileSync } from "std:fs";
+import { writeStdout, writeStderr } from "std:io";
+import { args, exit, spawnSync, runSync } from "std:process";
+import { parse } from "./parser.ers";
+import { checkWithOutput } from "./checker.ers";
+import { lowerProgramRaw } from "./mir_lower.ers";
+import { markShared, transformProgram } from "./mir_async_lower.ers";
+import { optimizeProgram } from "./mir_rc_opt.ers";
+import { CompileOptions, compileToIr, compileToObject } from "./codegen.ers";
+
+function main(): void {
+  if (args.length < 2) {
+    writeStderr("usage: codegen_main <input.ers> <out.o> [--release] [--ir] [--run <out_bin>]\n");
+    exit(2);
+  }
+  const inputPath = args[0];
+  const outPath = args[1];
+  let release = false;
+  let emitIr = false;
+  let runBin = "";
+  for (let i = 2; i < args.length; i++) {
+    const a = args[i];
+    if (a === "--release") {
+      release = true;
+    } else if (a === "--ir") {
+      emitIr = true;
+    } else if (a === "--run" && i + 1 < args.length) {
+      i++;
+      runBin = args[i];
+    }
+  }
+
+  const source = readFileSync(inputPath);
+  const [program, parseErrs] = parse(source);
+  if (parseErrs.length > 0 || program === null) {
+    writeStderr(`parse failed (${parseErrs.length} errors)\n`);
+    for (const e of parseErrs) {
+      writeStderr(`${inputPath}:${e.span.line}:${e.span.col}: ${e.code}: ${e.message}\n`);
+    }
+    exit(1);
+  }
+  const checkOut = checkWithOutput(program);
+  if (checkOut.errors.length > 0) {
+    writeStderr(`check failed (${checkOut.errors.length} errors)\n`);
+    for (const e of checkOut.errors) {
+      writeStderr(`${inputPath}:${e.span.line}:${e.span.col}: ${e.code}: ${e.message}\n`);
+    }
+    exit(1);
+  }
+  const [mir, mirErrs] = lowerProgramRaw(program, checkOut);
+  if (mirErrs.length > 0 || mir === null) {
+    writeStderr(`MIR lower failed (${mirErrs.length} errors)\n`);
+    for (const e of mirErrs) {
+      writeStderr(`${inputPath}:${e.span.line}:${e.span.col}: ${e.message}\n`);
+    }
+    exit(1);
+  }
+  markShared(mir);
+  transformProgram(mir);
+  optimizeProgram(mir);
+
+  const opts = new CompileOptions(!release, release ? 2 : 0, "");
+  try {
+    if (emitIr) {
+      writeStdout(compileToIr(mir, inputPath, opts));
+      return;
+    }
+    compileToObject(mir, inputPath, outPath, opts);
+  } catch (e) {
+    writeStderr(`${e.message}\n`);
+    exit(1);
+  }
+
+  if (runBin.length > 0) {
+    const rtLib = release
+      ? "runtime/target/release/liberis_runtime.a"
+      : "runtime/target/debug/liberis_runtime.a";
+    const linkRes = spawnSync("cc", [outPath, rtLib, "-lm", "-lpthread", "-ldl", "-o", runBin]);
+    if (linkRes.status !== 0) {
+      writeStderr(`link failed:\n${linkRes.stderr}\n`);
+      exit(1);
+    }
+    const rc = runSync(runBin, []);
+    exit(rc);
+  }
+}
+
+main();
