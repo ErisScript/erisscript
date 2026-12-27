@@ -1,7 +1,7 @@
 //! Canonical MIR dump for the Phase 11 Stage 4 differential
 //! harness.
 //!
-//! Usage: `mirdump <file> <display-name>`
+//! Usage: `mirdump <file> <display-name> [full]`
 //!
 //! Parses `<file>` with the Rust parser; on parse failure prints
 //! the same `ERRORS <n>` block the parser's `astdump` example uses.
@@ -9,8 +9,10 @@
 //! canonical error lines (the real pipeline never lowers a program
 //! with check errors). Otherwise lowers with `lower_program_raw`
 //! (the lowerer proper, before the `async_lower` / `rc_opt`
-//! program passes — those are ported as separate sub-stages) and
-//! prints `MirProgram::dump()` verbatim; on lowering failure
+//! program passes) and prints `MirProgram::dump()` verbatim; with
+//! the `full` argument it lowers with `lower_program` instead —
+//! the whole pipeline the CLI's `eris build --dump-mir` runs,
+//! passes included (Stages 4c/4d's gate). On lowering failure
 //! prints `MIRERRORS <n>` plus canonical error lines.
 //!
 //! The ErisScript port's harness driver
@@ -150,10 +152,11 @@ fn mir_error_line(err: &MirError, display: &str, source: &str) -> String {
 
 fn main() {
     let argv: Vec<String> = std::env::args().collect();
-    if argv.len() != 3 {
-        eprintln!("usage: mirdump <file> <display-name>");
+    if argv.len() != 3 && !(argv.len() == 4 && argv[3] == "full") {
+        eprintln!("usage: mirdump <file> <display-name> [full]");
         std::process::exit(2);
     }
+    let full = argv.len() == 4;
     let source = std::fs::read_to_string(&argv[1]).expect("cannot read input file");
     let display = &argv[2];
     match eris_parser::parse(&source) {
@@ -166,7 +169,12 @@ fn main() {
                 }
                 return;
             }
-            match eris_mir::lower_program_raw(&program, &output) {
+            let lowered = if full {
+                eris_mir::lower_program(&program, &output)
+            } else {
+                eris_mir::lower_program_raw(&program, &output)
+            };
+            match lowered {
                 Ok(mir) => {
                     print!("{}", mir.dump());
                 }
