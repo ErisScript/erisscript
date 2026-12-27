@@ -7780,6 +7780,27 @@ pub fn lower_program(
     program: &Program,
     check: &CheckOutput,
 ) -> Result<MirProgram, Vec<MirError>> {
+    let mut program = lower_program_raw(program, check)?;
+    // Phase 8: mark task-shared globals/statics, then rewrite every
+    // async body into its resumable (split-at-await) form.
+    crate::async_lower::mark_shared(&mut program);
+    crate::async_lower::transform_program(&mut program).map_err(|e| vec![e])?;
+    // Phase 10: retain/release elision over the finished MIR.
+    crate::rc_opt::optimize_program(&mut program);
+    Ok(program)
+}
+
+/// The lowering proper, without the program-wide passes
+/// (`async_lower`, `rc_opt`) that `lower_program` applies on top.
+/// Exposed for the Phase 11 self-host differential harness, whose
+/// Rust-side dump tool prints the raw lowerer output so it can be
+/// compared byte-for-byte with the ErisScript port of the lowerer
+/// (the passes are ported as their own sub-stages). Harness tooling
+/// only; production callers use `lower_program`.
+pub fn lower_program_raw(
+    program: &Program,
+    check: &CheckOutput,
+) -> Result<MirProgram, Vec<MirError>> {
     let mut l = Lowerer::new(program, check);
     l.transcribe();
     // Globals: top-level identifier-pattern variables.
@@ -7914,7 +7935,7 @@ pub fn lower_program(
         .enumerate()
         .map(|(i, b)| (b.span.start, i))
         .collect();
-    let mut program = MirProgram {
+    let program = MirProgram {
         span: program.span,
         bodies,
         body_by_span,
@@ -7930,11 +7951,5 @@ pub fn lower_program(
         c_functions: l.c_functions.clone(),
         value_types: l.value_types.clone(),
     };
-    // Phase 8: mark task-shared globals/statics, then rewrite every
-    // async body into its resumable (split-at-await) form.
-    crate::async_lower::mark_shared(&mut program);
-    crate::async_lower::transform_program(&mut program).map_err(|e| vec![e])?;
-    // Phase 10: retain/release elision over the finished MIR.
-    crate::rc_opt::optimize_program(&mut program);
     Ok(program)
 }

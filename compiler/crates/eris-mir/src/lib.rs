@@ -49,6 +49,7 @@ pub mod rc_opt;
 pub mod types;
 
 pub use lower::lower_program;
+pub use lower::lower_program_raw;
 
 pub type LocalId = usize;
 pub type BlockId = usize;
