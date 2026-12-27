@@ -1339,22 +1339,31 @@ class Codegen {
     }
     if (val.ty.kind === TY.Array) {
       const et = innerOf(val.ty);
-      const [lb, ll] = this.stringLiteralBytes("[");
-      const [rb, rl] = this.stringLiteralBytes("]");
+      const [eb, el] = this.stringLiteralBytes("[]");
+      const [lb, ll] = this.stringLiteralBytes("[ ");
+      const [rb, rl] = this.stringLiteralBytes(" ]");
       const [cb, cl] = this.stringLiteralBytes(", ");
-      this.callRuntime("eris_print_str", null, [pt, i64t], [lb, ll]);
       const len = this.loadU64At(val.v0, ARR_LEN_OFF);
-      const idxSlot = this.entryAlloca(i64t, "pa.i");
-      this.ll.buildStore(this.ll.constInt(i64t, 0, false), idxSlot);
+      const emptyBB = this.ll.appendBB(this.currentFn, `pa.em${this.bbCounter++}`);
+      const nonEmptyBB = this.ll.appendBB(this.currentFn, `pa.ne${this.bbCounter++}`);
       const condBB = this.ll.appendBB(this.currentFn, `pa.c${this.bbCounter++}`);
       const bodyBB = this.ll.appendBB(this.currentFn, `pa.b${this.bbCounter++}`);
       const sepBB = this.ll.appendBB(this.currentFn, `pa.sp${this.bbCounter++}`);
       const itemBB = this.ll.appendBB(this.currentFn, `pa.it${this.bbCounter++}`);
+      const closeBB = this.ll.appendBB(this.currentFn, `pa.cl${this.bbCounter++}`);
       const endBB = this.ll.appendBB(this.currentFn, `pa.e${this.bbCounter++}`);
+      this.ll.buildCondBr(this.ll.buildICmp(ICMP_EQ, len, this.ll.constInt(i64t, 0, false), "pa.z"), emptyBB, nonEmptyBB);
+      this.ll.positionAtEnd(emptyBB);
+      this.callRuntime("eris_print_str", null, [pt, i64t], [eb, el]);
+      this.ll.buildBr(endBB);
+      this.ll.positionAtEnd(nonEmptyBB);
+      this.callRuntime("eris_print_str", null, [pt, i64t], [lb, ll]);
+      const idxSlot = this.entryAlloca(i64t, "pa.i");
+      this.ll.buildStore(this.ll.constInt(i64t, 0, false), idxSlot);
       this.ll.buildBr(condBB);
       this.ll.positionAtEnd(condBB);
       const i = this.ll.buildLoad(i64t, idxSlot, "i");
-      this.ll.buildCondBr(this.ll.buildICmp(ICMP_SLT, i, len, "pa.has"), bodyBB, endBB);
+      this.ll.buildCondBr(this.ll.buildICmp(ICMP_SLT, i, len, "pa.has"), bodyBB, closeBB);
       this.ll.positionAtEnd(bodyBB);
       this.ll.buildCondBr(this.ll.buildICmp(ICMP_SGT, i, this.ll.constInt(i64t, 0, false), "pa.gt0"), sepBB, itemBB);
       this.ll.positionAtEnd(sepBB);
@@ -1366,8 +1375,10 @@ class Codegen {
       this.emitConsolePrint(ev, span);
       this.ll.buildStore(this.ll.buildAdd(i, this.ll.constInt(i64t, 1, false), "i1"), idxSlot);
       this.ll.buildBr(condBB);
-      this.ll.positionAtEnd(endBB);
+      this.ll.positionAtEnd(closeBB);
       this.callRuntime("eris_print_str", null, [pt, i64t], [rb, rl]);
+      this.ll.buildBr(endBB);
+      this.ll.positionAtEnd(endBB);
       return;
     }
     throw failCG(span, `Stage 5a console.print unsupported for ${typeToString(val.ty)}`);
@@ -1714,6 +1725,26 @@ class Codegen {
         this.storeRawSlot(slot, this.zeroVal(slot.ty));
         break;
       }
+      case MSK.StrCharIterNext: {
+        const srcV = this.loadRawSlot(this.wLocals[k.src]);
+        const posV = this.convert(this.loadRawSlot(this.wLocals[k.pos]), tySimple(TY.Int64), st.span);
+        const [sp, sl] = this.strBytes(srcV, st.span);
+        const cpSlot = this.wLocals[k.cp];
+        const nextSlot = this.wLocals[k.next];
+        const okSlot = this.wLocals[k.ok];
+        const i64t = this.ll.i64Ty();
+        const i8t = this.ll.i8Ty();
+        const pt = this.ll.ptrTy();
+        const ok = this.callRuntime("eris_str_char_iter", i8t, [pt, i64t, i64t, pt, pt], [sp, sl, posV.v0, cpSlot.slots[0], nextSlot.slots[0]]);
+        this.ll.buildStore(ok, okSlot.slots[0]);
+        break;
+      }
+      case MSK.GuardObj:
+      case MSK.GuardCell:
+      case MSK.GuardGlobal:
+      case MSK.GuardStatic:
+      case MSK.Unguard:
+        break;
       default:
         throw failCG(st.span, `Stage 5a stmt kind unsupported: ${k.kind}`);
     }
@@ -2245,6 +2276,15 @@ class Codegen {
       }
       throw failCG(span, `Stage 5a string method unsupported: ${name}`);
     }
+    if (obj.ty.kind === TY.Char32) {
+      if (name === "codePoint") {
+        return tvScalar(tySimple(TY.Int64), this.ll.buildZExt(obj.v0, i64t, "cp64"));
+      }
+      if (name === "toString") {
+        const cp64 = this.ll.buildZExt(obj.v0, i64t, "cp64");
+        return tvHeap(tySimple(TY.String), this.callRuntime("eris_str_from_code_point", pt, [i64t], [cp64]));
+      }
+    }
     if ((isInt(obj.ty) || isFloat(obj.ty) || obj.ty.kind === TY.Bool || obj.ty.kind === TY.BoolLit) && name === "toString") {
       return this.emitToString(obj, span);
     }
@@ -2520,6 +2560,13 @@ class Codegen {
         const ep = this.arrayElemPtr(arr.v0, idx, et);
         this.storeElementAt(et, ep, val, op.flag, span);
         return tvVoid(tySimple(TY.Void));
+      }
+      case OP.StringCall: {
+        if (op.s1 === "fromCodePoint" || op.s1 === "fromCharCode") {
+          const cpVal = this.convert(this.loadRawSlot(this.wLocals[op.plainArgs[0]]), tySimple(TY.Int64), span).v0;
+          return tvHeap(tySimple(TY.String), this.callRuntime("eris_str_from_code_point", this.ll.ptrTy(), [this.ll.i64Ty()], [cpVal]));
+        }
+        throw failCG(span, `Stage 5a String.${op.s1} unsupported`);
       }
       case OP.CallMember: {
         const obj = this.loadRawSlot(this.wLocals[op.a]);
