@@ -118,3 +118,7 @@ export function extname(path: string): string {
   }
   return base.slice(dot);
 }
+
+// Resolve symlinks and relative segments to an absolute canonical path,
+// or `null` when the path does not exist or cannot be resolved.
+export declare function canonicalize(path: string): string?;

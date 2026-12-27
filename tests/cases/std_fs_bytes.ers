@@ -1,0 +1,17 @@
+import { writeFileBytes, readFileBytes, removeSync, existsSync } from "std:fs";
+
+const tmp = "/tmp/eris_std_fs_bytes_test.bin";
+const data: uint8[] = [0, 1, 65, 127, 128, 254, 255, 0, 42];
+writeFileBytes(tmp, data);
+const readBack = readFileBytes(tmp);
+console.log(readBack.length);
+console.log(readBack[0] + 0, readBack[2] + 0, readBack[4] + 0, readBack[5] + 0, readBack[6] + 0, readBack[8] + 0);
+
+const emptyTmp = "/tmp/eris_std_fs_bytes_empty.bin";
+const emptyData: uint8[] = [];
+writeFileBytes(emptyTmp, emptyData);
+console.log(readFileBytes(emptyTmp).length);
+
+removeSync(tmp);
+removeSync(emptyTmp);
+console.log(existsSync(tmp), existsSync(emptyTmp));

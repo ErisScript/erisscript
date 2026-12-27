@@ -105,7 +105,7 @@ runtime rewrite.
 
 ### B-1.
 
-**現況（2026-12-27）**: 未解消（Stage 7 CLI 移植の前提） Child-process execution in `std:process`
+**現況（2026-12-27）**: ✅ 解消（Stage 0）: `std:process` に `spawnSync` / `runSync` / `SpawnResult` を追加（`eris_std_process_spawn_sync`） Child-process execution in `std:process`
 The CLI shells out in five places: runtime auto-build via `cargo`
 (`eris-cli/src/main.rs:1436`), linker `--version` probe with captured
 output (`:1542`), the actual link via `ld.lld`/`cc` with status check
@@ -120,7 +120,7 @@ stdout/stderr (for probes). Blocks: CLI stage.
 
 ### B-2.
 
-**現況（2026-12-27）**: 未解消（Stage 7 の前提） Binary file IO in `std:fs`
+**現況（2026-12-27）**: ✅ 解消（Stage 0）: `std:fs` に `readFileBytes` / `writeFileBytes` を追加（`eris_std_fs_read_bytes` / `eris_std_fs_write_bytes`） Binary file IO in `std:fs`
 `std:fs` is text-first: `readFileSync` returns a UTF-8 `string` and
 throws on non-UTF-8 content (`std/fs.ers` header). The pkg tool hashes
 raw file bytes (`eris-cli/src/pkg.rs:136`) and copies built binaries
@@ -134,7 +134,7 @@ stage (and pairs with A-1).
 
 ### B-3.
 
-**現況（2026-12-27）**: 未解消（Stage 7 の前提） Path canonicalization in `std:path`
+**現況（2026-12-27）**: ✅ 解消（Stage 0）: `std:path` に `canonicalize(path): string?` を追加（`eris_std_path_canonicalize`） Path canonicalization in `std:path`
 The CLI canonicalizes paths to identity-compare files
 (`eris-cli/src/main.rs:255, 451`; `pkg.rs:305, 409` use
 `Path::canonicalize`). `std/path.ers` is pure string manipulation

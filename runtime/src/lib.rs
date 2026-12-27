@@ -3374,6 +3374,49 @@ pub unsafe extern "C" fn eris_std_fs_write(path: *const u8, data: *const u8) {
     }
 }
 
+/// Read raw bytes of `path` as a `uint8[]` (Phase 11, gap B-2).
+#[no_mangle]
+pub unsafe extern "C" fn eris_std_fs_read_bytes(path: *const u8) -> *mut u8 {
+    let path = unsafe { arg_str(path) };
+    match std::fs::read(&path) {
+        Ok(bytes) => {
+            let arr = unsafe { eris_array_new(1, EK_U8) };
+            for byte in &bytes {
+                unsafe { array_push_fresh(arr, byte) };
+            }
+            arr
+        }
+        Err(e) => unsafe { throw_io("failed to read file", &path, &e) },
+    }
+}
+
+/// Write a `uint8[]` as raw bytes to `path` (Phase 11, gap B-2).
+#[no_mangle]
+pub unsafe extern "C" fn eris_std_fs_write_bytes(path: *const u8, bytes: *const u8) {
+    let path = unsafe { arg_str(path) };
+    let len = unsafe { read_u64(bytes, ARR_LEN) } as usize;
+    let data = unsafe { read_ptr(bytes, ARR_DATA) };
+    let raw: &[u8] = if len == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(data, len) }
+    };
+    if let Err(e) = std::fs::write(&path, raw) {
+        unsafe { throw_io("failed to write file", &path, &e) }
+    }
+}
+
+/// Canonicalize `path` (resolve symlinks, `.`, `..`, make absolute),
+/// returning null when it does not exist or cannot be resolved (gap B-3).
+#[no_mangle]
+pub unsafe extern "C" fn eris_std_path_canonicalize(path: *const u8) -> *mut u8 {
+    let path = unsafe { arg_str(path) };
+    match std::fs::canonicalize(&path) {
+        Ok(canon) => unsafe { string_from_str(&canon.to_string_lossy()) },
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn eris_std_fs_append(path: *const u8, data: *const u8) {
     let path = unsafe { arg_str(path) };
@@ -3638,6 +3681,67 @@ pub extern "C" fn eris_std_process_exit(code: i64) -> ! {
 #[no_mangle]
 pub extern "C" fn eris_std_process_pid() -> i64 {
     std::process::id() as i64
+}
+
+unsafe fn read_string_array(arr: *const u8) -> Vec<String> {
+    let len = unsafe { read_u64(arr, ARR_LEN) } as usize;
+    let data = unsafe { read_ptr(arr, ARR_DATA) } as *const *const u8;
+    let mut out = Vec::with_capacity(len);
+    for i in 0..len {
+        let elem = unsafe { *data.add(i) };
+        out.push(unsafe { arg_str(elem) });
+    }
+    out
+}
+
+/// Spawn a child process synchronously (Phase 11, gap B-1).
+/// Returns `[status, stdout, stderr]`; throws on spawn failure.
+#[no_mangle]
+pub unsafe extern "C" fn eris_std_process_spawn_sync(
+    program: *const u8,
+    argv: *const u8,
+    cwd: *const u8,
+    env_pairs: *const u8,
+    inherit_stdio: u8,
+) -> *mut u8 {
+    let program = unsafe { arg_str(program) };
+    let args = unsafe { read_string_array(argv) };
+    let cwd = unsafe { arg_str(cwd) };
+    let envs = unsafe { read_string_array(env_pairs) };
+
+    let mut cmd = std::process::Command::new(&program);
+    cmd.args(&args);
+    if !cwd.is_empty() {
+        cmd.current_dir(&cwd);
+    }
+    for pair in &envs {
+        if let Some((k, v)) = pair.split_once('=') {
+            cmd.env(k, v);
+        }
+    }
+    if inherit_stdio != 0 {
+        match cmd.status() {
+            Ok(status) => {
+                let code = status.code().unwrap_or(-1);
+                unsafe { string_array(&[code.to_string(), String::new(), String::new()]) }
+            }
+            Err(e) => unsafe {
+                throw_message(&format!("failed to spawn process '{program}': {e}"))
+            },
+        }
+    } else {
+        match cmd.output() {
+            Ok(output) => {
+                let code = output.status.code().unwrap_or(-1);
+                let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+                let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+                unsafe { string_array(&[code.to_string(), stdout, stderr]) }
+            }
+            Err(e) => unsafe {
+                throw_message(&format!("failed to spawn process '{program}': {e}"))
+            },
+        }
+    }
 }
 
 // ---------------------------------------------------------------------

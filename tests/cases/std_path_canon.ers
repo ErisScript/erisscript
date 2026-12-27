@@ -1,0 +1,12 @@
+import { canonicalize, join } from "std:path";
+
+const here = canonicalize(".");
+const stdDir = canonicalize("./tests/../std");
+const missing = canonicalize("/definitely/nonexistent/eris_path_12345");
+
+console.log(here !== null);
+console.log(stdDir !== null);
+if (here !== null && stdDir !== null) {
+  console.log(stdDir === join(here, "std"));
+}
+console.log(missing === null);

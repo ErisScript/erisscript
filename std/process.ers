@@ -21,3 +21,47 @@ export declare function pid(): int;
 export function envOr(name: string, fallback: string): string {
   return env(name) ?? fallback;
 }
+
+declare function _spawnSync(
+  program: string,
+  argv: string[],
+  cwd: string,
+  envPairs: string[],
+  inheritStdio: bool,
+): string[];
+
+export interface SpawnResult {
+  status: int;
+  stdout: string;
+  stderr: string;
+}
+
+// Run `program` with `argv`, capturing stdout and stderr as UTF-8
+// (lossy if non-UTF-8). `cwd` "" inherits current directory;
+// `envPairs` entries are "KEY=VALUE" strings overlaid on the
+// inherited environment. Throws if the process cannot be spawned.
+export function spawnSync(
+  program: string,
+  argv: string[],
+  cwd: string = "",
+  envPairs: string[] = [],
+): SpawnResult {
+  const res = _spawnSync(program, argv, cwd, envPairs, false);
+  return {
+    status: parseInt(res[0]) ?? -1,
+    stdout: res[1],
+    stderr: res[2],
+  };
+}
+
+// Run `program` with `argv`, inheriting stdout/stderr, and return
+// its exit code. Throws if the process cannot be spawned.
+export function runSync(
+  program: string,
+  argv: string[],
+  cwd: string = "",
+  envPairs: string[] = [],
+): int {
+  const res = _spawnSync(program, argv, cwd, envPairs, true);
+  return parseInt(res[0]) ?? -1;
+}

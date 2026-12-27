@@ -1,0 +1,23 @@
+import { spawnSync, runSync } from "std:process";
+
+const r1 = spawnSync("/bin/echo", ["hello", "world"]);
+console.log(r1.status, r1.stdout.trim(), r1.stderr.length);
+
+const r2 = spawnSync("/bin/sh", ["-c", "echo out; echo err >&2; exit 7"]);
+console.log(r2.status, r2.stdout.trim(), r2.stderr.trim());
+
+const r3 = spawnSync("/bin/sh", ["-c", "echo $ERIS_TEST_VAR"], "", ["ERIS_TEST_VAR=ok"]);
+console.log(r3.status, r3.stdout.trim());
+
+const r4 = spawnSync("/bin/pwd", [], "/tmp");
+console.log(r4.status, r4.stdout.trim());
+
+console.log(runSync("/bin/true", []));
+
+let caught = false;
+try {
+  spawnSync("/definitely/nonexistent/eris_bin_12345", []);
+} catch (e) {
+  caught = true;
+}
+console.log(caught);

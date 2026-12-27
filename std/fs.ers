@@ -11,6 +11,8 @@
 
 export declare function readFileSync(path: string): string;
 export declare function writeFileSync(path: string, text: string): void;
+export declare function readFileBytes(path: string): uint8[];
+export declare function writeFileBytes(path: string, data: uint8[]): void;
 export declare function appendFileSync(path: string, text: string): void;
 export declare function existsSync(path: string): bool;
 // Creates the directory and any missing parents (like `mkdir -p`);

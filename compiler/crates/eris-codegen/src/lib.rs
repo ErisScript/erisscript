@@ -263,6 +263,8 @@ fn native_symbol(merged: &str) -> Option<(&'static str, String)> {
         // std:fs
         ("fs", "readFileSync") => "eris_std_fs_read",
         ("fs", "writeFileSync") => "eris_std_fs_write",
+        ("fs", "readFileBytes") => "eris_std_fs_read_bytes",
+        ("fs", "writeFileBytes") => "eris_std_fs_write_bytes",
         ("fs", "appendFileSync") => "eris_std_fs_append",
         ("fs", "existsSync") => "eris_std_fs_exists",
         ("fs", "mkdirSync") => "eris_std_fs_mkdir",
@@ -272,6 +274,8 @@ fn native_symbol(merged: &str) -> Option<(&'static str, String)> {
         ("fs", "removeDirSync") => "eris_std_fs_rmdir",
         ("fs", "copyFileSync") => "eris_std_fs_copy",
         ("fs", "renameSync") => "eris_std_fs_rename",
+        // std:path (Phase 11, gap B-3)
+        ("path", "canonicalize") => "eris_std_path_canonicalize",
         // std:io
         ("io", "_readLine") => "eris_std_io_read_line",
         ("io", "_readAll") => "eris_std_io_read_all",
@@ -288,6 +292,7 @@ fn native_symbol(merged: &str) -> Option<(&'static str, String)> {
         ("process", "cwd") => "eris_std_process_cwd",
         ("process", "exit") => "eris_std_process_exit",
         ("process", "pid") => "eris_std_process_pid",
+        ("process", "_spawnSync") => "eris_std_process_spawn_sync",
         // std:time
         ("time", "now") => "eris_std_time_now",
         ("time", "sleep") => "eris_std_time_sleep",
