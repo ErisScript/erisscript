@@ -7133,27 +7133,6 @@ export class BodyB {
     return body;
   }
 
-  // finish() into an existing body object (used for the reserved
-  // placeholder in buildFnBody — see the note there).
-  finishInto(target: MirBody): void {
-    while (this.blockLanding.length < this.blocks.length) {
-      this.blockLanding.push(null);
-    }
-    target.span = this.span;
-    target.name = this.name;
-    target.retTy = this.retTy;
-    target.locals = this.locals;
-    target.blocks = this.blocks;
-    target.prefix = this.prefix;
-    target.thisLocal = this.thisLocal;
-    target.captureCount = this.captureCount;
-    target.paramCount = this.paramCount;
-    target.resultTy = this.resultTy;
-    target.decl = this.decl;
-    target.isAsync = this.isAsync;
-    target.blockLanding = this.blockLanding;
-  }
-
   subst(): Map<string, Ty> {
     const map = new Map<string, Ty>();
     for (const n of this.typeParams) {
@@ -7447,15 +7426,6 @@ export class ExprBodySpec {
   classCtxArgs: Ty[] = [];
 }
 
-export // Port-around (stage0 defect, Stage 4b): every body stored into
-// Lowerer.bodies is also pushed here. Stage0's codegen releases a
-// locally owned object stored into an array element without the
-// store (or later reads of the element) retaining it, so the
-// element would dangle once the local dies; this module-level
-// list holds one counted reference per body for the whole
-// process. (MirBody contents are unaffected.)
-const bodyKeepAlive: MirBody[] = [];
-
 class Lowerer {
   program: Program;
   exprTypes: Map<int, Ty>;
@@ -7507,13 +7477,6 @@ class Lowerer {
       return tySimple(TY.Never);
     }
     return ty;
-  }
-
-  // Store a built body (see the bodyKeepAlive note at the
-  // module-level list below).
-  setBody(idx: int, body: MirBody): void {
-    bodyKeepAlive.push(body);
-    this.bodies[idx] = body;
   }
 
   // Resolve a function AST node to its declaration index (span
@@ -7883,7 +7846,7 @@ class Lowerer {
     const reserved = new MirBody(f.span, spec.name, tySimple(TY.Void));
     reserved.prefix = spec.prefix;
     reserved.decl = spec.decl;
-    this.setBody(bodyId, reserved);
+    this.bodies[bodyId] = reserved;
     const subst = new Map<string, Ty>();
     for (const n of spec.typeParams) {
       subst.set(n, tyTypeVar(n));
@@ -7991,7 +7954,7 @@ class Lowerer {
         b.setTerm(termUnreachable(), f.span);
       }
     }
-    b.finishInto(reserved);
+    this.bodies[bodyId] = b.finish();
   }
 
   // Build a small expression body (parameter default, field or
@@ -8032,7 +7995,7 @@ class Lowerer {
     b.consumeTemp(value);
     b.releaseTempsFrom(0, expr.span);
     b.setTerm(termReturn(value), expr.span);
-    this.setBody(bodyId, b.finish());
+    this.bodies[bodyId] = b.finish();
     return bodyId;
   }
 
@@ -8117,18 +8080,32 @@ class Lowerer {
     return b.produceReg(target, opConvert(value, target), span, false);
   }
 
+  // Convert a value for a sink that consumes the converted value
+  // (see the Rust comment): when the conversion re-interprets the
+  // source's own heap reference, consume the source temporary too,
+  // or the temp-frame cleanup releases the reference the sink now
+  // holds.
+  convertForSink(b: BodyB, value: int, target: Ty, span: Span): int {
+    const srcTy = b.localTy(value);
+    const cv = this.convert(b, value, target, span);
+    if (cv !== value && this.convertTransfersSource(srcTy, target)) {
+      b.consumeTemp(value);
+    }
+    return cv;
+  }
+
   // `store_var`: convert to the variable's type, consume the
   // temporary, store.
   storeLocal(b: BodyB, local: int, value: int, span: Span): void {
     const ty = b.localTy(local);
-    const v = this.convert(b, value, ty, span);
+    const v = this.convertForSink(b, value, ty, span);
     b.consumeTemp(v);
     b.emit(stmtStoreLocal(local, v), span);
   }
 
   // Assignment to a top-level (global) variable.
   storeGlobal(b: BodyB, name: string, ty: Ty, value: int, span: Span): void {
-    const v = this.convert(b, value, ty, span);
+    const v = this.convertForSink(b, value, ty, span);
     b.consumeTemp(v);
     b.emit(stmtStoreGlobal(name, v), span);
   }
@@ -10763,7 +10740,7 @@ class Lowerer {
       const pointee = this.exprTy(target);
       if (operator === AOP.Assign) {
         const [v0] = this.expr(b, value);
-        const v = this.convert(b, v0, pointee, span);
+        const v = this.convertForSink(b, v0, pointee, span);
         b.consumeTemp(v);
         b.emit(stmtOp(opDerefStore(ptr, v)), span);
         const result = b.produce(pointee, opDerefLoad(ptr), span);
@@ -10810,7 +10787,7 @@ class Lowerer {
         const name = propIdent.name;
         if (operator === AOP.Assign) {
           const [v0] = this.expr(b, value);
-          const v = this.convert(b, v0, fieldTy, span);
+          const v = this.convertForSink(b, v0, fieldTy, span);
           b.consumeTemp(v);
           b.emit(stmtOp(opPtrFieldSet(ptr, name, v)), span);
           const result = b.produce(fieldTy, opPtrFieldGet(ptr, name), span);
@@ -10832,7 +10809,7 @@ class Lowerer {
       const elemPtr = b.produce(objTy, opPtrAdd(ptr, idx, pointee, false), span);
       if (operator === AOP.Assign) {
         const [v0] = this.expr(b, value);
-        const v = this.convert(b, v0, pointee, span);
+        const v = this.convertForSink(b, v0, pointee, span);
         b.consumeTemp(v);
         b.emit(stmtOp(opDerefStore(elemPtr, v)), span);
         const result = b.produce(pointee, opDerefLoad(elemPtr), span);
@@ -10849,7 +10826,7 @@ class Lowerer {
     const [root, steps, fieldTy] = this.exprPlace(b, target);
     if (operator === AOP.Assign) {
       const [v0] = this.expr(b, value);
-      const v = this.convert(b, v0, fieldTy, span);
+      const v = this.convertForSink(b, v0, fieldTy, span);
       b.consumeTemp(v);
       b.emit(stmtOp(opPlaceStore(root, steps, v)), span);
       const result = b.produce(fieldTy, opPlaceLoad(root, steps), span);
@@ -10895,7 +10872,7 @@ class Lowerer {
         b.emit(stmtOp(opBoundsCheck(obj, idx)), span);
         if (operator === AOP.Assign) {
           const [v0] = this.expr(b, value);
-          const v = this.convert(b, v0, elem, span);
+          const v = this.convertForSink(b, v0, elem, span);
           b.emit(stmtOp(opStoreElement(obj, idx, v, elem, true)), span);
           b.consumeTemp(v);
           if (discard) {
@@ -10935,7 +10912,7 @@ class Lowerer {
           b.switchTo(evalBb);
           const mark = b.temps.length;
           const [v0] = this.expr(b, value);
-          const v = this.convert(b, v0, elem, span);
+          const v = this.convertForSink(b, v0, elem, span);
           b.emit(stmtOp(opStoreElement(obj, idx, v, elem, true)), span);
           b.consumeTemp(v);
           b.releaseTempsFrom(mark, span);
@@ -10988,7 +10965,7 @@ class Lowerer {
       }
       if (operator === AOP.Assign) {
         const [v0] = this.expr(b, value);
-        const v = this.convert(b, v0, tySimple(TY.String), span);
+        const v = this.convertForSink(b, v0, tySimple(TY.String), span);
         const result = b.produce(tySimple(TY.String), opAssignErrorMessage(obj, v), span);
         b.consumeTemp(v);
         return [result, tySimple(TY.String)];
@@ -11009,7 +10986,7 @@ class Lowerer {
           const fieldTy = this.staticFieldTy(ns.name, name.name, b);
           if (operator === AOP.Assign) {
             const [v0] = this.expr(b, value);
-            const v = this.convert(b, v0, fieldTy, span);
+            const v = this.convertForSink(b, v0, fieldTy, span);
             b.consumeTemp(v);
             b.emit(stmtStoreStatic(ns.name, [], name.name, v), span);
             const result = b.produce(fieldTy, opLoadStaticField(ns.name, name.name), span);
@@ -11021,7 +10998,7 @@ class Lowerer {
             const [v] = this.expr(b, value);
             const vs = b.produce(tySimple(TY.String), opToString(v), span);
             const joined0 = b.produce(tySimple(TY.String), opStrConcat(old, vs), span);
-            const joined = this.convert(b, joined0, fieldTy, span);
+            const joined = this.convertForSink(b, joined0, fieldTy, span);
             b.consumeTemp(joined);
             b.emit(stmtStoreStatic(ns.name, [], name.name, joined), span);
             b.consumeTemp(old);
@@ -11042,7 +11019,7 @@ class Lowerer {
             b.switchTo(evalBb);
             const mark = b.temps.length;
             const [v0] = this.expr(b, value);
-            const v = this.convert(b, v0, fieldTy, span);
+            const v = this.convertForSink(b, v0, fieldTy, span);
             b.consumeTemp(v);
             b.emit(stmtStoreStatic(ns.name, [], name.name, v), span);
             b.releaseTempsFrom(mark, span);
@@ -11056,7 +11033,7 @@ class Lowerer {
           const old = b.produce(fieldTy, opLoadStaticField(ns.name, name.name), span);
           const [v] = this.expr(b, value);
           const result0 = b.produceReg(fieldTy, opCompound(operator, old, v, fieldTy), span, false);
-          const result = this.convert(b, result0, fieldTy, span);
+          const result = this.convertForSink(b, result0, fieldTy, span);
           b.consumeTemp(result);
           b.emit(stmtStoreStatic(ns.name, [], name.name, result), span);
           const loaded = b.produce(fieldTy, opLoadStaticField(ns.name, name.name), span);
@@ -12234,7 +12211,7 @@ class Lowerer {
           return [-1, tySimple(TY.Never)];
         }
         const [v] = this.expr(b, element.expr);
-        const piece = this.convert(b, v, items[i], span);
+        const piece = this.convertForSink(b, v, items[i], span);
         b.consumeTemp(piece);
         elems.push(new MirArrayElem(AEK.Single, piece));
       }
@@ -12858,7 +12835,7 @@ class Lowerer {
       b.releaseScopesFrom(0, decl.span);
       b.setTerm(termReturnVoid(), decl.span);
     }
-    this.setBody(bodyId, b.finish());
+    this.bodies[bodyId] = b.finish();
     this.classes[classIdx].ctorInit = bodyId;
   }
 
@@ -12974,7 +12951,7 @@ class Lowerer {
       b.setTerm(termReturnVoid(), program.span);
     }
     const body = b.finish();
-    this.setBody(this.mainPlaceholder, body);
+    this.bodies[this.mainPlaceholder] = body;
   }
 
   // ------------------------------------------------------------------

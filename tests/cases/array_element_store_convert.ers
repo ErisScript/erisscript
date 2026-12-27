@@ -1,0 +1,26 @@
+// Regression: element stores whose value crosses a re-interpreting
+// conversion (class -> base class, or a nullable wrap in an
+// element `??=`) transfer the source reference to the array; the
+// source temporary must not be released after the store.
+class Animal { name: string = "animal"; }
+class Dog extends Animal { }
+function fillBase(arr: (Animal?)[]): void {
+  const d = new Dog();
+  d.name = "pochi";
+  arr[0] = d;
+}
+class Box { v: int = 0; }
+function fillNullish(arr: (Box?)[]): void {
+  const b = new Box();
+  b.v = 42;
+  arr[0] ??= b;
+}
+const animals: (Animal?)[] = [null];
+fillBase(animals);
+const boxes: (Box?)[] = [null];
+fillNullish(boxes);
+for (let i = 0; i < 100; i++) { const t = "churn" + i; }
+const a = animals[0];
+if (a !== null) { console.log(a.name); }
+const b = boxes[0];
+if (b !== null) { console.log(b.v); }

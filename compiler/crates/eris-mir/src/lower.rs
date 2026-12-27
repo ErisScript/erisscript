@@ -1785,11 +1785,36 @@ impl<'a> Lowerer<'a> {
         b.produce_reg(target, MirOp::Convert { src: value, target: target.clone() }, span, false)
     }
 
+    /// Convert a value for a sink that consumes the converted value
+    /// (a store, a return, a literal element): when the conversion
+    /// re-interprets the source's own heap reference (see
+    /// `convert_transfers_source`), the sink takes over the SOURCE
+    /// temporary's reference through the result, so consume the
+    /// source too — otherwise the temp-frame cleanup releases the
+    /// very reference the sink now holds (the stored element then
+    /// dangles once the producing scope exits). For productive
+    /// conversions the result is a new object and the source keeps
+    /// its ownership, released as usual.
+    fn convert_for_sink(
+        &mut self,
+        b: &mut BodyB<'a>,
+        value: LocalId,
+        target: &Type,
+        span: Span,
+    ) -> LocalId {
+        let src_ty = b.local_ty(value).clone();
+        let cv = self.convert(b, value, target, span);
+        if cv != value && self.convert_transfers_source(&src_ty, target) {
+            b.consume_temp(value);
+        }
+        cv
+    }
+
     /// `store_var`: convert to the variable's type, consume the
     /// temporary, store (the store releases the old content).
     fn store_local(&mut self, b: &mut BodyB<'a>, local: LocalId, value: LocalId, span: Span) {
         let ty = b.local_ty(local);
-        let value = self.convert(b, value, &ty, span);
+        let value = self.convert_for_sink(b, value, &ty, span);
         b.consume_temp(value);
         b.emit(MirStmtKind::StoreLocal { local, src: value }, span);
     }
@@ -1804,7 +1829,7 @@ impl<'a> Lowerer<'a> {
         value: LocalId,
         span: Span,
     ) {
-        let value = self.convert(b, value, ty, span);
+        let value = self.convert_for_sink(b, value, ty, span);
         b.consume_temp(value);
         b.emit(
             MirStmtKind::StoreGlobal { name: name.to_string(), src: value },
@@ -1996,20 +2021,11 @@ impl<'a> Lowerer<'a> {
         if let Some(e) = value {
             let (v, _) = self.expr(b, e)?;
             if ret_ty != Type::Void {
-                let v_ty = b.local_ty(v).clone();
-                let cv = self.convert(b, v, &ret_ty, span);
-                if cv != v && self.convert_transfers_source(&v_ty, &ret_ty) {
-                    // The conversion re-interprets the source's own
-                    // heap reference (nullable wrap of the same inner
-                    // type, base-class view): the returned value IS
-                    // the source temporary's reference, so its
-                    // ownership transfers to the caller — the exit
-                    // cleanup below must not release it. (For
-                    // productive conversions the converted value is a
-                    // new object and the source keeps its own
-                    // ownership; it is released as usual.)
-                    b.consume_temp(v);
-                }
+                // The returned value's ownership transfers to the
+                // caller; `convert_for_sink` consumes the source
+                // temporary too when the conversion only re-interprets
+                // its reference.
+                let cv = self.convert_for_sink(b, v, &ret_ty, span);
                 b.consume_temp(cv);
                 ret_local = Some(cv);
             }
@@ -4884,7 +4900,7 @@ impl<'a> Lowerer<'a> {
                 match operator {
                     Assign => {
                         let (v, _) = self.expr(b, value)?;
-                        let v = self.convert(b, v, &pointee, span);
+                        let v = self.convert_for_sink(b, v, &pointee, span);
                         b.consume_temp(v);
                         b.emit(
                             MirStmtKind::Op(MirOp::DerefStore { ptr, value: v }),
@@ -4954,7 +4970,7 @@ impl<'a> Lowerer<'a> {
                     match operator {
                         Assign => {
                             let (v, _) = self.expr(b, value)?;
-                            let v = self.convert(b, v, &field_ty, span);
+                            let v = self.convert_for_sink(b, v, &field_ty, span);
                             b.consume_temp(v);
                             b.emit(
                                 MirStmtKind::Op(MirOp::PtrFieldSet {
@@ -5017,7 +5033,7 @@ impl<'a> Lowerer<'a> {
                     match operator {
                         Assign => {
                             let (v, _) = self.expr(b, value)?;
-                            let v = self.convert(b, v, &pointee, span);
+                            let v = self.convert_for_sink(b, v, &pointee, span);
                             b.consume_temp(v);
                             b.emit(
                                 MirStmtKind::Op(MirOp::DerefStore { ptr: elem_ptr, value: v }),
@@ -5061,7 +5077,7 @@ impl<'a> Lowerer<'a> {
         match operator {
             Assign => {
                 let (v, _) = self.expr(b, value)?;
-                let v = self.convert(b, v, &field_ty, span);
+                let v = self.convert_for_sink(b, v, &field_ty, span);
                 b.consume_temp(v);
                 b.emit(
                     MirStmtKind::Op(MirOp::PlaceStore {
@@ -5140,7 +5156,7 @@ impl<'a> Lowerer<'a> {
                         match operator {
                             Assign => {
                                 let (v, _) = self.expr(b, value)?;
-                                let v = self.convert(b, v, &elem, span);
+                                let v = self.convert_for_sink(b, v, &elem, span);
                                 b.emit(
                                     MirStmtKind::Op(MirOp::StoreElement {
                                         arr: obj,
@@ -5272,7 +5288,7 @@ impl<'a> Lowerer<'a> {
                                 // named-field `??=` arm.
                                 let mark = b.temps.len();
                                 let (v, _) = self.expr(b, value)?;
-                                let v = self.convert(b, v, &elem, span);
+                                let v = self.convert_for_sink(b, v, &elem, span);
                                 b.emit(
                                     MirStmtKind::Op(MirOp::StoreElement {
                                         arr: obj,
@@ -5392,7 +5408,7 @@ impl<'a> Lowerer<'a> {
                 match operator {
                     Assign => {
                         let (v, _) = self.expr(b, value)?;
-                        let v = self.convert(b, v, &Type::String, span);
+                        let v = self.convert_for_sink(b, v, &Type::String, span);
                         let result = b.produce(
                             &Type::String,
                             MirOp::AssignErrorMessage { obj, value: v },
@@ -5432,7 +5448,7 @@ impl<'a> Lowerer<'a> {
                     return match operator {
                         Assign => {
                             let (v, _) = self.expr(b, value)?;
-                            let v = self.convert(b, v, &field_ty, span);
+                            let v = self.convert_for_sink(b, v, &field_ty, span);
                             b.consume_temp(v);
                             b.emit(
                                 MirStmtKind::StoreStatic {
@@ -5480,7 +5496,7 @@ impl<'a> Lowerer<'a> {
                                 MirOp::StrConcat { l: old, r: vs },
                                 span,
                             );
-                            let joined = self.convert(b, joined, &field_ty, span);
+                            let joined = self.convert_for_sink(b, joined, &field_ty, span);
                             b.consume_temp(joined);
                             b.emit(
                                 MirStmtKind::StoreStatic {
@@ -5547,7 +5563,7 @@ impl<'a> Lowerer<'a> {
                             // field `??=` arm.
                             let mark = b.temps.len();
                             let (v, _) = self.expr(b, value)?;
-                            let v = self.convert(b, v, &field_ty, span);
+                            let v = self.convert_for_sink(b, v, &field_ty, span);
                             b.consume_temp(v);
                             b.emit(
                                 MirStmtKind::StoreStatic {
@@ -5600,7 +5616,7 @@ impl<'a> Lowerer<'a> {
                                 span,
                                 false,
                             );
-                            let result = self.convert(b, result, &field_ty, span);
+                            let result = self.convert_for_sink(b, result, &field_ty, span);
                             b.consume_temp(result);
                             b.emit(
                                 MirStmtKind::StoreStatic {
@@ -6989,7 +7005,7 @@ impl<'a> Lowerer<'a> {
                     }
                     ArrayElement::Expression(item) => {
                         let (v, _) = self.expr(b, item)?;
-                        let piece = self.convert(b, v, &items[i], span);
+                        let piece = self.convert_for_sink(b, v, &items[i], span);
                         b.consume_temp(piece);
                         elems.push(MirArrayElem::Single(piece));
                     }

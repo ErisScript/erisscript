@@ -1,0 +1,32 @@
+// Regression: a locally owned object stored into an array element
+// must stay alive after the producing scope exits. The element store
+// takes over the stored value's reference — including when the value
+// crosses a nullable-wrap conversion on the way in (the conversion
+// aliases the same reference, so the source temporary must not be
+// released either). The churn loop reuses freed blocks, so a dangling
+// element reads garbage instead of the stored values.
+class Box { v: int = 0; }
+function fillBoxes(arr: (Box?)[]): void {
+  for (let i = 0; i < 3; i++) {
+    const b = new Box();
+    b.v = i * 10;
+    arr[i] = b;
+  }
+}
+function fillStrings(arr: (string?)[]): void {
+  for (let i = 0; i < 3; i++) {
+    let s = "item";
+    s += i;
+    arr[i] = s;
+  }
+}
+const boxes: (Box?)[] = [null, null, null];
+fillBoxes(boxes);
+const strs: (string?)[] = [null, null, null];
+fillStrings(strs);
+for (let i = 0; i < 100; i++) { const t = "churn" + i; }
+for (let i = 0; i < 3; i++) {
+  const b = boxes[i];
+  if (b !== null) { console.log(b.v); }
+  console.log(strs[i]);
+}

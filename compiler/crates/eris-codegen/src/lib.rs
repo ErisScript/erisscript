@@ -14656,6 +14656,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                 let pointee = self.subst_type(&pointee);
                 let value = self.convert(value, &pointee, span)?;
                 self.store_element(&pointee, p, &value, false, span)?;
+                self.consume_temp(&value);
                 Ok(TVal::plain(Type::Void, Val::None))
             }
             MirOp::PtrAdd { ptr, offset, pointee, subtract } => {
@@ -14756,6 +14757,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                 let value = self.val_of(*value, span)?;
                 let value = self.convert(value, &field_ty, span)?;
                 self.store_element(&field_ty, field_ptr, &value, false, span)?;
+                self.consume_temp(&value);
                 Ok(TVal::plain(Type::Void, Val::None))
             }
             MirOp::PlaceLoad { root, steps } => {
@@ -14768,6 +14770,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                 let value = self.val_of(*value, span)?;
                 let value = self.convert(value, &ty, span)?;
                 self.store_element(&ty, addr, &value, false, span)?;
+                self.consume_temp(&value);
                 Ok(TVal::plain(Type::Void, Val::None))
             }
             MirOp::PlaceCall { root, steps, name, args } => {
@@ -14916,6 +14919,14 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                 let value = self.val_of(*value, span)?;
                 self.store_element(&elem_ty, elem_ptr, &value, *release_old, span)?;
                 self.mark_stored_value(arr_ptr, &value, span)?;
+                // The element takes over the value's reference, like
+                // every other store sink (`store_field`,
+                // `array_push_value`, `store_var` all consume): mark
+                // the temporary consumed so a later MIR `Release` of
+                // the source temporary — emitted when the lowering's
+                // nullable/base-class conversion aliased it — does
+                // not drop the reference the array now holds.
+                self.consume_temp(&value);
                 Ok(TVal::plain(Type::Void, Val::None))
             }
             MirOp::BoundsCheck { arr, index } => {
