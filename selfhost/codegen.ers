@@ -1309,6 +1309,55 @@ class Codegen {
       this.callRuntime("eris_print_f64", null, [f64t], [vf]);
       return;
     }
+    if (val.ty.kind === TY.Nullable) {
+      const inner = innerOf(val.ty);
+      const present = this.nullablePresent(val, span);
+      const someBB = this.ll.appendBB(this.currentFn, `pr.s${this.bbCounter++}`);
+      const noneBB = this.ll.appendBB(this.currentFn, `pr.n${this.bbCounter++}`);
+      const endBB = this.ll.appendBB(this.currentFn, `pr.e${this.bbCounter++}`);
+      this.ll.buildCondBr(present, someBB, noneBB);
+      this.ll.positionAtEnd(someBB);
+      this.emitConsolePrint(this.unwrapNullable(val, inner), span);
+      this.ll.buildBr(endBB);
+      this.ll.positionAtEnd(noneBB);
+      this.callRuntime("eris_print_null", null, [], []);
+      this.ll.buildBr(endBB);
+      this.ll.positionAtEnd(endBB);
+      return;
+    }
+    if (val.ty.kind === TY.Array) {
+      const et = innerOf(val.ty);
+      const [lb, ll] = this.stringLiteralBytes("[");
+      const [rb, rl] = this.stringLiteralBytes("]");
+      const [cb, cl] = this.stringLiteralBytes(", ");
+      this.callRuntime("eris_print_str", null, [pt, i64t], [lb, ll]);
+      const len = this.loadU64At(val.v0, ARR_LEN_OFF);
+      const idxSlot = this.entryAlloca(i64t, "pa.i");
+      this.ll.buildStore(this.ll.constInt(i64t, 0, false), idxSlot);
+      const condBB = this.ll.appendBB(this.currentFn, `pa.c${this.bbCounter++}`);
+      const bodyBB = this.ll.appendBB(this.currentFn, `pa.b${this.bbCounter++}`);
+      const sepBB = this.ll.appendBB(this.currentFn, `pa.sp${this.bbCounter++}`);
+      const itemBB = this.ll.appendBB(this.currentFn, `pa.it${this.bbCounter++}`);
+      const endBB = this.ll.appendBB(this.currentFn, `pa.e${this.bbCounter++}`);
+      this.ll.buildBr(condBB);
+      this.ll.positionAtEnd(condBB);
+      const i = this.ll.buildLoad(i64t, idxSlot, "i");
+      this.ll.buildCondBr(this.ll.buildICmp(ICMP_SLT, i, len, "pa.has"), bodyBB, endBB);
+      this.ll.positionAtEnd(bodyBB);
+      this.ll.buildCondBr(this.ll.buildICmp(ICMP_SGT, i, this.ll.constInt(i64t, 0, false), "pa.gt0"), sepBB, itemBB);
+      this.ll.positionAtEnd(sepBB);
+      this.callRuntime("eris_print_str", null, [pt, i64t], [cb, cl]);
+      this.ll.buildBr(itemBB);
+      this.ll.positionAtEnd(itemBB);
+      const ep = this.arrayElemPtr(val.v0, i, et);
+      const ev = this.loadElementAt(et, ep, false, span);
+      this.emitConsolePrint(ev, span);
+      this.ll.buildStore(this.ll.buildAdd(i, this.ll.constInt(i64t, 1, false), "i1"), idxSlot);
+      this.ll.buildBr(condBB);
+      this.ll.positionAtEnd(endBB);
+      this.callRuntime("eris_print_str", null, [pt, i64t], [rb, rl]);
+      return;
+    }
     throw failCG(span, `Stage 5a console.print unsupported for ${typeToString(val.ty)}`);
   }
 
@@ -1334,6 +1383,21 @@ class Codegen {
     let off = STRUCT_FIELDS_OFF;
     let ctorBody = -1;
     let ctorDeclIdx = -1;
+    if (decl.extendsTy !== null) {
+      const pty = this.resolveTe(decl.extendsTy);
+      if (pty.kind === TY.Named) {
+        const playout = this.ensureClassLayout(pty.name, span);
+        for (const pf of playout.fields) {
+          fields.push(new ClassFieldLayout(pf.name, pf.ty, pf.offset));
+          if (isHeapOwning(pf.ty)) {
+            childOffsets.push(pf.offset);
+          }
+          if (pf.offset + 8 > off) {
+            off = pf.offset + 8;
+          }
+        }
+      }
+    }
     for (const m of decl.members) {
       if (m.kind === MMK.Field && !m.isStatic) {
         const fty = this.resolveTe(m.ty);
@@ -1912,6 +1976,233 @@ class Codegen {
     this.callRuntime("eris_array_push", null, [pt, pt], [arrPtr, tmp]);
   }
 
+  emitCallMember(obj: TVal, prop: MirProp, args: MirCallArg[], optional: bool, dstTy: Ty, span: Span): TVal {
+    if (prop.kind !== PRK.Named) {
+      throw failCG(span, "Stage 5a computed call_member unsupported");
+    }
+    const name = prop.name;
+    const i64t = this.ll.i64Ty();
+    const i8t = this.ll.i8Ty();
+    const pt = this.ll.ptrTy();
+    // ---- Array methods ----
+    if (obj.ty.kind === TY.Array) {
+      const et = innerOf(obj.ty);
+      if (name === "push") {
+        for (const a of args) {
+          const av = this.loadRawSlot(this.wLocals[a.local]);
+          this.arrayPushValue(obj.v0, et, av, span);
+        }
+        return tvScalar(tySimple(TY.Int64), this.loadU64At(obj.v0, ARR_LEN_OFF));
+      }
+      if (name === "pop") {
+        const es = this.elemSize(et);
+        const tmp = this.entryAlloca(this.ll.arrayTy(i8t, es), "apop.tmp");
+        const ok = this.callRuntime("eris_array_pop", i8t, [pt, pt], [obj.v0, tmp]);
+        const loaded = this.loadElementAt(et, tmp, false, span);
+        if (dstTy.kind === TY.Nullable) {
+          if (isHeapOrNullableHeap(dstTy)) {
+            const cond = this.ll.buildICmp(ICMP_NE, ok, this.ll.constInt(i8t, 0, false), "pop.ok");
+            const res = this.ll.buildSelect(cond, loaded.v0, this.ll.constNull(pt), "pop.v");
+            return tvHeap(dstTy, res);
+          }
+          return tvPair(dstTy, ok, loaded.v0);
+        }
+        return loaded;
+      }
+      if (name === "join") {
+        let sepPtr = this.ll.constNull(pt);
+        let sepLen = this.ll.constInt(i64t, 0, false);
+        if (args.length > 0) {
+          const sv = this.convert(this.loadRawSlot(this.wLocals[args[0].local]), tySimple(TY.String), span);
+          const [sp, sl] = this.strBytes(sv, span);
+          sepPtr = sp;
+          sepLen = sl;
+        } else {
+          const [sp, sl] = this.stringLiteralBytes(",");
+          sepPtr = sp;
+          sepLen = sl;
+        }
+        const baseEt = et.kind === TY.Nullable ? innerOf(et) : et;
+        if (isStringy(baseEt)) {
+          return tvHeap(tySimple(TY.String), this.callRuntime("eris_array_join", pt, [pt, pt, i64t], [obj.v0, sepPtr, sepLen]));
+        }
+        const [eb, el] = this.stringLiteralBytes("");
+        const accSlot = this.makeVarSlots(tySimple(TY.String), `jn.acc${this.tmpCounter++}`, null);
+        this.storeRawSlot(accSlot, tvHeap(tySimple(TY.String), this.callRuntime("eris_str_new", pt, [pt, i64t], [eb, el])));
+        const len = this.loadU64At(obj.v0, ARR_LEN_OFF);
+        const idxSlot = this.entryAlloca(i64t, "jn.i");
+        this.ll.buildStore(this.ll.constInt(i64t, 0, false), idxSlot);
+        const condBB = this.ll.appendBB(this.currentFn, `jn.c${this.bbCounter++}`);
+        const bodyBB = this.ll.appendBB(this.currentFn, `jn.b${this.bbCounter++}`);
+        const sepBB = this.ll.appendBB(this.currentFn, `jn.sp${this.bbCounter++}`);
+        const itemBB = this.ll.appendBB(this.currentFn, `jn.it${this.bbCounter++}`);
+        const someBB = this.ll.appendBB(this.currentFn, `jn.sm${this.bbCounter++}`);
+        const stepBB = this.ll.appendBB(this.currentFn, `jn.st${this.bbCounter++}`);
+        const endBB = this.ll.appendBB(this.currentFn, `jn.e${this.bbCounter++}`);
+        this.ll.buildBr(condBB);
+        this.ll.positionAtEnd(condBB);
+        const i = this.ll.buildLoad(i64t, idxSlot, "i");
+        this.ll.buildCondBr(this.ll.buildICmp(ICMP_SLT, i, len, "jn.has"), bodyBB, endBB);
+        this.ll.positionAtEnd(bodyBB);
+        this.ll.buildCondBr(this.ll.buildICmp(ICMP_SGT, i, this.ll.constInt(i64t, 0, false), "jn.gt0"), sepBB, itemBB);
+        this.ll.positionAtEnd(sepBB);
+        const accS = this.loadRawSlot(accSlot);
+        this.storeRawSlot(accSlot, tvHeap(tySimple(TY.String), this.callRuntime("eris_str_append", pt, [pt, pt, i64t], [accS.v0, sepPtr, sepLen])));
+        this.ll.buildBr(itemBB);
+        this.ll.positionAtEnd(itemBB);
+        const ep = this.arrayElemPtr(obj.v0, i, et);
+        const ev = this.loadElementAt(et, ep, false, span);
+        if (et.kind === TY.Nullable) {
+          this.ll.buildCondBr(this.nullablePresent(ev, span), someBB, stepBB);
+          this.ll.positionAtEnd(someBB);
+          const sv = this.emitToString(this.unwrapNullable(ev, baseEt), span);
+          const [sp, sl] = this.strBytes(sv, span);
+          const accV = this.loadRawSlot(accSlot);
+          this.storeRawSlot(accSlot, tvHeap(tySimple(TY.String), this.callRuntime("eris_str_append", pt, [pt, pt, i64t], [accV.v0, sp, sl])));
+          this.releaseVal(sv);
+          this.ll.buildBr(stepBB);
+        } else {
+          this.ll.buildBr(someBB);
+          this.ll.positionAtEnd(someBB);
+          const sv = this.emitToString(ev, span);
+          const [sp, sl] = this.strBytes(sv, span);
+          const accV = this.loadRawSlot(accSlot);
+          this.storeRawSlot(accSlot, tvHeap(tySimple(TY.String), this.callRuntime("eris_str_append", pt, [pt, pt, i64t], [accV.v0, sp, sl])));
+          this.releaseVal(sv);
+          this.ll.buildBr(stepBB);
+        }
+        this.ll.positionAtEnd(stepBB);
+        this.ll.buildStore(this.ll.buildAdd(i, this.ll.constInt(i64t, 1, false), "i1"), idxSlot);
+        this.ll.buildBr(condBB);
+        this.ll.positionAtEnd(endBB);
+        return this.loadRawSlot(accSlot);
+      }
+      if (name === "at") {
+        const idx = this.convert(this.loadRawSlot(this.wLocals[args[0].local]), tySimple(TY.Int64), span).v0;
+        const len = this.loadU64At(obj.v0, ARR_LEN_OFF);
+        const isNeg = this.ll.buildICmp(ICMP_SLT, idx, this.ll.constInt(i64t, 0, false), "at.neg");
+        const norm = this.ll.buildSelect(isNeg, this.ll.buildAdd(len, idx, "at.n"), idx, "at.idx");
+        const okLo = this.ll.buildICmp(ICMP_SGE, norm, this.ll.constInt(i64t, 0, false), "at.lo");
+        const okHi = this.ll.buildICmp(ICMP_SLT, norm, len, "at.hi");
+        const inRange = this.ll.buildAnd(okLo, okHi, "at.in");
+        const okBB = this.ll.appendBB(this.currentFn, `at.ok${this.bbCounter++}`);
+        const noBB = this.ll.appendBB(this.currentFn, `at.no${this.bbCounter++}`);
+        const endBB = this.ll.appendBB(this.currentFn, `at.end${this.bbCounter++}`);
+        const outTy = dstTy.kind === TY.Nullable ? dstTy : tyInner(TY.Nullable, et);
+        const outSlot = this.makeVarSlots(outTy, `at.res${this.tmpCounter++}`, null);
+        this.ll.buildCondBr(inRange, okBB, noBB);
+        this.ll.positionAtEnd(okBB);
+        const ep = this.arrayElemPtr(obj.v0, norm, et);
+        const elem = this.loadElementAt(et, ep, true, span);
+        const wrapped = this.wrapNullable(elem, outTy);
+        this.storeRawSlot(outSlot, wrapped);
+        this.ll.buildBr(endBB);
+        this.ll.positionAtEnd(noBB);
+        this.storeRawSlot(outSlot, this.zeroVal(outTy));
+        this.ll.buildBr(endBB);
+        this.ll.positionAtEnd(endBB);
+        return this.loadRawSlot(outSlot);
+      }
+      if (name === "slice") {
+        let start = this.ll.constInt(i64t, 0, false);
+        let hasStart = this.ll.constInt(i8t, 0, false);
+        let end = this.ll.constInt(i64t, 0, false);
+        let hasEnd = this.ll.constInt(i8t, 0, false);
+        if (args.length > 0) {
+          start = this.convert(this.loadRawSlot(this.wLocals[args[0].local]), tySimple(TY.Int64), span).v0;
+          hasStart = this.ll.constInt(i8t, 1, false);
+        }
+        if (args.length > 1) {
+          end = this.convert(this.loadRawSlot(this.wLocals[args[1].local]), tySimple(TY.Int64), span).v0;
+          hasEnd = this.ll.constInt(i8t, 1, false);
+        }
+        const res = this.callRuntime("eris_array_slice", pt, [pt, i64t, i8t, i64t, i8t], [obj.v0, start, hasStart, end, hasEnd]);
+        return tvHeap(obj.ty, res);
+      }
+      throw failCG(span, `Stage 5a array method unsupported: ${name}`);
+    }
+    // ---- String methods ----
+    if (isStringy(obj.ty)) {
+      const [sptr, slen] = this.strBytes(obj, span);
+      if (name === "trim") {
+        return tvHeap(tySimple(TY.String), this.callRuntime("eris_str_trim", pt, [pt, i64t], [sptr, slen]));
+      }
+      if (name === "toLowerCase") {
+        return tvHeap(tySimple(TY.String), this.callRuntime("eris_str_case", pt, [pt, i64t, i8t], [sptr, slen, this.ll.constInt(i8t, 0, false)]));
+      }
+      if (name === "toUpperCase") {
+        return tvHeap(tySimple(TY.String), this.callRuntime("eris_str_case", pt, [pt, i64t, i8t], [sptr, slen, this.ll.constInt(i8t, 1, false)]));
+      }
+      if (name === "slice" || name === "substring") {
+        let start = this.ll.constInt(i64t, 0, false);
+        let hasStart = this.ll.constInt(i8t, 0, false);
+        let end = this.ll.constInt(i64t, 0, false);
+        let hasEnd = this.ll.constInt(i8t, 0, false);
+        if (args.length > 0) {
+          start = this.convert(this.loadRawSlot(this.wLocals[args[0].local]), tySimple(TY.Int64), span).v0;
+          hasStart = this.ll.constInt(i8t, 1, false);
+        }
+        if (args.length > 1) {
+          end = this.convert(this.loadRawSlot(this.wLocals[args[1].local]), tySimple(TY.Int64), span).v0;
+          hasEnd = this.ll.constInt(i8t, 1, false);
+        }
+        return tvHeap(tySimple(TY.String), this.callRuntime("eris_str_slice", pt, [pt, i64t, i64t, i8t, i64t, i8t], [sptr, slen, start, hasStart, end, hasEnd]));
+      }
+      if (name === "charAt") {
+        const idx = this.convert(this.loadRawSlot(this.wLocals[args[0].local]), tySimple(TY.Int64), span).v0;
+        return tvHeap(tySimple(TY.String), this.callRuntime("eris_str_char_at", pt, [pt, i64t, i64t], [sptr, slen, idx]));
+      }
+      if (name === "at") {
+        const idx = this.convert(this.loadRawSlot(this.wLocals[args[0].local]), tySimple(TY.Int64), span).v0;
+        const outTy = dstTy.kind === TY.Nullable ? dstTy : tyInner(TY.Nullable, tySimple(TY.String));
+        return tvHeap(outTy, this.callRuntime("eris_str_at", pt, [pt, i64t, i64t], [sptr, slen, idx]));
+      }
+      if (name === "codePointAt") {
+        const idx = args.length > 0 ? this.convert(this.loadRawSlot(this.wLocals[args[0].local]), tySimple(TY.Int64), span).v0 : this.ll.constInt(i64t, 0, false);
+        return tvScalar(tySimple(TY.Int64), this.callRuntime("eris_str_code_point_at", i64t, [pt, i64t, i64t], [sptr, slen, idx]));
+      }
+      if (name === "indexOf") {
+        const nv = this.convert(this.loadRawSlot(this.wLocals[args[0].local]), tySimple(TY.String), span);
+        const [np, nl] = this.strBytes(nv, span);
+        return tvScalar(tySimple(TY.Int64), this.callRuntime("eris_str_index_of", i64t, [pt, i64t, pt, i64t], [sptr, slen, np, nl]));
+      }
+      if (name === "includes") {
+        const nv = this.convert(this.loadRawSlot(this.wLocals[args[0].local]), tySimple(TY.String), span);
+        const [np, nl] = this.strBytes(nv, span);
+        return tvScalar(tySimple(TY.Bool), this.callRuntime("eris_str_includes", i8t, [pt, i64t, pt, i64t], [sptr, slen, np, nl]));
+      }
+      if (name === "startsWith") {
+        const nv = this.convert(this.loadRawSlot(this.wLocals[args[0].local]), tySimple(TY.String), span);
+        const [np, nl] = this.strBytes(nv, span);
+        return tvScalar(tySimple(TY.Bool), this.callRuntime("eris_str_starts_with", i8t, [pt, i64t, pt, i64t], [sptr, slen, np, nl]));
+      }
+      if (name === "endsWith") {
+        const nv = this.convert(this.loadRawSlot(this.wLocals[args[0].local]), tySimple(TY.String), span);
+        const [np, nl] = this.strBytes(nv, span);
+        return tvScalar(tySimple(TY.Bool), this.callRuntime("eris_str_ends_with", i8t, [pt, i64t, pt, i64t], [sptr, slen, np, nl]));
+      }
+      if (name === "split") {
+        const sv = this.convert(this.loadRawSlot(this.wLocals[args[0].local]), tySimple(TY.String), span);
+        const [sp, sl] = this.strBytes(sv, span);
+        const outTy = dstTy.kind === TY.Array ? dstTy : tyInner(TY.Array, tySimple(TY.String));
+        return tvHeap(outTy, this.callRuntime("eris_str_split", pt, [pt, i64t, pt, i64t], [sptr, slen, sp, sl]));
+      }
+      if (name === "replace" || name === "replaceAll") {
+        const sv = this.convert(this.loadRawSlot(this.wLocals[args[0].local]), tySimple(TY.String), span);
+        const rv = this.convert(this.loadRawSlot(this.wLocals[args[1].local]), tySimple(TY.String), span);
+        const [sp, sl] = this.strBytes(sv, span);
+        const [rp, rl] = this.strBytes(rv, span);
+        const fn = name === "replace" ? "eris_str_replace" : "eris_str_replace_all";
+        return tvHeap(tySimple(TY.String), this.callRuntime(fn, pt, [pt, i64t, pt, i64t, pt, i64t], [sptr, slen, sp, sl, rp, rl]));
+      }
+      throw failCG(span, `Stage 5a string method unsupported: ${name}`);
+    }
+    if ((isInt(obj.ty) || isFloat(obj.ty) || obj.ty.kind === TY.Bool || obj.ty.kind === TY.BoolLit) && name === "toString") {
+      return this.emitToString(obj, span);
+    }
+    throw failCG(span, `Stage 5a call_member unsupported for ${typeToString(obj.ty)}.${name}`);
+  }
+
   emitOp(op: MirOp, dstTy: Ty, span: Span): TVal {
     switch (op.kind) {
       case OP.ConstInt: {
@@ -2182,11 +2473,29 @@ class Codegen {
         this.storeElementAt(et, ep, val, op.flag, span);
         return tvVoid(tySimple(TY.Void));
       }
+      case OP.CallMember: {
+        const obj = this.loadRawSlot(this.wLocals[op.a]);
+        const prop = op.prop;
+        if (prop === null) {
+          throw failCG(span, "Stage 5a call_member missing property");
+        }
+        return this.emitCallMember(obj, prop, op.args, op.flag, dstTy, span);
+      }
       case OP.MemberGet: {
         const obj = this.loadRawSlot(this.wLocals[op.a]);
         const prop = op.prop;
-        if (prop === null || prop.kind !== PRK.Named) {
-          throw failCG(span, "Stage 5a member_get supports named class fields only");
+        if (prop === null) {
+          throw failCG(span, "Stage 5a member_get missing property");
+        }
+        if (prop.kind === PRK.Computed) {
+          if (obj.ty.kind === TY.Array) {
+            const idx = this.convert(this.loadRawSlot(this.wLocals[prop.local]), tySimple(TY.Int64), span).v0;
+            this.arrayBoundsCheck(obj.v0, idx, span);
+            const et = innerOf(obj.ty);
+            const ep = this.arrayElemPtr(obj.v0, idx, et);
+            return this.loadElementAt(et, ep, true, span);
+          }
+          throw failCG(span, `Stage 5a computed member_get unsupported for ${typeToString(obj.ty)}`);
         }
         if (isStringy(obj.ty) && prop.name === "length") {
           const [sptr, slen] = this.strBytes(obj, span);
