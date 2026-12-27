@@ -359,10 +359,16 @@ join 1本。再収集で初めて切り分けられた）→ **本人の決定�
 ## Phase 11: セルフホスト移行
 
 **進捗（2026-12-27 現在）**: Stage 0（穴埋め: A-1/A-3/A-4）✅、
-Stage 1 lexer ✅、Stage 2 parser ✅、Stage 3 checker ✅、
-Stage 4a/4b（MIR データモデル＋lowerer）✅、Stage 4c/4d（rc_opt＋async_lower）進行中。
+Stage 1 lexer ✅（275/275 一致）、Stage 2 parser ✅（275/275 一致）、
+Stage 3 checker ✅（275/275 一致）、
+Stage 4a/4b（MIR データモデル＋lowerer）✅（275/275 一致）、
+Stage 4c/4d（rc_opt＋async_lower、`MIR_MODE=full`）✅（275/275 一致）。
+`eris-cli::link_modules` の Span 再配置修正により `selfhost/*.ers` の
+`// -----` パディング（60,139 行）を全廃。`runtime` の `slice_range` と
+適応的循環回収しきい値 `NEXT_CC_AT`、`selfhost/lexer.ers` のバイトスライス化で
+差分検証を大幅高速化。次は Stage 5（codegen）と残りの Stage 0 項目（A-2/B-1/B-2/B-3）。
 移植の過程で見つけた stage0 欠陥は根治済み（デバッグビルドのヒープ破壊、
-所有権クラスタ4件、クロージャ捕捉3件、共有配列の並列 push、配列要素ストア）。
+所有権クラスタ4件、クロージャ捕捉3件、共有配列の並列 push、配列要素ストア、Span 衝突）。
 残る既知の欠陥は末尾の「既知の欠陥」節が正。
 
 **目的**: コンパイラを ErisScript 自身で書き直す。**マイルストーン M5（最終）**。
@@ -487,10 +493,10 @@ HEAD で再現する既存問題。個別レーンで直す）:
 - 入れ子の try/catch + await が E4000
 - union 型ローカルへのリテラル代入が E4000
 - ランタイム単体テストの並行系フレーク（HEAD でも発生、変更と無関係）
-- Span 同一性の問題（2026-12-26 Stage 1 修正レーンで確定）: checker の
-  expr_types が「ファイル相対の span 開始位置」だけをキーにしており、
-  マージされたモジュール間で衝突する。局所変数の型採用で一部緩和済み。
-  本格修正は Span にモジュール成分を持たせる大改修で、独立レーン案件
+- ~~Span 同一性の問題~~（✅ 2026-12-27 修正済み）: `eris-cli::link_modules` が
+  マージ前に各モジュールの `Span`（`start`/`end`）を非重複オフセットへ再配置し、
+  `SOURCES` 側で診断表示時にファイル相対オフセットへ復元する方式で解消。
+  `selfhost/*.ers` の `// -----` パディングはすべて削除済み。
 - E3018 網羅性: 判別式 bool × テスト bool? の case がカバー扱いされない（2026-12-27 発見、軽微）
 - デバッグビルドの selfhost ドライバが大きい入力で segfault（2026-12-27 再確認、未 root-cause。リリース版ドライバは全差分通過）
 
