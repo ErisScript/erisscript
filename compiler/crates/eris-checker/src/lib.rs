@@ -6338,9 +6338,8 @@ impl Checker {
             return sig.as_type();
         }
         match ty {
-            Type::Named(type_name, args) => {
+            Type::Named(type_name, _) => {
                 let type_name = type_name.clone();
-                let args = args.clone();
                 if self.class_decls.contains_key(&type_name)
                     || self.interface_decls.contains_key(&type_name)
                 {
@@ -7380,11 +7379,9 @@ impl Checker {
                 if arguments.len() != 1 {
                     self.error(span, "`atomic` takes exactly one callback argument");
                     for argument in arguments {
-                        if let CallArgument::Expression(expr) | CallArgument::Spread(expr) =
-                            argument
-                        {
-                            self.check_expr(expr);
-                        }
+                        let (CallArgument::Expression(expr) | CallArgument::Spread(expr)) =
+                            argument;
+                        self.check_expr(expr);
                     }
                     return Type::Never;
                 }
@@ -8888,7 +8885,6 @@ mod tests {
         );
     }
 
-    #[test]
     // ---------------- Phase 6 ----------------
 
     #[test]
