@@ -236,6 +236,7 @@ class FnInfo {
   name: string;
   paramTys: Ty[];
   paramNames: string[];
+  paramDefaults: int[];
   retTy: Ty;
   isNative: bool;
   constructor(
@@ -244,6 +245,7 @@ class FnInfo {
     name: string,
     paramTys: Ty[],
     paramNames: string[],
+    paramDefaults: int[],
     retTy: Ty,
     isNative: bool,
   ) {
@@ -252,6 +254,7 @@ class FnInfo {
     this.name = name;
     this.paramTys = paramTys;
     this.paramNames = paramNames;
+    this.paramDefaults = paramDefaults;
     this.retTy = retTy;
     this.isNative = isNative;
   }
@@ -1347,7 +1350,7 @@ class Codegen {
       }
       const fty = this.llvmFnType(pTys, tySimple(TY.Void));
       const fn = this.ll.addFunction(`eris_ctor_${name}`, fty);
-      layout.ctorFn = new FnInfo(fn, fty, `new ${name}`, pTys, pNames, tySimple(TY.Void), false);
+      layout.ctorFn = new FnInfo(fn, fty, `new ${name}`, pTys, pNames, [], tySimple(TY.Void), false);
     }
     return layout;
   }
@@ -1372,9 +1375,11 @@ class Codegen {
     const name = decl.name ?? `anon_${declIdx}`;
     const paramTys: Ty[] = [];
     const paramNames: string[] = [];
+    const paramDefaults: int[] = [];
     for (const p of decl.params) {
       paramTys.push(this.resolveTe(p.ty));
       paramNames.push(p.bindName);
+      paramDefaults.push(p.def);
     }
     const retTy = this.resolveTe(decl.returnType);
     let sym = name;
@@ -1391,7 +1396,7 @@ class Codegen {
     if (fn === null) {
       fn = this.ll.addFunction(sym, fty);
     }
-    const info = new FnInfo(fn, fty, traceName, paramTys, paramNames, retTy, decl.isNative);
+    const info = new FnInfo(fn, fty, traceName, paramTys, paramNames, paramDefaults, retTy, decl.isNative);
     this.fnInfos.set(declIdx, info);
     return info;
   }
@@ -1436,7 +1441,7 @@ class Codegen {
     const pt = this.ll.ptrTy();
     const mainTy = this.ll.fnTy(i32t, [i32t, pt], false);
     const mainFn = this.ll.addFunction("main", mainTy);
-    const mainInfo = new FnInfo(mainFn, mainTy, "main", [], [], tySimple(TY.Int32), false);
+    const mainInfo = new FnInfo(mainFn, mainTy, "main", [], [], [], tySimple(TY.Int32), false);
 
     this.isMainPreamble = true;
     this.emitMirBody(this.mir.main, mainInfo);
@@ -1647,6 +1652,37 @@ class Codegen {
     }
   }
 
+  evalDefaultBody(bodyIdx: int, targetTy: Ty, span: Span): TVal {
+    const body = this.mir.bodies[bodyIdx];
+    const savedLocals = this.wLocals;
+    const savedBlocks = this.wBlocks;
+    this.wLocals = [];
+    this.wBlocks = [];
+    for (let i = 0; i < body.locals.length; i++) {
+      const loc = body.locals[i];
+      this.wLocals.push(this.makeVarSlots(loc.ty, `def${bodyIdx}_l${i}`, null));
+    }
+    let res = this.zeroVal(targetTy);
+    if (body.blocks.length > 0) {
+      const blk = body.blocks[0];
+      for (const st of blk.stmts) {
+        this.emitStmt(st);
+      }
+      const tk = blk.term.kind;
+      if (tk.kind === MTK.Return && tk.value >= 0) {
+        const rv = this.loadRawSlot(this.wLocals[tk.value]);
+        res = this.convert(rv, targetTy, span);
+      } else {
+        this.wLocals = savedLocals;
+        this.wBlocks = savedBlocks;
+        throw failCG(span, `Stage 5a default parameter body unsupported (term=${tk.kind})`);
+      }
+    }
+    this.wLocals = savedLocals;
+    this.wBlocks = savedBlocks;
+    return res;
+  }
+
   emitCallWithArgs(info: FnInfo, args: MirCallArg[], span: Span): TVal {
     const llvmArgs: ptr<void>[] = [];
     for (let i = 0; i < args.length; i++) {
@@ -1659,6 +1695,20 @@ class Codegen {
       const conv = this.convert(val, targetTy, span);
       for (const leaf of valLeaves(conv)) {
         llvmArgs.push(leaf);
+      }
+    }
+    for (let i = args.length; i < info.paramTys.length; i++) {
+      const defBody = i < info.paramDefaults.length ? info.paramDefaults[i] : -1;
+      if (defBody >= 0) {
+        const dv = this.evalDefaultBody(defBody, info.paramTys[i], span);
+        for (const leaf of valLeaves(dv)) {
+          llvmArgs.push(leaf);
+        }
+      } else {
+        const zv = this.zeroVal(info.paramTys[i]);
+        for (const leaf of valLeaves(zv)) {
+          llvmArgs.push(leaf);
+        }
       }
     }
     if (!info.isNative) {
