@@ -2646,7 +2646,7 @@ class Codegen {
       this.callRuntime("eris_json_set", null, [pt, pt, i64t, pt], [objNode, kp, kl, child]);
       this.callRelease(child);
       this.callRelease(kObj);
-      if (isHeapOrNullableHeap(vTy)) {
+      if (isHeapOwning(vTy) || (vTy.kind === TY.Nullable && isHeapOwning(innerOf(vTy)))) {
         this.callRelease(vEl.v0);
       }
       this.ll.buildBr(incBB);
@@ -2680,7 +2680,7 @@ class Codegen {
       const child = this.jsonToDom(kEl, span);
       this.callRuntime("eris_json_push", null, [pt, pt], [arrNode, child]);
       this.callRelease(child);
-      if (isHeapOrNullableHeap(kTy)) {
+      if (isHeapOwning(kTy) || (kTy.kind === TY.Nullable && isHeapOwning(innerOf(kTy)))) {
         this.callRelease(kEl.v0);
       }
       this.ll.buildBr(incBB);
@@ -3016,7 +3016,7 @@ class Codegen {
             const lts = this.leafTypes(locTy);
             const cv = this.ll.buildLoad(lts[0], cp, "cap.v");
             this.ll.buildStore(cv, this.gepBytes(frame, localOffs[c], `fp.v${c}`));
-            if (isHeapOrNullableHeap(locTy)) {
+            if (isHeapOwning(locTy) || (locTy.kind === TY.Nullable && isHeapOwning(innerOf(locTy)))) {
               this.callRetain(cv);
             }
           }
@@ -3166,7 +3166,7 @@ class Codegen {
           const lts = this.leafTypes(slot.ty);
           const cv = this.ll.buildLoad(lts[0], cp, "cap.v");
           this.ll.buildStore(cv, slot.slots[0]);
-          if (isHeapOrNullableHeap(slot.ty)) {
+          if (isHeapOwning(slot.ty) || (slot.ty.kind === TY.Nullable && isHeapOwning(innerOf(slot.ty)))) {
             this.callRetain(cv);
           }
         }
@@ -3350,19 +3350,25 @@ class Codegen {
         break;
       }
       case MSK.Release: {
-        const v = this.loadRawSlot(this.wLocals[k.local]);
-        this.releaseVal(v);
+        const slot = this.wLocals[k.local];
+        if (slot.isCell) {
+          const pt = this.ll.ptrTy();
+          const cellPtr = this.ll.buildLoad(pt, slot.slots[0], "rc.cell");
+          this.ll.buildStore(this.ll.constNull(pt), slot.slots[0]);
+          this.callRelease(cellPtr);
+        } else {
+          const v = this.loadRawSlot(slot);
+          this.releaseVal(v);
+        }
         break;
       }
       case MSK.DeclareLocal: {
         const slot = this.wLocals[k.local];
         if (slot.isCell) {
           const pt = this.ll.ptrTy();
-          const oldCell = this.ll.buildLoad(pt, slot.slots[0], "dc.old");
           const descG = this.makeCellDesc(slot.ty);
           const cellObj = this.callRuntime("eris_struct_new", pt, [pt], [descG]);
           this.ll.buildStore(cellObj, slot.slots[0]);
-          this.callRelease(oldCell);
         } else {
           this.storeRawSlot(slot, this.zeroVal(slot.ty));
         }
@@ -4936,7 +4942,7 @@ class Codegen {
         const g = this.globals.get(op.s1);
         if (g === null) { throw failCG(span, `unknown global ${op.s1}`); }
         const v = this.loadCopySlot(g);
-        if (this.wPollFrame !== null && isHeapOrNullableHeap(v.ty)) {
+        if (this.wPollFrame !== null && (isHeapOwning(v.ty) || (v.ty.kind === TY.Nullable && isHeapOwning(innerOf(v.ty))))) {
           this.callRuntime("eris_mark_shared", null, [this.ll.ptrTy()], [v.v0]);
         }
         return v;
@@ -5531,7 +5537,7 @@ class Codegen {
       case OP.LoadStaticField: {
         const slot = this.ensureStaticSlot(op.s1, op.s2, dstTy);
         const v = this.loadCopySlot(slot);
-        if (this.wPollFrame !== null && isHeapOrNullableHeap(v.ty)) {
+        if (this.wPollFrame !== null && (isHeapOwning(v.ty) || (v.ty.kind === TY.Nullable && isHeapOwning(innerOf(v.ty))))) {
           this.callRuntime("eris_mark_shared", null, [this.ll.ptrTy()], [v.v0]);
         }
         return v;
