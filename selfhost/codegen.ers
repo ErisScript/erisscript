@@ -2439,6 +2439,11 @@ class Codegen {
             const res = this.ll.buildSelect(cond, loaded.v0, this.ll.constNull(pt), "pop.v");
             return tvHeap(dstTy, res);
           }
+          if (loaded.kind === VK.Pair) {
+            const cond = this.ll.buildICmp(ICMP_NE, ok, this.ll.constInt(i8t, 0, false), "pop.ok");
+            const pres = this.ll.buildSelect(cond, loaded.v0, this.ll.constInt(i8t, 0, false), "pop.p");
+            return tvPair(dstTy, pres, loaded.v1);
+          }
           return tvPair(dstTy, ok, loaded.v0);
         }
         return loaded;
@@ -3305,8 +3310,42 @@ class Codegen {
         return tvVoid(tySimple(TY.Void));
       }
       case OP.ArrayLiteral: {
-        if (op.tuple !== null) {
-          throw failCG(span, "Stage 5a tuple literal unsupported");
+        const tupTyRaw = op.tuple;
+        if (tupTyRaw !== null) {
+          const pt = this.ll.ptrTy();
+          const i64t = this.ll.i64Ty();
+          const n = op.elems.length;
+          const childOffsets: int[] = [];
+          for (let i = 0; i < n; i++) {
+            const it = i < tupTyRaw.length ? tupTyRaw[i] : this.wLocals[op.elems[i].local].ty;
+            if (isHeapOwning(it) || (it.kind === TY.Nullable && isHeapOwning(innerOf(it)))) {
+              childOffsets.push(STRUCT_FIELDS_OFF + i * 8);
+            }
+          }
+          const cid = this.nextClassId++;
+          const totalSize = alignUp(STRUCT_FIELDS_OFF + n * 8, 8);
+          const descVals: ptr<void>[] = [
+            this.ll.constInt(i64t, totalSize, false),
+            this.ll.constInt(i64t, cid, false),
+            this.ll.constInt(i64t, childOffsets.length, false),
+          ];
+          for (const co of childOffsets) {
+            descVals.push(this.ll.constInt(i64t, co, false));
+          }
+          const descArr = this.ll.constArray(i64t, descVals);
+          const descTy = this.ll.arrayTy(i64t, descVals.length);
+          const descG = this.ll.addGlobal(descTy, `eris_tup_desc_${cid}`);
+          this.ll.setInitializer(descG, descArr);
+          this.ll.setGlobalConstant(descG, true);
+          this.ll.setLinkage(descG, LINK_INTERNAL);
+          const tupObj = this.callRuntime("eris_struct_new", pt, [pt], [descG]);
+          for (let i = 0; i < n; i++) {
+            const it = i < tupTyRaw.length ? tupTyRaw[i] : this.wLocals[op.elems[i].local].ty;
+            const v = this.convert(this.loadRawSlot(this.wLocals[op.elems[i].local]), it, span);
+            this.retainVal(v);
+            this.ll.buildStore(v.v0, this.gepBytes(tupObj, STRUCT_FIELDS_OFF + i * 8, "tup.f"));
+          }
+          return tvHeap(dstTy, tupObj);
         }
         let elemTy: Ty? = dstTy.kind === TY.Array ? innerOf(dstTy) : null;
         if (elemTy === null && op.elems.length > 0) {
@@ -3637,6 +3676,53 @@ class Codegen {
           this.callRuntime("eris_map_set", null, [pt, pt, pt], [mapObj, kBuf, vBuf]);
         }
         return tvHeap(mapTy, mapObj);
+      }
+      case OP.FnValue: {
+        const info = this.declareFn(op.num);
+        const pt = this.ll.ptrTy();
+        const i64t = this.ll.i64Ty();
+        const savedBB = this.ll.getInsertBlock();
+        const llvmParamTys: ptr<void>[] = [pt];
+        for (const pty of info.paramTys) {
+          for (const lt of this.leafTypes(pty)) {
+            llvmParamTys.push(lt);
+          }
+        }
+        const retLeaves = this.leafTypes(info.retTy);
+        const llvmRet = retLeaves.length === 0 ? this.ll.voidTy() : retLeaves[0];
+        const wrapFty = this.ll.fnTy(llvmRet, llvmParamTys, false);
+        const cid = this.nextClassId++;
+        const wrapFn = this.ll.addFunction(`eris_fnwrap_${cid}`, wrapFty);
+        const entry = this.ll.appendBB(wrapFn, "entry");
+        this.ll.positionAtEnd(entry);
+        const callArgs: ptr<void>[] = [];
+        for (let i = 1; i < llvmParamTys.length; i++) {
+          callArgs.push(this.ll.getParam(wrapFn, i));
+        }
+        const r = this.ll.buildCall(info.fnTy, info.llvmFn, callArgs, retLeaves.length === 0 ? "" : "wr");
+        if (retLeaves.length === 0) {
+          this.ll.buildRetVoid();
+        } else {
+          this.ll.buildRet(r);
+        }
+        if (savedBB !== null) {
+          this.ll.positionAtEnd(savedBB);
+        }
+        const totalSize = alignUp(STRUCT_FIELDS_OFF + 8, 8);
+        const descVals: ptr<void>[] = [
+          this.ll.constInt(i64t, totalSize, false),
+          this.ll.constInt(i64t, cid, false),
+          this.ll.constInt(i64t, 0, false),
+        ];
+        const descArr = this.ll.constArray(i64t, descVals);
+        const descTy = this.ll.arrayTy(i64t, 3);
+        const descG = this.ll.addGlobal(descTy, `eris_fnw_desc_${cid}`);
+        this.ll.setInitializer(descG, descArr);
+        this.ll.setGlobalConstant(descG, true);
+        this.ll.setLinkage(descG, LINK_INTERNAL);
+        const envObj = this.callRuntime("eris_struct_new", pt, [pt], [descG]);
+        this.ll.buildStore(wrapFn, this.gepBytes(envObj, STRUCT_FIELDS_OFF, "cl.fn"));
+        return tvHeap(dstTy, envObj);
       }
       case OP.MakeClosure: {
         const cBody = this.mir.bodies[op.num];
