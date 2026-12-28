@@ -36,6 +36,7 @@ import { TextEncoder } from "std:encoding";
 // Header offsets matching runtime/src/lib.rs.
 const STR_LEN_OFF: int = 48;
 const ARR_LEN_OFF: int = 48;
+const MAP_LEN_OFF: int = 56;
 const ARR_CAP_OFF: int = 56;
 const ARR_ESIZE_OFF: int = 64;
 const ARR_EKIND_OFF: int = 72;
@@ -2469,6 +2470,71 @@ class Codegen {
     if ((isInt(obj.ty) || isFloat(obj.ty) || obj.ty.kind === TY.Bool || obj.ty.kind === TY.BoolLit) && name === "toString") {
       return this.emitToString(obj, span);
     }
+    // ---- Map methods ----
+    if (obj.ty.kind === TY.Map) {
+      const kTy = keyOf(obj.ty);
+      const vTy = innerOf(obj.ty);
+      if (name === "set") {
+        const kVal = this.convert(this.loadRawSlot(this.wLocals[args[0].local]), kTy, span);
+        const vVal = this.convert(this.loadRawSlot(this.wLocals[args[1].local]), vTy, span);
+        const kBuf = this.entryAlloca(this.ll.arrayTy(i8t, this.elemSize(kTy)), "ms.k");
+        const vBuf = this.entryAlloca(this.ll.arrayTy(i8t, this.elemSize(vTy)), "ms.v");
+        this.storeElementAt(kTy, kBuf, kVal, false, span);
+        this.storeElementAt(vTy, vBuf, vVal, false, span);
+        this.callRuntime("eris_map_set", null, [pt, pt, pt], [obj.v0, kBuf, vBuf]);
+        return obj;
+      }
+      if (name === "get") {
+        const kVal = this.convert(this.loadRawSlot(this.wLocals[args[0].local]), kTy, span);
+        const kBuf = this.entryAlloca(this.ll.arrayTy(i8t, this.elemSize(kTy)), "mg.k");
+        const vBuf = this.entryAlloca(this.ll.arrayTy(i8t, this.elemSize(vTy)), "mg.v");
+        this.storeElementAt(kTy, kBuf, kVal, false, span);
+        const ok = this.callRuntime("eris_map_get", i8t, [pt, pt, pt], [obj.v0, kBuf, vBuf]);
+        const loaded = this.loadElementAt(vTy, vBuf, false, span);
+        const outTy = dstTy.kind === TY.Nullable ? dstTy : tyInner(TY.Nullable, vTy);
+        if (isHeapOrNullableHeap(outTy)) {
+          const cond = this.ll.buildICmp(ICMP_NE, ok, this.ll.constInt(i8t, 0, false), "mg.ok");
+          const res = this.ll.buildSelect(cond, loaded.v0, this.ll.constNull(pt), "mg.r");
+          return tvHeap(outTy, res);
+        }
+        return tvPair(outTy, ok, loaded.v0);
+      }
+      if (name === "has" || name === "delete") {
+        const kVal = this.convert(this.loadRawSlot(this.wLocals[args[0].local]), kTy, span);
+        const kBuf = this.entryAlloca(this.ll.arrayTy(i8t, this.elemSize(kTy)), "mh.k");
+        this.storeElementAt(kTy, kBuf, kVal, false, span);
+        const fn = name === "has" ? "eris_map_has" : "eris_map_delete";
+        return tvScalar(tySimple(TY.Bool), this.callRuntime(fn, i8t, [pt, pt], [obj.v0, kBuf]));
+      }
+      if (name === "clear") {
+        this.callRuntime("eris_map_clear", null, [pt], [obj.v0]);
+        return tvVoid(tySimple(TY.Void));
+      }
+      throw failCG(span, `Stage 5a Map method unsupported: ${name}`);
+    }
+    // ---- Set methods ----
+    if (obj.ty.kind === TY.Set) {
+      const kTy = innerOf(obj.ty);
+      if (name === "add") {
+        const kVal = this.convert(this.loadRawSlot(this.wLocals[args[0].local]), kTy, span);
+        const kBuf = this.entryAlloca(this.ll.arrayTy(i8t, this.elemSize(kTy)), "sa.k");
+        this.storeElementAt(kTy, kBuf, kVal, false, span);
+        this.callRuntime("eris_set_add", i8t, [pt, pt], [obj.v0, kBuf]);
+        return obj;
+      }
+      if (name === "has" || name === "delete") {
+        const kVal = this.convert(this.loadRawSlot(this.wLocals[args[0].local]), kTy, span);
+        const kBuf = this.entryAlloca(this.ll.arrayTy(i8t, this.elemSize(kTy)), "sh.k");
+        this.storeElementAt(kTy, kBuf, kVal, false, span);
+        const fn = name === "has" ? "eris_map_has" : "eris_map_delete";
+        return tvScalar(tySimple(TY.Bool), this.callRuntime(fn, i8t, [pt, pt], [obj.v0, kBuf]));
+      }
+      if (name === "clear") {
+        this.callRuntime("eris_map_clear", null, [pt], [obj.v0]);
+        return tvVoid(tySimple(TY.Void));
+      }
+      throw failCG(span, `Stage 5a Set method unsupported: ${name}`);
+    }
     if (obj.ty.kind === TY.Named) {
       const minfo = this.findMethodFn(obj.ty.name, name, span);
       if (minfo !== null) {
@@ -2833,6 +2899,10 @@ class Codegen {
         const outTy = dstTy.kind === TY.Array ? dstTy : tySimple(TY.Array);
         return tvHeap(outTy, arr);
       }
+      case OP.MapLength: {
+        const m = this.loadRawSlot(this.wLocals[op.a]);
+        return tvScalar(tySimple(TY.Int64), this.loadU64At(m.v0, MAP_LEN_OFF));
+      }
       case OP.ArrayLength: {
         const arr = this.loadRawSlot(this.wLocals[op.a]);
         return tvScalar(tySimple(TY.Int64), this.loadU64At(arr.v0, ARR_LEN_OFF));
@@ -3020,6 +3090,9 @@ class Codegen {
           this.ll.buildBr(endBB);
           this.ll.positionAtEnd(endBB);
           return this.loadRawSlot(resSlot);
+        }
+        if ((obj.ty.kind === TY.Map || obj.ty.kind === TY.Set) && prop.name === "size") {
+          return tvScalar(tySimple(TY.Int64), this.loadU64At(obj.v0, MAP_LEN_OFF));
         }
         if (obj.ty.kind === TY.Array && prop.name === "length") {
           return tvScalar(tySimple(TY.Int64), this.loadU64At(obj.v0, ARR_LEN_OFF));
