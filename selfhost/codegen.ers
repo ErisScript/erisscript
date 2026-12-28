@@ -3849,6 +3849,22 @@ class Codegen {
         }
         return tvHeap(mapTy, mapObj);
       }
+      case OP.AssignErrorMessage: {
+        const obj = this.loadRawSlot(this.wLocals[op.a]);
+        const msg = this.convert(this.loadRawSlot(this.wLocals[op.b]), tySimple(TY.String), span);
+        const mp = this.gepBytes(obj.v0, 48, "err.mp");
+        this.retainVal(msg);
+        const old = this.ll.buildLoad(this.ll.ptrTy(), mp, "err.old");
+        this.ll.buildStore(msg.v0, mp);
+        this.callRelease(old);
+        return tvVoid(tySimple(TY.Void));
+      }
+      case OP.PanicMsg: {
+        const mb = this.stringLiteralBytes(op.s1);
+        this.callRuntime("eris_throw_error", null, [this.ll.ptrTy(), this.ll.i64Ty()], [mb[0], mb[1]]);
+        this.ll.buildUnreachable();
+        return tvVoid(tySimple(TY.Never));
+      }
       case OP.CatchValue: {
         const pt = this.ll.ptrTy();
         const s = this.wExcSlots.get(this.wCurBlockIdx);
@@ -4093,6 +4109,11 @@ class Codegen {
           this.ll.buildBr(endBB);
           this.ll.positionAtEnd(endBB);
           return this.loadRawSlot(resSlot);
+        }
+        if (obj.ty.kind === TY.Error && prop.name === "message") {
+          const msg = this.ll.buildLoad(this.ll.ptrTy(), this.gepBytes(obj.v0, 48, "err.mp"), "err.m");
+          this.callRetain(msg);
+          return tvHeap(tySimple(TY.String), msg);
         }
         if ((obj.ty.kind === TY.Map || obj.ty.kind === TY.Set) && prop.name === "size") {
           return tvScalar(tySimple(TY.Int64), this.loadU64At(obj.v0, MAP_LEN_OFF));
