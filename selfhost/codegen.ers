@@ -2864,6 +2864,11 @@ class Codegen {
           const res = this.ll.buildSelect(cond, loaded.v0, this.ll.constNull(pt), "mg.r");
           return tvHeap(outTy, res);
         }
+        if (loaded.kind === VK.Pair) {
+          const cond = this.ll.buildICmp(ICMP_NE, ok, this.ll.constInt(i8t, 0, false), "mg.ok");
+          const pres = this.ll.buildSelect(cond, loaded.v0, this.ll.constInt(i8t, 0, false), "mg.p");
+          return tvPair(outTy, pres, loaded.v1);
+        }
         return tvPair(outTy, ok, loaded.v0);
       }
       if (name === "has" || name === "delete") {
@@ -3739,7 +3744,17 @@ class Codegen {
         return tvHeap(mapTy, mapObj);
       }
       case OP.FnValue: {
-        const info = this.declareFn(op.num);
+        let fnIdx = -1;
+        for (let fi = 0; fi < this.mir.fnDecls.length; fi++) {
+          if (this.mir.fnDecls[fi].span.start === op.num) {
+            fnIdx = fi;
+            break;
+          }
+        }
+        if (fnIdx < 0) {
+          fnIdx = op.num;
+        }
+        const info = this.declareFn(fnIdx);
         const pt = this.ll.ptrTy();
         const i64t = this.ll.i64Ty();
         const savedBB = this.ll.getInsertBlock();
