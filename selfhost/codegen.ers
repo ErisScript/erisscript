@@ -3080,6 +3080,108 @@ class Codegen {
         }
         throw failCG(span, `Stage 5a String.${op.s1} unsupported`);
       }
+      case OP.MathCall: {
+        const f64t = this.ll.f64Ty();
+        const fargs: ptr<void>[] = [];
+        for (const aid of op.plainArgs) {
+          fargs.push(this.convert(this.loadRawSlot(this.wLocals[aid]), tySimple(TY.Float64), span).v0);
+        }
+        const m = op.s1;
+        let res: ptr<void>;
+        if (m === "random") {
+          res = this.callRuntime("eris_math_random", f64t, [], []);
+        } else if (m === "floor" || m === "ceil" || m === "trunc" || m === "sqrt" ||
+                   m === "exp" || m === "log" || m === "log2" || m === "log10" ||
+                   m === "sin" || m === "cos" || m === "tan" || m === "asin" ||
+                   m === "acos" || m === "atan" || m === "sinh" || m === "cosh" ||
+                   m === "tanh" || m === "cbrt") {
+          res = this.callRuntime(m, f64t, [f64t], [fargs[0]]);
+        } else if (m === "abs") {
+          res = this.callRuntime("fabs", f64t, [f64t], [fargs[0]]);
+        } else if (m === "round") {
+          res = this.callRuntime("eris_math_round", f64t, [f64t], [fargs[0]]);
+        } else if (m === "sign") {
+          res = this.callRuntime("eris_math_sign", f64t, [f64t], [fargs[0]]);
+        } else if (m === "pow") {
+          res = this.callRuntime("eris_pow_f64", f64t, [f64t, f64t], [fargs[0], fargs[1]]);
+        } else if (m === "atan2" || m === "hypot") {
+          res = this.callRuntime(m, f64t, [f64t, f64t], [fargs[0], fargs[1]]);
+        } else if (m === "max" || m === "min") {
+          const rtName = m === "max" ? "eris_math_max" : "eris_math_min";
+          let acc = fargs[0];
+          for (let i = 1; i < fargs.length; i++) {
+            acc = this.callRuntime(rtName, f64t, [f64t, f64t], [acc, fargs[i]]);
+          }
+          res = acc;
+        } else {
+          throw failCG(span, `Stage 5a Math.${m} unsupported`);
+        }
+        return tvScalar(tySimple(TY.Float64), res);
+      }
+      case OP.ParseCall: {
+        const text = this.loadRawSlot(this.wLocals[op.plainArgs[0]]);
+        const sb = this.strBytes(text, span);
+        const pt = this.ll.ptrTy();
+        const i64t = this.ll.i64Ty();
+        const nullTy = new Ty(TY.Nullable);
+        if (op.s1 === "parseInt") {
+          nullTy.inner = tySimple(TY.Int64);
+          const out = this.entryAlloca(i64t, "parse.out");
+          const p = this.callRuntime("eris_parse_int", i64t, [pt, i64t, pt], [sb[0], sb[1], out]);
+          const present = this.ll.buildICmp(ICMP_NE, p, this.ll.constInt(i64t, 0, false), "parse.pres");
+          const val = this.ll.buildLoad(i64t, out, "parse.val");
+          return tvPair(nullTy, present, val);
+        } else {
+          nullTy.inner = tySimple(TY.Float64);
+          const f64t = this.ll.f64Ty();
+          const out = this.entryAlloca(f64t, "parse.out");
+          const p = this.callRuntime("eris_parse_float", i64t, [pt, i64t, pt], [sb[0], sb[1], out]);
+          const present = this.ll.buildICmp(ICMP_NE, p, this.ll.constInt(i64t, 0, false), "parse.pres");
+          const val = this.ll.buildLoad(f64t, out, "parse.val");
+          return tvPair(nullTy, present, val);
+        }
+      }
+      case OP.ForEachMapNext: {
+        const mapVal = this.loadRawSlot(this.wLocals[op.a]);
+        const idx = this.convert(this.loadRawSlot(this.wLocals[op.b]), tySimple(TY.Int64), span).v0;
+        const pt = this.ll.ptrTy();
+        const i8t = this.ll.i8Ty();
+        const i64t = this.ll.i64Ty();
+        const rawK = op.ty;
+        const kTy: Ty = rawK !== null ? rawK : tySimple(TY.Int64);
+        const kBuf = this.entryAlloca(this.ll.arrayTy(i8t, this.elemSize(kTy)), "femn.k");
+        const vTy = op.ty2;
+        if (!op.flag && vTy !== null) {
+          const vt: Ty = vTy;
+          const vBuf = this.entryAlloca(this.ll.arrayTy(i8t, this.elemSize(vt)), "femn.v");
+          this.callRuntime("eris_map_entry_at", i8t, [pt, i64t, pt, pt], [mapVal.v0, idx, kBuf, vBuf]);
+          const kLts = this.leafTypes(kTy);
+          const kRaw = this.ll.buildLoad(kLts[0], kBuf, "femn.kv");
+          const keyV = isHeapType(kTy) ? tvHeap(kTy, kRaw) : tvScalar(kTy, kRaw);
+          const vLts = this.leafTypes(vt);
+          const vRaw = this.ll.buildLoad(vLts[0], vBuf, "femn.vv");
+          const valV = isHeapType(vt) ? tvHeap(vt, vRaw) : tvScalar(vt, vRaw);
+          const descVals: ptr<void>[] = [
+            this.ll.constInt(i64t, 64, false),
+            this.ll.constInt(i64t, this.nextClassId++, false),
+            this.ll.constInt(i64t, 0, false),
+          ];
+          const descArr = this.ll.constArray(i64t, descVals);
+          const descTy = this.ll.arrayTy(i64t, 3);
+          const descG = this.ll.addGlobal(descTy, `eris_tup_desc_${this.nextClassId}`);
+          this.ll.setInitializer(descG, descArr);
+          this.ll.setGlobalConstant(descG, true);
+          this.ll.setLinkage(descG, LINK_INTERNAL);
+          const tupObj = this.callRuntime("eris_struct_new", pt, [pt], [descG]);
+          this.ll.buildStore(keyV.v0, this.gepBytes(tupObj, 48, "tup.0"));
+          this.ll.buildStore(valV.v0, this.gepBytes(tupObj, 56, "tup.1"));
+          return tvHeap(dstTy, tupObj);
+        }
+        this.callRuntime("eris_map_entry_at", i8t, [pt, i64t, pt, pt], [mapVal.v0, idx, kBuf, this.ll.constNull(pt)]);
+        const kLts = this.leafTypes(kTy);
+        const kRaw = this.ll.buildLoad(kLts[0], kBuf, "femn.kv");
+        return isHeapType(kTy) ? tvHeap(kTy, kRaw) : tvScalar(kTy, kRaw);
+      }
       case OP.CallMember: {
         const obj = this.loadRawSlot(this.wLocals[op.a]);
         const prop = op.prop;
