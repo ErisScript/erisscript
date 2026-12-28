@@ -323,6 +323,7 @@ class ClassLayout {
   fields: ClassFieldLayout[];
   descGlobal: ptr<void>;
   ctorFn: FnInfo?;
+  initFn: FnInfo? = null;
   ctorBody: int;
   ctorInitBody: int;
   constructor(name: string, classId: int, totalSize: int, fields: ClassFieldLayout[], descGlobal: ptr<void>) {
@@ -619,12 +620,12 @@ class Codegen {
     this.callRuntime("eris_release", null, [this.ll.ptrTy()], [obj]);
   }
   retainVal(v: TVal): void {
-    if (v.kind === VK.Heap && isHeapOwning(v.ty)) {
+    if (v.kind === VK.Heap && (isHeapOwning(v.ty) || (v.ty.kind === TY.Nullable && isHeapOwning(innerOf(v.ty))))) {
       this.callRetain(v.v0);
     }
   }
   releaseVal(v: TVal): void {
-    if (v.kind === VK.Heap && isHeapOwning(v.ty)) {
+    if (v.kind === VK.Heap && (isHeapOwning(v.ty) || (v.ty.kind === TY.Nullable && isHeapOwning(innerOf(v.ty))))) {
       this.callRelease(v.v0);
     }
   }
@@ -1548,6 +1549,16 @@ class Codegen {
 
     const selfTy = new Ty(TY.Named);
     selfTy.name = name;
+    if (decl.ctorInit >= 0 && ctorDeclIdx < 0) {
+      const body = this.mir.bodies[decl.ctorInit];
+      if (body.paramCount === 0 && decl.extendsTy === null) {
+        const iTys: Ty[] = [selfTy];
+        const iNames: string[] = ["this"];
+        const iFty = this.llvmFnType(iTys, tySimple(TY.Void));
+        const iFn = this.ll.addFunction(`eris_init_${name}`, iFty);
+        layout.initFn = new FnInfo(iFn, iFty, `init ${name}`, iTys, iNames, [], tySimple(TY.Void), false);
+      }
+    }
     if (ctorDeclIdx >= 0) {
       const fd = this.mir.fnDecls[ctorDeclIdx];
       const pTys: Ty[] = [selfTy];
@@ -1737,6 +1748,9 @@ class Codegen {
       const thisSlot = this.wLocals[thisId];
       const thisVal = this.ll.getParam(info.llvmFn, llvmParamIdx++);
       this.ll.buildStore(thisVal, thisSlot.slots[0]);
+      if (isHeapOwning(thisSlot.ty)) {
+        this.callRetain(thisVal);
+      }
       firstParam = 1;
     }
     for (let p = 0; p < body.paramCount; p++) {
@@ -2109,6 +2123,7 @@ class Codegen {
       this.ll.buildStore(p8, elemPtr);
       const vPtr = this.gepBytes(elemPtr, 8, "nv");
       if (isHeapOrNullableHeap(elemTy)) {
+        this.retainVal(conv);
         const innerPtr = conv.v0;
         this.ll.buildStore(innerPtr, vPtr);
       } else {
@@ -2123,6 +2138,7 @@ class Codegen {
     }
     const leaves = valLeaves(conv);
     if (leaves.length === 1) {
+      this.retainVal(conv);
       this.ll.buildStore(leaves[0], elemPtr);
     }
   }
@@ -2834,6 +2850,10 @@ class Codegen {
         const pt = this.ll.ptrTy();
         const obj = this.callRuntime("eris_struct_new", pt, [pt], [cl.descGlobal]);
         const ctor = cl.ctorFn;
+        const initF = cl.initFn;
+        if (initF !== null && ctor === null) {
+          this.ll.buildCall(initF.fnTy, initF.llvmFn, [obj], "");
+        }
         if (ctor !== null) {
           const llvmArgs: ptr<void>[] = [obj];
           for (let i = 0; i < op.args.length; i++) {
@@ -3148,6 +3168,10 @@ class Codegen {
         if (!this.wClassesDone.has(op.s1)) {
           this.wClassesDone.add(op.s1);
           const cl = this.ensureClassLayout(op.s1, span);
+          const initF = cl.initFn;
+          if (initF !== null && cl.ctorInitBody >= 0) {
+            this.emitMirBody(cl.ctorInitBody, initF);
+          }
           const ctor = cl.ctorFn;
           if (ctor !== null && cl.ctorBody >= 0) {
             this.emitMirBody(cl.ctorBody, ctor);
