@@ -1,0 +1,119 @@
+// Phase 11 / Stage 10a: std glue implemented in ErisScript over libc.
+// Keeps the exact semantics of runtime/src/lib.rs eris_std_{os,process,fs,io,time}_*
+// while removing the Rust std::env / std::fs / std::process / std::time dependency.
+
+import { getpid, getcwd, access, unlink, rmdir, sysconf, usleep } from "c:unistd.h";
+import { getenv, exit } from "c:stdlib.h";
+import { rename } from "c:stdio.h";
+import { toCString, fromCString } from "std:c";
+
+const SC_NPROCESSORS_ONLN: int = 84; // Linux glibc _SC_NPROCESSORS_ONLN
+
+export function rtOsPlatform(): string {
+  return "linux";
+}
+
+export function rtOsArch(): string {
+  return "x64";
+}
+
+export function rtOsHome(): string? {
+  const v = rtProcessEnv("HOME");
+  if (v !== null) {
+    return v;
+  }
+  return rtProcessEnv("USERPROFILE");
+}
+
+export function rtOsTmp(): string {
+  return rtProcessEnv("TMPDIR") ?? "/tmp";
+}
+
+export function rtOsCpus(): int {
+  let n: int = 1;
+  unsafe {
+    const r = sysconf(SC_NPROCESSORS_ONLN);
+    if (r > 0) {
+      n = r;
+    }
+  }
+  return n;
+}
+
+export function rtProcessEnv(name: string): string? {
+  const cName = toCString(name);
+  let out: string? = null;
+  unsafe {
+    const p = getenv(cName.ptr);
+    if (p !== null) {
+      out = fromCString(p);
+    }
+  }
+  cName.free();
+  return out;
+}
+
+export function rtProcessPid(): int32 {
+  let id: int32 = 0;
+  unsafe {
+    id = getpid();
+  }
+  return id;
+}
+
+export function rtProcessExit(code: int): void {
+  unsafe {
+    exit(code);
+  }
+}
+
+export function rtFsExists(path: string): bool {
+  const cPath = toCString(path);
+  let ok = false;
+  unsafe {
+    ok = access(cPath.ptr, 0) === 0;
+  }
+  cPath.free();
+  return ok;
+}
+
+export function rtFsRemove(path: string): int32 {
+  const cPath = toCString(path);
+  let rc: int32 = -1;
+  unsafe {
+    rc = unlink(cPath.ptr);
+  }
+  cPath.free();
+  return rc;
+}
+
+export function rtFsRmdir(path: string): int32 {
+  const cPath = toCString(path);
+  let rc: int32 = -1;
+  unsafe {
+    rc = rmdir(cPath.ptr);
+  }
+  cPath.free();
+  return rc;
+}
+
+export function rtFsRename(src: string, dst: string): int32 {
+  const cFrom = toCString(src);
+  const cTo = toCString(dst);
+  let rc: int32 = -1;
+  unsafe {
+    rc = rename(cFrom.ptr, cTo.ptr);
+  }
+  cFrom.free();
+  cTo.free();
+  return rc;
+}
+
+export function rtTimeSleep(ms: int): void {
+  if (ms <= 0) {
+    return;
+  }
+  unsafe {
+    usleep(ms * 1000);
+  }
+}
