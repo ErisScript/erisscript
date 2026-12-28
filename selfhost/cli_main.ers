@@ -1,0 +1,313 @@
+// selfhost/cli_main.ers — Phase 11 Stage 7: self-hosted ErisScript CLI.
+// Usage:
+//   eris check <file.ers>
+//   eris build [<file.ers>] [-o <out>] [--release] [--emit-ir] [--dump-mir] [--link <lib>] [-L <dir>]
+//   eris run <file.ers> [--release] [--link <lib>] [-L <dir>] [args...]
+//   eris pkg resolve [<dir>]
+//   eris cache <status|prune|clear>
+//   eris --version
+
+import { existsSync, removeSync } from "std:fs";
+import { writeStdout, writeStderr } from "std:io";
+import { platform, tmpDir } from "std:os";
+import { join } from "std:path";
+import { args, env, exit, pid, spawnSync, runSync } from "std:process";
+import { linkModules } from "./module_link.ers";
+import { checkWithOutput } from "./checker.ers";
+import { dumpProgram } from "./mir.ers";
+import { lowerProgramRaw } from "./mir_lower.ers";
+import { markShared, transformProgram } from "./mir_async_lower.ers";
+import { optimizeProgram } from "./mir_rc_opt.ers";
+import { CompileOptions, compileToIr, compileToObject } from "./codegen.ers";
+import { ERIS_VERSION, projectEntry, projectOutput, cmdPkg, cmdCache } from "./pkg.ers";
+
+function usage(): void {
+  writeStderr("usage:\n");
+  writeStderr("  eris check <file.ers>\n");
+  writeStderr("  eris build [<file.ers>] [-o <out>] [--release] [--emit-ir] [--dump-mir] [--link <lib>] [-L <dir>]\n");
+  writeStderr("  eris run <file.ers> [--release] [--link <lib>] [-L <dir>] [args...]\n");
+  writeStderr("  eris pkg resolve [<dir>]\n");
+  writeStderr("  eris cache <status|prune|clear>\n");
+  writeStderr("  eris --version\n");
+}
+
+function stripErsExt(path: string): string {
+  if (path.endsWith(".ers")) {
+    return path.slice(0, path.length - 4);
+  }
+  return path;
+}
+
+function findRuntimeLib(release: bool, isWin: bool): string {
+  const envRt = env("ERIS_RUNTIME");
+  if (envRt !== null && envRt.length > 0 && existsSync(envRt)) {
+    return envRt;
+  }
+  const profiles: string[] = release ? ["release", "debug"] : ["debug", "release"];
+  const names: string[] = isWin
+    ? ["eris_runtime.lib", "liberis_runtime.a"]
+    : ["liberis_runtime.a"];
+  for (const prof of profiles) {
+    for (const name of names) {
+      const cand = `runtime/target/${prof}/${name}`;
+      if (existsSync(cand)) {
+        return cand;
+      }
+    }
+  }
+  const fallbackProf = release ? "release" : "debug";
+  const fallbackName = isWin ? "eris_runtime.lib" : "liberis_runtime.a";
+  return `runtime/target/${fallbackProf}/${fallbackName}`;
+}
+
+function linkBinary(objPath: string, rtLib: string, outBin: string, release: bool, linkLibs: string[], linkDirs: string[]): bool {
+  const isWin = platform() === "win32";
+  if (isWin) {
+    writeStderr("error: Windows native linking via cli_main.ers uses codegen_main.ers helpers\n");
+    return false;
+  }
+  const ccArgs: string[] = [
+    release ? "-O2" : "-O0",
+    objPath,
+    rtLib,
+  ];
+  for (const d of linkDirs) {
+    ccArgs.push(`-L${d}`);
+  }
+  for (const lib of linkLibs) {
+    ccArgs.push(`-l${lib}`);
+  }
+  ccArgs.push("-lm");
+  ccArgs.push("-lpthread");
+  ccArgs.push("-ldl");
+  ccArgs.push("-o");
+  ccArgs.push(outBin);
+  const res = spawnSync("cc", ccArgs);
+  if (res.status !== 0) {
+    writeStderr(`link failed:\n${res.stdout}${res.stderr}\n`);
+    return false;
+  }
+  return true;
+}
+
+function runCheck(inputPath: string): bool {
+  const [program, linkErrs] = linkModules(inputPath);
+  if (linkErrs.length > 0 || program === null) {
+    for (const e of linkErrs) {
+      writeStderr(`${e}\n`);
+    }
+    return false;
+  }
+  const checkOut = checkWithOutput(program);
+  if (checkOut.errors.length > 0) {
+    for (const e of checkOut.errors) {
+      writeStderr(`${inputPath}:${e.span.line}:${e.span.col}: ${e.code}: ${e.message}\n`);
+    }
+    return false;
+  }
+  return true;
+}
+
+function runBuild(
+  inputPath: string,
+  outPath: string,
+  release: bool,
+  emitIr: bool,
+  doDumpMir: bool,
+  linkLibs: string[],
+  linkDirs: string[],
+): bool {
+  const [program, linkErrs] = linkModules(inputPath);
+  if (linkErrs.length > 0 || program === null) {
+    for (const e of linkErrs) {
+      writeStderr(`${e}\n`);
+    }
+    return false;
+  }
+  const checkOut = checkWithOutput(program);
+  if (checkOut.errors.length > 0) {
+    for (const e of checkOut.errors) {
+      writeStderr(`${inputPath}:${e.span.line}:${e.span.col}: ${e.code}: ${e.message}\n`);
+    }
+    return false;
+  }
+  const [mir, mirErrs] = lowerProgramRaw(program, checkOut);
+  if (mirErrs.length > 0 || mir === null) {
+    for (const e of mirErrs) {
+      writeStderr(`${inputPath}:${e.span.line}:${e.span.col}: ${e.message}\n`);
+    }
+    return false;
+  }
+  markShared(mir);
+  transformProgram(mir);
+  optimizeProgram(mir);
+
+  if (doDumpMir) {
+    writeStdout(dumpProgram(mir));
+    return true;
+  }
+
+  const opts = new CompileOptions(!release, release ? 2 : 0, "");
+  if (emitIr) {
+    try {
+      writeStdout(compileToIr(mir, inputPath, opts));
+      return true;
+    } catch (e) {
+      writeStderr(`${e.message}\n`);
+      return false;
+    }
+  }
+
+  const objPath = join(tmpDir(), `eris-obj-${pid()}.o`);
+  try {
+    compileToObject(mir, inputPath, objPath, opts);
+  } catch (e) {
+    writeStderr(`${e.message}\n`);
+    return false;
+  }
+  const rtLib = findRuntimeLib(release, platform() === "win32");
+  const ok = linkBinary(objPath, rtLib, outPath, release, linkLibs, linkDirs);
+  try {
+    if (existsSync(objPath)) {
+      removeSync(objPath);
+    }
+  } catch (e) {}
+  return ok;
+}
+
+function main(): void {
+  let release = false;
+  let emitIr = false;
+  let doDumpMir = false;
+  let versionFlag = false;
+  const linkLibs: string[] = [];
+  const linkDirs: string[] = [];
+  const rest: string[] = [];
+
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === "--release") {
+      release = true;
+    } else if (a === "--emit-ir" || a === "--ir") {
+      emitIr = true;
+    } else if (a === "--dump-mir") {
+      doDumpMir = true;
+    } else if (a === "--version" || a === "-V") {
+      versionFlag = true;
+    } else if (a === "--link" && i + 1 < args.length) {
+      i++;
+      linkLibs.push(args[i]);
+    } else if (a === "-L" && i + 1 < args.length) {
+      i++;
+      linkDirs.push(args[i]);
+    } else if (a.startsWith("-L") && a.length > 2) {
+      linkDirs.push(a.slice(2));
+    } else {
+      rest.push(a);
+    }
+  }
+
+  if (versionFlag) {
+    writeStdout(`eris ${ERIS_VERSION}\n`);
+    exit(0);
+    return;
+  }
+  if (rest.length === 0) {
+    usage();
+    exit(1);
+    return;
+  }
+
+  const cmd = rest[0];
+  if (cmd === "help" || cmd === "--help" || cmd === "-h") {
+    usage();
+    exit(0);
+    return;
+  }
+  if (cmd === "pkg") {
+    const sub: string[] = [];
+    for (let i = 1; i < rest.length; i++) {
+      sub.push(rest[i]);
+    }
+    exit(cmdPkg(sub));
+    return;
+  }
+  if (cmd === "cache") {
+    const sub: string[] = [];
+    for (let i = 1; i < rest.length; i++) {
+      sub.push(rest[i]);
+    }
+    exit(cmdCache(sub));
+    return;
+  }
+
+  if (cmd === "check") {
+    if (rest.length < 2) {
+      usage();
+      exit(1);
+      return;
+    }
+    exit(runCheck(rest[1]) ? 0 : 1);
+    return;
+  }
+
+  if (cmd === "build") {
+    let file = "";
+    let outPath = "";
+    if (rest.length >= 2) {
+      file = rest[1];
+      if (rest.length >= 4 && rest[2] === "-o") {
+        outPath = rest[3];
+      } else if (rest.length === 2) {
+        outPath = stripErsExt(file);
+      } else {
+        usage();
+        exit(1);
+        return;
+      }
+    } else {
+      const entry = projectEntry(".");
+      if (entry === null) {
+        usage();
+        exit(1);
+        return;
+      }
+      file = entry;
+      const pout = projectOutput(".");
+      outPath = pout !== null ? pout : stripErsExt(file);
+    }
+    exit(runBuild(file, outPath, release, emitIr, doDumpMir, linkLibs, linkDirs) ? 0 : 1);
+    return;
+  }
+
+  if (cmd === "run") {
+    if (rest.length < 2) {
+      usage();
+      exit(1);
+      return;
+    }
+    const file = rest[1];
+    const runArgs: string[] = [];
+    for (let i = 2; i < rest.length; i++) {
+      runArgs.push(rest[i]);
+    }
+    const binPath = join(tmpDir(), `eris-run-${pid()}`);
+    if (!runBuild(file, binPath, release, false, false, linkLibs, linkDirs)) {
+      exit(1);
+      return;
+    }
+    const rc = runSync(binPath, runArgs);
+    try {
+      if (existsSync(binPath)) {
+        removeSync(binPath);
+      }
+    } catch (e) {}
+    exit(rc);
+    return;
+  }
+
+  usage();
+  exit(1);
+}
+
+main();

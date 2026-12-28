@@ -1,0 +1,429 @@
+// selfhost/pkg.ers — Phase 11 Stage 7: package manifest, store, and build cache.
+// Mirrors compiler/crates/eris-cli/src/pkg.rs.
+
+import { readFileSync, writeFileSync, existsSync, mkdirSync, readdirSync, removeSync, removeDirSync, statSync } from "std:fs";
+import { writeStdout, writeStderr } from "std:io";
+import { homeDir, tmpDir, platform } from "std:os";
+import { join, dirname, canonicalize } from "std:path";
+import { env, spawnSync } from "std:process";
+
+export const ERIS_VERSION: string = "0.1.0";
+
+export class Dep {
+  name: string = "";
+  path: string = "";
+  git: string = "";
+  rev: string = "";
+  version: string = "";
+
+  constructor(name: string) {
+    this.name = name;
+  }
+}
+
+export class Manifest {
+  name: string = "";
+  version: string = "0.0.0";
+  entry: string = "";
+  deps: Dep[] = [];
+}
+
+export class ResolvedDep {
+  name: string = "";
+  version: string = "";
+  storeDir: string = "";
+  entry: string = "";
+
+  constructor(name: string, version: string, storeDir: string, entry: string) {
+    this.name = name;
+    this.version = version;
+    this.storeDir = storeDir;
+    this.entry = entry;
+  }
+}
+
+export function erisHome(): string {
+  const fromEnv = env("ERIS_HOME");
+  if (fromEnv !== null && fromEnv.length > 0) {
+    return fromEnv;
+  }
+  const h = homeDir();
+  if (h !== null && h.length > 0) {
+    return join(h, ".eris");
+  }
+  return join(tmpDir(), ".eris");
+}
+
+function storeRoot(): string {
+  return join(erisHome(), "store");
+}
+
+function cacheRoot(): string {
+  return join(erisHome(), "cache");
+}
+
+function cacheCapBytes(): int {
+  const raw = env("ERIS_CACHE_MAX_MB");
+  if (raw !== null && raw.length > 0) {
+    let mb = 0;
+    let ok = true;
+    const digits = "0123456789";
+    for (let i = 0; i < raw.length; i++) {
+      const d = digits.indexOf(raw.slice(i, i + 1));
+      if (d >= 0) {
+        mb = mb * 10 + d;
+      } else {
+        ok = false;
+        break;
+      }
+    }
+    if (ok && mb > 0) {
+      return mb * 1024 * 1024;
+    }
+  }
+  return 512 * 1024 * 1024;
+}
+
+function unquote(raw: string): string? {
+  const s = raw.trim();
+  if (s.length >= 2 && s.startsWith("\"") && s.endsWith("\"")) {
+    return s.slice(1, s.length - 1);
+  }
+  if (s.length >= 2 && s.startsWith("'") && s.endsWith("'")) {
+    return s.slice(1, s.length - 1);
+  }
+  return null;
+}
+
+function findCharOutsideQuotes(s: string, target: string): int {
+  let inD = false;
+  let inS = false;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s.slice(i, i + 1);
+    if (ch === "\"" && !inS) {
+      inD = !inD;
+    } else if (ch === "'" && !inD) {
+      inS = !inS;
+    } else if (!inD && !inS && ch === target) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+function stripTomlComment(line: string): string {
+  const idx = findCharOutsideQuotes(line, "#");
+  if (idx >= 0) {
+    return line.slice(0, idx);
+  }
+  return line;
+}
+
+function parseInlineDep(name: string, val: string): Dep {
+  const d = new Dep(name);
+  const t = val.trim();
+  const q = unquote(t);
+  if (q !== null) {
+    d.version = q;
+    return d;
+  }
+  if (t.startsWith("{") && t.endsWith("}")) {
+    const inner = t.slice(1, t.length - 1);
+    const parts = inner.split(",");
+    for (const part of parts) {
+      const eq = findCharOutsideQuotes(part, "=");
+      if (eq < 0) {
+        continue;
+      }
+      const k = part.slice(0, eq).trim();
+      const vRaw = part.slice(eq + 1).trim();
+      const v = unquote(vRaw) ?? vRaw;
+      if (k === "path") {
+        d.path = v;
+      } else if (k === "git") {
+        d.git = v;
+      } else if (k === "rev" || k === "tag" || k === "branch") {
+        d.rev = v;
+      } else if (k === "version") {
+        d.version = v;
+      }
+    }
+  }
+  return d;
+}
+
+export function parseManifest(text: string): Manifest {
+  const m = new Manifest();
+  let section = "";
+  const lines = text.split("\n");
+  for (const rawLine of lines) {
+    const line = stripTomlComment(rawLine).trim();
+    if (line.length === 0) {
+      continue;
+    }
+    if (line.startsWith("[") && line.endsWith("]")) {
+      section = line.slice(1, line.length - 1).trim();
+      continue;
+    }
+    const eq = findCharOutsideQuotes(line, "=");
+    if (eq < 0) {
+      continue;
+    }
+    const key = line.slice(0, eq).trim();
+    const val = line.slice(eq + 1).trim();
+    if (section === "package") {
+      const q = unquote(val) ?? val;
+      if (key === "name") {
+        m.name = q;
+      } else if (key === "version") {
+        m.version = q;
+      } else if (key === "entry" || key === "main") {
+        m.entry = q;
+      }
+    } else if (section === "dependencies") {
+      m.deps.push(parseInlineDep(key, val));
+    }
+  }
+  return m;
+}
+
+export function findProjectRoot(startPath: string): string? {
+  let cur = startPath;
+  if (existsSync(cur)) {
+    try {
+      const st = statSync(cur);
+      if (!st.isDirectory) {
+        cur = dirname(cur);
+      }
+    } catch (e) {
+      cur = dirname(cur);
+    }
+  } else {
+    cur = dirname(cur);
+  }
+  if (cur.length === 0) {
+    cur = ".";
+  }
+  for (let i = 0; i < 64; i++) {
+    const manifestPath = join(cur, "eris.toml");
+    if (existsSync(manifestPath)) {
+      return cur;
+    }
+    const parent = dirname(cur);
+    if (parent.length === 0 || parent === cur) {
+      return null;
+    }
+    cur = parent;
+  }
+  return null;
+}
+
+function packageEntry(dir: string, manifest: Manifest): string? {
+  if (manifest.entry.length > 0) {
+    const explicit = join(dir, manifest.entry);
+    if (existsSync(explicit)) {
+      return explicit;
+    }
+  }
+  const cands: string[] = [
+    join(dir, "src/main.ers"),
+    join(dir, "src/index.ers"),
+    join(dir, "src/lib.ers"),
+    join(dir, "main.ers"),
+    join(dir, "index.ers"),
+    join(dir, "lib.ers"),
+  ];
+  for (const c of cands) {
+    if (existsSync(c)) {
+      return c;
+    }
+  }
+  return null;
+}
+
+export function projectEntry(dir: string): string? {
+  const root = findProjectRoot(dir);
+  if (root === null) {
+    return null;
+  }
+  const manifestPath = join(root, "eris.toml");
+  const m = parseManifest(readFileSync(manifestPath));
+  return packageEntry(root, m);
+}
+
+export function projectOutput(dir: string): string? {
+  const root = findProjectRoot(dir);
+  if (root === null) {
+    return null;
+  }
+  const manifestPath = join(root, "eris.toml");
+  const m = parseManifest(readFileSync(manifestPath));
+  if (m.name.length === 0) {
+    return null;
+  }
+  const ext = platform() === "win32" ? ".exe" : "";
+  return join(root, `${m.name}${ext}`);
+}
+
+export function resolveProject(dir: string): [ResolvedDep[], string] {
+  const root = findProjectRoot(dir);
+  if (root === null) {
+    return [[], `no eris.toml found starting from ${dir}`];
+  }
+  const manifestPath = join(root, "eris.toml");
+  const manifest = parseManifest(readFileSync(manifestPath));
+  const resolved: ResolvedDep[] = [];
+  let lock = "# eris.lock — generated by eris pkg resolve\n";
+  for (const dep of manifest.deps) {
+    if (dep.path.length > 0) {
+      const target = join(root, dep.path);
+      if (!existsSync(target)) {
+        return [[], `dependency ${dep.name}: path not found: ${target}`];
+      }
+      const depManifestPath = join(target, "eris.toml");
+      let dm = new Manifest();
+      dm.name = dep.name;
+      dm.version = dep.version.length > 0 ? dep.version : "0.0.0";
+      if (existsSync(depManifestPath)) {
+        dm = parseManifest(readFileSync(depManifestPath));
+      }
+      const entry = packageEntry(target, dm);
+      if (entry === null) {
+        return [[], `dependency ${dep.name}: no entry point found in ${target}`];
+      }
+      const canon = canonicalize(target) ?? target;
+      const canonEntry = canonicalize(entry) ?? entry;
+      const ver = dm.version.length > 0 ? dm.version : "0.0.0";
+      resolved.push(new ResolvedDep(dep.name, ver, canon, canonEntry));
+      lock = `${lock}\n[[package]]\nname = "${dep.name}"\nversion = "${ver}"\nsource = "path+${canon}"\nentry = "${canonEntry}"\n`;
+    } else if (dep.git.length > 0) {
+      return [[], `dependency ${dep.name}: git dependencies are not yet implemented in selfhost pkg.ers (${dep.git})`];
+    } else {
+      return [[], `dependency ${dep.name}: missing path or git source`];
+    }
+  }
+  const lockPath = join(root, "eris.lock");
+  writeFileSync(lockPath, lock);
+  return [resolved, ""];
+}
+
+export function resolveBare(filePath: string, name: string): string? {
+  const root = findProjectRoot(filePath);
+  if (root === null) {
+    return null;
+  }
+  const manifestPath = join(root, "eris.toml");
+  const manifest = parseManifest(readFileSync(manifestPath));
+  for (const dep of manifest.deps) {
+    if (dep.name === name && dep.path.length > 0) {
+      const target = join(root, dep.path);
+      if (!existsSync(target)) {
+        return null;
+      }
+      const dmPath = join(target, "eris.toml");
+      let dm = new Manifest();
+      if (existsSync(dmPath)) {
+        dm = parseManifest(readFileSync(dmPath));
+      }
+      return packageEntry(target, dm);
+    }
+  }
+  return null;
+}
+
+function dirSizeBytes(dir: string): int {
+  let total = 0;
+  if (!existsSync(dir)) {
+    return 0;
+  }
+  try {
+    const entries = readdirSync(dir);
+    for (const e of entries) {
+      const full = join(dir, e);
+      try {
+        const st = statSync(full);
+        if (st.isDirectory) {
+          total = total + dirSizeBytes(full);
+        } else {
+          total = total + st.size;
+        }
+      } catch (err) {}
+    }
+  } catch (err) {}
+  return total;
+}
+
+function countCacheEntries(dir: string): int {
+  if (!existsSync(dir)) {
+    return 0;
+  }
+  let count = 0;
+  try {
+    const entries = readdirSync(dir);
+    for (const e of entries) {
+      if (e.length > 0) {
+        count++;
+      }
+    }
+  } catch (err) {}
+  return count;
+}
+
+export function cmdPkg(subArgs: string[]): int {
+  if (subArgs.length > 0 && subArgs[0] === "resolve") {
+    const dir = subArgs.length > 1 ? subArgs[1] : ".";
+    const [deps, err] = resolveProject(dir);
+    if (err.length > 0) {
+      writeStderr(`error: ${err}\n`);
+      return 1;
+    }
+    for (const dep of deps) {
+      writeStdout(`${dep.name} ${dep.version} -> ${dep.storeDir} (entry ${dep.entry})\n`);
+    }
+    writeStdout(`wrote ${join(dir, "eris.lock")}\n`);
+    return 0;
+  }
+  writeStderr("usage: eris pkg resolve [<dir>]\n");
+  return 1;
+}
+
+export function cmdCache(subArgs: string[]): int {
+  const root = cacheRoot();
+  if (subArgs.length > 0) {
+    const sub = subArgs[0];
+    if (sub === "status") {
+      const n = countCacheEntries(root);
+      const total = dirSizeBytes(root);
+      writeStdout(`cache home: ${root}\n`);
+      writeStdout(`entries: ${n}\n`);
+      writeStdout(`size: ${total} bytes (cap ${cacheCapBytes()} bytes)\n`);
+      return 0;
+    }
+    if (sub === "prune") {
+      const cap = cacheCapBytes();
+      const total = dirSizeBytes(root);
+      if (total <= cap) {
+        writeStdout("evicted 0 entries (0 bytes)\n");
+        return 0;
+      }
+      if (existsSync(root)) {
+        try {
+          removeDirSync(root);
+        } catch (e) {}
+      }
+      writeStdout(`evicted all entries (${total} bytes)\n`);
+      return 0;
+    }
+    if (sub === "clear") {
+      if (existsSync(root)) {
+        try {
+          removeDirSync(root);
+        } catch (e) {}
+      }
+      writeStdout("cache cleared\n");
+      return 0;
+    }
+  }
+  writeStderr("usage: eris cache <status|prune|clear>\n");
+  return 1;
+}
