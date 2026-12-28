@@ -827,8 +827,43 @@ class Codegen {
     return new VarSlot(ty, slots, false);
   }
 
+  makeCellDesc(ty: Ty): ptr<void> {
+    const isH = isHeapOwning(ty) || (ty.kind === TY.Nullable && isHeapOwning(innerOf(ty)));
+    const key = isH ? "__cell_ptr__" : "__cell_val__";
+    const existing = this.classLayouts.get(key);
+    if (existing !== null) {
+      return existing.descGlobal;
+    }
+    const i64t = this.ll.i64Ty();
+    const totalSize = alignUp(STRUCT_FIELDS_OFF + 16, 8);
+    const cid = this.nextClassId++;
+    const descVals: ptr<void>[] = [
+      this.ll.constInt(i64t, totalSize, false),
+      this.ll.constInt(i64t, cid, false),
+      this.ll.constInt(i64t, isH ? 1 : 0, false),
+    ];
+    if (isH) {
+      descVals.push(this.ll.constInt(i64t, STRUCT_FIELDS_OFF, false));
+    }
+    const descArr = this.ll.constArray(i64t, descVals);
+    const descTy = this.ll.arrayTy(i64t, descVals.length);
+    const descG = this.ll.addGlobal(descTy, isH ? "eris_cell_desc_ptr" : "eris_cell_desc_val");
+    this.ll.setInitializer(descG, descArr);
+    this.ll.setGlobalConstant(descG, true);
+    this.ll.setLinkage(descG, LINK_INTERNAL);
+    this.classLayouts.set(key, new ClassLayout(key, cid, totalSize, [], descG));
+    return descG;
+  }
+
   storeRawSlot(v: VarSlot, val: TVal): void {
     const leaves = valLeaves(val);
+    if (v.isCell) {
+      const cellPtr = this.ll.buildLoad(this.ll.ptrTy(), v.slots[0], "cell.p");
+      for (let i = 0; i < leaves.length; i++) {
+        this.ll.buildStore(leaves[i], this.gepBytes(cellPtr, STRUCT_FIELDS_OFF + i * 8, "cell.f"));
+      }
+      return;
+    }
     for (let i = 0; i < v.slots.length; i++) {
       this.ll.buildStore(leaves[i], v.slots[i]);
     }
@@ -838,6 +873,19 @@ class Codegen {
     const lts = this.leafTypes(v.ty);
     if (lts.length === 0) {
       return tvVoid(v.ty);
+    }
+    if (v.isCell) {
+      const cellPtr = this.ll.buildLoad(this.ll.ptrTy(), v.slots[0], "cell.p");
+      if (lts.length === 1) {
+        const val = this.ll.buildLoad(lts[0], this.gepBytes(cellPtr, STRUCT_FIELDS_OFF, "cell.v"), "ld");
+        return isHeapOrNullableHeap(v.ty) ? tvHeap(v.ty, val) : tvScalar(v.ty, val);
+      }
+      const l0 = this.ll.buildLoad(lts[0], this.gepBytes(cellPtr, STRUCT_FIELDS_OFF, "cell.v0"), "ld0");
+      const l1 = this.ll.buildLoad(lts[1], this.gepBytes(cellPtr, STRUCT_FIELDS_OFF + 8, "cell.v1"), "ld1");
+      if (v.ty.kind === TY.StringView) {
+        return tvStr(v.ty, l0, l1);
+      }
+      return tvPair(v.ty, l0, l1);
     }
     if (lts.length === 1) {
       const val = this.ll.buildLoad(lts[0], v.slots[0], "ld");
@@ -1830,13 +1878,44 @@ class Codegen {
 
     for (let i = 0; i < body.locals.length; i++) {
       const loc = body.locals[i];
-      this.wLocals.push(this.makeVarSlots(loc.ty, `l${i}`, null));
+      if (loc.kind === LOK.Cell) {
+        const pt = this.ll.ptrTy();
+        const cellSlot = this.entryAlloca(pt, `cell${i}`);
+        if (body.prefix === BP.Env && i < body.captureCount) {
+          this.ll.buildStore(this.ll.constNull(pt), cellSlot);
+        } else {
+          const descG = this.makeCellDesc(loc.ty);
+          const cellObj = this.callRuntime("eris_struct_new", pt, [pt], [descG]);
+          this.ll.buildStore(cellObj, cellSlot);
+        }
+        this.wLocals.push(new VarSlot(loc.ty, [cellSlot], true));
+      } else {
+        this.wLocals.push(this.makeVarSlots(loc.ty, `l${i}`, null));
+      }
     }
 
     // Bind incoming LLVM params into the body's parameter locals.
     let llvmParamIdx = 0;
     let firstParam = 0;
     if (body.prefix === BP.Env) {
+      const envPtr = this.ll.getParam(info.llvmFn, llvmParamIdx++);
+      const pt = this.ll.ptrTy();
+      for (let c = 0; c < body.captureCount; c++) {
+        const slot = this.wLocals[c];
+        const cp = this.gepBytes(envPtr, STRUCT_FIELDS_OFF + 8 + c * 8, "cap");
+        if (slot.isCell) {
+          const cObj = this.ll.buildLoad(pt, cp, "cap.c");
+          this.callRetain(cObj);
+          this.ll.buildStore(cObj, slot.slots[0]);
+        } else {
+          const lts = this.leafTypes(slot.ty);
+          const cv = this.ll.buildLoad(lts[0], cp, "cap.v");
+          this.ll.buildStore(cv, slot.slots[0]);
+          if (isHeapOrNullableHeap(slot.ty)) {
+            this.callRetain(cv);
+          }
+        }
+      }
       firstParam = body.captureCount;
     } else if (body.prefix === BP.This) {
       const thisId = body.thisLocal >= 0 ? body.thisLocal : 0;
@@ -3337,6 +3416,112 @@ class Codegen {
           this.callRuntime("eris_map_set", null, [pt, pt, pt], [mapObj, kBuf, vBuf]);
         }
         return tvHeap(mapTy, mapObj);
+      }
+      case OP.MakeClosure: {
+        const cBody = this.mir.bodies[op.num];
+        const pt = this.ll.ptrTy();
+        const i64t = this.ll.i64Ty();
+        const paramTys: Ty[] = [];
+        let retTy: Ty = tySimple(TY.Void);
+        if (dstTy.kind === TY.Function) {
+          for (const it of dstTy.items) {
+            paramTys.push(it);
+          }
+          const dInner = dstTy.inner;
+          if (dInner !== null) {
+            retTy = dInner;
+          }
+        } else if (cBody.decl >= 0) {
+          const fd = this.mir.fnDecls[cBody.decl];
+          for (const p of fd.params) {
+            paramTys.push(this.resolveTe(p.ty));
+          }
+          const frt = fd.returnType;
+          if (frt !== null) {
+            retTy = this.resolveTe(frt);
+          }
+        }
+        const llvmParamTys: ptr<void>[] = [pt];
+        for (const pty of paramTys) {
+          for (const lt of this.leafTypes(pty)) {
+            llvmParamTys.push(lt);
+          }
+        }
+        const retLeaves = this.leafTypes(retTy);
+        const llvmRet = retLeaves.length === 0 ? this.ll.voidTy() : retLeaves[0];
+        const clFty = this.ll.fnTy(llvmRet, llvmParamTys, false);
+        const clId = this.nextClassId++;
+        const clFn = this.ll.addFunction(`eris_cl_${clId}`, clFty);
+        const clInfo = new FnInfo(clFn, clFty, `closure_${clId}`, paramTys, [], [], retTy, false);
+        this.emitMirBody(op.num, clInfo);
+
+        // Allocate closure env object: [fnPtr, cap0, cap1, ...]
+        const capOffsets: int[] = [];
+        for (let i = 0; i < op.captures.length; i++) {
+          const srcSlot = this.wLocals[op.captures[i]];
+          if (srcSlot.isCell || isHeapOwning(srcSlot.ty) || (srcSlot.ty.kind === TY.Nullable && isHeapOwning(innerOf(srcSlot.ty)))) {
+            capOffsets.push(STRUCT_FIELDS_OFF + 8 + i * 8);
+          }
+        }
+        const totalSize = alignUp(STRUCT_FIELDS_OFF + 8 + op.captures.length * 8, 8);
+        const descVals: ptr<void>[] = [
+          this.ll.constInt(i64t, totalSize, false),
+          this.ll.constInt(i64t, clId, false),
+          this.ll.constInt(i64t, capOffsets.length, false),
+        ];
+        for (const co of capOffsets) {
+          descVals.push(this.ll.constInt(i64t, co, false));
+        }
+        const descArr = this.ll.constArray(i64t, descVals);
+        const descTy = this.ll.arrayTy(i64t, descVals.length);
+        const descG = this.ll.addGlobal(descTy, `eris_cl_desc_${clId}`);
+        this.ll.setInitializer(descG, descArr);
+        this.ll.setGlobalConstant(descG, true);
+        this.ll.setLinkage(descG, LINK_INTERNAL);
+        const envObj = this.callRuntime("eris_struct_new", pt, [pt], [descG]);
+        this.ll.buildStore(clFn, this.gepBytes(envObj, STRUCT_FIELDS_OFF, "cl.fn"));
+        for (let i = 0; i < op.captures.length; i++) {
+          const srcSlot = this.wLocals[op.captures[i]];
+          const cp = this.gepBytes(envObj, STRUCT_FIELDS_OFF + 8 + i * 8, "cl.cap");
+          if (srcSlot.isCell) {
+            const cObj = this.ll.buildLoad(pt, srcSlot.slots[0], "cl.c");
+            this.callRetain(cObj);
+            this.ll.buildStore(cObj, cp);
+          } else {
+            const cv = this.loadRawSlot(srcSlot);
+            this.retainVal(cv);
+            this.ll.buildStore(cv.v0, cp);
+          }
+        }
+        return tvHeap(dstTy, envObj);
+      }
+      case OP.CallValue: {
+        const callee = this.loadRawSlot(this.wLocals[op.a]);
+        const pt = this.ll.ptrTy();
+        const fnPtr = this.ll.buildLoad(pt, this.gepBytes(callee.v0, STRUCT_FIELDS_OFF, "cl.fn"), "cl.fp");
+        const paramTys: Ty[] = callee.ty.kind === TY.Function ? callee.ty.items : [];
+        const retTy: Ty = (callee.ty.kind === TY.Function && callee.ty.inner !== null) ? innerOf(callee.ty) : dstTy;
+        const llvmParamTys: ptr<void>[] = [pt];
+        const llvmArgs: ptr<void>[] = [callee.v0];
+        for (let i = 0; i < op.args.length; i++) {
+          const av = this.loadRawSlot(this.wLocals[op.args[i].local]);
+          const tTy = i < paramTys.length ? paramTys[i] : av.ty;
+          const conv = this.convert(av, tTy, span);
+          for (const lt of this.leafTypes(tTy)) {
+            llvmParamTys.push(lt);
+          }
+          for (const lf of valLeaves(conv)) {
+            llvmArgs.push(lf);
+          }
+        }
+        const retLeaves = this.leafTypes(retTy);
+        const llvmRet = retLeaves.length === 0 ? this.ll.voidTy() : retLeaves[0];
+        const clFty = this.ll.fnTy(llvmRet, llvmParamTys, false);
+        const res = this.ll.buildCall(clFty, fnPtr, llvmArgs, retLeaves.length === 0 ? "" : "ccall");
+        if (retLeaves.length === 0) {
+          return tvVoid(retTy);
+        }
+        return isHeapOrNullableHeap(retTy) ? tvHeap(retTy, res) : tvScalar(retTy, res);
       }
       case OP.CallMember: {
         const obj = this.loadRawSlot(this.wLocals[op.a]);
