@@ -385,6 +385,9 @@ class Codegen {
   isMainPreamble: bool = false;
   wLocals: VarSlot[] = [];
   wBlocks: ptr<void>[] = [];
+  wExcSlots: Map<int, ptr<void>> = new Map<int, ptr<void>>();
+  wLastExcSlot: ptr<void>? = null;
+  wCurBlockIdx: int = -1;
   inSplice: bool = false;
   spliceResult: VarSlot? = null;
   spliceCont: ptr<void> = null;
@@ -1858,6 +1861,9 @@ class Codegen {
     const savedRet = this.retTy;
     const savedLocals = this.wLocals;
     const savedBlocks = this.wBlocks;
+    const savedExc = this.wExcSlots;
+    const savedLastExc = this.wLastExcSlot;
+    const savedCurBlk = this.wCurBlockIdx;
     const savedBB = this.ll.getInsertBlock();
 
     this.currentFn = info.llvmFn;
@@ -1865,6 +1871,9 @@ class Codegen {
     this.retTy = info.retTy;
     this.wLocals = [];
     this.wBlocks = [];
+    this.wExcSlots = new Map<int, ptr<void>>();
+    this.wLastExcSlot = null;
+    this.wCurBlockIdx = -1;
 
     const entry = this.ll.appendBB(info.llvmFn, "entry");
     this.ll.positionAtEnd(entry);
@@ -1971,6 +1980,9 @@ class Codegen {
     this.retTy = savedRet;
     this.wLocals = savedLocals;
     this.wBlocks = savedBlocks;
+    this.wExcSlots = savedExc;
+    this.wLastExcSlot = savedLastExc;
+    this.wCurBlockIdx = savedCurBlk;
     if (savedBB !== null) {
       this.ll.positionAtEnd(savedBB);
     }
@@ -2061,6 +2073,9 @@ class Codegen {
       case MSK.GuardCell:
       case MSK.GuardGlobal:
       case MSK.GuardStatic:
+      case MSK.HandlerPop:
+        this.callRuntime("eris_exc_pop", null, [], []);
+        break;
       case MSK.Unguard:
         break;
       default:
@@ -2113,6 +2128,28 @@ class Codegen {
           agg = this.ll.buildInsertValue(agg, ls[1], 1, "r1");
           this.ll.buildRet(agg);
         }
+        break;
+      }
+      case MTK.Throw:
+      case MTK.Rethrow: {
+        const v = this.loadRawSlot(this.wLocals[k.value]);
+        this.retainVal(v);
+        this.callRuntime("eris_throw", null, [this.ll.ptrTy()], [v.v0]);
+        this.ll.buildUnreachable();
+        break;
+      }
+      case MTK.Setjmp: {
+        const pt = this.ll.ptrTy();
+        const i32t = this.ll.i32Ty();
+        const excSlot = this.entryAlloca(pt, `exc.s${this.tmpCounter++}`);
+        this.ll.buildStore(this.ll.constNull(pt), excSlot);
+        const buf = this.entryAlloca(this.ll.arrayTy(this.ll.i8Ty(), 256), `exc.b${this.tmpCounter++}`);
+        this.callRuntime("eris_exc_push", null, [pt, pt], [buf, excSlot]);
+        const sj = this.callRuntime("setjmp", i32t, [pt], [buf]);
+        const isNormal = this.ll.buildICmp(ICMP_EQ, sj, this.ll.constInt(i32t, 0, false), "try.ok");
+        this.wExcSlots.set(k.landing, excSlot);
+        this.wLastExcSlot = excSlot;
+        this.ll.buildCondBr(isNormal, this.wBlocks[k.target], this.wBlocks[k.landing]);
         break;
       }
       case MTK.Unreachable:
@@ -3102,6 +3139,7 @@ class Codegen {
     if (body.blocks.length > 0) {
       this.ll.buildBr(this.wBlocks[0]);
       for (let i = 0; i < body.blocks.length; i++) {
+        this.wCurBlockIdx = i;
         const blk = body.blocks[i];
         this.ll.positionAtEnd(this.wBlocks[i]);
         for (const st of blk.stmts) {
@@ -3810,6 +3848,16 @@ class Codegen {
           this.callRuntime("eris_map_set", null, [pt, pt, pt], [mapObj, kBuf, vBuf]);
         }
         return tvHeap(mapTy, mapObj);
+      }
+      case OP.CatchValue: {
+        const pt = this.ll.ptrTy();
+        const s = this.wExcSlots.get(this.wCurBlockIdx);
+        const slot = s !== null ? s : this.wLastExcSlot;
+        if (slot !== null) {
+          const ev = this.ll.buildLoad(pt, slot, "exc.v");
+          return tvHeap(dstTy.kind === TY.Void ? tySimple(TY.Error) : dstTy, ev);
+        }
+        return tvHeap(dstTy.kind === TY.Void ? tySimple(TY.Error) : dstTy, this.ll.constNull(pt));
       }
       case OP.FnValue: {
         let fnIdx = -1;
