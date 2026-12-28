@@ -4018,6 +4018,13 @@ class Codegen {
         }
         return tvHeap(dstTy, envObj);
       }
+      case OP.AtomicCall: {
+        const callee = this.loadRawSlot(this.wLocals[op.a]);
+        this.callRuntime("eris_atomic_begin", null, [], []);
+        const res = this.callClosureVals(callee, [], dstTy, span);
+        this.callRuntime("eris_atomic_end", null, [], []);
+        return res;
+      }
       case OP.CallValue: {
         const callee = this.loadRawSlot(this.wLocals[op.a]);
         const pt = this.ll.ptrTy();
