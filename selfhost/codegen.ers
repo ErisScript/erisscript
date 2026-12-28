@@ -630,7 +630,7 @@ class Codegen {
         return tvStr(ty, this.ll.constNull(this.ll.ptrTy()), this.ll.constInt(this.ll.i64Ty(), 0, false));
       case TY.Nullable: {
         const inner = innerOf(ty);
-        if (isHeapType(inner)) {
+        if (isHeapType(inner) || inner.kind === TY.StringView || inner.kind === TY.Pointer || inner.kind === TY.CString) {
           return tvHeap(ty, this.ll.constNull(this.ll.ptrTy()));
         }
         const st = this.scalarLlvmTy(inner);
@@ -1089,6 +1089,9 @@ class Codegen {
       return val;
     }
     if (val.kind === VK.Heap) {
+      if (inner.kind === TY.Pointer || inner.kind === TY.CString) {
+        return tvScalar(inner, val.v0);
+      }
       return tvHeap(inner, val.v0);
     }
     return tvScalar(inner, val.v1);
@@ -1096,7 +1099,7 @@ class Codegen {
 
   wrapNullable(val: TVal, target: Ty): TVal {
     const inner = innerOf(target);
-    if (isHeapType(inner)) {
+    if (isHeapType(inner) || inner.kind === TY.Pointer || inner.kind === TY.CString) {
       return tvHeap(target, val.v0);
     }
     return tvPair(target, this.ll.constInt(this.ll.i8Ty(), 1, false), val.v0);
@@ -1915,7 +1918,8 @@ class Codegen {
           if (isHeapOwning(pf.ty) || (pf.ty.kind === TY.Nullable && isHeapOwning(innerOf(pf.ty)))) {
             childOffsets.push(pf.offset);
           }
-          const pfSize = pf.ty.kind === TY.ValueStruct ? alignUp(this.valueTypeSize(pf.ty), 8) : 8;
+          const pfLeaves = this.leafTypes(pf.ty).length;
+          const pfSize = pf.ty.kind === TY.ValueStruct ? alignUp(this.valueTypeSize(pf.ty), 8) : (pfLeaves > 1 ? pfLeaves * 8 : 8);
           if (pf.offset + pfSize > off) {
             off = pf.offset + pfSize;
           }
@@ -1930,7 +1934,8 @@ class Codegen {
         if (isHeapOwning(fty) || (fty.kind === TY.Nullable && isHeapOwning(innerOf(fty)))) {
           childOffsets.push(off);
         }
-        off += fty.kind === TY.ValueStruct ? alignUp(this.valueTypeSize(fty), 8) : 8;
+        const fLeaves = this.leafTypes(fty).length;
+        off += fty.kind === TY.ValueStruct ? alignUp(this.valueTypeSize(fty), 8) : (fLeaves > 1 ? fLeaves * 8 : 8);
       } else if (m.kind === MMK.Method && !m.isStatic) {
         const fd = this.mir.fnDecls[m.decl];
         if (fd.name === "constructor") {
@@ -3024,9 +3029,14 @@ class Codegen {
         if (this.wHasTypeSubst) { locTy = substTypeMap(loc.ty, this.wTypeSubst); }
         const thisVal = this.ll.getParam(info.llvmFn, lpIdx++);
         this.callRuntime("eris_mark_shared", null, [pt], [thisVal]);
-        this.ll.buildStore(thisVal, this.gepBytes(frame, localOffs[thisId], `fp.this`));
         if (isHeapOwning(locTy)) {
           this.callRetain(thisVal);
+        }
+        if (loc.kind === LOK.Cell) {
+          const cellObj = this.ll.buildLoad(pt, this.gepBytes(frame, localOffs[thisId], `fp.tcl`), `tcl`);
+          this.ll.buildStore(thisVal, this.gepBytes(cellObj, STRUCT_FIELDS_OFF, "tcf0"));
+        } else {
+          this.ll.buildStore(thisVal, this.gepBytes(frame, localOffs[thisId], `fp.this`));
         }
         firstParam = 1;
       }
@@ -3166,9 +3176,14 @@ class Codegen {
       const thisId = body.thisLocal >= 0 ? body.thisLocal : 0;
       const thisSlot = this.wLocals[thisId];
       const thisVal = this.ll.getParam(info.llvmFn, llvmParamIdx++);
-      this.ll.buildStore(thisVal, thisSlot.slots[0]);
       if (isHeapOwning(thisSlot.ty)) {
         this.callRetain(thisVal);
+      }
+      if (thisSlot.isCell) {
+        const cellObj = this.ll.buildLoad(this.ll.ptrTy(), thisSlot.slots[0], "tcl");
+        this.ll.buildStore(thisVal, this.gepBytes(cellObj, STRUCT_FIELDS_OFF, "tcf0"));
+      } else {
+        this.ll.buildStore(thisVal, thisSlot.slots[0]);
       }
       firstParam = 1;
     }
@@ -3176,10 +3191,24 @@ class Codegen {
       const localId = firstParam + p;
       const slot = this.wLocals[localId];
       const lts = this.leafTypes(slot.ty);
-      if (lts.length === 1) {
+      if (slot.isCell) {
+        const cellObj = this.ll.buildLoad(this.ll.ptrTy(), slot.slots[0], `cl${localId}`);
+        if (lts.length === 1) {
+          const pv = this.ll.getParam(info.llvmFn, llvmParamIdx++);
+          if (isHeapOwning(slot.ty) || (slot.ty.kind === TY.Nullable && isHeapOwning(innerOf(slot.ty)))) {
+            this.callRetain(pv);
+          }
+          this.ll.buildStore(pv, this.gepBytes(cellObj, STRUCT_FIELDS_OFF, "cf0"));
+        } else if (lts.length === 2) {
+          const p0 = this.ll.getParam(info.llvmFn, llvmParamIdx++);
+          const p1 = this.ll.getParam(info.llvmFn, llvmParamIdx++);
+          this.ll.buildStore(p0, this.gepBytes(cellObj, STRUCT_FIELDS_OFF, "cf0"));
+          this.ll.buildStore(p1, this.gepBytes(cellObj, STRUCT_FIELDS_OFF + 8, "cf1"));
+        }
+      } else if (lts.length === 1) {
         const pv = this.ll.getParam(info.llvmFn, llvmParamIdx++);
         this.ll.buildStore(pv, slot.slots[0]);
-        if (isHeapOwning(slot.ty)) {
+        if (isHeapOwning(slot.ty) || (slot.ty.kind === TY.Nullable && isHeapOwning(innerOf(slot.ty)))) {
           this.callRetain(pv);
         }
       } else if (lts.length === 2) {
@@ -6108,6 +6137,13 @@ class Codegen {
           const fl = this.fieldLayoutForTy(obj.ty, prop.name, span);
           const p = this.gepBytes(obj.v0, fl.offset, "fld");
           const lts = this.leafTypes(fl.ty);
+          if (lts.length === 2) {
+            const v0 = this.ll.buildLoad(lts[0], p, "fval0");
+            const v1 = this.ll.buildLoad(lts[1], this.gepBytes(obj.v0, fl.offset + 8, "fld1"), "fval1");
+            const res = fl.ty.kind === TY.StringView ? tvStr(fl.ty, v0, v1) : tvPair(fl.ty, v0, v1);
+            this.retainVal(res);
+            return res;
+          }
           const val = this.ll.buildLoad(lts[0], p, "fval");
           const res = isHeapOrNullableHeap(fl.ty) ? tvHeap(fl.ty, val) : tvScalar(fl.ty, val);
           this.retainVal(res);
@@ -6120,8 +6156,13 @@ class Codegen {
         const fl = this.fieldLayoutForTy(obj.ty, op.s1, span);
         const p = this.gepBytes(obj.v0, fl.offset, "fld");
         const lts = this.leafTypes(fl.ty);
+        if (lts.length === 2) {
+          const v0 = this.ll.buildLoad(lts[0], p, "fval0");
+          const v1 = this.ll.buildLoad(lts[1], this.gepBytes(obj.v0, fl.offset + 8, "fld1"), "fval1");
+          return fl.ty.kind === TY.StringView ? tvStr(fl.ty, v0, v1) : tvPair(fl.ty, v0, v1);
+        }
         const val = this.ll.buildLoad(lts[0], p, "fval");
-        return isHeapType(fl.ty) ? tvHeap(fl.ty, val) : tvScalar(fl.ty, val);
+        return isHeapOrNullableHeap(fl.ty) ? tvHeap(fl.ty, val) : tvScalar(fl.ty, val);
       }
       case OP.StoreNamedField: {
         const obj = this.loadRawSlot(this.wLocals[op.a]);
@@ -6135,7 +6176,13 @@ class Codegen {
           this.ll.buildStore(conv.v0, p);
           this.callRelease(old);
         } else {
-          this.ll.buildStore(conv.v0, p);
+          const lvs = valLeaves(conv);
+          if (lvs.length >= 1) {
+            this.ll.buildStore(lvs[0], p);
+          }
+          if (lvs.length >= 2) {
+            this.ll.buildStore(lvs[1], this.gepBytes(obj.v0, fl.offset + 8, "fld1"));
+          }
         }
         return tvVoid(tySimple(TY.Void));
       }
