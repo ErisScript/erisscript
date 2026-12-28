@@ -1487,6 +1487,45 @@ class Codegen {
     }
     const decl = this.classDecls.get(name);
     if (decl === null) {
+      for (const id of this.mir.interfaces) {
+        if (id.name.name === name) {
+          const ifields: ClassFieldLayout[] = [];
+          const ichildOffsets: int[] = [];
+          let ioff = STRUCT_FIELDS_OFF;
+          for (const im of id.members) {
+            const imTy = im.ty;
+            if (im.kind === 0 && imTy !== null) {
+              const fty = this.resolveTe(imTy);
+              ioff = alignUp(ioff, 8);
+              ifields.push(new ClassFieldLayout(im.nameStr, fty, ioff));
+              if (isHeapOwning(fty) || (fty.kind === TY.Nullable && isHeapOwning(innerOf(fty)))) {
+                ichildOffsets.push(ioff);
+              }
+              ioff += 8;
+            }
+          }
+          const itotal = alignUp(ioff, 8);
+          const iclassId = this.nextClassId++;
+          const i64t = this.ll.i64Ty();
+          const idescVals: ptr<void>[] = [
+            this.ll.constInt(i64t, itotal, false),
+            this.ll.constInt(i64t, iclassId, false),
+            this.ll.constInt(i64t, ichildOffsets.length, false),
+          ];
+          for (const co of ichildOffsets) {
+            idescVals.push(this.ll.constInt(i64t, co, false));
+          }
+          const idescArr = this.ll.constArray(i64t, idescVals);
+          const idescTy = this.ll.arrayTy(i64t, idescVals.length);
+          const idescG = this.ll.addGlobal(idescTy, `eris_iface_desc_${name}`);
+          this.ll.setInitializer(idescG, idescArr);
+          this.ll.setGlobalConstant(idescG, true);
+          this.ll.setLinkage(idescG, LINK_INTERNAL);
+          const ilayout = new ClassLayout(name, iclassId, itotal, ifields, idescG);
+          this.classLayouts.set(name, ilayout);
+          return ilayout;
+        }
+      }
       throw failCG(span, `unknown class ${name}`);
     }
     const fields: ClassFieldLayout[] = [];
@@ -3246,10 +3285,10 @@ class Codegen {
       case OP.ObjectLiteral: {
         const rawTy = op.ty;
         const objTy: Ty = rawTy !== null ? rawTy : dstTy;
-        if (objTy.kind !== TY.Object) {
+        if (objTy.kind !== TY.Object && objTy.kind !== TY.Named) {
           throw failCG(span, `Stage 5a object literal unsupported for ${typeToString(objTy)}`);
         }
-        const cl = this.ensureObjectLayout(objTy, span);
+        const cl = objTy.kind === TY.Object ? this.ensureObjectLayout(objTy, span) : this.ensureClassLayout(objTy.name, span);
         const pt = this.ll.ptrTy();
         const obj = this.callRuntime("eris_struct_new", pt, [pt], [cl.descGlobal]);
         for (const mf of op.fields) {
