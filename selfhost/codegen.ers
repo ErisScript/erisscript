@@ -1672,7 +1672,7 @@ class Codegen {
     }
     const fields: ClassFieldLayout[] = [];
     const childOffsets: int[] = [];
-    let off = 48;
+    let off = STRUCT_FIELDS_OFF;
     for (const f of objTy.fields) {
       off = alignUp(off, 8);
       fields.push(new ClassFieldLayout(f.name, f.ty, off));
@@ -3252,20 +3252,30 @@ class Codegen {
           const vLts = this.leafTypes(vt);
           const vRaw = this.ll.buildLoad(vLts[0], vBuf, "femn.vv");
           const valV = isHeapType(vt) ? tvHeap(vt, vRaw) : tvScalar(vt, vRaw);
+          const tupChildren: int[] = [];
+          if (isHeapOwning(kTy) || (kTy.kind === TY.Nullable && isHeapOwning(innerOf(kTy)))) {
+            tupChildren.push(STRUCT_FIELDS_OFF);
+          }
+          if (isHeapOwning(vt) || (vt.kind === TY.Nullable && isHeapOwning(innerOf(vt)))) {
+            tupChildren.push(STRUCT_FIELDS_OFF + 8);
+          }
           const descVals: ptr<void>[] = [
-            this.ll.constInt(i64t, 64, false),
+            this.ll.constInt(i64t, alignUp(STRUCT_FIELDS_OFF + 16, 8), false),
             this.ll.constInt(i64t, this.nextClassId++, false),
-            this.ll.constInt(i64t, 0, false),
+            this.ll.constInt(i64t, tupChildren.length, false),
           ];
+          for (const co of tupChildren) {
+            descVals.push(this.ll.constInt(i64t, co, false));
+          }
           const descArr = this.ll.constArray(i64t, descVals);
-          const descTy = this.ll.arrayTy(i64t, 3);
+          const descTy = this.ll.arrayTy(i64t, descVals.length);
           const descG = this.ll.addGlobal(descTy, `eris_tup_desc_${this.nextClassId}`);
           this.ll.setInitializer(descG, descArr);
           this.ll.setGlobalConstant(descG, true);
           this.ll.setLinkage(descG, LINK_INTERNAL);
           const tupObj = this.callRuntime("eris_struct_new", pt, [pt], [descG]);
-          this.ll.buildStore(keyV.v0, this.gepBytes(tupObj, 48, "tup.0"));
-          this.ll.buildStore(valV.v0, this.gepBytes(tupObj, 56, "tup.1"));
+          this.ll.buildStore(keyV.v0, this.gepBytes(tupObj, STRUCT_FIELDS_OFF, "tup.0"));
+          this.ll.buildStore(valV.v0, this.gepBytes(tupObj, STRUCT_FIELDS_OFF + 8, "tup.1"));
           return tvHeap(dstTy, tupObj);
         }
         this.callRuntime("eris_map_entry_at", i8t, [pt, i64t, pt, pt], [mapVal.v0, idx, kBuf, this.ll.constNull(pt)]);
@@ -3275,7 +3285,7 @@ class Codegen {
       }
       case OP.LoadTupleField: {
         const obj = this.loadRawSlot(this.wLocals[op.a]);
-        const p = this.gepBytes(obj.v0, 48 + op.num * 8, "tup.fld");
+        const p = this.gepBytes(obj.v0, STRUCT_FIELDS_OFF + op.num * 8, "tup.fld");
         const lts = this.leafTypes(dstTy);
         const rawV = this.ll.buildLoad(lts[0], p, "tup.v");
         const res = isHeapOrNullableHeap(dstTy) ? tvHeap(dstTy, rawV) : tvScalar(dstTy, rawV);
@@ -3302,6 +3312,31 @@ class Codegen {
           this.ll.buildStore(conv.v0, p);
         }
         return tvHeap(objTy, obj);
+      }
+      case OP.MapLiteral: {
+        const rawTy = op.ty;
+        const mapTy: Ty = rawTy !== null ? rawTy : dstTy;
+        const rawK = mapTy.key;
+        const kTy: Ty = rawK !== null ? rawK : tySimple(TY.String);
+        const vTy: Ty = innerOf(mapTy);
+        const pt = this.ll.ptrTy();
+        const i8t = this.ll.i8Ty();
+        const i64t = this.ll.i64Ty();
+        const kk = this.ll.constInt(i64t, this.elemKind(kTy), false);
+        const ks = this.ll.constInt(i64t, this.elemSize(kTy), false);
+        const vk = this.ll.constInt(i64t, this.elemKind(vTy), false);
+        const vs = this.ll.constInt(i64t, this.elemSize(vTy), false);
+        const mapObj = this.callRuntime("eris_map_new", pt, [i64t, i64t, i64t, i64t], [kk, ks, vk, vs]);
+        for (const mf of op.fields) {
+          const kVal = this.convert(tvHeap(tySimple(TY.String), this.stringLiteral(mf.name)), kTy, span);
+          const vVal = this.convert(this.loadRawSlot(this.wLocals[mf.value]), vTy, span);
+          const kBuf = this.entryAlloca(this.ll.arrayTy(i8t, this.elemSize(kTy)), "ml.k");
+          const vBuf = this.entryAlloca(this.ll.arrayTy(i8t, this.elemSize(vTy)), "ml.v");
+          this.storeElementAt(kTy, kBuf, kVal, false, span);
+          this.storeElementAt(vTy, vBuf, vVal, false, span);
+          this.callRuntime("eris_map_set", null, [pt, pt, pt], [mapObj, kBuf, vBuf]);
+        }
+        return tvHeap(mapTy, mapObj);
       }
       case OP.CallMember: {
         const obj = this.loadRawSlot(this.wLocals[op.a]);
