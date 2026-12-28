@@ -2126,6 +2126,8 @@ class Codegen {
         throw failCG(decl.span, `no native implementation bound to ${name}`);
       }
       sym = ns;
+    } else if (name === "main") {
+      sym = `__eris_user_main_${declIdx}`;
     }
     const fty = this.llvmFnType(paramTys, retTy);
     let fn = this.ll.getNamedFunction(sym);
