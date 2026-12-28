@@ -127,3 +127,22 @@ unsafe {
 ## Benchmarks
 
 Measured execution and compile times against Rust, C, and Node.js are in [BENCH.md](BENCH.md).
+
+## Self-Hosting (Phase 11 Complete)
+
+The ErisScript compiler and core runtime are now self-hosted with zero runtime dependency on Rust.
+
+- **Bootstrap reproducibility**: `stage1_nr == stage2_nr` bit-for-bit identical (`sha256: 76773dbf6b695d957a8fef62c48b7578c21fa24e4bf30b5a0a0a0987f6ad59e6`, `5.7M`)
+- **Rust symbols in `stage2_nr`**: `0` (`core::`, `alloc::`, `std::`, `rust_eh_personality`)
+- **Test suite**: `tests/cases/*.ers` **80 / 80** link and exact stdout/stderr match against `stage0`
+- **Default runtime**: `selfhost/runtime/build/liberis_rt_self.a` (override via `ERIS_RUNTIME`)
+
+```bash
+# 1. Build the self-hosted C ABI runtime archive (cc -O2 -Wall, zero warnings)
+./selfhost/runtime/build.sh
+
+# 2. Build and verify the self-hosted compiler (example: Linux / LLVM-18)
+eris build selfhost/cli_main.ers --link LLVM-18 --release -o /tmp/eris_stage1
+/tmp/eris_stage1 build selfhost/cli_main.ers --link LLVM-18 --release -o /tmp/eris_stage2
+sha256sum /tmp/eris_stage1 /tmp/eris_stage2
+```

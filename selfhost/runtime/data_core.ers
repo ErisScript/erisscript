@@ -1,0 +1,194 @@
+// Phase 11 / Stage 10b: ErisScript runtime data core over the 48-byte header ABI.
+// Implements raw header read/write helpers, string allocation/concat/equality,
+// error object allocation, and JSON DOM node creation/inspection.
+
+import { calloc, malloc, free } from "c:stdlib.h";
+import { memcpy, memcmp } from "c:string.h";
+import {
+  OFF_RC, OFF_TAG, OFF_NEXT, OFF_PREV, OFF_SCRATCH, OFF_FLAGS,
+  TAG_STRING, TAG_ERROR, TAG_JSON,
+  STR_LEN, STR_CAP, STR_BYTES,
+  ERR_MSG, ERR_STACK, ERR_OBJ_SIZE,
+  JSON_KIND, JSON_PAYLOAD, JSON_POS, JSON_OBJ_SIZE,
+  JSON_NULL, JSON_BOOL, JSON_INT, JSON_STRING,
+} from "./layout.ers";
+
+export function readU64(obj: ptr<void>, off: int): int {
+  unsafe {
+    const bp: ptr<int64> = obj;
+    return bp[off / 8];
+  }
+}
+
+export function writeU64(obj: ptr<void>, off: int, val: int): void {
+  unsafe {
+    const bp: ptr<int64> = obj;
+    bp[off / 8] = val;
+  }
+}
+
+export function readPtr(obj: ptr<void>, off: int): ptr<void> {
+  unsafe {
+    const bp: ptr<ptr<void>> = obj;
+    return bp[off / 8];
+  }
+}
+
+export function writePtr(obj: ptr<void>, off: int, val: ptr<void>): void {
+  unsafe {
+    const bp: ptr<ptr<void>> = obj;
+    bp[off / 8] = val;
+  }
+}
+
+export function allocRawObj(totalSize: int, tag: int): ptr<void> {
+  unsafe {
+    const obj = calloc(1, totalSize);
+    if (obj !== null) {
+      writeU64(obj, OFF_RC, 1);
+      writeU64(obj, OFF_TAG, tag);
+    }
+    return obj;
+  }
+}
+
+export function freeRawObj(obj: ptr<void>): void {
+  if (obj !== null) {
+    unsafe {
+      free(obj);
+    }
+  }
+}
+
+export function rtStrNewBytes(src: ptr<uint8>, len: int): ptr<void> {
+  const cap = len > 0 ? len : 0;
+  const obj = allocRawObj(STR_BYTES + cap, TAG_STRING);
+  if (obj === null) {
+    return null;
+  }
+  writeU64(obj, STR_LEN, len);
+  writeU64(obj, STR_CAP, cap);
+  if (len > 0 && src !== null) {
+    unsafe {
+      const dst: ptr<uint8> = obj;
+      for (let i = 0; i < len; i++) {
+        dst[STR_BYTES + i] = src[i];
+      }
+    }
+  }
+  return obj;
+}
+
+export function rtStrLen(obj: ptr<void>): int {
+  if (obj === null) {
+    return 0;
+  }
+  return readU64(obj, STR_LEN);
+}
+
+export function rtStrByteAt(obj: ptr<void>, idx: int): uint8 {
+  unsafe {
+    const bp: ptr<uint8> = obj;
+    return bp[STR_BYTES + idx];
+  }
+}
+
+export function rtStrEq(a: ptr<void>, b: ptr<void>): bool {
+  if (a === b) {
+    return true;
+  }
+  if (a === null || b === null) {
+    return false;
+  }
+  const la = rtStrLen(a);
+  const lb = rtStrLen(b);
+  if (la !== lb) {
+    return false;
+  }
+  unsafe {
+    const pa: ptr<uint8> = a;
+    const pb: ptr<uint8> = b;
+    for (let i = 0; i < la; i++) {
+      if (pa[STR_BYTES + i] !== pb[STR_BYTES + i]) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+export function rtStrConcat(a: ptr<void>, b: ptr<void>): ptr<void> {
+  const la = rtStrLen(a);
+  const lb = rtStrLen(b);
+  const total = la + lb;
+  const obj = allocRawObj(STR_BYTES + total, TAG_STRING);
+  if (obj === null) {
+    return null;
+  }
+  writeU64(obj, STR_LEN, total);
+  writeU64(obj, STR_CAP, total);
+  unsafe {
+    const dst: ptr<uint8> = obj;
+    const pa: ptr<uint8> = a;
+    const pb: ptr<uint8> = b;
+    for (let i = 0; i < la; i++) {
+      dst[STR_BYTES + i] = pa[STR_BYTES + i];
+    }
+    for (let i = 0; i < lb; i++) {
+      dst[STR_BYTES + la + i] = pb[STR_BYTES + i];
+    }
+  }
+  return obj;
+}
+
+export function rtErrNew(msg: ptr<void>, stack: ptr<void>): ptr<void> {
+  const obj = allocRawObj(ERR_OBJ_SIZE, TAG_ERROR);
+  if (obj === null) {
+    return null;
+  }
+  writePtr(obj, ERR_MSG, msg);
+  writePtr(obj, ERR_STACK, stack);
+  return obj;
+}
+
+export function rtJsonNewNull(): ptr<void> {
+  const obj = allocRawObj(JSON_OBJ_SIZE, TAG_JSON);
+  if (obj !== null) {
+    writeU64(obj, JSON_KIND, JSON_NULL);
+  }
+  return obj;
+}
+
+export function rtJsonNewBool(v: bool): ptr<void> {
+  const obj = allocRawObj(JSON_OBJ_SIZE, TAG_JSON);
+  if (obj !== null) {
+    writeU64(obj, JSON_KIND, JSON_BOOL);
+    writeU64(obj, JSON_PAYLOAD, v ? 1 : 0);
+  }
+  return obj;
+}
+
+export function rtJsonNewInt(v: int): ptr<void> {
+  const obj = allocRawObj(JSON_OBJ_SIZE, TAG_JSON);
+  if (obj !== null) {
+    writeU64(obj, JSON_KIND, JSON_INT);
+    writeU64(obj, JSON_PAYLOAD, v);
+  }
+  return obj;
+}
+
+export function rtJsonNewString(strObj: ptr<void>): ptr<void> {
+  const obj = allocRawObj(JSON_OBJ_SIZE, TAG_JSON);
+  if (obj !== null) {
+    writeU64(obj, JSON_KIND, JSON_STRING);
+    writePtr(obj, JSON_PAYLOAD, strObj);
+  }
+  return obj;
+}
+
+export function rtJsonKind(obj: ptr<void>): int {
+  if (obj === null) {
+    return JSON_NULL;
+  }
+  return readU64(obj, JSON_KIND);
+}

@@ -1,0 +1,226 @@
+// Phase 11 / Stage 10d: ErisScript runtime exception handler stack,
+// frame stack, Promise state machine, and Channel FIFO queue.
+
+import { calloc } from "c:stdlib.h";
+import { eris_rt_tls_get, eris_rt_tls_set } from "c:runtime/tls_shim.h";
+import {
+  TAG_PROMISE, TAG_CHANNEL,
+} from "./layout.ers";
+import { readU64, writeU64, readPtr, writePtr } from "./data_core.ers";
+import { rtAllocObj, rtRetain, rtRelease } from "./mem_core.ers";
+
+// =====================================================================
+// Exception handler stack & current thrown error
+// =====================================================================
+
+// Per-thread TLS block layout: { i64 excDepth (0); ptr excCurrent (8); }
+const TLS_DEPTH: int = 0;
+const TLS_CURRENT: int = 8;
+const TLS_SIZE: int = 16;
+const frameStack: string[] = [];
+
+function excTls(): ptr<void> {
+  unsafe {
+    let blk = eris_rt_tls_get();
+    if (blk === null) {
+      blk = calloc(1, TLS_SIZE);
+      eris_rt_tls_set(blk);
+    }
+    return blk;
+  }
+}
+
+export function rtHandlerPush(): int {
+  const blk = excTls();
+  const next = readU64(blk, TLS_DEPTH) + 1;
+  writeU64(blk, TLS_DEPTH, next);
+  return next;
+}
+
+export function rtHandlerPop(): int {
+  const blk = excTls();
+  let d = readU64(blk, TLS_DEPTH);
+  if (d > 0) {
+    d = d - 1;
+    writeU64(blk, TLS_DEPTH, d);
+  }
+  return d;
+}
+
+export function rtHandlerDepth(): int {
+  const blk = excTls();
+  return readU64(blk, TLS_DEPTH);
+}
+
+export function rtThrowError(errObj: ptr<void>): void {
+  const blk = excTls();
+  const prev = readPtr(blk, TLS_CURRENT);
+  if (prev !== null) {
+    rtRelease(prev);
+  }
+  writePtr(blk, TLS_CURRENT, errObj);
+  if (errObj !== null) {
+    rtRetain(errObj);
+  }
+}
+
+export function rtTakeError(): ptr<void> {
+  const blk = excTls();
+  const e = readPtr(blk, TLS_CURRENT);
+  writePtr(blk, TLS_CURRENT, null);
+  return e;
+}
+
+export function rtHasError(): bool {
+  const blk = excTls();
+  return readPtr(blk, TLS_CURRENT) !== null;
+}
+
+export function rtFramePush(name: string): void {
+  frameStack.push(name);
+}
+
+export function rtFramePop(): void {
+  if (frameStack.length > 0) {
+    frameStack.pop();
+  }
+}
+
+export function rtFrameDepth(): int {
+  return frameStack.length;
+}
+
+export function rtFormatStack(): string {
+  let out = "";
+  for (let i = frameStack.length - 1; i >= 0; i--) {
+    out = out + "  at " + frameStack[i] + "\n";
+  }
+  return out;
+}
+
+// =====================================================================
+// Promise state machine (layout at offset 48+)
+// =====================================================================
+
+export const PROM_PENDING: int = 0;
+export const PROM_FULFILLED: int = 1;
+export const PROM_REJECTED: int = 2;
+
+const PROM_STATE: int = 48;
+const PROM_VALUE: int = 56;
+const PROM_OBJ_SIZE: int = 64;
+
+export function rtPromiseNew(): ptr<void> {
+  const p = rtAllocObj(PROM_OBJ_SIZE, TAG_PROMISE);
+  if (p !== null) {
+    writeU64(p, PROM_STATE, PROM_PENDING);
+    writePtr(p, PROM_VALUE, null);
+  }
+  return p;
+}
+
+export function rtPromiseState(p: ptr<void>): int {
+  if (p === null) {
+    return PROM_PENDING;
+  }
+  return readU64(p, PROM_STATE);
+}
+
+export function rtPromiseResolve(p: ptr<void>, val: ptr<void>): bool {
+  if (p === null || readU64(p, PROM_STATE) !== PROM_PENDING) {
+    return false;
+  }
+  if (val !== null) {
+    rtRetain(val);
+  }
+  writePtr(p, PROM_VALUE, val);
+  writeU64(p, PROM_STATE, PROM_FULFILLED);
+  return true;
+}
+
+export function rtPromiseReject(p: ptr<void>, err: ptr<void>): bool {
+  if (p === null || readU64(p, PROM_STATE) !== PROM_PENDING) {
+    return false;
+  }
+  if (err !== null) {
+    rtRetain(err);
+  }
+  writePtr(p, PROM_VALUE, err);
+  writeU64(p, PROM_STATE, PROM_REJECTED);
+  return true;
+}
+
+export function rtPromiseValue(p: ptr<void>): ptr<void> {
+  if (p === null) {
+    return null;
+  }
+  return readPtr(p, PROM_VALUE);
+}
+
+// =====================================================================
+// Channel unbounded FIFO queue
+// =====================================================================
+
+export class RtChannel {
+  handle: ptr<void>;
+  items: ptr<void>[] = [];
+  head: int = 0;
+  closed: bool = false;
+
+  constructor() {
+    this.handle = rtAllocObj(64, TAG_CHANNEL);
+  }
+
+  send(val: ptr<void>): bool {
+    if (this.closed) {
+      return false;
+    }
+    if (val !== null) {
+      rtRetain(val);
+    }
+    this.items.push(val);
+    return true;
+  }
+
+  receive(): ptr<void>? {
+    if (this.head >= this.items.length) {
+      return null;
+    }
+    const v = this.items[this.head];
+    this.head = this.head + 1;
+    if (this.head === this.items.length && this.head > 64) {
+      this.items = [];
+      this.head = 0;
+    }
+    return v;
+  }
+
+  close(): void {
+    this.closed = true;
+  }
+
+  isClosed(): bool {
+    return this.closed;
+  }
+
+  len(): int {
+    return this.items.length - this.head;
+  }
+
+  dispose(): void {
+    while (this.head < this.items.length) {
+      const v = this.items[this.head];
+      this.head = this.head + 1;
+      if (v !== null) {
+        rtRelease(v);
+      }
+    }
+    this.items = [];
+    this.head = 0;
+    this.closed = true;
+    if (this.handle !== null) {
+      rtRelease(this.handle);
+      this.handle = null;
+    }
+  }
+}

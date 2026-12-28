@@ -666,6 +666,9 @@ class Codegen {
     let fn = this.ll.getNamedFunction(name);
     if (fn === null) {
       fn = this.ll.addFunction(name, fty);
+      if (name === "setjmp") {
+        this.ll.addFnEnumAttr(fn, "returns_twice", 0);
+      }
     }
     const rt = new RtFn(fn, fty);
     this.rtFns.set(name, rt);
@@ -3119,6 +3122,15 @@ class Codegen {
     this.wExcSlots = new Map<int, ptr<void>>();
     this.wLastExcSlot = null;
     this.wCurBlockIdx = -1;
+    let hasSetjmp = false;
+    for (let bi = 0; bi < body.blocks.length; bi++) {
+      const term = body.blocks[bi].term;
+      if (term.kind.kind === MTK.Setjmp) {
+        hasSetjmp = true;
+        break;
+      }
+    }
+    this.ll.volatileMem = hasSetjmp;
 
     const entry = this.ll.appendBB(info.llvmFn, "entry");
     this.ll.positionAtEnd(entry);

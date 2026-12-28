@@ -1,21 +1,15 @@
 // std:regex — regular expressions with a JS-ish API (SPEC §8.2),
-// backed by the Rust `regex` crate.
+// backed by the pure ErisScript engine (selfhost/runtime/regex_core.ers).
 //
 // Deliberate differences from JS RegExp:
-// - Patterns use the Rust regex syntax (close to JS, but no
-//   look-around and no backreferences).
-// - There are no flags: matching is always case-sensitive and `.`
-//   does not match a newline.
+// - No look-around, no backreferences, no flags (always case-sensitive,
+//   `.` does not match newline).
 // - `replace` replaces ALL matches (like JS with the /g flag) and
-//   expands `$1`, `$name` in the replacement.
+//   expands `$0`..`$9` in the replacement.
 // An invalid pattern throws a catchable `Error` describing the
 // pattern problem.
 
-declare function _test(pattern: string, text: string): bool;
-declare function _match(pattern: string, text: string): string?;
-declare function _captures(pattern: string, text: string): (string?)[];
-declare function _replace(pattern: string, text: string, replacement: string): string;
-declare function _split(pattern: string, text: string): string[];
+import { RtRegex } from "../selfhost/runtime/regex_core.ers";
 
 export class RegExp {
   pattern: string;
@@ -26,34 +20,34 @@ export class RegExp {
 
   // True when the pattern matches anywhere in `text`.
   test(text: string): bool {
-    return _test(this.pattern, text);
+    return new RtRegex(this.pattern).test(text);
   }
 
   // The first match, or `null` when there is none.
   match(text: string): string? {
-    return _match(this.pattern, text);
+    return new RtRegex(this.pattern).match(text);
   }
 
   // The capture groups of the first match: index 0 is the whole
   // match, later entries are the groups (`null` for a group that
   // did not participate). An empty array when there is no match.
   captures(text: string): (string?)[] {
-    return _captures(this.pattern, text);
+    return new RtRegex(this.pattern).captures(text);
   }
 
   // `text` with every match replaced (see the module note for
   // the replacement expansion).
   replace(text: string, replacement: string): string {
-    return _replace(this.pattern, text, replacement);
+    return new RtRegex(this.pattern).replace(text, replacement);
   }
 
   // Split `text` around every match.
   split(text: string): string[] {
-    return _split(this.pattern, text);
+    return new RtRegex(this.pattern).split(text);
   }
 }
 
 // One-shot form of `new RegExp(pattern).test(text)`.
 export function testRegex(pattern: string, text: string): bool {
-  return _test(pattern, text);
+  return new RtRegex(pattern).test(text);
 }

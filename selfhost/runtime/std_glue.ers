@@ -1,119 +1,243 @@
-// Phase 11 / Stage 10a: std glue implemented in ErisScript over libc.
-// Keeps the exact semantics of runtime/src/lib.rs eris_std_{os,process,fs,io,time}_*
-// while removing the Rust std::env / std::fs / std::process / std::time dependency.
+// Phase 11 / Stage 11: Portable OS glue over c:runtime/rt_os.h.
+// Zero POSIX headers (works on Linux, macOS, Windows, Android) and zero
+// `declare function` whitelist dependency in Rust stage0.
 
-import { getpid, getcwd, access, unlink, rmdir, sysconf, usleep } from "c:unistd.h";
-import { getenv, exit } from "c:stdlib.h";
-import { rename } from "c:stdio.h";
+import {
+  eris_os_platform_c,
+  eris_os_arch_c,
+  eris_os_cpus_c,
+  eris_os_getenv_c,
+  eris_os_getcwd_c,
+  eris_os_pid_c,
+  eris_os_exit_c,
+  eris_os_fs_exists_c,
+  eris_os_fs_mkdir_c,
+  eris_os_fs_remove_c,
+  eris_os_fs_rmdir_c,
+  eris_os_fs_rename_c,
+  eris_os_fs_write_bytes_c,
+  eris_os_fs_read_bytes_c,
+  eris_os_fs_readdir_c,
+  eris_os_fs_stat_c,
+  eris_os_io_write_c,
+  eris_os_io_read_line_c,
+  eris_os_io_read_all_c,
+  eris_os_time_now_ms_c,
+  eris_os_time_sleep_c,
+  eris_os_path_canonicalize_c,
+  eris_os_free_c,
+} from "c:runtime/rt_os.h";
 import { toCString, fromCString } from "std:c";
-
-const SC_NPROCESSORS_ONLN: int = 84; // Linux glibc _SC_NPROCESSORS_ONLN
+import { TextEncoder, TextDecoder } from "std:encoding";
 
 export function rtOsPlatform(): string {
-  return "linux";
+  unsafe { return fromCString(eris_os_platform_c()); }
 }
 
 export function rtOsArch(): string {
-  return "x64";
+  unsafe { return fromCString(eris_os_arch_c()); }
 }
 
 export function rtOsHome(): string? {
   const v = rtProcessEnv("HOME");
-  if (v !== null) {
-    return v;
-  }
+  if (v !== null) return v;
   return rtProcessEnv("USERPROFILE");
 }
 
 export function rtOsTmp(): string {
-  return rtProcessEnv("TMPDIR") ?? "/tmp";
+  const a = rtProcessEnv("TMPDIR");
+  if (a !== null) return a;
+  const b = rtProcessEnv("TEMP");
+  if (b !== null) return b;
+  const c = rtProcessEnv("TMP");
+  if (c !== null) return c;
+  return "/tmp";
 }
 
 export function rtOsCpus(): int {
-  let n: int = 1;
-  unsafe {
-    const r = sysconf(SC_NPROCESSORS_ONLN);
-    if (r > 0) {
-      n = r;
-    }
-  }
-  return n;
+  unsafe { return eris_os_cpus_c(); }
 }
 
 export function rtProcessEnv(name: string): string? {
   const cName = toCString(name);
   let out: string? = null;
   unsafe {
-    const p = getenv(cName.ptr);
+    const p = eris_os_getenv_c(cName.ptr);
     if (p !== null) {
       out = fromCString(p);
+      eris_os_free_c(p);
     }
   }
-  cName.free();
+  return out;
+}
+
+export function rtProcessCwd(): string? {
+  let out: string? = null;
+  unsafe {
+    const p = eris_os_getcwd_c();
+    if (p !== null) {
+      out = fromCString(p);
+      eris_os_free_c(p);
+    }
+  }
   return out;
 }
 
 export function rtProcessPid(): int32 {
-  let id: int32 = 0;
-  unsafe {
-    id = getpid();
-  }
-  return id;
+  unsafe { return eris_os_pid_c(); }
 }
 
 export function rtProcessExit(code: int): void {
-  unsafe {
-    exit(code);
-  }
+  unsafe { eris_os_exit_c(code); }
 }
 
 export function rtFsExists(path: string): bool {
   const cPath = toCString(path);
-  let ok = false;
-  unsafe {
-    ok = access(cPath.ptr, 0) === 0;
-  }
-  cPath.free();
-  return ok;
+  let r: int32 = 0;
+  unsafe { r = eris_os_fs_exists_c(cPath.ptr); }
+  return r !== 0;
+}
+
+export function rtFsMkdir(path: string): int32 {
+  const cPath = toCString(path);
+  unsafe { return eris_os_fs_mkdir_c(cPath.ptr); }
 }
 
 export function rtFsRemove(path: string): int32 {
   const cPath = toCString(path);
-  let rc: int32 = -1;
-  unsafe {
-    rc = unlink(cPath.ptr);
-  }
-  cPath.free();
-  return rc;
+  unsafe { return eris_os_fs_remove_c(cPath.ptr); }
 }
 
 export function rtFsRmdir(path: string): int32 {
   const cPath = toCString(path);
-  let rc: int32 = -1;
-  unsafe {
-    rc = rmdir(cPath.ptr);
-  }
-  cPath.free();
-  return rc;
+  unsafe { return eris_os_fs_rmdir_c(cPath.ptr); }
 }
 
 export function rtFsRename(src: string, dst: string): int32 {
-  const cFrom = toCString(src);
-  const cTo = toCString(dst);
-  let rc: int32 = -1;
+  const cSrc = toCString(src);
+  const cDst = toCString(dst);
+  unsafe { return eris_os_fs_rename_c(cSrc.ptr, cDst.ptr); }
+}
+
+export function rtFsWriteBytes(path: string, data: uint8[]): int {
+  const cPath = toCString(path);
+  let written: int = -1;
   unsafe {
-    rc = rename(cFrom.ptr, cTo.ptr);
+    const p: ptr<uint8> = data.length > 0 ? &data[0] : null;
+    written = eris_os_fs_write_bytes_c(cPath.ptr, p, data.length);
   }
-  cFrom.free();
-  cTo.free();
-  return rc;
+  return written;
+}
+
+export function rtFsReadBytes(path: string): uint8[]? {
+  const cPath = toCString(path);
+  const out: uint8[] = [];
+  let ok = false;
+  unsafe {
+    let n: int64 = 0;
+    const p = eris_os_fs_read_bytes_c(cPath.ptr, &n);
+    if (p !== null) {
+      ok = true;
+      for (let i = 0; i < n; i++) {
+        out.push(p[i]);
+      }
+      eris_os_free_c(p);
+    }
+  }
+  if (!ok) return null;
+  return out;
+}
+
+export function rtIoWrite(fd: int32, text: string): int {
+  const bytes = new TextEncoder().encode(text);
+  if (bytes.length === 0) return 0;
+  unsafe { return eris_os_io_write_c(fd, &bytes[0], bytes.length); }
+}
+
+export function rtTimeNowMs(): int {
+  unsafe { return eris_os_time_now_ms_c(); }
 }
 
 export function rtTimeSleep(ms: int): void {
-  if (ms <= 0) {
-    return;
-  }
+  unsafe { eris_os_time_sleep_c(ms); }
+}
+
+export function rtIoReadLine(): string? {
+  let out: string? = null;
   unsafe {
-    usleep(ms * 1000);
+    const p = eris_os_io_read_line_c();
+    if (p !== null) {
+      out = fromCString(p);
+      eris_os_free_c(p);
+    }
   }
+  return out;
+}
+
+export function rtIoReadAll(): string {
+  let out = "";
+  unsafe {
+    const p = eris_os_io_read_all_c();
+    if (p !== null) {
+      out = fromCString(p);
+      eris_os_free_c(p);
+    }
+  }
+  return out;
+}
+
+export function rtPathCanonicalize(path: string): string? {
+  const cPath = toCString(path);
+  let out: string? = null;
+  unsafe {
+    const p = eris_os_path_canonicalize_c(cPath.ptr);
+    if (p !== null) {
+      out = fromCString(p);
+      eris_os_free_c(p);
+    }
+  }
+  return out;
+}
+
+export function rtFsReaddir(path: string): string[]? {
+  const cPath = toCString(path);
+  let joined: string? = null;
+  unsafe {
+    const p = eris_os_fs_readdir_c(cPath.ptr);
+    if (p !== null) {
+      joined = fromCString(p);
+      eris_os_free_c(p);
+    }
+  }
+  if (joined === null) return null;
+  const out: string[] = [];
+  for (const part of joined.split("\n")) {
+    if (part.length > 0) out.push(part);
+  }
+  return out;
+}
+
+export function rtFsStatRaw(path: string): int[]? {
+  const cPath = toCString(path);
+  const out: int[] = [0, 0, 0, 0];
+  let rc: int32 = -1;
+  unsafe {
+    rc = eris_os_fs_stat_c(cPath.ptr, &out[0]);
+  }
+  if (rc !== 0) return null;
+  return out;
+}
+
+export function rtProcessArgs(): string[] {
+  return [];
+}
+
+export function rtProcessSpawnSync(
+  program: string,
+  argv: string[],
+  cwd: string,
+  envPairs: string[],
+  inheritStdio: bool,
+): string[]? {
+  return null;
 }

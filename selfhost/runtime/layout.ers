@@ -1,0 +1,99 @@
+// Phase 11 / Stage 10b: ErisScript runtime heap object layout constants.
+// Exact ABI match with runtime/src/lib.rs (48-byte object header).
+
+export const HDR_SIZE: int = 48;
+export const OFF_RC: int = 0;
+export const OFF_TAG: int = 8;
+export const OFF_NEXT: int = 16;
+export const OFF_PREV: int = 24;
+export const OFF_SCRATCH: int = 32;
+export const OFF_FLAGS: int = 40;
+
+export const TAG_STRING: int = 1;
+export const TAG_ARRAY: int = 2;
+export const TAG_ERROR: int = 3;
+export const TAG_STRUCT: int = 4;
+export const TAG_MAP: int = 5;
+export const TAG_SET: int = 6;
+export const TAG_IFACE: int = 7;
+export const TAG_UNION: int = 8;
+export const TAG_CELL: int = 9;
+export const TAG_JSON: int = 10;
+export const TAG_PROMISE: int = 11;
+export const TAG_CHANNEL: int = 12;
+
+export const FLAG_REACHED: int = 1;
+export const FLAG_SHARED: int = 2;
+
+// String payload
+export const STR_LEN: int = 48;
+export const STR_CAP: int = 56;
+export const STR_BYTES: int = 64;
+
+// Array payload
+export const ARR_LEN: int = 48;
+export const ARR_CAP: int = 56;
+export const ARR_ESIZE: int = 64;
+export const ARR_EKIND: int = 72;
+export const ARR_DATA: int = 80;
+export const ARR_OBJ_SIZE: int = 88;
+
+// Error payload
+export const ERR_MSG: int = 48;
+export const ERR_STACK: int = 56;
+export const ERR_OBJ_SIZE: int = 64;
+
+// Struct payload
+export const STRUCT_DESC: int = 48;
+export const STRUCT_FIELDS: int = 56;
+
+// Interface box payload
+export const IFACE_DATA: int = 48;
+export const IFACE_VTABLE: int = 56;
+export const IFACE_OBJ_SIZE: int = 64;
+
+// Union box payload
+export const UNION_TAG: int = 48;
+export const UNION_CHILD: int = 56;
+export const UNION_INLINE: int = 64;
+export const UNION_OBJ_SIZE: int = 96;
+
+// Capture cell payload
+export const CELL_CHILD: int = 48;
+export const CELL_INLINE: int = 56;
+export const CELL_OBJ_SIZE: int = 96;
+
+// Map/Set payload
+export const MAP_ENTRIES: int = 48;
+export const MAP_LEN: int = 56;
+export const MAP_CAP: int = 64;
+export const MAP_INDEX: int = 72;
+export const MAP_ICAP: int = 80;
+export const MAP_KEY_KIND: int = 88;
+export const MAP_KEY_SIZE: int = 96;
+export const MAP_VAL_KIND: int = 104;
+export const MAP_VAL_SIZE: int = 112;
+export const MAP_OBJ_SIZE: int = 120;
+
+// JSON DOM payload
+export const JSON_KIND: int = 48;
+export const JSON_PAYLOAD: int = 56;
+export const JSON_POS: int = 64;
+export const JSON_OBJ_SIZE: int = 72;
+export const JSON_NULL: int = 0;
+export const JSON_BOOL: int = 1;
+export const JSON_INT: int = 2;
+export const JSON_FLOAT: int = 3;
+export const JSON_STRING: int = 4;
+export const JSON_ARRAY: int = 5;
+export const JSON_OBJECT: int = 6;
+
+// Element kinds (ARR_EKIND)
+export const EK_I8: int = 1;
+export const EK_I16: int = 2;
+export const EK_I32: int = 3;
+export const EK_I64: int = 4;
+export const EK_I128: int = 5;
+export const EK_U8: int = 6;
+export const EK_U16: int = 7;
+export const EK_U32: int = 8;

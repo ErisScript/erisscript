@@ -1,3 +1,5 @@
+import { rtPathCanonicalize } from "../selfhost/runtime/std_glue.ers";
+
 // std:path — path string manipulation (SPEC §8.2, first tier).
 //
 // Pure ErisScript, no OS access. POSIX semantics on every
@@ -121,4 +123,6 @@ export function extname(path: string): string {
 
 // Resolve symlinks and relative segments to an absolute canonical path,
 // or `null` when the path does not exist or cannot be resolved.
-export declare function canonicalize(path: string): string?;
+export function canonicalize(path: string): string? {
+  return rtPathCanonicalize(path);
+}

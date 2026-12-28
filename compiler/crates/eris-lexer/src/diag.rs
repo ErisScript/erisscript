@@ -262,7 +262,11 @@ pub fn render_oneline(
 /// mismatch means the snippet would be wrong, so callers fall back to
 /// the one-line format.
 pub fn span_matches_source(source: &str, span: Span) -> bool {
-    if span.start > source.len() || span.end > source.len() {
+    if span.start > source.len()
+        || span.end > source.len()
+        || !source.is_char_boundary(span.start)
+        || !source.is_char_boundary(span.end)
+    {
         return false;
     }
     let before = &source[..span.start];

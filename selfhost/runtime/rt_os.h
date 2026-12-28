@@ -1,0 +1,30 @@
+#ifndef ERIS_RT_OS_H
+#define ERIS_RT_OS_H
+
+#include <stdint.h>
+
+const char *eris_os_platform_c(void);
+const char *eris_os_arch_c(void);
+int64_t eris_os_cpus_c(void);
+char *eris_os_getenv_c(const char *name);
+char *eris_os_getcwd_c(void);
+int32_t eris_os_pid_c(void);
+void eris_os_exit_c(int64_t code);
+int32_t eris_os_fs_exists_c(const char *path);
+int32_t eris_os_fs_mkdir_c(const char *path);
+int32_t eris_os_fs_remove_c(const char *path);
+int32_t eris_os_fs_rmdir_c(const char *path);
+int32_t eris_os_fs_rename_c(const char *src, const char *dst);
+int64_t eris_os_fs_write_bytes_c(const char *path, const uint8_t *data, int64_t len);
+uint8_t *eris_os_fs_read_bytes_c(const char *path, int64_t *out_len);
+char *eris_os_fs_readdir_c(const char *path);
+int32_t eris_os_fs_stat_c(const char *path, int64_t *out4);
+int64_t eris_os_io_write_c(int32_t fd, const uint8_t *data, int64_t len);
+char *eris_os_io_read_line_c(void);
+char *eris_os_io_read_all_c(void);
+int64_t eris_os_time_now_ms_c(void);
+void eris_os_time_sleep_c(int64_t ms);
+char *eris_os_path_canonicalize_c(const char *path);
+void eris_os_free_c(void *p);
+
+#endif

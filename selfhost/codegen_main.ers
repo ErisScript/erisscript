@@ -18,6 +18,12 @@ function findRuntimeLib(release: bool, isWin: bool): string {
   if (envRt !== null && envRt.length > 0 && existsSync(envRt)) {
     return envRt;
   }
+  const selfRt = isWin
+    ? "selfhost/runtime/build/eris_rt_self.lib"
+    : "selfhost/runtime/build/liberis_rt_self.a";
+  if (existsSync(selfRt)) {
+    return selfRt;
+  }
   const profiles: string[] = release ? ["release", "debug"] : ["debug", "release"];
   const names: string[] = isWin
     ? ["eris_runtime.lib", "liberis_runtime.a"]

@@ -1,13 +1,32 @@
-// std:os — operating system facts (SPEC §8.2, first tier).
+// std:os — operating system facts (SPEC §8.2, first tier),
+// backed by selfhost/runtime/std_glue.ers over libc.
+
+import {
+  rtOsPlatform, rtOsArch, rtOsHome, rtOsTmp, rtOsCpus,
+} from "../selfhost/runtime/std_glue.ers";
 
 // "linux", "darwin" or "win32" (Node-style names).
-export declare function platform(): string;
+export function platform(): string {
+  return rtOsPlatform();
+}
+
 // "x64" or "arm64" (Node-style names).
-export declare function arch(): string;
+export function arch(): string {
+  return rtOsArch();
+}
+
 // The user's home directory, or `null` when the OS does not
 // provide one.
-export declare function homeDir(): string?;
+export function homeDir(): string? {
+  return rtOsHome();
+}
+
 // The OS temporary directory.
-export declare function tmpDir(): string;
+export function tmpDir(): string {
+  return rtOsTmp();
+}
+
 // The number of logical CPUs.
-export declare function cpuCount(): int;
+export function cpuCount(): int {
+  return rtOsCpus();
+}

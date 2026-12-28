@@ -1,0 +1,252 @@
+// Phase 11 / Stage 10c: ErisScript runtime memory core (retain/release, registry, cycle collector).
+// Mirrors runtime/src/lib.rs 48-byte header RC + mark-from-roots cycle collector.
+
+import { calloc, free } from "c:stdlib.h";
+import { eris_rt_rc_inc, eris_rt_rc_dec, eris_rt_flags_or, eris_rt_mutex_new, eris_rt_mutex_lock, eris_rt_mutex_unlock } from "c:runtime/sync_shim.h";
+import {
+  OFF_RC, OFF_TAG, OFF_NEXT, OFF_PREV, OFF_SCRATCH, OFF_FLAGS,
+  FLAG_REACHED, FLAG_SHARED,
+  TAG_STRUCT, TAG_IFACE, TAG_UNION, TAG_CELL, TAG_JSON, TAG_ERROR,
+  STRUCT_DESC, IFACE_DATA, UNION_CHILD, CELL_CHILD,
+  JSON_KIND, JSON_PAYLOAD, JSON_STRING, JSON_ARRAY, JSON_OBJECT,
+  ERR_MSG, ERR_STACK,
+} from "./layout.ers";
+import { readU64, writeU64, readPtr, writePtr } from "./data_core.ers";
+
+const IMMORTAL: int = -1;
+
+let regHead: ptr<void> = null;
+let regCount: int = 0;
+let regMutex: ptr<void> = null;
+
+function regLock(): void {
+  unsafe {
+    if (regMutex === null) {
+      regMutex = eris_rt_mutex_new();
+    }
+    eris_rt_mutex_lock(regMutex);
+  }
+}
+
+function regUnlock(): void {
+  unsafe {
+    eris_rt_mutex_unlock(regMutex);
+  }
+}
+
+export function rtRegCount(): int {
+  return regCount;
+}
+
+export function rtRegInsert(obj: ptr<void>): void {
+  regLock();
+  writePtr(obj, OFF_PREV, null);
+  writePtr(obj, OFF_NEXT, regHead);
+  if (regHead !== null) {
+    writePtr(regHead, OFF_PREV, obj);
+  }
+  regHead = obj;
+  regCount = regCount + 1;
+  regUnlock();
+}
+
+export function rtRegRemove(obj: ptr<void>): void {
+  regLock();
+  const prev = readPtr(obj, OFF_PREV);
+  const next = readPtr(obj, OFF_NEXT);
+  if (prev !== null) {
+    writePtr(prev, OFF_NEXT, next);
+  } else {
+    regHead = next;
+  }
+  if (next !== null) {
+    writePtr(next, OFF_PREV, prev);
+  }
+  writePtr(obj, OFF_PREV, null);
+  writePtr(obj, OFF_NEXT, null);
+  regCount = regCount - 1;
+  regUnlock();
+}
+
+export function rtAllocObj(totalSize: int, tag: int): ptr<void> {
+  unsafe {
+    const obj = calloc(1, totalSize);
+    if (obj !== null) {
+      writeU64(obj, OFF_RC, 1);
+      writeU64(obj, OFF_TAG, tag);
+      rtRegInsert(obj);
+    }
+    return obj;
+  }
+}
+
+export function rtMarkShared(obj: ptr<void>): void {
+  if (obj === null) {
+    return;
+  }
+  unsafe {
+    const bp: ptr<uint8> = obj;
+    const fp: ptr<void> = bp + OFF_FLAGS;
+    eris_rt_flags_or(fp, FLAG_SHARED);
+  }
+}
+
+export function rtRetain(obj: ptr<void>): void {
+  if (obj === null) {
+    return;
+  }
+  unsafe {
+    const bp: ptr<uint8> = obj;
+    const rp: ptr<void> = bp + OFF_RC;
+    eris_rt_rc_inc(rp);
+  }
+}
+
+function collectChildren(obj: ptr<void>, out: ptr<void>[]): void {
+  const tag = readU64(obj, OFF_TAG);
+  if (tag === TAG_STRUCT) {
+    const desc = readPtr(obj, STRUCT_DESC);
+    if (desc === null) {
+      return;
+    }
+    const count = readU64(desc, 16);
+    for (let i = 0; i < count; i++) {
+      const off = readU64(desc, 24 + i * 8);
+      const child = readPtr(obj, off);
+      if (child !== null) {
+        out.push(child);
+      }
+    }
+  } else if (tag === TAG_IFACE) {
+    const data = readPtr(obj, IFACE_DATA);
+    if (data !== null) {
+      out.push(data);
+    }
+  } else if (tag === TAG_UNION) {
+    const child = readPtr(obj, UNION_CHILD);
+    if (child !== null) {
+      out.push(child);
+    }
+  } else if (tag === TAG_CELL) {
+    const child = readPtr(obj, CELL_CHILD);
+    if (child !== null) {
+      out.push(child);
+    }
+  } else if (tag === TAG_JSON) {
+    const kind = readU64(obj, JSON_KIND);
+    if (kind === JSON_STRING || kind === JSON_ARRAY || kind === JSON_OBJECT) {
+      const child = readPtr(obj, JSON_PAYLOAD);
+      if (child !== null) {
+        out.push(child);
+      }
+    }
+  } else if (tag === TAG_ERROR) {
+    const m = readPtr(obj, ERR_MSG);
+    if (m !== null) {
+      out.push(m);
+    }
+    const s = readPtr(obj, ERR_STACK);
+    if (s !== null) {
+      out.push(s);
+    }
+  }
+}
+
+export function rtRelease(obj: ptr<void>): void {
+  if (obj === null) {
+    return;
+  }
+  let droppedToZero = false;
+  unsafe {
+    const bp: ptr<uint8> = obj;
+    const rp: ptr<void> = bp + OFF_RC;
+    const next = eris_rt_rc_dec(rp);
+    if (next === 0) {
+      droppedToZero = true;
+    }
+  }
+  if (!droppedToZero) {
+    return;
+  }
+  const children: ptr<void>[] = [];
+  collectChildren(obj, children);
+  rtRegRemove(obj);
+  unsafe {
+    free(obj);
+  }
+  for (let i = 0; i < children.length; i++) {
+    rtRelease(children[i]);
+  }
+}
+
+// Reclaim unreachable reference cycles using the same algorithm as
+// runtime/src/lib.rs collect_cycles_inner(). Returns number of objects freed.
+export function rtCollectCycles(): int {
+  const objs: ptr<void>[] = [];
+  let cur = regHead;
+  while (cur !== null) {
+    objs.push(cur);
+    cur = readPtr(cur, OFF_NEXT);
+  }
+  if (objs.length === 0) {
+    return 0;
+  }
+  // 1. Snapshot refcounts into scratch and clear reach mark.
+  for (let i = 0; i < objs.length; i++) {
+    const o = objs[i];
+    writeU64(o, OFF_SCRATCH, readU64(o, OFF_RC));
+    writeU64(o, OFF_FLAGS, readU64(o, OFF_FLAGS) & FLAG_SHARED);
+  }
+  // 2. Subtract internal edges.
+  for (let i = 0; i < objs.length; i++) {
+    const kids: ptr<void>[] = [];
+    collectChildren(objs[i], kids);
+    for (let j = 0; j < kids.length; j++) {
+      const c = kids[j];
+      if (readU64(c, OFF_RC) !== IMMORTAL) {
+        writeU64(c, OFF_SCRATCH, readU64(c, OFF_SCRATCH) - 1);
+      }
+    }
+  }
+  // 3. Mark objects reachable from external roots (scratch > 0).
+  const stack: ptr<void>[] = [];
+  for (let i = 0; i < objs.length; i++) {
+    const o = objs[i];
+    if (readU64(o, OFF_SCRATCH) > 0) {
+      writeU64(o, OFF_FLAGS, readU64(o, OFF_FLAGS) | FLAG_REACHED);
+      stack.push(o);
+    }
+  }
+  while (stack.length > 0) {
+    const o = stack.pop();
+    if (o === null) {
+      continue;
+    }
+    const kids: ptr<void>[] = [];
+    collectChildren(o, kids);
+    for (let j = 0; j < kids.length; j++) {
+      const c = kids[j];
+      if (readU64(c, OFF_RC) !== IMMORTAL && (readU64(c, OFF_FLAGS) & FLAG_REACHED) === 0) {
+        writeU64(c, OFF_FLAGS, readU64(c, OFF_FLAGS) | FLAG_REACHED);
+        stack.push(c);
+      }
+    }
+  }
+  // 4. Collect unmarked objects (garbage).
+  const garbage: ptr<void>[] = [];
+  for (let i = 0; i < objs.length; i++) {
+    const o = objs[i];
+    if ((readU64(o, OFF_FLAGS) & FLAG_REACHED) === 0) {
+      garbage.push(o);
+    }
+  }
+  for (let i = 0; i < garbage.length; i++) {
+    rtRegRemove(garbage[i]);
+  }
+  for (let i = 0; i < garbage.length; i++) {
+    unsafe {
+      free(garbage[i]);
+    }
+  }
+  return garbage.length;
+}
