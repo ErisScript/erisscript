@@ -9,8 +9,6 @@ export declare function now(): int;
 // Block the current task for `ms` milliseconds.
 export declare function sleep(ms: int): void;
 
-declare function _partsRaw(ms: int): int[];
-
 export interface TimeParts {
   year: int;
   month: int; // 1-12
@@ -22,19 +20,38 @@ export interface TimeParts {
   weekday: int; // 0 = Sunday .. 6 = Saturday
 }
 
-// Decompose a timestamp into its UTC calendar fields.
+function divEuclid(a: int, b: int): int {
+  const q = a / b;
+  const r = a % b;
+  return r < 0 ? q - 1 : q;
+}
+
+function remEuclid(a: int, b: int): int {
+  const r = a % b;
+  return r < 0 ? r + b : r;
+}
+
+// Decompose a timestamp into its UTC calendar fields (Howard Hinnant's
+// civil_from_days algorithm).
 export function parts(ms: int): TimeParts {
-  const raw = _partsRaw(ms);
-  return {
-    year: raw[0],
-    month: raw[1],
-    day: raw[2],
-    hour: raw[3],
-    minute: raw[4],
-    second: raw[5],
-    millis: raw[6],
-    weekday: raw[7],
-  };
+  const days = divEuclid(ms, 86400000);
+  const rem = remEuclid(ms, 86400000);
+  const z = days + 719468;
+  const era = (z >= 0 ? z : z - 146096) / 146097;
+  const doe = z - era * 146097;
+  const yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+  const y = yoe + era * 400;
+  const doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+  const mp = (5 * doy + 2) / 153;
+  const day = doy - (153 * mp + 2) / 5 + 1;
+  const month = mp < 10 ? mp + 3 : mp - 9;
+  const year = month <= 2 ? y + 1 : y;
+  const hour = rem / 3600000;
+  const minute = (rem % 3600000) / 60000;
+  const second = (rem % 60000) / 1000;
+  const millis = rem % 1000;
+  const weekday = remEuclid(days + 4, 7); // 1970-01-01 was a Thursday
+  return { year, month, day, hour, minute, second, millis, weekday };
 }
 
 export function partsNow(): TimeParts {
