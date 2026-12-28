@@ -150,7 +150,11 @@ function mapCType(raw: string, typedefs: Map<string, string>, structs: Map<strin
     }
   }
 
-  if (mapped === null) { return null; }
+  if (mapped === null) {
+    if (ptrs > 0) { return "ptr<void>"; }
+    if (base.startsWith("enum ")) { return "int32"; }
+    return null;
+  }
   if (ptrs === 1 && hasChar) { return "cstr"; }
   if (ptrs > 0) {
     let r: string = mapped;
@@ -221,6 +225,7 @@ export function generateCHeaderSource(header: string, wantedNames: string[]): [s
   const structs = new Map<string, string>();
   const structDefs: string[] = [];
   const fnDecls: string[] = [];
+  const seenFns = new Map<string, bool>();
   const stmts = splitTopLevel(res.stdout, ";");
 
   for (const rawStmt of stmts) {
@@ -228,7 +233,7 @@ export function generateCHeaderSource(header: string, wantedNames: string[]): [s
     if (st.length === 0) { continue; }
 
     // typedef struct { ... } Name;
-    if (st.startsWith("typedef struct")) {
+    if (st.startsWith("typedef struct") && st.indexOf("{") >= 0) {
       const lb = st.indexOf("{");
       const rb = lastIndexOfChar(st, "}");
       if (lb >= 0 && rb > lb) {
@@ -267,6 +272,67 @@ export function generateCHeaderSource(header: string, wantedNames: string[]): [s
       continue;
     }
 
+    // typedef enum ... Name;
+    if (st.startsWith("typedef enum") && st.indexOf("{") >= 0 && st.indexOf("}") >= 0) {
+      const lb = st.indexOf("{");
+      const rb = lastIndexOfChar(st, "}");
+      if (rb > lb) {
+        const ename = st.slice(rb + 1).trim();
+        if (ename.length > 0 && ename.indexOf(" ") < 0) {
+          typedefs.set(ename, "int");
+        }
+        const body = st.slice(lb + 1, rb);
+        const items = splitTopLevel(body, ",");
+        let curVal = 0;
+        let valOk = true;
+        for (const rawItem of items) {
+          const item = rawItem.trim();
+          if (item.length === 0) { continue; }
+          let idName = item;
+          const eqIdx = item.indexOf("=");
+          if (eqIdx >= 0) {
+            idName = item.slice(0, eqIdx).trim();
+            const rhs = item.slice(eqIdx + 1).trim();
+            let neg = false;
+            let numStr = rhs;
+            if (numStr.startsWith("-")) { neg = true; numStr = numStr.slice(1).trim(); }
+            if (numStr.startsWith("0x") || numStr.startsWith("0X")) {
+              let v = 0;
+              let hok = numStr.length > 2;
+              const hexD = "0123456789abcdef";
+              const low = numStr.slice(2).toLowerCase();
+              for (let hi = 0; hi < low.length; hi++) {
+                const hd = hexD.indexOf(low.slice(hi, hi + 1));
+                if (hd < 0) { hok = false; break; }
+                v = v * 16 + hd;
+              }
+              if (hok) { curVal = neg ? -v : v; valOk = true; } else { valOk = false; }
+            } else {
+              let v = 0;
+              let dok = numStr.length > 0;
+              const decD = "0123456789";
+              for (let di = 0; di < numStr.length; di++) {
+                const dd = decD.indexOf(numStr.slice(di, di + 1));
+                if (dd < 0) { dok = false; break; }
+                v = v * 10 + dd;
+              }
+              if (dok) { curVal = neg ? -v : v; valOk = true; } else { valOk = false; }
+            }
+          }
+          if (valOk && idName.length > 0 && isIdentStart(idName[0])) {
+            if (wantedNames.length === 0 || wanted.get(idName) !== null) {
+              if (seenFns.get(idName) === null) {
+                seenFns.set(idName, true);
+                fnDecls.push(`export const ${idName}: int32 = ${curVal};`);
+              }
+            }
+          }
+          if (valOk) { curVal = curVal + 1; }
+        }
+      }
+      continue;
+    }
+
     // Simple typedef <existing> <name>;
     if (st.startsWith("typedef ") && st.indexOf("{") < 0 && st.indexOf("(") < 0 && st.indexOf("[") < 0) {
       const rest = st.slice(8).trim();
@@ -278,17 +344,28 @@ export function generateCHeaderSource(header: string, wantedNames: string[]): [s
       continue;
     }
 
-    // extern <ret> <name> (<params>);
-    if (st.startsWith("extern ") && st.indexOf("(") >= 0 && st.indexOf(")") >= 0 && st.indexOf("{") < 0) {
+    // [extern] <ret> <name> (<params>);
+    if (
+      st.indexOf("(") >= 0 &&
+      st.indexOf(")") >= 0 &&
+      st.indexOf("{") < 0 &&
+      !st.startsWith("typedef ") &&
+      !st.startsWith("static ") &&
+      !st.startsWith("inline ") &&
+      !st.startsWith("_Static_assert")
+    ) {
       const lp = st.indexOf("(");
       const rp = lastIndexOfChar(st, ")");
       if (lp < 0 || rp < lp) { continue; }
-      const head = st.slice(7, lp).trim();
+      const rawHead = st.slice(0, lp).trim();
+      const head = rawHead.startsWith("extern ") ? rawHead.slice(7).trim() : rawHead;
+      if (head.indexOf("*") >= 0 && head.indexOf("(") >= 0) { continue; }
       const sp = splitTypeAndName(head);
       if (sp === null) { continue; }
       const spv: [string, string] = sp;
       const fnName = spv[1];
       if (wantedNames.length > 0 && wanted.get(fnName) === null) { continue; }
+      if (seenFns.get(fnName) !== null) { continue; }
       const retTy = mapCType(spv[0], typedefs, structs);
       if (retTy === null) { continue; }
       const paramsRaw = st.slice(lp + 1, rp).trim();
@@ -313,6 +390,7 @@ export function generateCHeaderSource(header: string, wantedNames: string[]): [s
         }
       }
       if (pOk) {
+        seenFns.set(fnName, true);
         fnDecls.push(`export declare function ${fnName}(${paramList.join(", ")}): ${retTy};`);
       }
     }
