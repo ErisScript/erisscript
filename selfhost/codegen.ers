@@ -12,7 +12,7 @@ import { Span } from "./diag.ers";
 import { BOP, UOP, AOP, TypeExpr, TypeAlias } from "./parser.ers";
 import {
   Ty, TY, TyField, typeToString, typeEquals,
-  tySimple, tyValueStruct, tyInner,
+  tySimple, tyValueStruct, tyInner, tyNamed,
 } from "./checker.ers";
 import {
   isStringy, isHeapType, isHeapOwning, isSignedInt, isUnsignedInt,
@@ -65,6 +65,10 @@ const EK_NULLABLE: int = 256;
 const STR_BYTES_OFF: int = 64;
 const STRUCT_DESC_OFF: int = 48;
 const STRUCT_FIELDS_OFF: int = 56;
+const FRAME_PROMISE_OFF: int = 8;
+const FRAME_STATE_OFF: int = 16;
+const FRAME_ENV_OFF: int = 24;
+const FRAME_LOCALS_OFF: int = 40;
 const FRAME_REC_SIZE: int = 40;
 const TAG_STRING: int = 1;
 
@@ -394,6 +398,11 @@ class Codegen {
   spliceCont: ptr<void> = null;
   wTypeSubst: Map<string, Ty> = new Map<string, Ty>();
   wHasTypeSubst: bool = false;
+  wPollFrame: ptr<void>? = null;
+  wPollStates: int[] = [];
+  wPollLandings: (int?)[] = [];
+  wPollRetTy: Ty = tySimple(TY.Void);
+  resumeTrampoline: ptr<void>? = null;
   genFnInfos: Map<string, FnInfo> = new Map<string, FnInfo>();
   wBodiesDone: Set<int> = new Set<int>();
   wClassesDone: Set<string> = new Set<string>();
@@ -1192,6 +1201,21 @@ class Codegen {
     if (target.kind === TY.String && (isInt(val.ty) || isFloat(val.ty) || val.ty.kind === TY.Bool || val.ty.kind === TY.BoolLit || val.ty.kind === TY.Null || val.ty.kind === TY.Char32)) {
       return this.emitToString(val, span);
     }
+    // T -> Promise<T> (wrap in already-resolved promise)
+    if (target.kind === TY.Named && target.name === "Promise" && !(val.ty.kind === TY.Named && val.ty.name === "Promise")) {
+      const pt = this.ll.ptrTy();
+      const i64t = this.ll.i64Ty();
+      const prom = this.callRuntime("eris_promise_new", pt, [], []);
+      if (val.ty.kind !== TY.Void && val.ty.kind !== TY.Never) {
+        this.retainVal(val);
+        const [s0, s1, mask] = this.marshalPayload(val, span);
+        this.callRuntime("eris_promise_resolve", null, [pt, i64t, i64t, i64t], [prom, s0, s1, this.ll.constInt(i64t, mask, false)]);
+      } else {
+        const z = this.ll.constInt(i64t, 0, false);
+        this.callRuntime("eris_promise_resolve", null, [pt, i64t, i64t, i64t], [prom, z, z, z]);
+      }
+      return tvHeap(target, prom);
+    }
     // ValueStruct <-> ValueStruct / Named (class field annotations may stay Named)
     if (val.ty.kind === TY.ValueStruct && target.kind === TY.ValueStruct && val.ty.name === target.name) {
       return tvScalar(target, val.v0);
@@ -1970,7 +1994,10 @@ class Codegen {
           pNames.push(p.bindName);
           pDefs.push(p.def);
         }
-        const rty = this.resolveTe(fd.returnType);
+        let rty = this.resolveTe(fd.returnType);
+        if (fd.isAsync && !(rty.kind === TY.Named && rty.name === "Promise")) {
+          rty = tyNamed("Promise", [rty]);
+        }
         const fty = this.llvmFnType(pTys, rty);
         const sym = m.isStatic ? `eris_sm_${name}_${mname}` : `eris_m_${name}_${mname}`;
         let fn = this.ll.getNamedFunction(sym);
@@ -2087,7 +2114,10 @@ class Codegen {
       paramNames.push(p.bindName);
       paramDefaults.push(p.def);
     }
-    const retTy = this.resolveTe(decl.returnType);
+    let retTy = this.resolveTe(decl.returnType);
+    if (decl.isAsync && !(retTy.kind === TY.Named && retTy.name === "Promise")) {
+      retTy = tyNamed("Promise", [retTy]);
+    }
     let sym = name;
     let traceName = name;
     if (decl.isNative) {
@@ -2156,6 +2186,133 @@ class Codegen {
     this.emitMirBody(this.mir.main, mainInfo);
   }
 
+  // ---- Async / Promise helpers ----
+  marshalPayload(val: TVal, span: Span): [ptr<void>, ptr<void>, int] {
+    const i64t = this.ll.i64Ty();
+    const zero = this.ll.constInt(i64t, 0, false);
+    const ty = val.ty;
+    if (ty.kind === TY.Void || ty.kind === TY.Never) {
+      return [zero, zero, 0];
+    }
+    if (isHeapOwning(ty) || (ty.kind === TY.Nullable && isHeapOwning(innerOf(ty)))) {
+      return [this.ll.buildPtrToInt(val.v0, i64t, "pl.p"), zero, 1];
+    }
+    if (ty.kind === TY.StringView) {
+      return [this.ll.buildPtrToInt(val.v0, i64t, "pl.svp"), val.v1, 0];
+    }
+    if (ty.kind === TY.Nullable) {
+      const s0 = this.ll.buildZExt(val.v0, i64t, "pl.nt");
+      const inner = innerOf(ty);
+      let s1 = zero;
+      if (isFloat(inner)) {
+        const f64v = inner.kind === TY.Float32 ? this.ll.buildFPExt(val.v1, this.ll.f64Ty(), "pl.f64") : val.v1;
+        s1 = this.ll.buildBitCast(f64v, i64t, "pl.fb");
+      } else if (isInt(inner) || inner.kind === TY.Bool || inner.kind === TY.BoolLit || inner.kind === TY.Char32) {
+        s1 = this.ll.buildZExt(val.v1, i64t, "pl.nv");
+      } else if (inner.kind === TY.Pointer || inner.kind === TY.CString) {
+        s1 = this.ll.buildPtrToInt(val.v1, i64t, "pl.np");
+      }
+      return [s0, s1, 0];
+    }
+    if (isFloat(ty)) {
+      const f64v = ty.kind === TY.Float32 ? this.ll.buildFPExt(val.v0, this.ll.f64Ty(), "pl.f64") : val.v0;
+      return [this.ll.buildBitCast(f64v, i64t, "pl.fb"), zero, 0];
+    }
+    if (ty.kind === TY.Pointer || ty.kind === TY.CString) {
+      return [this.ll.buildPtrToInt(val.v0, i64t, "pl.ptr"), zero, 0];
+    }
+    if (isInt(ty)) {
+      const w = intWidth(ty);
+      if (w === 64) { return [val.v0, zero, 0]; }
+      if (w < 64) { return [isSignedInt(ty) ? this.ll.buildSExt(val.v0, i64t, "pl.si") : this.ll.buildZExt(val.v0, i64t, "pl.ui"), zero, 0]; }
+      return [this.ll.buildTrunc(val.v0, i64t, "pl.tr"), zero, 0];
+    }
+    if (ty.kind === TY.Bool || ty.kind === TY.BoolLit || ty.kind === TY.Char32) {
+      return [this.ll.buildZExt(val.v0, i64t, "pl.b"), zero, 0];
+    }
+    return [zero, zero, 0];
+  }
+
+  unmarshalPayload(s0: ptr<void>, s1: ptr<void>, target: Ty): TVal {
+    const pt = this.ll.ptrTy();
+    if (target.kind === TY.Void || target.kind === TY.Never) {
+      return tvVoid(target);
+    }
+    if (isHeapOwning(target) || (target.kind === TY.Nullable && isHeapOwning(innerOf(target)))) {
+      const p = this.ll.buildIntToPtr(s0, pt, "up.p");
+      const res = tvHeap(target, p);
+      this.retainVal(res);
+      return res;
+    }
+    if (target.kind === TY.StringView) {
+      return tvStr(target, this.ll.buildIntToPtr(s0, pt, "up.svp"), s1);
+    }
+    if (target.kind === TY.Nullable) {
+      const inner = innerOf(target);
+      const tag = this.ll.buildTrunc(s0, this.ll.i8Ty(), "up.nt");
+      let val: ptr<void>;
+      if (isFloat(inner)) {
+        const f64v = this.ll.buildBitCast(s1, this.ll.f64Ty(), "up.f64");
+        val = inner.kind === TY.Float32 ? this.ll.buildFPTrunc(f64v, this.ll.f32Ty(), "up.f32") : f64v;
+      } else if (inner.kind === TY.Pointer || inner.kind === TY.CString) {
+        val = this.ll.buildIntToPtr(s1, pt, "up.np");
+      } else {
+        const it = this.scalarLlvmTy(inner);
+        val = intWidth(inner) === 64 ? s1 : this.ll.buildTrunc(s1, it, "up.nv");
+      }
+      return tvPair(target, tag, val);
+    }
+    if (isFloat(target)) {
+      const f64v = this.ll.buildBitCast(s0, this.ll.f64Ty(), "up.f64");
+      return tvScalar(target, target.kind === TY.Float32 ? this.ll.buildFPTrunc(f64v, this.ll.f32Ty(), "up.f32") : f64v);
+    }
+    if (target.kind === TY.Pointer || target.kind === TY.CString) {
+      return tvScalar(target, this.ll.buildIntToPtr(s0, pt, "up.ptr"));
+    }
+    if (isInt(target)) {
+      const it = this.scalarLlvmTy(target);
+      const w = intWidth(target);
+      if (w === 64) { return tvScalar(target, s0); }
+      if (w < 64) { return tvScalar(target, this.ll.buildTrunc(s0, it, "up.i")); }
+      return tvScalar(target, isSignedInt(target) ? this.ll.buildSExt(s0, it, "up.i") : this.ll.buildZExt(s0, it, "up.i"));
+    }
+    if (target.kind === TY.Bool || target.kind === TY.BoolLit || target.kind === TY.Char32) {
+      return tvScalar(target, this.ll.buildTrunc(s0, this.scalarLlvmTy(target), "up.b"));
+    }
+    return this.zeroVal(target);
+  }
+
+  ensureResumeTrampoline(): ptr<void> {
+    const existing = this.resumeTrampoline;
+    if (existing !== null) { return existing; }
+    const pt = this.ll.ptrTy();
+    const fty = this.ll.fnTy(this.ll.voidTy(), [pt], false);
+    const fn = this.ll.addFunction("__eris_resume_trampoline", fty);
+    const savedBB = this.ll.getInsertBlock();
+    const bb = this.ll.appendBB(fn, "entry");
+    this.ll.positionAtEnd(bb);
+    const frame = this.ll.getParam(fn, 0);
+    this.callRuntime("eris_task_post", null, [pt], [frame]);
+    this.callRuntime("eris_task_frame_release", null, [pt], [frame]);
+    this.ll.buildRetVoid();
+    if (savedBB !== null) {
+      this.ll.positionAtEnd(savedBB);
+    }
+    this.resumeTrampoline = fn;
+    return fn;
+  }
+
+  pollPromise(promisePtr: ptr<void>): [ptr<void>, ptr<void>, ptr<void>] {
+    const pt = this.ll.ptrTy();
+    const i32t = this.ll.i32Ty();
+    const i64t = this.ll.i64Ty();
+    const out = this.entryAlloca(this.ll.arrayTy(i64t, 3), `poll.o${this.tmpCounter++}`);
+    const status = this.callRuntime("eris_promise_poll", i32t, [pt, pt], [promisePtr, out]);
+    const s0 = this.ll.buildLoad(i64t, out, "poll.s0");
+    const s1 = this.ll.buildLoad(i64t, this.gepBytes(out, 8, "poll.p1"), "poll.s1");
+    return [status, s0, s1];
+  }
+
   // ---- MIR body walker ----
   emitMirBody(bodyId: int, info: FnInfo): void {
     if (this.wBodiesDone.has(bodyId)) {
@@ -2177,11 +2334,247 @@ class Codegen {
     const savedCurBlk = this.wCurBlockIdx;
     const savedSubst = this.wTypeSubst;
     const savedHasSubst = this.wHasTypeSubst;
+    const savedPollFrame = this.wPollFrame;
+    const savedPollStates = this.wPollStates;
+    const savedPollLandings = this.wPollLandings;
+    const savedPollRetTy = this.wPollRetTy;
     const savedBB = this.ll.getInsertBlock();
+    const isMainEntry = this.isMainPreamble;
+    if (isMainEntry) {
+      this.isMainPreamble = false;
+    }
+
+    if (body.isAsync) {
+      const pt = this.ll.ptrTy();
+      const i32t = this.ll.i32Ty();
+      const i64t = this.ll.i64Ty();
+      const pollRet = info.retTy.kind === TY.Named && info.retTy.name === "Promise" && info.retTy.args.length > 0
+        ? info.retTy.args[0]
+        : (info.retTy.kind === TY.Int32 && info.name === "main" ? tySimple(TY.Void) : info.retTy);
+      const pollFty = this.ll.fnTy(this.ll.voidTy(), [pt], false);
+      const pollFn = this.ll.addFunction(`__eris_poll_${info.name}_${this.tmpCounter++}`, pollFty);
+
+      // Compute frame offsets for all locals
+      let frameOff = FRAME_LOCALS_OFF;
+      const localOffs: int[] = [];
+      for (let i = 0; i < body.locals.length; i++) {
+        const loc = body.locals[i];
+        let locTy: Ty = loc.ty;
+        if (this.wHasTypeSubst) { locTy = substTypeMap(loc.ty, this.wTypeSubst); }
+        frameOff = alignUp(frameOff, 8);
+        localOffs.push(frameOff);
+        const lts = this.leafTypes(locTy);
+        const sz = lts.length === 0 ? 0 : (locTy.kind === TY.ValueStruct ? alignUp(this.valueTypeSize(locTy), 8) : lts.length * 8);
+        frameOff += sz;
+      }
+      const frameSize = alignUp(frameOff, 8);
+
+      // Emit poll function
+      this.currentFn = pollFn;
+      this.currentFnName = info.name;
+      this.retTy = tySimple(TY.Void);
+      this.wPollRetTy = pollRet;
+      this.wPollStates = body.asyncStates;
+      this.wPollLandings = body.blockLanding;
+      this.wLocals = [];
+      this.wBlocks = [];
+      this.wExcSlots = new Map<int, ptr<void>>();
+      this.wLastExcSlot = null;
+      this.wCurBlockIdx = -1;
+
+      const pEntry = this.ll.appendBB(pollFn, "entry");
+      this.ll.positionAtEnd(pEntry);
+      const framePtr = this.ll.getParam(pollFn, 0);
+      this.wPollFrame = framePtr;
+
+      for (let i = 0; i < body.locals.length; i++) {
+        const loc = body.locals[i];
+        let locTy: Ty = loc.ty;
+        if (this.wHasTypeSubst) { locTy = substTypeMap(loc.ty, this.wTypeSubst); }
+        if (loc.kind === LOK.Cell) {
+          this.wLocals.push(new VarSlot(locTy, [this.gepBytes(framePtr, localOffs[i], `fc${i}`)], true));
+        } else {
+          const lts = this.leafTypes(locTy);
+          const slots: ptr<void>[] = [];
+          for (let li = 0; li < lts.length; li++) {
+            slots.push(this.gepBytes(framePtr, localOffs[i] + li * 8, `fl${i}_${li}`));
+          }
+          this.wLocals.push(new VarSlot(locTy, slots, false));
+        }
+      }
+      for (let i = 0; i < body.blocks.length; i++) {
+        this.wBlocks.push(this.ll.appendBB(pollFn, `bb${i}`));
+      }
+      if (body.blocks.length > 0) {
+        const states = this.wPollStates;
+        if (states.length > 1) {
+          const stVal = this.ll.buildLoad(i32t, this.gepBytes(framePtr, FRAME_STATE_OFF, "f.st"), "st");
+          const nBlocks = this.wBlocks.length;
+          const defIdx = (states[0] >= 0 && states[0] < nBlocks) ? states[0] : 0;
+          const sw = this.ll.buildSwitch(stVal, this.wBlocks[defIdx], states.length);
+          for (let si = 0; si < states.length; si++) {
+            const bidx = states[si];
+            if (bidx >= 0 && bidx < nBlocks) {
+              this.ll.addSwitchCase(sw, this.ll.constInt(i32t, si, false), this.wBlocks[bidx]);
+            }
+          }
+        } else {
+          this.ll.buildBr(this.wBlocks[0]);
+        }
+      } else {
+        const prom = this.loadPtrAt(framePtr, FRAME_PROMISE_OFF);
+        this.callRuntime("eris_promise_resolve", null, [pt, i64t, i64t, i64t], [prom, this.ll.constInt(i64t, 0, false), this.ll.constInt(i64t, 0, false), this.ll.constInt(i64t, 0, false)]);
+        this.callRuntime("eris_task_finish", null, [pt], [framePtr]);
+        this.ll.buildRetVoid();
+      }
+      for (let i = 0; i < body.blocks.length; i++) {
+        this.wCurBlockIdx = i;
+        const blk = body.blocks[i];
+        this.ll.positionAtEnd(this.wBlocks[i]);
+        for (const st of blk.stmts) {
+          this.emitStmt(st);
+        }
+        const curBB = this.ll.getInsertBlock();
+        if (curBB !== null && this.ll.getBBTerminator(curBB) === null) {
+          this.emitTerm(blk.term);
+        }
+      }
+
+      // Emit wrapper function
+      this.wPollFrame = null;
+      this.currentFn = info.llvmFn;
+      this.currentFnName = info.name;
+      this.retTy = info.retTy;
+      const wEntry = this.ll.appendBB(info.llvmFn, "entry");
+      this.ll.positionAtEnd(wEntry);
+      const isActualMain = isMainEntry && info.name === "main" && info.retTy.kind === TY.Int32;
+      if (isActualMain) {
+        const argc = this.ll.getParam(info.llvmFn, 0);
+        const argv = this.ll.getParam(info.llvmFn, 1);
+        this.callRuntime("eris_process_init_args", null, [i32t, pt], [argc, argv]);
+      }
+      const frame = this.callRuntime("eris_task_frame_new", pt, [pt, i64t], [pollFn, this.ll.constInt(i64t, frameSize, false)]);
+      // Zero-initialize frame locals area
+      this.callRuntime("memset", pt, [pt, i32t, i64t], [this.gepBytes(frame, FRAME_LOCALS_OFF, "fl.z"), this.ll.constInt(i32t, 0, false), this.ll.constInt(i64t, frameSize - FRAME_LOCALS_OFF, false)]);
+      // Allocate cells for cell locals (skip env captures which come from envPtr)
+      for (let i = 0; i < body.locals.length; i++) {
+        const loc = body.locals[i];
+        if (loc.kind === LOK.Cell && !(body.prefix === BP.Env && i < body.captureCount)) {
+          let locTy: Ty = loc.ty;
+          if (this.wHasTypeSubst) { locTy = substTypeMap(loc.ty, this.wTypeSubst); }
+          const descG = this.makeCellDesc(locTy);
+          const cellObj = this.callRuntime("eris_struct_new", pt, [pt], [descG]);
+          this.ll.buildStore(cellObj, this.gepBytes(frame, localOffs[i], `fc.i${i}`));
+        }
+      }
+      // Bind incoming LLVM params (env/this/params) into frame local slots
+      let lpIdx = 0;
+      let firstParam = 0;
+      if (body.prefix === BP.Env) {
+        const envPtr = this.ll.getParam(info.llvmFn, lpIdx++);
+        for (let c = 0; c < body.captureCount; c++) {
+          const loc = body.locals[c];
+          let locTy: Ty = loc.ty;
+          if (this.wHasTypeSubst) { locTy = substTypeMap(loc.ty, this.wTypeSubst); }
+          const cp = this.gepBytes(envPtr, STRUCT_FIELDS_OFF + 8 + c * 8, "cap");
+          if (loc.kind === LOK.Cell) {
+            const cObj = this.ll.buildLoad(pt, cp, "cap.c");
+            this.callRetain(cObj);
+            this.ll.buildStore(cObj, this.gepBytes(frame, localOffs[c], `fp.c${c}`));
+          } else {
+            const lts = this.leafTypes(locTy);
+            const cv = this.ll.buildLoad(lts[0], cp, "cap.v");
+            this.ll.buildStore(cv, this.gepBytes(frame, localOffs[c], `fp.v${c}`));
+            if (isHeapOrNullableHeap(locTy)) {
+              this.callRetain(cv);
+            }
+          }
+        }
+        firstParam = body.captureCount;
+      } else if (body.prefix === BP.This) {
+        const thisId = body.thisLocal >= 0 ? body.thisLocal : 0;
+        const loc = body.locals[thisId];
+        let locTy: Ty = loc.ty;
+        if (this.wHasTypeSubst) { locTy = substTypeMap(loc.ty, this.wTypeSubst); }
+        const thisVal = this.ll.getParam(info.llvmFn, lpIdx++);
+        this.ll.buildStore(thisVal, this.gepBytes(frame, localOffs[thisId], `fp.this`));
+        if (isHeapOwning(locTy)) {
+          this.callRetain(thisVal);
+        }
+        firstParam = 1;
+      }
+      for (let p = 0; p < body.paramCount; p++) {
+        const localId = firstParam + p;
+        if (localId >= body.locals.length) { break; }
+        const loc = body.locals[localId];
+        let locTy: Ty = loc.ty;
+        if (this.wHasTypeSubst) { locTy = substTypeMap(loc.ty, this.wTypeSubst); }
+        const lts = this.leafTypes(locTy);
+        if (loc.kind === LOK.Cell) {
+          const cellObj = this.ll.buildLoad(pt, this.gepBytes(frame, localOffs[localId], `fp.cl${localId}`), `cl${localId}`);
+          if (lts.length === 1) {
+            const p0 = this.ll.getParam(info.llvmFn, lpIdx++);
+            if (isHeapOwning(locTy) || (locTy.kind === TY.Nullable && isHeapOwning(innerOf(locTy)))) {
+              this.callRetain(p0);
+            }
+            this.ll.buildStore(p0, this.gepBytes(cellObj, STRUCT_FIELDS_OFF, "cf0"));
+          } else if (lts.length === 2) {
+            const p0 = this.ll.getParam(info.llvmFn, lpIdx++);
+            const p1 = this.ll.getParam(info.llvmFn, lpIdx++);
+            this.ll.buildStore(p0, this.gepBytes(cellObj, STRUCT_FIELDS_OFF, "cf0"));
+            this.ll.buildStore(p1, this.gepBytes(cellObj, STRUCT_FIELDS_OFF + 8, "cf1"));
+          }
+        } else {
+          for (let li = 0; li < lts.length; li++) {
+            const pv = this.ll.getParam(info.llvmFn, lpIdx++);
+            if (li === 0 && (isHeapOwning(locTy) || (locTy.kind === TY.Nullable && isHeapOwning(innerOf(locTy))))) {
+              this.callRetain(pv);
+            }
+            this.ll.buildStore(pv, this.gepBytes(frame, localOffs[localId] + li * 8, `fp${localId}_${li}`));
+          }
+        }
+      }
+      const prom = this.callRuntime("eris_task_frame_promise", pt, [pt], [frame]);
+      if (isActualMain) {
+        this.callRetain(prom);
+        this.callRuntime("eris_task_post", null, [pt], [frame]);
+        this.callRuntime("eris_task_frame_release", null, [pt], [frame]);
+        this.callRuntime("eris_sched_drive", i32t, [], []);
+        this.callRelease(prom);
+        this.ll.buildRet(this.ll.constInt(i32t, 0, false));
+      } else {
+        this.callRetain(prom);
+        this.callRuntime("eris_task_post", null, [pt], [frame]);
+        this.callRuntime("eris_task_frame_release", null, [pt], [frame]);
+        this.ll.buildRet(prom);
+      }
+      this.currentFn = savedFn;
+      this.currentFnName = savedName;
+      this.retTy = savedRet;
+      this.wLocals = savedLocals;
+      this.wBlocks = savedBlocks;
+      this.wExcSlots = savedExc;
+      this.wLastExcSlot = savedLastExc;
+      this.wCurBlockIdx = savedCurBlk;
+      this.wTypeSubst = savedSubst;
+      this.wHasTypeSubst = savedHasSubst;
+      this.wPollFrame = savedPollFrame;
+      this.wPollStates = savedPollStates;
+      this.wPollLandings = savedPollLandings;
+      this.wPollRetTy = savedPollRetTy;
+      if (savedBB !== null) {
+        this.ll.positionAtEnd(savedBB);
+      }
+      return;
+    }
 
     this.currentFn = info.llvmFn;
     this.currentFnName = info.name;
     this.retTy = info.retTy;
+    this.wPollFrame = null;
+    this.wPollStates = [];
+    this.wPollLandings = [];
+    this.wPollRetTy = tySimple(TY.Void);
     this.wLocals = [];
     this.wBlocks = [];
     this.wExcSlots = new Map<int, ptr<void>>();
@@ -2191,8 +2584,7 @@ class Codegen {
     const entry = this.ll.appendBB(info.llvmFn, "entry");
     this.ll.positionAtEnd(entry);
 
-    if (this.isMainPreamble) {
-      this.isMainPreamble = false;
+    if (isMainEntry) {
       const argc = this.ll.getParam(info.llvmFn, 0);
       const argv = this.ll.getParam(info.llvmFn, 1);
       this.callRuntime("eris_process_init_args", null, [this.ll.i32Ty(), this.ll.ptrTy()], [argc, argv]);
@@ -2301,9 +2693,45 @@ class Codegen {
     this.wCurBlockIdx = savedCurBlk;
     this.wTypeSubst = savedSubst;
     this.wHasTypeSubst = savedHasSubst;
+    this.wPollFrame = savedPollFrame;
+    this.wPollStates = savedPollStates;
+    this.wPollLandings = savedPollLandings;
+    this.wPollRetTy = savedPollRetTy;
     if (savedBB !== null) {
       this.ll.positionAtEnd(savedBB);
     }
+  }
+
+  emitAsyncThrow(errObj: ptr<void>): void {
+    const pt = this.ll.ptrTy();
+    const landOpt: int? = (this.wCurBlockIdx >= 0 && this.wCurBlockIdx < this.wPollLandings.length)
+      ? this.wPollLandings[this.wCurBlockIdx]
+      : null;
+    if (landOpt !== null) {
+      const land: int = landOpt;
+      const existing = this.wExcSlots.get(land);
+      let excSlot: ptr<void> = null;
+      if (existing !== null) {
+        excSlot = existing;
+      } else {
+        excSlot = this.entryAlloca(pt, `exc.as${this.tmpCounter++}`);
+        this.wExcSlots.set(land, excSlot);
+      }
+      this.wLastExcSlot = excSlot;
+      this.ll.buildStore(errObj, excSlot);
+      this.ll.buildBr(this.wBlocks[land]);
+      return;
+    }
+    const pf = this.wPollFrame;
+    if (pf !== null) {
+      const prom = this.loadPtrAt(pf, FRAME_PROMISE_OFF);
+      this.callRuntime("eris_promise_reject", null, [pt, pt], [prom, errObj]);
+      this.callRuntime("eris_task_finish", null, [pt], [pf]);
+      this.ll.buildRetVoid();
+      return;
+    }
+    this.callRuntime("eris_throw", null, [pt], [errObj]);
+    this.ll.buildUnreachable();
   }
 
   emitEmptyReturn(): void {
@@ -2414,6 +2842,25 @@ class Codegen {
         break;
       }
       case MTK.Return: {
+        const pf = this.wPollFrame;
+        if (pf !== null && !this.inSplice) {
+          const pt = this.ll.ptrTy();
+          const i64t = this.ll.i64Ty();
+          const prom = this.loadPtrAt(pf, FRAME_PROMISE_OFF);
+          if (k.value >= 0) {
+            const raw = this.loadRawSlot(this.wLocals[k.value]);
+            const conv = this.convert(raw, this.wPollRetTy, term.span);
+            this.retainVal(conv);
+            const [s0, s1, mask] = this.marshalPayload(conv, term.span);
+            this.callRuntime("eris_promise_resolve", null, [pt, i64t, i64t, i64t], [prom, s0, s1, this.ll.constInt(i64t, mask, false)]);
+          } else {
+            const z = this.ll.constInt(i64t, 0, false);
+            this.callRuntime("eris_promise_resolve", null, [pt, i64t, i64t, i64t], [prom, z, z, z]);
+          }
+          this.callRuntime("eris_task_finish", null, [pt], [pf]);
+          this.ll.buildRetVoid();
+          break;
+        }
         if (this.inSplice) {
           const sr = this.spliceResult;
           if (k.value >= 0 && sr !== null) {
@@ -2452,8 +2899,12 @@ class Codegen {
       case MTK.Rethrow: {
         const v = this.loadRawSlot(this.wLocals[k.value]);
         this.retainVal(v);
-        this.callRuntime("eris_throw", null, [this.ll.ptrTy()], [v.v0]);
-        this.ll.buildUnreachable();
+        if (this.wPollFrame !== null && !this.inSplice) {
+          this.emitAsyncThrow(v.v0);
+        } else {
+          this.callRuntime("eris_throw", null, [this.ll.ptrTy()], [v.v0]);
+          this.ll.buildUnreachable();
+        }
         break;
       }
       case MTK.Setjmp: {
@@ -2468,6 +2919,52 @@ class Codegen {
         this.wExcSlots.set(k.landing, excSlot);
         this.wLastExcSlot = excSlot;
         this.ll.buildCondBr(isNormal, this.wBlocks[k.target], this.wBlocks[k.landing]);
+        break;
+      }
+      case MTK.Dispatch: {
+        const pf = this.wPollFrame;
+        if (pf === null) {
+          throw failCG(term.span, "internal: MTK.Dispatch outside async poll body");
+        }
+        const i32t = this.ll.i32Ty();
+        const stVal = this.ll.buildLoad(i32t, this.gepBytes(pf, FRAME_STATE_OFF, "f.st"), "st");
+        const states = this.wPollStates;
+        const nBlocks = this.wBlocks.length;
+        const defBlk = (states.length > 0 && states[0] >= 0 && states[0] < nBlocks) ? this.wBlocks[states[0]] : (nBlocks > 0 ? this.wBlocks[0] : this.ll.appendBB(this.currentFn, `disp.d${this.bbCounter++}`));
+        const sw = this.ll.buildSwitch(stVal, defBlk, states.length);
+        for (let si = 0; si < states.length; si++) {
+          const bidx = states[si];
+          if (bidx >= 0 && bidx < nBlocks) {
+            this.ll.addSwitchCase(sw, this.ll.constInt(i32t, si, false), this.wBlocks[bidx]);
+          }
+        }
+        if (states.length === 0) {
+          this.ll.positionAtEnd(defBlk);
+          this.ll.buildUnreachable();
+        }
+        break;
+      }
+      case MTK.Suspend: {
+        const pf = this.wPollFrame;
+        if (pf === null) {
+          throw failCG(term.span, "internal: MTK.Suspend outside async poll body");
+        }
+        const pt = this.ll.ptrTy();
+        const i32t = this.ll.i32Ty();
+        const pv = this.loadRawSlot(this.wLocals[k.value]);
+        const [status, _s0, _s1] = this.pollPromise(pv.v0);
+        const settled = this.ll.buildICmp(ICMP_NE, status, this.ll.constInt(i32t, 0, false), "susp.ok");
+        const settledBB = this.ll.appendBB(this.currentFn, `susp.s${this.bbCounter++}`);
+        const pendingBB = this.ll.appendBB(this.currentFn, `susp.p${this.bbCounter++}`);
+        this.ll.buildCondBr(settled, settledBB, pendingBB);
+        this.ll.positionAtEnd(settledBB);
+        this.ll.buildBr(this.wBlocks[k.target]);
+        this.ll.positionAtEnd(pendingBB);
+        this.ll.buildStore(this.ll.constInt(i32t, k.state, false), this.gepBytes(pf, FRAME_STATE_OFF, "f.st"));
+        this.callRuntime("eris_task_frame_retain", null, [pt], [pf]);
+        const tramp = this.ensureResumeTrampoline();
+        this.callRuntime("eris_promise_on_settle", null, [pt, pt, pt], [pv.v0, tramp, pf]);
+        this.ll.buildRetVoid();
         break;
       }
       case MTK.Unreachable:
@@ -3485,6 +3982,25 @@ class Codegen {
         return tvVoid(tySimple(TY.Void));
       }
       throw failCG(span, `Stage 5a Set method unsupported: ${name}`);
+    }
+    if (obj.ty.kind === TY.Named && obj.ty.name === "Channel") {
+      if (name === "send") {
+        const v = this.loadRawSlot(this.wLocals[args[0].local]);
+        const elemTy = obj.ty.args.length > 0 ? obj.ty.args[0] : v.ty;
+        const payloadTy = elemTy.kind === TY.Nullable ? elemTy : tyInner(TY.Nullable, elemTy);
+        const conv = this.convert(v, payloadTy, span);
+        this.retainVal(conv);
+        const [s0, s1, mask] = this.marshalPayload(conv, span);
+        this.callRuntime("eris_channel_send", null, [pt, i64t, i64t, i64t], [obj.v0, s0, s1, this.ll.constInt(i64t, mask, false)]);
+        return tvVoid(tySimple(TY.Void));
+      }
+      if (name === "receive") {
+        return tvHeap(dstTy, this.callRuntime("eris_channel_receive", pt, [pt], [obj.v0]));
+      }
+      if (name === "close") {
+        this.callRuntime("eris_channel_close", null, [pt], [obj.v0]);
+        return tvVoid(tySimple(TY.Void));
+      }
     }
     if (obj.ty.kind === TY.Named && obj.ty.args.length > 0) {
       const gdecl = this.classDecls.get(obj.ty.name);
@@ -5170,6 +5686,81 @@ class Codegen {
         const l1 = this.ll.buildExtractValue(res, 1, "ve1");
         if (minfo.retTy.kind === TY.StringView) { return tvStr(minfo.retTy, l0, l1); }
         return tvPair(minfo.retTy, l0, l1);
+      }
+      case OP.PromiseCall: {
+        const pt = this.ll.ptrTy();
+        const i64t = this.ll.i64Ty();
+        const i8t = this.ll.i8Ty();
+        const m = op.s1;
+        if (m === "resolve") {
+          const prom = this.callRuntime("eris_promise_new", pt, [], []);
+          if (op.plainArgs.length > 0) {
+            const v = this.loadRawSlot(this.wLocals[op.plainArgs[0]]);
+            this.retainVal(v);
+            const [s0, s1, mask] = this.marshalPayload(v, span);
+            this.callRuntime("eris_promise_resolve", null, [pt, i64t, i64t, i64t], [prom, s0, s1, this.ll.constInt(i64t, mask, false)]);
+          } else {
+            const z = this.ll.constInt(i64t, 0, false);
+            this.callRuntime("eris_promise_resolve", null, [pt, i64t, i64t, i64t], [prom, z, z, z]);
+          }
+          return tvHeap(dstTy, prom);
+        }
+        if (m === "reject") {
+          const prom = this.callRuntime("eris_promise_new", pt, [], []);
+          const errV = this.loadRawSlot(this.wLocals[op.plainArgs[0]]);
+          this.retainVal(errV);
+          this.callRuntime("eris_promise_reject", null, [pt, pt], [prom, errV.v0]);
+          return tvHeap(dstTy, prom);
+        }
+        if (m === "all" || m === "race") {
+          const arrV = this.loadRawSlot(this.wLocals[op.plainArgs[0]]);
+          let resElemTy: Ty = tySimple(TY.Int64);
+          if (m === "all" && dstTy.kind === TY.Named && dstTy.args.length > 0 && dstTy.args[0].kind === TY.Array) {
+            resElemTy = innerOf(dstTy.args[0]);
+          } else if (m === "race" && dstTy.kind === TY.Named && dstTy.args.length > 0) {
+            resElemTy = dstTy.args[0];
+          }
+          const es = this.ll.constInt(i64t, this.elemSize(resElemTy), false);
+          const ek = this.ll.constInt(i64t, this.elemKind(resElemTy), false);
+          const raceFlag = this.ll.constInt(i8t, m === "race" ? 1 : 0, false);
+          return tvHeap(dstTy, this.callRuntime("eris_promise_all", pt, [pt, i64t, i64t, i8t], [arrV.v0, es, ek, raceFlag]));
+        }
+        throw failCG(span, `Stage 5a Promise.${m} unsupported`);
+      }
+      case OP.Await: {
+        const v = this.loadRawSlot(this.wLocals[op.a]);
+        if (v.ty.kind === TY.Named && v.ty.name === "Promise") {
+          this.retainVal(v);
+          return v;
+        }
+        const pt = this.ll.ptrTy();
+        const i64t = this.ll.i64Ty();
+        const prom = this.callRuntime("eris_promise_new", pt, [], []);
+        this.retainVal(v);
+        const [s0, s1, mask] = this.marshalPayload(v, span);
+        this.callRuntime("eris_promise_resolve", null, [pt, i64t, i64t, i64t], [prom, s0, s1, this.ll.constInt(i64t, mask, false)]);
+        return tvHeap(dstTy, prom);
+      }
+      case OP.AwaitResult: {
+        const pt = this.ll.ptrTy();
+        const i32t = this.ll.i32Ty();
+        const pv = this.loadRawSlot(this.wLocals[op.a]);
+        const [status, s0, s1] = this.pollPromise(pv.v0);
+        const isRej = this.ll.buildICmp(ICMP_EQ, status, this.ll.constInt(i32t, 2, false), "aw.rej");
+        const rejBB = this.ll.appendBB(this.currentFn, `aw.r${this.bbCounter++}`);
+        const okBB = this.ll.appendBB(this.currentFn, `aw.o${this.bbCounter++}`);
+        this.ll.buildCondBr(isRej, rejBB, okBB);
+        this.ll.positionAtEnd(rejBB);
+        const errObj = this.ll.buildIntToPtr(s0, pt, "aw.err");
+        this.callRetain(errObj);
+        if (this.wPollFrame !== null && !this.inSplice) {
+          this.emitAsyncThrow(errObj);
+        } else {
+          this.callRuntime("eris_throw", null, [pt], [errObj]);
+          this.ll.buildUnreachable();
+        }
+        this.ll.positionAtEnd(okBB);
+        return this.unmarshalPayload(s0, s1, dstTy);
       }
       default:
         throw failCG(span, `Stage 5a op unsupported: OP#${op.kind}`);
