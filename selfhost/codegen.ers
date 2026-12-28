@@ -1625,6 +1625,58 @@ class Codegen {
     throw failCG(span, `class ${className} has no field ${fieldName}`);
   }
 
+  ensureObjectLayout(objTy: Ty, span: Span): ClassLayout {
+    const key = `__obj__${typeToString(objTy)}`;
+    const existing = this.classLayouts.get(key);
+    if (existing !== null) {
+      return existing;
+    }
+    const fields: ClassFieldLayout[] = [];
+    const childOffsets: int[] = [];
+    let off = 48;
+    for (const f of objTy.fields) {
+      off = alignUp(off, 8);
+      fields.push(new ClassFieldLayout(f.name, f.ty, off));
+      if (isHeapOwning(f.ty) || (f.ty.kind === TY.Nullable && isHeapOwning(innerOf(f.ty)))) {
+        childOffsets.push(off);
+      }
+      off += 8;
+    }
+    const totalSize = alignUp(off, 8);
+    const classId = this.nextClassId++;
+    const i64t = this.ll.i64Ty();
+    const descVals: ptr<void>[] = [
+      this.ll.constInt(i64t, totalSize, false),
+      this.ll.constInt(i64t, classId, false),
+      this.ll.constInt(i64t, childOffsets.length, false),
+    ];
+    for (const co of childOffsets) {
+      descVals.push(this.ll.constInt(i64t, co, false));
+    }
+    const descArr = this.ll.constArray(i64t, descVals);
+    const descTy = this.ll.arrayTy(i64t, descVals.length);
+    const descG = this.ll.addGlobal(descTy, `eris_obj_desc_${classId}`);
+    this.ll.setInitializer(descG, descArr);
+    this.ll.setGlobalConstant(descG, true);
+    this.ll.setLinkage(descG, LINK_INTERNAL);
+    const layout = new ClassLayout(key, classId, totalSize, fields, descG);
+    this.classLayouts.set(key, layout);
+    return layout;
+  }
+
+  fieldLayoutForTy(ty: Ty, fieldName: string, span: Span): ClassFieldLayout {
+    if (ty.kind === TY.Object) {
+      const cl = this.ensureObjectLayout(ty, span);
+      for (const f of cl.fields) {
+        if (f.name === fieldName) {
+          return f;
+        }
+      }
+      throw failCG(span, `object ${typeToString(ty)} has no field ${fieldName}`);
+    }
+    return this.fieldLayout(ty.name, fieldName, span);
+  }
+
   // ---- Function declaration ----
   declareFn(declIdx: int): FnInfo {
     const existing = this.fnInfos.get(declIdx);
@@ -3182,6 +3234,36 @@ class Codegen {
         const kRaw = this.ll.buildLoad(kLts[0], kBuf, "femn.kv");
         return isHeapType(kTy) ? tvHeap(kTy, kRaw) : tvScalar(kTy, kRaw);
       }
+      case OP.LoadTupleField: {
+        const obj = this.loadRawSlot(this.wLocals[op.a]);
+        const p = this.gepBytes(obj.v0, 48 + op.num * 8, "tup.fld");
+        const lts = this.leafTypes(dstTy);
+        const rawV = this.ll.buildLoad(lts[0], p, "tup.v");
+        const res = isHeapOrNullableHeap(dstTy) ? tvHeap(dstTy, rawV) : tvScalar(dstTy, rawV);
+        this.retainVal(res);
+        return res;
+      }
+      case OP.ObjectLiteral: {
+        const rawTy = op.ty;
+        const objTy: Ty = rawTy !== null ? rawTy : dstTy;
+        if (objTy.kind !== TY.Object) {
+          throw failCG(span, `Stage 5a object literal unsupported for ${typeToString(objTy)}`);
+        }
+        const cl = this.ensureObjectLayout(objTy, span);
+        const pt = this.ll.ptrTy();
+        const obj = this.callRuntime("eris_struct_new", pt, [pt], [cl.descGlobal]);
+        for (const mf of op.fields) {
+          const val = this.loadRawSlot(this.wLocals[mf.value]);
+          const fl = this.fieldLayoutForTy(objTy, mf.name, span);
+          const p = this.gepBytes(obj, fl.offset, "obj.fld");
+          const conv = this.convert(val, fl.ty, span);
+          if (isHeapOwning(fl.ty) || (fl.ty.kind === TY.Nullable && isHeapOwning(innerOf(fl.ty)))) {
+            this.retainVal(conv);
+          }
+          this.ll.buildStore(conv.v0, p);
+        }
+        return tvHeap(objTy, obj);
+      }
       case OP.CallMember: {
         const obj = this.loadRawSlot(this.wLocals[op.a]);
         const prop = op.prop;
@@ -3228,8 +3310,8 @@ class Codegen {
           this.ll.positionAtEnd(someBB);
           const u = this.unwrapNullable(obj, inner);
           let val = this.zeroVal(dstTy);
-          if (u.ty.kind === TY.Named) {
-            const fl = this.fieldLayout(u.ty.name, prop.name, span);
+          if (u.ty.kind === TY.Named || u.ty.kind === TY.Object) {
+            const fl = this.fieldLayoutForTy(u.ty, prop.name, span);
             const p = this.gepBytes(u.v0, fl.offset, "fld");
             const lts = this.leafTypes(fl.ty);
             const rawV = this.ll.buildLoad(lts[0], p, "fval");
@@ -3260,8 +3342,8 @@ class Codegen {
         if (obj.ty.kind === TY.Array && prop.name === "length") {
           return tvScalar(tySimple(TY.Int64), this.loadU64At(obj.v0, ARR_LEN_OFF));
         }
-        if (obj.ty.kind === TY.Named) {
-          const fl = this.fieldLayout(obj.ty.name, prop.name, span);
+        if (obj.ty.kind === TY.Named || obj.ty.kind === TY.Object) {
+          const fl = this.fieldLayoutForTy(obj.ty, prop.name, span);
           const p = this.gepBytes(obj.v0, fl.offset, "fld");
           const lts = this.leafTypes(fl.ty);
           const val = this.ll.buildLoad(lts[0], p, "fval");
@@ -3273,7 +3355,7 @@ class Codegen {
       }
       case OP.LoadNamedField: {
         const obj = this.loadRawSlot(this.wLocals[op.a]);
-        const fl = this.fieldLayout(obj.ty.name, op.s1, span);
+        const fl = this.fieldLayoutForTy(obj.ty, op.s1, span);
         const p = this.gepBytes(obj.v0, fl.offset, "fld");
         const lts = this.leafTypes(fl.ty);
         const val = this.ll.buildLoad(lts[0], p, "fval");
@@ -3282,7 +3364,7 @@ class Codegen {
       case OP.StoreNamedField: {
         const obj = this.loadRawSlot(this.wLocals[op.a]);
         const val = this.loadRawSlot(this.wLocals[op.b]);
-        const fl = this.fieldLayout(obj.ty.name, op.s1, span);
+        const fl = this.fieldLayoutForTy(obj.ty, op.s1, span);
         const p = this.gepBytes(obj.v0, fl.offset, "fld");
         const conv = this.convert(val, fl.ty, span);
         if (isHeapOwning(fl.ty) || (fl.ty.kind === TY.Nullable && isHeapOwning(innerOf(fl.ty)))) {
