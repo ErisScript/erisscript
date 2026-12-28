@@ -17,7 +17,7 @@ import {
 import {
   isStringy, isHeapType, isHeapOwning, isSignedInt, isUnsignedInt,
   isInt, isFloat, isNumeric, intWidth, promoteNumeric, alignUp,
-  resolveTypeExprAs, innerOf,
+  resolveTypeExprAs, innerOf, keyOf,
 } from "./mir_types.ers";
 import {
   MirProgram, MirGlobal, MirFnDecl, MirParam, MirClass, MirMember,
@@ -1127,6 +1127,32 @@ class Codegen {
         const b = this.ll.buildICmp(pred, cmp, z, "scmp");
         return tvScalar(tySimple(TY.Bool), this.ll.buildZExt(b, this.ll.i8Ty(), "bool"));
       }
+    }
+
+    // Nullable equality: compare presence first, then unwrapped value (fixes switch_nullable & string? === string)
+    if ((op === BOP.StrictEqual || op === BOP.StrictNotEqual) && (lRaw.ty.kind === TY.Nullable || rRaw.ty.kind === TY.Nullable) && lRaw.ty.kind !== TY.Null && rRaw.ty.kind !== TY.Null) {
+      const i8t = this.ll.i8Ty();
+      const lPres = this.nullablePresent(lRaw, span);
+      const rPres = this.nullablePresent(rRaw, span);
+      const bothPres = this.ll.buildAnd(lPres, rPres, "bp");
+      const neitherPres = this.ll.buildAnd(this.ll.buildNot(lPres, "nlp"), this.ll.buildNot(rPres, "nrp"), "np");
+      const resSlot = this.entryAlloca(i8t, "neq.r");
+      const cmpBB = this.ll.appendBB(this.currentFn, `neq.c${this.bbCounter++}`);
+      const noBB = this.ll.appendBB(this.currentFn, `neq.n${this.bbCounter++}`);
+      const endBB = this.ll.appendBB(this.currentFn, `neq.e${this.bbCounter++}`);
+      this.ll.buildCondBr(bothPres, cmpBB, noBB);
+      this.ll.positionAtEnd(cmpBB);
+      const lu = lRaw.ty.kind === TY.Nullable ? this.unwrapNullable(lRaw, innerOf(lRaw.ty)) : lRaw;
+      const ru = rRaw.ty.kind === TY.Nullable ? this.unwrapNullable(rRaw, innerOf(rRaw.ty)) : rRaw;
+      const innerRes = this.emitBinary(op, lu, ru, span);
+      this.ll.buildStore(innerRes.v0, resSlot);
+      this.ll.buildBr(endBB);
+      this.ll.positionAtEnd(noBB);
+      const absentEq = op === BOP.StrictEqual ? neitherPres : this.ll.buildNot(neitherPres, "nneq");
+      this.ll.buildStore(this.ll.buildZExt(absentEq, i8t, "aeq"), resSlot);
+      this.ll.buildBr(endBB);
+      this.ll.positionAtEnd(endBB);
+      return tvScalar(tySimple(TY.Bool), this.ll.buildLoad(i8t, resSlot, "neq.v"));
     }
 
     // Null checks / heap identity equality
@@ -2832,6 +2858,74 @@ class Codegen {
         const ep = this.arrayElemPtr(arr.v0, idx, et);
         this.storeElementAt(et, ep, val, op.flag, span);
         return tvVoid(tySimple(TY.Void));
+      }
+      case OP.NewBuiltin: {
+        const pt = this.ll.ptrTy();
+        const i64t = this.ll.i64Ty();
+        const kind = op.s1;
+        if (kind === "Error") {
+          let msgPtr = this.ll.constNull(pt);
+          let msgLen = this.ll.constInt(i64t, 0, false);
+          if (op.args.length > 0) {
+            const mv = this.convert(this.loadRawSlot(this.wLocals[op.args[0].local]), tySimple(TY.String), span);
+            const [mp, ml] = this.strBytes(mv, span);
+            msgPtr = mp;
+            msgLen = ml;
+          } else {
+            const [mp, ml] = this.stringLiteralBytes("");
+            msgPtr = mp;
+            msgLen = ml;
+          }
+          return tvHeap(tySimple(TY.Error), this.callRuntime("eris_error_new", pt, [pt, i64t], [msgPtr, msgLen]));
+        }
+        if (kind === "Channel") {
+          return tvHeap(dstTy, this.callRuntime("eris_channel_new", pt, [], []));
+        }
+        if (kind === "Array") {
+          const elemTy = op.typeArgs.length > 0 ? op.typeArgs[0] : (dstTy.kind === TY.Array ? innerOf(dstTy) : tySimple(TY.Int64));
+          const arr = this.newArray(elemTy);
+          if (op.args.length === 1) {
+            const srcV = this.loadRawSlot(this.wLocals[op.args[0].local]);
+            if (srcV.ty.kind === TY.Array) {
+              const len = this.loadU64At(srcV.v0, ARR_LEN_OFF);
+              const idxSlot = this.entryAlloca(i64t, "na.i");
+              this.ll.buildStore(this.ll.constInt(i64t, 0, false), idxSlot);
+              const condBB = this.ll.appendBB(this.currentFn, `na.c${this.bbCounter++}`);
+              const bodyBB = this.ll.appendBB(this.currentFn, `na.b${this.bbCounter++}`);
+              const endBB = this.ll.appendBB(this.currentFn, `na.e${this.bbCounter++}`);
+              this.ll.buildBr(condBB);
+              this.ll.positionAtEnd(condBB);
+              const i = this.ll.buildLoad(i64t, idxSlot, "i");
+              this.ll.buildCondBr(this.ll.buildICmp(ICMP_SLT, i, len, "na.has"), bodyBB, endBB);
+              this.ll.positionAtEnd(bodyBB);
+              const ep = this.arrayElemPtr(srcV.v0, i, elemTy);
+              const el = this.loadElementAt(elemTy, ep, true, span);
+              this.arrayPushValue(arr, elemTy, el, span);
+              this.releaseVal(el);
+              this.ll.buildStore(this.ll.buildAdd(i, this.ll.constInt(i64t, 1, false), "i1"), idxSlot);
+              this.ll.buildBr(condBB);
+              this.ll.positionAtEnd(endBB);
+            }
+          }
+          const outTy = dstTy.kind === TY.Array ? dstTy : tyInner(TY.Array, elemTy);
+          return tvHeap(outTy, arr);
+        }
+        if (kind === "Map") {
+          const kTy = op.typeArgs.length > 0 ? op.typeArgs[0] : (dstTy.kind === TY.Map ? keyOf(dstTy) : tySimple(TY.String));
+          const vTy = op.typeArgs.length > 1 ? op.typeArgs[1] : (dstTy.kind === TY.Map ? innerOf(dstTy) : tySimple(TY.Int64));
+          const kk = this.ll.constInt(i64t, this.elemKind(kTy), false);
+          const ks = this.ll.constInt(i64t, this.elemSize(kTy), false);
+          const vk = this.ll.constInt(i64t, this.elemKind(vTy), false);
+          const vs = this.ll.constInt(i64t, this.elemSize(vTy), false);
+          return tvHeap(dstTy, this.callRuntime("eris_map_new", pt, [i64t, i64t, i64t, i64t], [kk, ks, vk, vs]));
+        }
+        if (kind === "Set") {
+          const kTy = op.typeArgs.length > 0 ? op.typeArgs[0] : (dstTy.kind === TY.Set ? innerOf(dstTy) : tySimple(TY.Int64));
+          const kk = this.ll.constInt(i64t, this.elemKind(kTy), false);
+          const ks = this.ll.constInt(i64t, this.elemSize(kTy), false);
+          return tvHeap(dstTy, this.callRuntime("eris_set_new", pt, [i64t, i64t], [kk, ks]));
+        }
+        throw failCG(span, `Stage 5a new ${kind} unsupported`);
       }
       case OP.LoadStaticField: {
         const slot = this.ensureStaticSlot(op.s1, op.s2, dstTy);
