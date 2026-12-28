@@ -3184,7 +3184,27 @@ class Codegen {
       throw failCG(span, `Stage 5a Set method unsupported: ${name}`);
     }
     if (obj.ty.kind === TY.Named) {
-      const minfo = this.findMethodFn(obj.ty.name, name, span);
+      let hasOverride = false;
+      const baseName = obj.ty.name;
+      for (const mc of this.mir.classes) {
+        if (mc.name === baseName) { continue; }
+        let cur: string = mc.name;
+        let isSub = false;
+        for (let depth = 0; depth < 32; depth++) {
+          let decl: MirClass? = null;
+          for (const c of this.mir.classes) { if (c.name === cur) { decl = c; break; } }
+          if (decl === null || decl.extendsTy === null) { break; }
+          const extTy = this.resolveTe(decl.extendsTy);
+          if (extTy.kind !== TY.Named) { break; }
+          if (extTy.name === baseName) { isSub = true; break; }
+          cur = extTy.name;
+        }
+        if (isSub && this.findMethodFn(mc.name, name, span) !== null) {
+          hasOverride = true;
+          break;
+        }
+      }
+      const minfo = hasOverride ? null : this.findMethodFn(obj.ty.name, name, span);
       if (minfo !== null) {
         const llvmArgs: ptr<void>[] = [obj.v0];
         for (let i = 0; i < args.length; i++) {
@@ -3221,7 +3241,25 @@ class Codegen {
     if (obj.ty.kind === TY.Named) {
       const cands: FnInfo[] = [];
       const candCids: int[] = [];
+      let isKnownClass = false;
       for (const mc of this.mir.classes) {
+        if (mc.name === obj.ty.name) { isKnownClass = true; break; }
+      }
+      for (const mc of this.mir.classes) {
+        if (isKnownClass) {
+          let cur: string = mc.name;
+          let okSub = false;
+          for (let depth = 0; depth < 32; depth++) {
+            if (cur === obj.ty.name) { okSub = true; break; }
+            let decl: MirClass? = null;
+            for (const c of this.mir.classes) { if (c.name === cur) { decl = c; break; } }
+            if (decl === null || decl.extendsTy === null) { break; }
+            const extTy = this.resolveTe(decl.extendsTy);
+            if (extTy.kind !== TY.Named) { break; }
+            cur = extTy.name;
+          }
+          if (!okSub) { continue; }
+        }
         const minfo = this.findMethodFn(mc.name, name, span);
         if (minfo !== null) {
           const cl = this.ensureClassLayout(mc.name, span);
