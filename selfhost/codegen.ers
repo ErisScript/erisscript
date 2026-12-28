@@ -34,6 +34,15 @@ import {
 import { TextEncoder } from "std:encoding";
 
 // Header offsets matching runtime/src/lib.rs.
+// JSON DOM kind constants matching runtime/src/lib.rs.
+const JSON_KIND_NULL: int = 0;
+const JSON_KIND_BOOL: int = 1;
+const JSON_KIND_INT: int = 2;
+const JSON_KIND_FLOAT: int = 3;
+const JSON_KIND_STRING: int = 4;
+const JSON_KIND_ARRAY: int = 5;
+const JSON_KIND_OBJECT: int = 6;
+
 const STR_LEN_OFF: int = 48;
 const ARR_LEN_OFF: int = 48;
 const MAP_LEN_OFF: int = 56;
@@ -2186,6 +2195,510 @@ class Codegen {
 
     this.isMainPreamble = true;
     this.emitMirBody(this.mir.main, mainInfo);
+  }
+
+  // ---- JSON DOM helpers (JSON.parse<T> / JSON.stringify) ----
+  jsonKind(node: ptr<void>): ptr<void> {
+    return this.callRuntime("eris_json_kind", this.ll.i64Ty(), [this.ll.ptrTy()], [node]);
+  }
+
+  jsonUnless(cond: ptr<void>, node: ptr<void>, expected: string): void {
+    const okBB = this.ll.appendBB(this.currentFn, `j.ok${this.bbCounter++}`);
+    const failBB = this.ll.appendBB(this.currentFn, `j.fl${this.bbCounter++}`);
+    this.ll.buildCondBr(cond, okBB, failBB);
+    this.ll.positionAtEnd(failBB);
+    const [ep, el] = this.stringLiteralBytes(expected);
+    this.callRuntime("eris_json_fail", null, [this.ll.ptrTy(), this.ll.ptrTy(), this.ll.i64Ty()], [node, ep, el]);
+    this.ll.buildUnreachable();
+    this.ll.positionAtEnd(okBB);
+  }
+
+  jsonFromDom(node: ptr<void>, ty: Ty, span: Span): TVal {
+    const pt = this.ll.ptrTy();
+    const i8t = this.ll.i8Ty();
+    const i32t = this.ll.i32Ty();
+    const i64t = this.ll.i64Ty();
+    const f64t = this.ll.f64Ty();
+
+    if (ty.kind === TY.Nullable) {
+      const inner = innerOf(ty);
+      const kind = this.jsonKind(node);
+      const isNull = this.ll.buildICmp(ICMP_EQ, kind, this.ll.constInt(i64t, JSON_KIND_NULL, false), "j.isnull");
+      const noneBB = this.ll.appendBB(this.currentFn, `j.n${this.bbCounter++}`);
+      const someBB = this.ll.appendBB(this.currentFn, `j.s${this.bbCounter++}`);
+      const endBB = this.ll.appendBB(this.currentFn, `j.e${this.bbCounter++}`);
+      const lts = this.leafTypes(ty);
+      const slots: ptr<void>[] = [];
+      for (let li = 0; li < lts.length; li++) {
+        slots.push(this.entryAlloca(lts[li], `jn.r${this.tmpCounter++}`));
+      }
+      this.ll.buildCondBr(isNull, noneBB, someBB);
+      this.ll.positionAtEnd(noneBB);
+      const absent = this.zeroVal(ty);
+      const aLeaves = valLeaves(absent);
+      for (let li = 0; li < slots.length; li++) {
+        this.ll.buildStore(aLeaves[li], slots[li]);
+      }
+      this.ll.buildBr(endBB);
+      this.ll.positionAtEnd(someBB);
+      const v = this.convert(this.jsonFromDom(node, inner, span), ty, span);
+      const vLeaves = valLeaves(v);
+      for (let li = 0; li < slots.length; li++) {
+        this.ll.buildStore(vLeaves[li], slots[li]);
+      }
+      this.ll.buildBr(endBB);
+      this.ll.positionAtEnd(endBB);
+      if (slots.length === 1) {
+        const rv = this.ll.buildLoad(lts[0], slots[0], "jn.v");
+        return isHeapOrNullableHeap(ty) ? tvHeap(ty, rv) : tvScalar(ty, rv);
+      }
+      const r0 = this.ll.buildLoad(lts[0], slots[0], "jn.v0");
+      const r1 = this.ll.buildLoad(lts[1], slots[1], "jn.v1");
+      return tvPair(ty, r0, r1);
+    }
+
+    if (ty.kind === TY.Bool) {
+      const kind = this.jsonKind(node);
+      this.jsonUnless(this.ll.buildICmp(ICMP_EQ, kind, this.ll.constInt(i64t, JSON_KIND_BOOL, false), "j.isb"), node, "bool");
+      const raw = this.callRuntime("eris_json_as_bool", i64t, [pt], [node]);
+      return tvScalar(ty, this.ll.buildTrunc(raw, i8t, "j.b"));
+    }
+
+    if (ty.kind === TY.Char32) {
+      const kind = this.jsonKind(node);
+      this.jsonUnless(this.ll.buildICmp(ICMP_EQ, kind, this.ll.constInt(i64t, JSON_KIND_STRING, false), "j.iss"), node, "a single-character string");
+      const code = this.callRuntime("eris_json_as_char", i64t, [pt], [node]);
+      this.jsonUnless(this.ll.buildICmp(ICMP_SGE, code, this.ll.constInt(i64t, 0, false), "j.cok"), node, "a single-character string");
+      return tvScalar(ty, this.ll.buildTrunc(code, i32t, "j.c"));
+    }
+
+    if (isInt(ty)) {
+      const kind = this.jsonKind(node);
+      this.jsonUnless(this.ll.buildICmp(ICMP_EQ, kind, this.ll.constInt(i64t, JSON_KIND_INT, false), "j.isi"), node, typeToString(ty));
+      const raw = this.callRuntime("eris_json_as_int", i64t, [pt], [node]);
+      const tt = this.leafTypes(ty)[0];
+      const w = intWidth(ty);
+      if (w < 64) {
+        return tvScalar(ty, this.ll.buildTrunc(raw, tt, "j.it"));
+      }
+      return tvScalar(ty, raw);
+    }
+
+    if (isFloat(ty)) {
+      const kind = this.jsonKind(node);
+      const isIntK = this.ll.buildICmp(ICMP_EQ, kind, this.ll.constInt(i64t, JSON_KIND_INT, false), "j.fi");
+      const intBB = this.ll.appendBB(this.currentFn, `j.fi${this.bbCounter++}`);
+      const fltBB = this.ll.appendBB(this.currentFn, `j.ff${this.bbCounter++}`);
+      const endBB = this.ll.appendBB(this.currentFn, `j.fe${this.bbCounter++}`);
+      const slot = this.entryAlloca(f64t, `jf.r${this.tmpCounter++}`);
+      this.ll.buildCondBr(isIntK, intBB, fltBB);
+      this.ll.positionAtEnd(intBB);
+      const iv = this.callRuntime("eris_json_as_int", i64t, [pt], [node]);
+      this.ll.buildStore(this.ll.buildSIToFP(iv, f64t, "j.if"), slot);
+      this.ll.buildBr(endBB);
+      this.ll.positionAtEnd(fltBB);
+      this.jsonUnless(this.ll.buildICmp(ICMP_EQ, kind, this.ll.constInt(i64t, JSON_KIND_FLOAT, false), "j.isflt"), node, typeToString(ty));
+      const fv = this.callRuntime("eris_json_as_float", f64t, [pt], [node]);
+      this.ll.buildStore(fv, slot);
+      this.ll.buildBr(endBB);
+      this.ll.positionAtEnd(endBB);
+      const outF = this.ll.buildLoad(f64t, slot, "j.f");
+      return tvScalar(ty, ty.kind === TY.Float32 ? this.ll.buildFPTrunc(outF, this.ll.f32Ty(), "j.f32") : outF);
+    }
+
+    if (ty.kind === TY.String) {
+      const kind = this.jsonKind(node);
+      this.jsonUnless(this.ll.buildICmp(ICMP_EQ, kind, this.ll.constInt(i64t, JSON_KIND_STRING, false), "j.iss"), node, "string");
+      return tvHeap(ty, this.callRuntime("eris_json_as_string", pt, [pt], [node]));
+    }
+
+    if (ty.kind === TY.Array) {
+      const kind = this.jsonKind(node);
+      this.jsonUnless(this.ll.buildICmp(ICMP_EQ, kind, this.ll.constInt(i64t, JSON_KIND_ARRAY, false), "j.isa"), node, "array");
+      const elemTy = innerOf(ty);
+      const es = this.elemSize(elemTy);
+      const ek = this.elemKind(elemTy);
+      const arr = this.callRuntime("eris_array_new", pt, [i64t, i64t], [this.ll.constInt(i64t, es, false), this.ll.constInt(i64t, ek, false)]);
+      const len = this.callRuntime("eris_json_len", i64t, [pt], [node]);
+      const idxSlot = this.entryAlloca(i64t, `ja.i${this.tmpCounter++}`);
+      this.ll.buildStore(this.ll.constInt(i64t, 0, false), idxSlot);
+      const eBuf = this.entryAlloca(this.ll.arrayTy(i8t, es), `ja.e${this.tmpCounter++}`);
+      const condBB = this.ll.appendBB(this.currentFn, `ja.c${this.bbCounter++}`);
+      const bodyBB = this.ll.appendBB(this.currentFn, `ja.b${this.bbCounter++}`);
+      const endBB = this.ll.appendBB(this.currentFn, `ja.e${this.bbCounter++}`);
+      this.ll.buildBr(condBB);
+      this.ll.positionAtEnd(condBB);
+      const i = this.ll.buildLoad(i64t, idxSlot, "i");
+      this.ll.buildCondBr(this.ll.buildICmp(ICMP_SLT, i, len, "ja.lt"), bodyBB, endBB);
+      this.ll.positionAtEnd(bodyBB);
+      const child = this.callRuntime("eris_json_at", pt, [pt, i64t], [node, i]);
+      const el = this.jsonFromDom(child, elemTy, span);
+      this.storeElementAt(elemTy, eBuf, el, false, span);
+      this.callRuntime("eris_array_push", null, [pt, pt], [arr, eBuf]);
+      this.callRelease(child);
+      this.ll.buildStore(this.ll.buildAdd(i, this.ll.constInt(i64t, 1, false), "i1"), idxSlot);
+      this.ll.buildBr(condBB);
+      this.ll.positionAtEnd(endBB);
+      return tvHeap(ty, arr);
+    }
+
+    if (ty.kind === TY.Tuple) {
+      const kind = this.jsonKind(node);
+      this.jsonUnless(this.ll.buildICmp(ICMP_EQ, kind, this.ll.constInt(i64t, JSON_KIND_ARRAY, false), "j.istup"), node, "array");
+      const len = this.callRuntime("eris_json_len", i64t, [pt], [node]);
+      this.jsonUnless(this.ll.buildICmp(ICMP_EQ, len, this.ll.constInt(i64t, ty.items.length, false), "j.tlen"), node, `tuple of length ${ty.items.length}`);
+      const childOffsets: int[] = [];
+      let curOff = STRUCT_FIELDS_OFF;
+      for (let i = 0; i < ty.items.length; i++) {
+        const it = ty.items[i];
+        if (isHeapOwning(it) || (it.kind === TY.Nullable && isHeapOwning(innerOf(it)))) {
+          childOffsets.push(curOff);
+        }
+        curOff += this.leafTypes(it).length * 8;
+      }
+      const cid = this.nextClassId++;
+      const totalSize = alignUp(curOff, 8);
+      const descVals: ptr<void>[] = [
+        this.ll.constInt(i64t, totalSize, false),
+        this.ll.constInt(i64t, cid, false),
+        this.ll.constInt(i64t, childOffsets.length, false),
+      ];
+      for (const co of childOffsets) {
+        descVals.push(this.ll.constInt(i64t, co, false));
+      }
+      const descTy = this.ll.arrayTy(i64t, descVals.length);
+      const descG = this.ll.addGlobal(descTy, `eris_jtup_desc_${cid}`);
+      this.ll.setInitializer(descG, this.ll.constArray(i64t, descVals));
+      this.ll.setGlobalConstant(descG, true);
+      this.ll.setLinkage(descG, LINK_INTERNAL);
+      const tupObj = this.callRuntime("eris_struct_new", pt, [pt], [descG]);
+      let storeOff = STRUCT_FIELDS_OFF;
+      for (let i = 0; i < ty.items.length; i++) {
+        const it = ty.items[i];
+        const child = this.callRuntime("eris_json_at", pt, [pt, i64t], [node, this.ll.constInt(i64t, i, false)]);
+        const v = this.jsonFromDom(child, it, span);
+        const leaves = valLeaves(v);
+        for (let li = 0; li < leaves.length; li++) {
+          this.ll.buildStore(leaves[li], this.gepBytes(tupObj, storeOff + li * 8, "jtup.f"));
+        }
+        this.callRelease(child);
+        storeOff += leaves.length * 8;
+      }
+      return tvHeap(ty, tupObj);
+    }
+
+    if (ty.kind === TY.Map) {
+      const kind = this.jsonKind(node);
+      this.jsonUnless(this.ll.buildICmp(ICMP_EQ, kind, this.ll.constInt(i64t, JSON_KIND_OBJECT, false), "j.ism"), node, "object");
+      const kTy = keyOf(ty);
+      const vTy = innerOf(ty);
+      const kk = this.elemKind(kTy);
+      const ks = this.elemSize(kTy);
+      const vk = this.elemKind(vTy);
+      const vs = this.elemSize(vTy);
+      const mapObj = this.callRuntime("eris_map_new", pt, [i64t, i64t, i64t, i64t], [
+        this.ll.constInt(i64t, kk, false), this.ll.constInt(i64t, ks, false),
+        this.ll.constInt(i64t, vk, false), this.ll.constInt(i64t, vs, false),
+      ]);
+      const len = this.callRuntime("eris_json_len", i64t, [pt], [node]);
+      const idxSlot = this.entryAlloca(i64t, `jm.i${this.tmpCounter++}`);
+      this.ll.buildStore(this.ll.constInt(i64t, 0, false), idxSlot);
+      const kBuf = this.entryAlloca(this.ll.arrayTy(i8t, ks), `jm.k${this.tmpCounter++}`);
+      const vBuf = this.entryAlloca(this.ll.arrayTy(i8t, vs), `jm.v${this.tmpCounter++}`);
+      const condBB = this.ll.appendBB(this.currentFn, `jm.c${this.bbCounter++}`);
+      const bodyBB = this.ll.appendBB(this.currentFn, `jm.b${this.bbCounter++}`);
+      const endBB = this.ll.appendBB(this.currentFn, `jm.e${this.bbCounter++}`);
+      this.ll.buildBr(condBB);
+      this.ll.positionAtEnd(condBB);
+      const i = this.ll.buildLoad(i64t, idxSlot, "i");
+      this.ll.buildCondBr(this.ll.buildICmp(ICMP_SLT, i, len, "jm.lt"), bodyBB, endBB);
+      this.ll.positionAtEnd(bodyBB);
+      const kObj = this.callRuntime("eris_json_key_at", pt, [pt, i64t], [node, i]);
+      const child = this.callRuntime("eris_json_value_at", pt, [pt, i64t], [node, i]);
+      const v = this.jsonFromDom(child, vTy, span);
+      this.storeElementAt(kTy, kBuf, tvHeap(kTy, kObj), false, span);
+      this.storeElementAt(vTy, vBuf, v, false, span);
+      this.callRuntime("eris_map_set", null, [pt, pt, pt], [mapObj, kBuf, vBuf]);
+      this.callRelease(kObj);
+      this.callRelease(child);
+      this.ll.buildStore(this.ll.buildAdd(i, this.ll.constInt(i64t, 1, false), "i1"), idxSlot);
+      this.ll.buildBr(condBB);
+      this.ll.positionAtEnd(endBB);
+      return tvHeap(ty, mapObj);
+    }
+
+    if (ty.kind === TY.Set) {
+      const kind = this.jsonKind(node);
+      this.jsonUnless(this.ll.buildICmp(ICMP_EQ, kind, this.ll.constInt(i64t, JSON_KIND_ARRAY, false), "j.iss"), node, "array");
+      const kTy = innerOf(ty);
+      const kk = this.elemKind(kTy);
+      const ks = this.elemSize(kTy);
+      const setObj = this.callRuntime("eris_set_new", pt, [i64t, i64t], [this.ll.constInt(i64t, kk, false), this.ll.constInt(i64t, ks, false)]);
+      const len = this.callRuntime("eris_json_len", i64t, [pt], [node]);
+      const idxSlot = this.entryAlloca(i64t, `js.i${this.tmpCounter++}`);
+      this.ll.buildStore(this.ll.constInt(i64t, 0, false), idxSlot);
+      const kBuf = this.entryAlloca(this.ll.arrayTy(i8t, ks), `js.k${this.tmpCounter++}`);
+      const condBB = this.ll.appendBB(this.currentFn, `js.c${this.bbCounter++}`);
+      const bodyBB = this.ll.appendBB(this.currentFn, `js.b${this.bbCounter++}`);
+      const endBB = this.ll.appendBB(this.currentFn, `js.e${this.bbCounter++}`);
+      this.ll.buildBr(condBB);
+      this.ll.positionAtEnd(condBB);
+      const i = this.ll.buildLoad(i64t, idxSlot, "i");
+      this.ll.buildCondBr(this.ll.buildICmp(ICMP_SLT, i, len, "js.lt"), bodyBB, endBB);
+      this.ll.positionAtEnd(bodyBB);
+      const child = this.callRuntime("eris_json_at", pt, [pt, i64t], [node, i]);
+      const el = this.jsonFromDom(child, kTy, span);
+      this.storeElementAt(kTy, kBuf, el, false, span);
+      this.callRuntime("eris_set_add", i8t, [pt, pt], [setObj, kBuf]);
+      this.callRelease(child);
+      this.ll.buildStore(this.ll.buildAdd(i, this.ll.constInt(i64t, 1, false), "i1"), idxSlot);
+      this.ll.buildBr(condBB);
+      this.ll.positionAtEnd(endBB);
+      return tvHeap(ty, setObj);
+    }
+
+    if (ty.kind === TY.Object || ty.kind === TY.Named) {
+      const kind = this.jsonKind(node);
+      this.jsonUnless(this.ll.buildICmp(ICMP_EQ, kind, this.ll.constInt(i64t, JSON_KIND_OBJECT, false), "j.iso"), node, "object");
+      const cl = ty.kind === TY.Object ? this.ensureObjectLayout(ty, span) : this.ensureClassLayout(ty.name, span);
+      const obj = this.callRuntime("eris_struct_new", pt, [pt], [cl.descGlobal]);
+      for (const fl of cl.fields) {
+        const [kp, kl] = this.stringLiteralBytes(fl.name);
+        const child = this.callRuntime("eris_json_get", pt, [pt, pt, i64t], [node, kp, kl]);
+        const isMiss = this.ll.buildICmp(ICMP_EQ, child, this.ll.constNull(pt), "j.miss");
+        const missBB = this.ll.appendBB(this.currentFn, `jo.m${this.bbCounter++}`);
+        const hitBB = this.ll.appendBB(this.currentFn, `jo.h${this.bbCounter++}`);
+        const nextBB = this.ll.appendBB(this.currentFn, `jo.n${this.bbCounter++}`);
+        this.ll.buildCondBr(isMiss, missBB, hitBB);
+        this.ll.positionAtEnd(missBB);
+        if (fl.ty.kind === TY.Nullable) {
+          const z = this.zeroVal(fl.ty);
+          const zl = valLeaves(z);
+          for (let li = 0; li < zl.length; li++) {
+            this.ll.buildStore(zl[li], this.gepBytes(obj, fl.offset + li * 8, "jo.z"));
+          }
+          this.ll.buildBr(nextBB);
+        } else {
+          this.callRuntime("eris_json_missing", null, [pt, pt, i64t], [node, kp, kl]);
+          this.ll.buildUnreachable();
+        }
+        this.ll.positionAtEnd(hitBB);
+        const fv = this.jsonFromDom(child, fl.ty, span);
+        const fvl = valLeaves(fv);
+        for (let li = 0; li < fvl.length; li++) {
+          this.ll.buildStore(fvl[li], this.gepBytes(obj, fl.offset + li * 8, "jo.f"));
+        }
+        this.callRelease(child);
+        this.ll.buildBr(nextBB);
+        this.ll.positionAtEnd(nextBB);
+      }
+      return tvHeap(ty, obj);
+    }
+
+    throw failCG(span, `Stage 5a JSON.parse unsupported type: ${typeToString(ty)}`);
+  }
+
+  jsonToDom(val: TVal, span: Span): ptr<void> {
+    const pt = this.ll.ptrTy();
+    const i8t = this.ll.i8Ty();
+    const i32t = this.ll.i32Ty();
+    const i64t = this.ll.i64Ty();
+    const f64t = this.ll.f64Ty();
+    const ty = val.ty;
+
+    if (ty.kind === TY.Null) {
+      return this.callRuntime("eris_json_new_null", pt, [], []);
+    }
+    if (ty.kind === TY.Bool || ty.kind === TY.BoolLit) {
+      const v64 = this.ll.buildZExt(val.v0, i64t, "j.bz");
+      return this.callRuntime("eris_json_new_bool", pt, [i64t], [v64]);
+    }
+    if (ty.kind === TY.Char32) {
+      const sObj = this.callRuntime("eris_char_to_string", pt, [i32t], [val.v0]);
+      const len = this.loadU64At(sObj, STR_LEN_OFF);
+      const data = this.gepBytes(sObj, STR_BYTES_OFF, "j.cb");
+      const n = this.callRuntime("eris_json_new_string", pt, [pt, i64t], [data, len]);
+      this.callRelease(sObj);
+      return n;
+    }
+    if (isInt(ty)) {
+      const w = intWidth(ty);
+      let v64 = val.v0;
+      if (w < 64) {
+        v64 = isSignedInt(ty) ? this.ll.buildSExt(val.v0, i64t, "j.is") : this.ll.buildZExt(val.v0, i64t, "j.iz");
+      }
+      return this.callRuntime("eris_json_new_int", pt, [i64t], [v64]);
+    }
+    if (isFloat(ty)) {
+      const fv = ty.kind === TY.Float32 ? this.ll.buildFPExt(val.v0, f64t, "j.fe") : val.v0;
+      return this.callRuntime("eris_json_new_float", pt, [f64t], [fv]);
+    }
+    if (ty.kind === TY.String || ty.kind === TY.StringView || ty.kind === TY.StrLit) {
+      const [data, len] = this.strBytes(val, span);
+      return this.callRuntime("eris_json_new_string", pt, [pt, i64t], [data, len]);
+    }
+    if (ty.kind === TY.Nullable) {
+      const inner = innerOf(ty);
+      const isPres = this.nullablePresent(val, span);
+      const someBB = this.ll.appendBB(this.currentFn, `js.s${this.bbCounter++}`);
+      const noneBB = this.ll.appendBB(this.currentFn, `js.n${this.bbCounter++}`);
+      const endBB = this.ll.appendBB(this.currentFn, `js.e${this.bbCounter++}`);
+      const slot = this.entryAlloca(pt, `js.p${this.tmpCounter++}`);
+      this.ll.buildCondBr(isPres, someBB, noneBB);
+      this.ll.positionAtEnd(noneBB);
+      this.ll.buildStore(this.callRuntime("eris_json_new_null", pt, [], []), slot);
+      this.ll.buildBr(endBB);
+      this.ll.positionAtEnd(someBB);
+      const un = isHeapOwning(inner) ? tvHeap(inner, val.v0) : (inner.kind === TY.StringView ? tvStr(inner, val.v0, val.v1) : tvScalar(inner, val.v1));
+      this.ll.buildStore(this.jsonToDom(un, span), slot);
+      this.ll.buildBr(endBB);
+      this.ll.positionAtEnd(endBB);
+      return this.ll.buildLoad(pt, slot, "js.nd");
+    }
+    if (ty.kind === TY.Array) {
+      const arrNode = this.callRuntime("eris_json_new_array", pt, [], []);
+      const elemTy = innerOf(ty);
+      const len = this.loadU64At(val.v0, ARR_LEN_OFF);
+      const idxSlot = this.entryAlloca(i64t, `jsa.i${this.tmpCounter++}`);
+      this.ll.buildStore(this.ll.constInt(i64t, 0, false), idxSlot);
+      const condBB = this.ll.appendBB(this.currentFn, `jsa.c${this.bbCounter++}`);
+      const bodyBB = this.ll.appendBB(this.currentFn, `jsa.b${this.bbCounter++}`);
+      const endBB = this.ll.appendBB(this.currentFn, `jsa.e${this.bbCounter++}`);
+      this.ll.buildBr(condBB);
+      this.ll.positionAtEnd(condBB);
+      const i = this.ll.buildLoad(i64t, idxSlot, "i");
+      this.ll.buildCondBr(this.ll.buildICmp(ICMP_SLT, i, len, "jsa.lt"), bodyBB, endBB);
+      this.ll.positionAtEnd(bodyBB);
+      const ep = this.arrayElemPtr(val.v0, i, elemTy);
+      const el = this.loadElementAt(elemTy, ep, false, span);
+      const child = this.jsonToDom(el, span);
+      this.callRuntime("eris_json_push", null, [pt, pt], [arrNode, child]);
+      this.callRelease(child);
+      this.ll.buildStore(this.ll.buildAdd(i, this.ll.constInt(i64t, 1, false), "i1"), idxSlot);
+      this.ll.buildBr(condBB);
+      this.ll.positionAtEnd(endBB);
+      return arrNode;
+    }
+    if (ty.kind === TY.Tuple) {
+      const arrNode = this.callRuntime("eris_json_new_array", pt, [], []);
+      let curOff = STRUCT_FIELDS_OFF;
+      for (let i = 0; i < ty.items.length; i++) {
+        const it = ty.items[i];
+        const lts = this.leafTypes(it);
+        const p = this.gepBytes(val.v0, curOff, "jt.p");
+        let iv: TVal = tvVoid(it);
+        if (lts.length === 2) {
+          const l0 = this.ll.buildLoad(lts[0], p, "jt.v0");
+          const l1 = this.ll.buildLoad(lts[1], this.gepBytes(p, 8, "jt.p1"), "jt.v1");
+          iv = it.kind === TY.StringView ? tvStr(it, l0, l1) : tvPair(it, l0, l1);
+        } else {
+          const l0 = this.ll.buildLoad(lts[0], p, "jt.v");
+          iv = isHeapOrNullableHeap(it) ? tvHeap(it, l0) : tvScalar(it, l0);
+        }
+        const child = this.jsonToDom(iv, span);
+        this.callRuntime("eris_json_push", null, [pt, pt], [arrNode, child]);
+        this.callRelease(child);
+        curOff += lts.length * 8;
+      }
+      return arrNode;
+    }
+    if (ty.kind === TY.Map) {
+      const objNode = this.callRuntime("eris_json_new_object", pt, [], []);
+      const kTy = keyOf(ty);
+      const vTy = innerOf(ty);
+      const len = this.loadU64At(val.v0, MAP_LEN_OFF);
+      const idxSlot = this.entryAlloca(i64t, `jsm.i${this.tmpCounter++}`);
+      this.ll.buildStore(this.ll.constInt(i64t, 0, false), idxSlot);
+      const kBuf = this.entryAlloca(this.ll.arrayTy(i8t, this.elemSize(kTy)), `jsm.k${this.tmpCounter++}`);
+      const vBuf = this.entryAlloca(this.ll.arrayTy(i8t, this.elemSize(vTy)), `jsm.v${this.tmpCounter++}`);
+      const condBB = this.ll.appendBB(this.currentFn, `jsm.c${this.bbCounter++}`);
+      const bodyBB = this.ll.appendBB(this.currentFn, `jsm.b${this.bbCounter++}`);
+      const endBB = this.ll.appendBB(this.currentFn, `jsm.e${this.bbCounter++}`);
+      this.ll.buildBr(condBB);
+      this.ll.positionAtEnd(condBB);
+      const i = this.ll.buildLoad(i64t, idxSlot, "i");
+      this.ll.buildCondBr(this.ll.buildICmp(ICMP_SLT, i, len, "jsm.lt"), bodyBB, endBB);
+      this.ll.positionAtEnd(bodyBB);
+      const ok = this.callRuntime("eris_map_entry_at", i8t, [pt, i64t, pt, pt], [val.v0, i, kBuf, vBuf]);
+      const stepBB = this.ll.appendBB(this.currentFn, `jsm.st${this.bbCounter++}`);
+      const incBB = this.ll.appendBB(this.currentFn, `jsm.in${this.bbCounter++}`);
+      this.ll.buildCondBr(this.ll.buildICmp(ICMP_NE, ok, this.ll.constInt(i8t, 0, false), "ok"), stepBB, incBB);
+      this.ll.positionAtEnd(stepBB);
+      const kObj = this.ll.buildLoad(pt, kBuf, "k");
+      const [kp, kl] = this.strBytes(tvHeap(kTy, kObj), span);
+      const vEl = this.loadElementAt(vTy, vBuf, false, span);
+      const child = this.jsonToDom(vEl, span);
+      this.callRuntime("eris_json_set", null, [pt, pt, i64t, pt], [objNode, kp, kl, child]);
+      this.callRelease(child);
+      this.callRelease(kObj);
+      if (isHeapOrNullableHeap(vTy)) {
+        this.callRelease(vEl.v0);
+      }
+      this.ll.buildBr(incBB);
+      this.ll.positionAtEnd(incBB);
+      this.ll.buildStore(this.ll.buildAdd(i, this.ll.constInt(i64t, 1, false), "i1"), idxSlot);
+      this.ll.buildBr(condBB);
+      this.ll.positionAtEnd(endBB);
+      return objNode;
+    }
+    if (ty.kind === TY.Set) {
+      const arrNode = this.callRuntime("eris_json_new_array", pt, [], []);
+      const kTy = innerOf(ty);
+      const len = this.loadU64At(val.v0, MAP_LEN_OFF);
+      const idxSlot = this.entryAlloca(i64t, `jss.i${this.tmpCounter++}`);
+      this.ll.buildStore(this.ll.constInt(i64t, 0, false), idxSlot);
+      const kBuf = this.entryAlloca(this.ll.arrayTy(i8t, this.elemSize(kTy)), `jss.k${this.tmpCounter++}`);
+      const condBB = this.ll.appendBB(this.currentFn, `jss.c${this.bbCounter++}`);
+      const bodyBB = this.ll.appendBB(this.currentFn, `jss.b${this.bbCounter++}`);
+      const endBB = this.ll.appendBB(this.currentFn, `jss.e${this.bbCounter++}`);
+      this.ll.buildBr(condBB);
+      this.ll.positionAtEnd(condBB);
+      const i = this.ll.buildLoad(i64t, idxSlot, "i");
+      this.ll.buildCondBr(this.ll.buildICmp(ICMP_SLT, i, len, "jss.lt"), bodyBB, endBB);
+      this.ll.positionAtEnd(bodyBB);
+      const ok = this.callRuntime("eris_map_entry_at", i8t, [pt, i64t, pt, pt], [val.v0, i, kBuf, this.ll.constNull(pt)]);
+      const stepBB = this.ll.appendBB(this.currentFn, `jss.st${this.bbCounter++}`);
+      const incBB = this.ll.appendBB(this.currentFn, `jss.in${this.bbCounter++}`);
+      this.ll.buildCondBr(this.ll.buildICmp(ICMP_NE, ok, this.ll.constInt(i8t, 0, false), "ok"), stepBB, incBB);
+      this.ll.positionAtEnd(stepBB);
+      const kEl = this.loadElementAt(kTy, kBuf, false, span);
+      const child = this.jsonToDom(kEl, span);
+      this.callRuntime("eris_json_push", null, [pt, pt], [arrNode, child]);
+      this.callRelease(child);
+      if (isHeapOrNullableHeap(kTy)) {
+        this.callRelease(kEl.v0);
+      }
+      this.ll.buildBr(incBB);
+      this.ll.positionAtEnd(incBB);
+      this.ll.buildStore(this.ll.buildAdd(i, this.ll.constInt(i64t, 1, false), "i1"), idxSlot);
+      this.ll.buildBr(condBB);
+      this.ll.positionAtEnd(endBB);
+      return arrNode;
+    }
+    if (ty.kind === TY.Object || ty.kind === TY.Named) {
+      const objNode = this.callRuntime("eris_json_new_object", pt, [], []);
+      const cl = ty.kind === TY.Object ? this.ensureObjectLayout(ty, span) : this.ensureClassLayout(ty.name, span);
+      for (const fl of cl.fields) {
+        const lts = this.leafTypes(fl.ty);
+        const p = this.gepBytes(val.v0, fl.offset, "jso.p");
+        let fv: TVal = tvVoid(fl.ty);
+        if (lts.length === 2) {
+          const l0 = this.ll.buildLoad(lts[0], p, "jso.v0");
+          const l1 = this.ll.buildLoad(lts[1], this.gepBytes(p, 8, "jso.p1"), "jso.v1");
+          fv = fl.ty.kind === TY.StringView ? tvStr(fl.ty, l0, l1) : tvPair(fl.ty, l0, l1);
+        } else {
+          const l0 = this.ll.buildLoad(lts[0], p, "jso.v");
+          fv = isHeapOrNullableHeap(fl.ty) ? tvHeap(fl.ty, l0) : tvScalar(fl.ty, l0);
+        }
+        const child = this.jsonToDom(fv, span);
+        const [kp, kl] = this.stringLiteralBytes(fl.name);
+        this.callRuntime("eris_json_set", null, [pt, pt, i64t, pt], [objNode, kp, kl, child]);
+        this.callRelease(child);
+      }
+      return objNode;
+    }
+
+    throw failCG(span, `Stage 5a JSON.stringify unsupported type: ${typeToString(ty)}`);
   }
 
   // ---- Async / Promise helpers ----
@@ -5688,6 +6201,27 @@ class Codegen {
         const l1 = this.ll.buildExtractValue(res, 1, "ve1");
         if (minfo.retTy.kind === TY.StringView) { return tvStr(minfo.retTy, l0, l1); }
         return tvPair(minfo.retTy, l0, l1);
+      }
+      case OP.JsonCall: {
+        const pt = this.ll.ptrTy();
+        const i64t = this.ll.i64Ty();
+        const m = op.s1;
+        if (m === "parse") {
+          const text = this.loadRawSlot(this.wLocals[op.plainArgs[0]]);
+          const [ptr, len] = this.strBytes(text, span);
+          const root = this.callRuntime("eris_json_parse", pt, [pt, i64t], [ptr, len]);
+          const res = this.jsonFromDom(root, dstTy, span);
+          this.callRelease(root);
+          return res;
+        }
+        if (m === "stringify") {
+          const val = this.loadRawSlot(this.wLocals[op.plainArgs[0]]);
+          const root = this.jsonToDom(val, span);
+          const s = this.callRuntime("eris_json_stringify", pt, [pt], [root]);
+          this.callRelease(root);
+          return tvHeap(dstTy, s);
+        }
+        throw failCG(span, `Stage 5a JSON.${m} unsupported`);
       }
       case OP.PromiseCall: {
         const pt = this.ll.ptrTy();
