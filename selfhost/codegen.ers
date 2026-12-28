@@ -2136,6 +2136,35 @@ class Codegen {
   }
 
   emitCallMember(obj: TVal, prop: MirProp, args: MirCallArg[], optional: bool, dstTy: Ty, span: Span): TVal {
+    if (obj.ty.kind === TY.Nullable) {
+      const inner = innerOf(obj.ty);
+      const outTy = dstTy;
+      const present = this.nullablePresent(obj, span);
+      const someBB = this.ll.appendBB(this.currentFn, `oc.s${this.bbCounter++}`);
+      const noneBB = this.ll.appendBB(this.currentFn, `oc.n${this.bbCounter++}`);
+      const endBB = this.ll.appendBB(this.currentFn, `oc.e${this.bbCounter++}`);
+      const hasRes = outTy.kind !== TY.Void;
+      const resSlot: VarSlot? = hasRes ? this.makeVarSlots(outTy, `oc.r${this.tmpCounter++}`, null) : null;
+      this.ll.buildCondBr(present, someBB, noneBB);
+      this.ll.positionAtEnd(someBB);
+      const innerDst = outTy.kind === TY.Nullable ? innerOf(outTy) : outTy;
+      const res = this.emitCallMember(this.unwrapNullable(obj, inner), prop, args, false, innerDst, span);
+      if (resSlot !== null) {
+        const w = outTy.kind === TY.Nullable && res.ty.kind !== TY.Nullable ? this.wrapNullable(res, outTy) : this.convert(res, outTy, span);
+        this.storeRawSlot(resSlot, w);
+      }
+      this.ll.buildBr(endBB);
+      this.ll.positionAtEnd(noneBB);
+      if (resSlot !== null) {
+        this.storeRawSlot(resSlot, this.zeroVal(outTy));
+      }
+      this.ll.buildBr(endBB);
+      this.ll.positionAtEnd(endBB);
+      if (resSlot !== null) {
+        return this.loadRawSlot(resSlot);
+      }
+      return tvVoid(tySimple(TY.Void));
+    }
     if (prop.kind !== PRK.Named) {
       throw failCG(span, "Stage 5a computed call_member unsupported");
     }
@@ -2860,6 +2889,43 @@ class Codegen {
           const i64t = this.ll.i64Ty();
           const pt = this.ll.ptrTy();
           return tvScalar(tySimple(TY.Int64), this.callRuntime("eris_str_len_chars", i64t, [pt, i64t], [sptr, slen]));
+        }
+        if (obj.ty.kind === TY.Nullable) {
+          const inner = innerOf(obj.ty);
+          const present = this.nullablePresent(obj, span);
+          const someBB = this.ll.appendBB(this.currentFn, `om.s${this.bbCounter++}`);
+          const noneBB = this.ll.appendBB(this.currentFn, `om.n${this.bbCounter++}`);
+          const endBB = this.ll.appendBB(this.currentFn, `om.e${this.bbCounter++}`);
+          const resSlot = this.makeVarSlots(dstTy, `om.r${this.tmpCounter++}`, null);
+          this.ll.buildCondBr(present, someBB, noneBB);
+          this.ll.positionAtEnd(someBB);
+          const u = this.unwrapNullable(obj, inner);
+          let val = this.zeroVal(dstTy);
+          if (u.ty.kind === TY.Named) {
+            const fl = this.fieldLayout(u.ty.name, prop.name, span);
+            const p = this.gepBytes(u.v0, fl.offset, "fld");
+            const lts = this.leafTypes(fl.ty);
+            const rawV = this.ll.buildLoad(lts[0], p, "fval");
+            const fv = isHeapOrNullableHeap(fl.ty) ? tvHeap(fl.ty, rawV) : tvScalar(fl.ty, rawV);
+            this.retainVal(fv);
+            val = dstTy.kind === TY.Nullable && fv.ty.kind !== TY.Nullable ? this.wrapNullable(fv, dstTy) : this.convert(fv, dstTy, span);
+          } else if (isStringy(u.ty) && prop.name === "length") {
+            const [sptr, slen] = this.strBytes(u, span);
+            const lenV = tvScalar(tySimple(TY.Int64), this.callRuntime("eris_str_len_chars", this.ll.i64Ty(), [this.ll.ptrTy(), this.ll.i64Ty()], [sptr, slen]));
+            val = dstTy.kind === TY.Nullable ? this.wrapNullable(lenV, dstTy) : this.convert(lenV, dstTy, span);
+          } else if (u.ty.kind === TY.Array && prop.name === "length") {
+            const lenV = tvScalar(tySimple(TY.Int64), this.loadU64At(u.v0, ARR_LEN_OFF));
+            val = dstTy.kind === TY.Nullable ? this.wrapNullable(lenV, dstTy) : this.convert(lenV, dstTy, span);
+          } else {
+            throw failCG(span, `Stage 5a optional member_get unsupported for ${typeToString(u.ty)}.${prop.name}`);
+          }
+          this.storeRawSlot(resSlot, val);
+          this.ll.buildBr(endBB);
+          this.ll.positionAtEnd(noneBB);
+          this.storeRawSlot(resSlot, this.zeroVal(dstTy));
+          this.ll.buildBr(endBB);
+          this.ll.positionAtEnd(endBB);
+          return this.loadRawSlot(resSlot);
         }
         if (obj.ty.kind === TY.Array && prop.name === "length") {
           return tvScalar(tySimple(TY.Int64), this.loadU64At(obj.v0, ARR_LEN_OFF));
