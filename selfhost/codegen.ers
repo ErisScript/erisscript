@@ -2987,6 +2987,7 @@ class Codegen {
       let firstParam = 0;
       if (body.prefix === BP.Env) {
         const envPtr = this.ll.getParam(info.llvmFn, lpIdx++);
+        this.callRuntime("eris_mark_shared", null, [pt], [envPtr]);
         for (let c = 0; c < body.captureCount; c++) {
           const loc = body.locals[c];
           let locTy: Ty = loc.ty;
@@ -3012,6 +3013,7 @@ class Codegen {
         let locTy: Ty = loc.ty;
         if (this.wHasTypeSubst) { locTy = substTypeMap(loc.ty, this.wTypeSubst); }
         const thisVal = this.ll.getParam(info.llvmFn, lpIdx++);
+        this.callRuntime("eris_mark_shared", null, [pt], [thisVal]);
         this.ll.buildStore(thisVal, this.gepBytes(frame, localOffs[thisId], `fp.this`));
         if (isHeapOwning(locTy)) {
           this.callRetain(thisVal);
@@ -3030,6 +3032,7 @@ class Codegen {
           if (lts.length === 1) {
             const p0 = this.ll.getParam(info.llvmFn, lpIdx++);
             if (isHeapOwning(locTy) || (locTy.kind === TY.Nullable && isHeapOwning(innerOf(locTy)))) {
+              this.callRuntime("eris_mark_shared", null, [pt], [p0]);
               this.callRetain(p0);
             }
             this.ll.buildStore(p0, this.gepBytes(cellObj, STRUCT_FIELDS_OFF, "cf0"));
@@ -3043,6 +3046,7 @@ class Codegen {
           for (let li = 0; li < lts.length; li++) {
             const pv = this.ll.getParam(info.llvmFn, lpIdx++);
             if (li === 0 && (isHeapOwning(locTy) || (locTy.kind === TY.Nullable && isHeapOwning(innerOf(locTy))))) {
+              this.callRuntime("eris_mark_shared", null, [pt], [pv]);
               this.callRetain(pv);
             }
             this.ll.buildStore(pv, this.gepBytes(frame, localOffs[localId] + li * 8, `fp${localId}_${li}`));
@@ -3330,14 +3334,43 @@ class Codegen {
         this.ll.buildStore(ok, okSlot.slots[0]);
         break;
       }
-      case MSK.GuardObj:
-      case MSK.GuardCell:
-      case MSK.GuardGlobal:
-      case MSK.GuardStatic:
+      case MSK.GuardObj: {
+        const pt = this.ll.ptrTy();
+        const v = this.loadRawSlot(this.wLocals[k.local]);
+        this.callRuntime("eris_op_lock", null, [pt], [v.v0]);
+        break;
+      }
+      case MSK.GuardCell: {
+        const pt = this.ll.ptrTy();
+        const cObj = this.ll.buildLoad(pt, this.wLocals[k.local].slots[0], "gc");
+        this.callRuntime("eris_op_lock", null, [pt], [cObj]);
+        break;
+      }
+      case MSK.GuardGlobal: {
+        const i64t = this.ll.i64Ty();
+        const bs = this.encoder.encode(k.name);
+        let h = 5381;
+        for (let hi = 0; hi < bs.length; hi++) {
+          h = ((h * 33) + bs[hi]) & 0x7fffffff;
+        }
+        this.callRuntime("eris_area_lock", null, [i64t], [this.ll.constInt(i64t, h, false)]);
+        break;
+      }
+      case MSK.GuardStatic: {
+        const i64t = this.ll.i64Ty();
+        const bs = this.encoder.encode(`${k.cls}::${k.name}`);
+        let h = 5381;
+        for (let hi = 0; hi < bs.length; hi++) {
+          h = ((h * 33) + bs[hi]) & 0x7fffffff;
+        }
+        this.callRuntime("eris_area_lock", null, [i64t], [this.ll.constInt(i64t, h, false)]);
+        break;
+      }
       case MSK.HandlerPop:
         this.callRuntime("eris_exc_pop", null, [], []);
         break;
       case MSK.Unguard:
+        this.callRuntime("eris_op_unlock", null, [], []);
         break;
       default:
         throw failCG(st.span, `Stage 5a stmt kind unsupported: ${k.kind}`);
@@ -4854,7 +4887,11 @@ class Codegen {
       case OP.LoadGlobal: {
         const g = this.globals.get(op.s1);
         if (g === null) { throw failCG(span, `unknown global ${op.s1}`); }
-        return this.loadCopySlot(g);
+        const v = this.loadCopySlot(g);
+        if (this.wPollFrame !== null && isHeapOrNullableHeap(v.ty)) {
+          this.callRuntime("eris_mark_shared", null, [this.ll.ptrTy()], [v.v0]);
+        }
+        return v;
       }
       case OP.RawLoadGlobal: {
         const g = this.globals.get(op.s1);
@@ -5407,7 +5444,11 @@ class Codegen {
       }
       case OP.LoadStaticField: {
         const slot = this.ensureStaticSlot(op.s1, op.s2, dstTy);
-        return this.loadCopySlot(slot);
+        const v = this.loadCopySlot(slot);
+        if (this.wPollFrame !== null && isHeapOrNullableHeap(v.ty)) {
+          this.callRuntime("eris_mark_shared", null, [this.ll.ptrTy()], [v.v0]);
+        }
+        return v;
       }
       case OP.CallStatic: {
         this.ensureClassLayout(op.s1, span);
