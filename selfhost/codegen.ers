@@ -909,7 +909,7 @@ class Codegen {
   }
 
   storeOwnedSlot(v: VarSlot, val: TVal): void {
-    if (isHeapOwning(v.ty)) {
+    if (isHeapOwning(v.ty) || (v.ty.kind === TY.Nullable && isHeapOwning(innerOf(v.ty)))) {
       const old = this.loadRawSlot(v);
       this.storeRawSlot(v, val);
       this.releaseVal(old);
@@ -1372,6 +1372,65 @@ class Codegen {
     if (val.ty.kind === TY.Function) {
       return tvHeap(tySimple(TY.String), this.stringLiteral("function"));
     }
+    if (val.ty.kind === TY.Nullable) {
+      const i64t = this.ll.i64Ty();
+      const inner = innerOf(val.ty);
+      const present = this.nullablePresent(val, span);
+      const resSlot = this.entryAlloca(pt, "nts.r");
+      const nullBB = this.ll.appendBB(this.currentFn, `nts.null${this.bbCounter++}`);
+      const someBB = this.ll.appendBB(this.currentFn, `nts.some${this.bbCounter++}`);
+      const endBB = this.ll.appendBB(this.currentFn, `nts.end${this.bbCounter++}`);
+      this.ll.buildCondBr(present, someBB, nullBB);
+      this.ll.positionAtEnd(nullBB);
+      const nullStr = this.stringLiteral("null");
+      this.callRetain(nullStr);
+      this.ll.buildStore(nullStr, resSlot);
+      this.ll.buildBr(endBB);
+      this.ll.positionAtEnd(someBB);
+      const un = this.unwrapNullable(val, inner);
+      const uv = this.emitToString(un, span);
+      this.ll.buildStore(uv.v0, resSlot);
+      this.ll.buildBr(endBB);
+      this.ll.positionAtEnd(endBB);
+      return tvHeap(tySimple(TY.String), this.ll.buildLoad(pt, resSlot, "nts.v"));
+    }
+    if (val.ty.kind === TY.Tuple) {
+      const i64t = this.ll.i64Ty();
+      const items = val.ty.items;
+      let acc = this.stringLiteral("");
+      this.callRetain(acc);
+      for (let i = 0; i < items.length; i++) {
+        const ft = items[i];
+        const lts = this.leafTypes(ft);
+        const p = this.gepBytes(val.v0, STRUCT_FIELDS_OFF + i * 8, "tts.f");
+        let fv: TVal = tvVoid(ft);
+        if (lts.length === 1) {
+          const raw = this.ll.buildLoad(lts[0], p, "tts.v");
+          fv = isHeapOrNullableHeap(ft) ? tvHeap(ft, raw) : tvScalar(ft, raw);
+        } else {
+          const l0 = this.ll.buildLoad(lts[0], p, "tts.v0");
+          const l1 = this.ll.buildLoad(lts[1], this.gepBytes(p, 8, "tts.p1"), "tts.v1");
+          fv = ft.kind === TY.StringView ? tvStr(ft, l0, l1) : tvPair(ft, l0, l1);
+        }
+        const fstr = this.emitToString(fv, span);
+        if (i === 0) {
+          this.callRelease(acc);
+          acc = fstr.v0;
+        } else {
+          const ab = this.strBytes(tvHeap(tySimple(TY.String), acc), span);
+          const sep = this.strBytes(tvHeap(tySimple(TY.String), this.stringLiteral(",")), span);
+          const withSep = this.callRuntime("eris_str_concat", pt, [pt, i64t, pt, i64t], [ab[0], ab[1], sep[0], sep[1]]);
+          this.callRelease(acc);
+          const wb = this.strBytes(tvHeap(tySimple(TY.String), withSep), span);
+          const fb = this.strBytes(fstr, span);
+          const next = this.callRuntime("eris_str_concat", pt, [pt, i64t, pt, i64t], [wb[0], wb[1], fb[0], fb[1]]);
+          this.callRelease(withSep);
+          this.callRelease(fstr.v0);
+          acc = next;
+        }
+      }
+      return tvHeap(tySimple(TY.String), acc);
+    }
     throw failCG(span, `Stage 5a toString unsupported for ${typeToString(val.ty)}`);
   }
 
@@ -1481,6 +1540,31 @@ class Codegen {
       this.callRuntime("eris_print_str", null, [pt, i64t], [rb, rl]);
       this.ll.buildBr(endBB);
       this.ll.positionAtEnd(endBB);
+      return;
+    }
+    if (val.ty.kind === TY.Object) {
+      const [lb, ll] = this.stringLiteralBytes("{ ");
+      const [rb, rl] = this.stringLiteralBytes(" }");
+      const [cb, cl] = this.stringLiteralBytes(", ");
+      const [col, coll] = this.stringLiteralBytes(": ");
+      this.callRuntime("eris_print_str", null, [pt, i64t], [lb, ll]);
+      const flds = val.ty.fields;
+      for (let i = 0; i < flds.length; i++) {
+        if (i > 0) {
+          this.callRuntime("eris_print_str", null, [pt, i64t], [cb, cl]);
+        }
+        const f = flds[i];
+        const [kb, kl] = this.stringLiteralBytes(f.name);
+        this.callRuntime("eris_print_str", null, [pt, i64t], [kb, kl]);
+        this.callRuntime("eris_print_str", null, [pt, i64t], [col, coll]);
+        const fl = this.fieldLayoutForTy(val.ty, f.name, span);
+        const fp = this.gepBytes(val.v0, fl.offset, "po.f");
+        const lts = this.leafTypes(fl.ty);
+        const raw = this.ll.buildLoad(lts[0], fp, "po.v");
+        const fv = isHeapOrNullableHeap(fl.ty) ? tvHeap(fl.ty, raw) : tvScalar(fl.ty, raw);
+        this.emitConsolePrint(fv, span);
+      }
+      this.callRuntime("eris_print_str", null, [pt, i64t], [rb, rl]);
       return;
     }
     throw failCG(span, `Stage 5a console.print unsupported for ${typeToString(val.ty)}`);
@@ -3239,7 +3323,11 @@ class Codegen {
       case OP.AdjustStatic: {
         const src = this.loadRawSlot(this.wLocals[op.a]);
         const target = op.ty ?? dstTy;
-        return this.convert(src, target, span);
+        const res = this.convert(src, target, span);
+        if (res.kind === VK.Heap && src.kind === VK.Heap && res.v0 === src.v0 && src.ty.kind !== TY.StrLit) {
+          this.retainVal(res);
+        }
+        return res;
       }
       case OP.NullablePresent: {
         const src = this.loadRawSlot(this.wLocals[op.a]);
