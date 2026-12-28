@@ -2081,6 +2081,7 @@ class Codegen {
     }
 
     for (let i = 0; i < body.blocks.length; i++) {
+      this.wCurBlockIdx = i;
       const blk = body.blocks[i];
       this.ll.positionAtEnd(this.wBlocks[i]);
       for (const st of blk.stmts) {
@@ -2435,7 +2436,11 @@ class Codegen {
     const big = this.ll.buildICmp(ICMP_SGE, idx, len, "idx.big");
     const oob = this.ll.buildOr(neg, big, "idx.oob");
     const ok = this.ll.buildICmp(ICMP_EQ, oob, this.ll.constInt(this.ll.i1Ty(), 0, false), "idx.ok");
-    this.panicUnless(ok, () => { this.callPanicMsg("index out of bounds", span); });
+    this.panicUnless(ok, () => {
+      const [mp, ml] = this.stringLiteralBytes("index out of bounds");
+      this.callRuntime("eris_throw_error", null, [this.ll.ptrTy(), this.ll.i64Ty()], [mp, ml]);
+      this.ll.buildUnreachable();
+    });
   }
 
   storeElementAt(elemTy: Ty, elemPtr: ptr<void>, val: TVal, releaseOld: bool, span: Span): void {
@@ -3211,6 +3216,74 @@ class Codegen {
         const l1 = this.ll.buildExtractValue(res, 1, "e1");
         if (minfo.retTy.kind === TY.StringView) { return tvStr(minfo.retTy, l0, l1); }
         return tvPair(minfo.retTy, l0, l1);
+      }
+    }
+    if (obj.ty.kind === TY.Named) {
+      const cands: FnInfo[] = [];
+      const candCids: int[] = [];
+      for (const mc of this.mir.classes) {
+        const minfo = this.findMethodFn(mc.name, name, span);
+        if (minfo !== null) {
+          const cl = this.ensureClassLayout(mc.name, span);
+          cands.push(minfo);
+          candCids.push(cl.classId);
+        }
+      }
+      if (cands.length > 0) {
+        const retTy = dstTy.kind !== TY.Void ? dstTy : cands[0].retTy;
+        const resSlot = retTy.kind !== TY.Void ? this.makeVarSlots(retTy, `idisp${this.tmpCounter++}`, null) : null;
+        const cidVal = this.callRuntime("eris_struct_class_id", i64t, [pt], [obj.v0]);
+        const endBB = this.ll.appendBB(this.currentFn, `idisp.e${this.bbCounter++}`);
+        for (let ci = 0; ci < cands.length; ci++) {
+          const minfo = cands[ci];
+          const hitBB = this.ll.appendBB(this.currentFn, `idisp.h${this.bbCounter++}`);
+          const nextBB = this.ll.appendBB(this.currentFn, `idisp.n${this.bbCounter++}`);
+          const eq = this.ll.buildICmp(ICMP_EQ, cidVal, this.ll.constInt(i64t, candCids[ci], false), "idisp.eq");
+          this.ll.buildCondBr(eq, hitBB, nextBB);
+          this.ll.positionAtEnd(hitBB);
+          const llvmArgs: ptr<void>[] = [obj.v0];
+          for (let i = 0; i < args.length; i++) {
+            const val = this.loadRawSlot(this.wLocals[args[i].local]);
+            const pTy = i + 1 < minfo.paramTys.length ? minfo.paramTys[i + 1] : val.ty;
+            const conv = this.convert(val, pTy, span);
+            for (const leaf of valLeaves(conv)) { llvmArgs.push(leaf); }
+          }
+          for (let i = args.length + 1; i < minfo.paramTys.length; i++) {
+            const defBody = i < minfo.paramDefaults.length ? minfo.paramDefaults[i] : -1;
+            if (defBody >= 0) {
+              const dv = this.evalDefaultBody(defBody, minfo.paramTys[i], span);
+              for (const leaf of valLeaves(dv)) { llvmArgs.push(leaf); }
+            } else {
+              const zv = this.zeroVal(minfo.paramTys[i]);
+              for (const leaf of valLeaves(zv)) { llvmArgs.push(leaf); }
+            }
+          }
+          this.framePush(minfo.name, span);
+          const rname = minfo.retTy.kind === TY.Void ? "" : `icm${this.tmpCounter++}`;
+          const res = this.ll.buildCall(minfo.fnTy, minfo.llvmFn, llvmArgs, rname);
+          this.framePop();
+          if (resSlot !== null && minfo.retTy.kind !== TY.Void) {
+            const lts = this.leafTypes(minfo.retTy);
+            let tv: TVal = tvVoid(minfo.retTy);
+            if (lts.length === 1) {
+              tv = isHeapOrNullableHeap(minfo.retTy) ? tvHeap(minfo.retTy, res) : tvScalar(minfo.retTy, res);
+            } else if (lts.length === 2) {
+              const l0 = this.ll.buildExtractValue(res, 0, "ie0");
+              const l1 = this.ll.buildExtractValue(res, 1, "ie1");
+              tv = minfo.retTy.kind === TY.StringView ? tvStr(minfo.retTy, l0, l1) : tvPair(minfo.retTy, l0, l1);
+            }
+            const convR = this.convert(tv, retTy, span);
+            this.storeRawSlot(resSlot, convR);
+          }
+          this.ll.buildBr(endBB);
+          this.ll.positionAtEnd(nextBB);
+        }
+        this.ll.buildBr(endBB);
+        this.ll.positionAtEnd(endBB);
+        if (resSlot !== null) {
+          return this.loadRawSlot(resSlot);
+        }
+        return tvVoid(tySimple(TY.Void));
       }
     }
     throw failCG(span, `Stage 5a call_member unsupported for ${typeToString(obj.ty)}.${name}`);
@@ -4013,6 +4086,44 @@ class Codegen {
         const pt = this.ll.ptrTy();
         const i64t = this.ll.i64Ty();
         return tvHeap(tySimple(TY.Error), this.callRuntime("eris_error_new", pt, [pt, i64t], [mp, ml]));
+      }
+      case OP.InstanceOf: {
+        const obj = this.loadRawSlot(this.wLocals[op.a]);
+        const target = op.s1;
+        const pt = this.ll.ptrTy();
+        const i64t = this.ll.i64Ty();
+        const i8t = this.ll.i8Ty();
+        const i1t = this.ll.i1Ty();
+        const cidVal = this.callRuntime("eris_struct_class_id", i64t, [pt], [obj.v0]);
+        let matched = this.ll.constInt(i1t, 0, false);
+        for (const mc of this.mir.classes) {
+          let cur: string = mc.name;
+          let isSub = false;
+          for (let depth = 0; depth < 32; depth++) {
+            if (cur === target) {
+              isSub = true;
+              break;
+            }
+            let decl: MirClass? = null;
+            for (const c of this.mir.classes) {
+              if (c.name === cur) { decl = c; break; }
+            }
+            if (decl === null || decl.extendsTy === null) {
+              break;
+            }
+            const extTy = this.resolveTe(decl.extendsTy);
+            if (extTy.kind !== TY.Named) {
+              break;
+            }
+            cur = extTy.name;
+          }
+          if (isSub) {
+            const cl = this.ensureClassLayout(mc.name, span);
+            const eq = this.ll.buildICmp(ICMP_EQ, cidVal, this.ll.constInt(i64t, cl.classId, false), "io.eq");
+            matched = this.ll.buildOr(matched, eq, "io.or");
+          }
+        }
+        return tvScalar(tySimple(TY.Bool), this.ll.buildZExt(matched, i8t, "io.b"));
       }
       case OP.CatchValue: {
         const pt = this.ll.ptrTy();
