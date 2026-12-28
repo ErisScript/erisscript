@@ -3317,7 +3317,16 @@ class Codegen {
       }
       case MSK.DeclareLocal: {
         const slot = this.wLocals[k.local];
-        this.storeRawSlot(slot, this.zeroVal(slot.ty));
+        if (slot.isCell) {
+          const pt = this.ll.ptrTy();
+          const oldCell = this.ll.buildLoad(pt, slot.slots[0], "dc.old");
+          const descG = this.makeCellDesc(slot.ty);
+          const cellObj = this.callRuntime("eris_struct_new", pt, [pt], [descG]);
+          this.ll.buildStore(cellObj, slot.slots[0]);
+          this.callRelease(oldCell);
+        } else {
+          this.storeRawSlot(slot, this.zeroVal(slot.ty));
+        }
         break;
       }
       case MSK.StrCharIterNext: {
