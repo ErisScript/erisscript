@@ -1043,10 +1043,10 @@ class Codegen {
       return tvScalar(target, this.ll.buildZExt(val.v0, this.ll.i32Ty(), "zext"));
     }
     // Literal union -> member (string/bool/int literal already has same repr as base)
-    if (target.kind === TY.Union && (val.ty.kind === TY.StrLit || val.ty.kind === TY.String || isInt(val.ty) || val.ty.kind === TY.BoolLit)) {
+    if (target.kind === TY.Union && (val.ty.kind === TY.StrLit || val.ty.kind === TY.String || val.ty.kind === TY.Object || val.ty.kind === TY.Named || isInt(val.ty) || val.ty.kind === TY.BoolLit)) {
       return new TVal(target, val.kind, val.v0, val.v1);
     }
-    if (val.ty.kind === TY.Union && (target.kind === TY.String || target.kind === TY.StrLit)) {
+    if (val.ty.kind === TY.Union && (target.kind === TY.String || target.kind === TY.StrLit || target.kind === TY.Object || target.kind === TY.Named || target.kind === TY.Union)) {
       return tvHeap(target, val.v0);
     }
     if (val.ty.kind === TY.Union && (isInt(target) || target.kind === TY.Bool)) {
@@ -1157,7 +1157,7 @@ class Codegen {
       return tvHeap(tySimple(TY.String), this.callRuntime("eris_str_concat", pt, [pt, i64t, pt, i64t], [lb[0], lb[1], rb[0], rb[1]]));
     }
     // String concatenation / comparison
-    if (isStringy(lRaw.ty) && isStringy(rRaw.ty)) {
+    if ((isStringy(lRaw.ty) || lRaw.ty.kind === TY.Union) && (isStringy(rRaw.ty) || rRaw.ty.kind === TY.Union) && (isStringy(lRaw.ty) || isStringy(rRaw.ty))) {
       const lb = this.strBytes(lRaw, span);
       const rb = this.strBytes(rRaw, span);
       const pt = this.ll.ptrTy();
@@ -1357,6 +1357,9 @@ class Codegen {
     if (val.ty.kind === TY.Null) {
       return tvHeap(tySimple(TY.String), this.stringLiteral("null"));
     }
+    if (val.ty.kind === TY.Union) {
+      return val;
+    }
     if (val.ty.kind === TY.Object || val.ty.kind === TY.Named) {
       return tvHeap(tySimple(TY.String), this.stringLiteral("[object Object]"));
     }
@@ -1379,7 +1382,7 @@ class Codegen {
     const i32t = this.ll.i32Ty();
     const i128t = this.ll.i128Ty();
     const f64t = this.ll.f64Ty();
-    if (val.ty.kind === TY.String || val.ty.kind === TY.StrLit || val.ty.kind === TY.StringView) {
+    if (val.ty.kind === TY.String || val.ty.kind === TY.StrLit || val.ty.kind === TY.StringView || val.ty.kind === TY.Union) {
       const sb = this.strBytes(val, span);
       this.callRuntime("eris_print_str", null, [pt, i64t], [sb[0], sb[1]]);
       return;
@@ -4135,6 +4138,41 @@ class Codegen {
         }
         if (obj.ty.kind === TY.Array && prop.name === "length") {
           return tvScalar(tySimple(TY.Int64), this.loadU64At(obj.v0, ARR_LEN_OFF));
+        }
+        if (obj.ty.kind === TY.Union) {
+          const i64t = this.ll.i64Ty();
+          const pt = this.ll.ptrTy();
+          const cid = this.callRuntime("eris_struct_class_id", i64t, [pt], [obj.v0]);
+          const resSlot = this.makeVarSlots(dstTy, `umg.r${this.tmpCounter++}`, null);
+          this.storeRawSlot(resSlot, this.zeroVal(dstTy));
+          const endBB = this.ll.appendBB(this.currentFn, `umg.e${this.bbCounter++}`);
+          for (const m of obj.ty.items) {
+            if (m.kind !== TY.Object) { continue; }
+            const cl = this.ensureObjectLayout(m, span);
+            let found: ClassFieldLayout? = null;
+            for (const f of cl.fields) {
+              if (f.name === prop.name) { found = f; break; }
+            }
+            const fl = found;
+            if (fl === null) { continue; }
+            const hitBB = this.ll.appendBB(this.currentFn, `umg.h${this.bbCounter++}`);
+            const nextBB = this.ll.appendBB(this.currentFn, `umg.n${this.bbCounter++}`);
+            const eq = this.ll.buildICmp(ICMP_EQ, cid, this.ll.constInt(i64t, cl.classId, false), "umg.eq");
+            this.ll.buildCondBr(eq, hitBB, nextBB);
+            this.ll.positionAtEnd(hitBB);
+            const fp = this.gepBytes(obj.v0, fl.offset, "umg.fp");
+            const lts = this.leafTypes(fl.ty);
+            const rawV = this.ll.buildLoad(lts[0], fp, "umg.v");
+            const fv = isHeapOrNullableHeap(fl.ty) ? tvHeap(fl.ty, rawV) : tvScalar(fl.ty, rawV);
+            this.retainVal(fv);
+            const conv = this.convert(fv, dstTy, span);
+            this.storeRawSlot(resSlot, conv);
+            this.ll.buildBr(endBB);
+            this.ll.positionAtEnd(nextBB);
+          }
+          this.ll.buildBr(endBB);
+          this.ll.positionAtEnd(endBB);
+          return this.loadRawSlot(resSlot);
         }
         if (obj.ty.kind === TY.Named || obj.ty.kind === TY.Object) {
           const fl = this.fieldLayoutForTy(obj.ty, prop.name, span);
