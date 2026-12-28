@@ -1,0 +1,42 @@
+diff a/selfhost/cli_main.ers b/selfhost/cli_main.ers	(rejected hunks)
+@@ -43,6 +43,12 @@ function findRuntimeLib(release: bool, isWin: bool): string {
+   if (envRt !== null && envRt.length > 0 && existsSync(envRt)) {
+     return envRt;
+   }
++  const selfRt = isWin
++    ? "selfhost/runtime/build/eris_rt_self.lib"
++    : "selfhost/runtime/build/liberis_rt_self.a";
++  if (existsSync(selfRt)) {
++    return selfRt;
++  }
+   const profiles: string[] = release ? ["release", "debug"] : ["debug", "release"];
+   const names: string[] = isWin
+     ? ["eris_runtime.lib", "liberis_runtime.a"]
+@@ -63,8 +69,25 @@ function findRuntimeLib(release: bool, isWin: bool): string {
+ function linkBinary(objPath: string, rtLib: string, outBin: string, release: bool, linkLibs: string[], linkDirs: string[]): bool {
+   const isWin = platform() === "win32";
+   if (isWin) {
+-    writeStderr("error: Windows native linking via cli_main.ers uses codegen_main.ers helpers\n");
+-    return false;
++    const clangArgs: string[] = [
++      release ? "-O2" : "-O0",
++      objPath,
++      rtLib,
++    ];
++    for (const d of linkDirs) {
++      clangArgs.push(`-L${d}`);
++    }
++    for (const lib of linkLibs) {
++      clangArgs.push(`-l${lib}`);
++    }
++    clangArgs.push("-o");
++    clangArgs.push(outBin);
++    const res = spawnSync("clang", clangArgs);
++    if (res.status !== 0) {
++      writeStderr(`link failed:\n${res.stdout}${res.stderr}\n`);
++      return false;
++    }
++    return true;
+   }
+   const ccArgs: string[] = [
+     release ? "-O2" : "-O0",

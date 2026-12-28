@@ -1,0 +1,42 @@
+diff a/selfhost/llvm.ers b/selfhost/llvm.ers	(rejected hunks)
+@@ -68,6 +68,7 @@ import {
+   LLVMBuildAlloca,
+   LLVMBuildLoad2,
+   LLVMBuildStore,
++  LLVMSetVolatile,
+   LLVMBuildGEP2,
+   LLVMBuildInBoundsGEP2,
+   LLVMBuildAdd,
+@@ -216,6 +217,7 @@ export class Llvm {
+   ctx: ptr<void>;
+   mod: ptr<void>;
+   builder: ptr<void>;
++  volatileMem: bool = false;
+   encoder: TextEncoder = new TextEncoder();
+ 
+   constructor(moduleName: string) {
+@@ -458,10 +460,22 @@ export class Llvm {
+     unsafe { return LLVMBuildAlloca(this.builder, ty, name); }
+   }
+   buildLoad(ty: ptr<void>, p: ptr<void>, name: string): ptr<void> {
+-    unsafe { return LLVMBuildLoad2(this.builder, ty, p, name); }
++    unsafe {
++      const inst = LLVMBuildLoad2(this.builder, ty, p, name);
++      if (this.volatileMem) {
++        LLVMSetVolatile(inst, 1);
++      }
++      return inst;
++    }
+   }
+   buildStore(val: ptr<void>, p: ptr<void>): ptr<void> {
+-    unsafe { return LLVMBuildStore(this.builder, val, p); }
++    unsafe {
++      const inst = LLVMBuildStore(this.builder, val, p);
++      if (this.volatileMem) {
++        LLVMSetVolatile(inst, 1);
++      }
++      return inst;
++    }
+   }
+   buildGEP(ty: ptr<void>, p: ptr<void>, indices: ptr<void>[], name: string): ptr<void> {
+     const arr = allocPtrArr(indices);

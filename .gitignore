@@ -8,3 +8,9 @@ VISION.md
 EXAMPLE-DISCORD.md
 selfhost/runtime/build/
 internal-docs/
+
+*.exe
+*.patch
+*.obj
+*.pdb
+
