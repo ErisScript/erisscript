@@ -324,6 +324,7 @@ class ClassLayout {
   descGlobal: ptr<void>;
   ctorFn: FnInfo?;
   initFn: FnInfo? = null;
+  parentName: string = "";
   ctorBody: int;
   ctorInitBody: int;
   constructor(name: string, classId: int, totalSize: int, fields: ClassFieldLayout[], descGlobal: ptr<void>) {
@@ -1493,13 +1494,15 @@ class Codegen {
     let off = STRUCT_FIELDS_OFF;
     let ctorBody = -1;
     let ctorDeclIdx = -1;
+    let parentName = "";
     if (decl.extendsTy !== null) {
       const pty = this.resolveTe(decl.extendsTy);
       if (pty.kind === TY.Named) {
+        parentName = pty.name;
         const playout = this.ensureClassLayout(pty.name, span);
         for (const pf of playout.fields) {
           fields.push(new ClassFieldLayout(pf.name, pf.ty, pf.offset));
-          if (isHeapOwning(pf.ty)) {
+          if (isHeapOwning(pf.ty) || (pf.ty.kind === TY.Nullable && isHeapOwning(innerOf(pf.ty)))) {
             childOffsets.push(pf.offset);
           }
           if (pf.offset + 8 > off) {
@@ -1513,7 +1516,7 @@ class Codegen {
         const fty = this.resolveTe(m.ty);
         off = alignUp(off, 8);
         fields.push(new ClassFieldLayout(m.name, fty, off));
-        if (isHeapOwning(fty)) {
+        if (isHeapOwning(fty) || (fty.kind === TY.Nullable && isHeapOwning(innerOf(fty)))) {
           childOffsets.push(off);
         }
         off += 8;
@@ -1545,13 +1548,14 @@ class Codegen {
     const layout = new ClassLayout(name, classId, totalSize, fields, descG);
     layout.ctorBody = ctorBody;
     layout.ctorInitBody = decl.ctorInit;
+    layout.parentName = parentName;
     this.classLayouts.set(name, layout);
 
     const selfTy = new Ty(TY.Named);
     selfTy.name = name;
     if (decl.ctorInit >= 0 && ctorDeclIdx < 0) {
       const body = this.mir.bodies[decl.ctorInit];
-      if (body.paramCount === 0 && decl.extendsTy === null) {
+      if (body.paramCount === 0) {
         const iTys: Ty[] = [selfTy];
         const iNames: string[] = ["this"];
         const iFty = this.llvmFnType(iTys, tySimple(TY.Void));
@@ -2853,6 +2857,14 @@ class Codegen {
         const initF = cl.initFn;
         if (initF !== null && ctor === null) {
           this.ll.buildCall(initF.fnTy, initF.llvmFn, [obj], "");
+        } else if (cl.parentName !== "" && ctor === null) {
+          const pcl = this.classLayouts.get(cl.parentName);
+          if (pcl !== null) {
+            const pInit = pcl.initFn;
+            if (pInit !== null) {
+              this.ll.buildCall(pInit.fnTy, pInit.llvmFn, [obj], "");
+            }
+          }
         }
         if (ctor !== null) {
           const llvmArgs: ptr<void>[] = [obj];
@@ -2871,6 +2883,35 @@ class Codegen {
         const ty = new Ty(TY.Named);
         ty.name = op.s1;
         return tvHeap(ty, obj);
+      }
+      case OP.SuperCtor: {
+        const thisVal = this.ll.getParam(this.currentFn, 0);
+        const curTy = this.wLocals[0].ty;
+        const cl = this.classLayouts.get(curTy.name);
+        if (cl !== null && cl.parentName !== "") {
+          const pcl = this.classLayouts.get(cl.parentName);
+          if (pcl !== null) {
+            const pCtor = pcl.ctorFn;
+            const pInit = pcl.initFn;
+            if (pCtor !== null) {
+              const llvmArgs: ptr<void>[] = [thisVal];
+              for (let i = 0; i < op.args.length; i++) {
+                const val = this.loadRawSlot(this.wLocals[op.args[i].local]);
+                const tTy = i + 1 < pCtor.paramTys.length ? pCtor.paramTys[i + 1] : val.ty;
+                const conv = this.convert(val, tTy, span);
+                for (const lf of valLeaves(conv)) {
+                  llvmArgs.push(lf);
+                }
+              }
+              this.framePush(pCtor.name, span);
+              this.ll.buildCall(pCtor.fnTy, pCtor.llvmFn, llvmArgs, "");
+              this.framePop();
+            } else if (pInit !== null) {
+              this.ll.buildCall(pInit.fnTy, pInit.llvmFn, [thisVal], "");
+            }
+          }
+        }
+        return tvVoid(tySimple(TY.Void));
       }
       case OP.ArrayLiteral: {
         if (op.tuple !== null) {
@@ -3142,7 +3183,8 @@ class Codegen {
         const fl = this.fieldLayout(obj.ty.name, op.s1, span);
         const p = this.gepBytes(obj.v0, fl.offset, "fld");
         const conv = this.convert(val, fl.ty, span);
-        if (isHeapOwning(fl.ty)) {
+        if (isHeapOwning(fl.ty) || (fl.ty.kind === TY.Nullable && isHeapOwning(innerOf(fl.ty)))) {
+          this.retainVal(conv);
           const old = this.ll.buildLoad(this.ll.ptrTy(), p, "old");
           this.ll.buildStore(conv.v0, p);
           this.callRelease(old);
