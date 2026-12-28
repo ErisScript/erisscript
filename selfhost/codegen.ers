@@ -2736,6 +2736,74 @@ class Codegen {
         this.ll.positionAtEnd(endBB);
         return this.loadRawSlot(accSlot);
       }
+      if (name === "sort") {
+        // In-place stable insertion sort; mutates and returns the same array.
+        const len = this.loadU64At(obj.v0, ARR_LEN_OFF);
+        const iSlot = this.entryAlloca(i64t, "srt.i");
+        const jSlot = this.entryAlloca(i64t, "srt.j");
+        const keySlot = this.makeVarSlots(et, `srt.k${this.tmpCounter++}`, null);
+        this.ll.buildStore(this.ll.constInt(i64t, 1, false), iSlot);
+        const hasCmp = args.length > 0;
+        const cmpCb = hasCmp ? this.loadRawSlot(this.wLocals[args[0].local]) : tvVoid(tySimple(TY.Void));
+
+        const outerC = this.ll.appendBB(this.currentFn, `srt.oc${this.bbCounter++}`);
+        const outerB = this.ll.appendBB(this.currentFn, `srt.ob${this.bbCounter++}`);
+        const innerC = this.ll.appendBB(this.currentFn, `srt.ic${this.bbCounter++}`);
+        const innerT = this.ll.appendBB(this.currentFn, `srt.it${this.bbCounter++}`);
+        const innerB = this.ll.appendBB(this.currentFn, `srt.ib${this.bbCounter++}`);
+        const innerE = this.ll.appendBB(this.currentFn, `srt.ie${this.bbCounter++}`);
+        const outerE = this.ll.appendBB(this.currentFn, `srt.oe${this.bbCounter++}`);
+
+        this.ll.buildBr(outerC);
+        this.ll.positionAtEnd(outerC);
+        const i = this.ll.buildLoad(i64t, iSlot, "i");
+        this.ll.buildCondBr(this.ll.buildICmp(ICMP_SLT, i, len, "srt.has"), outerB, outerE);
+
+        this.ll.positionAtEnd(outerB);
+        const kp = this.arrayElemPtr(obj.v0, i, et);
+        const kv = this.loadElementAt(et, kp, true, span);
+        this.storeRawSlot(keySlot, kv);
+        this.ll.buildStore(this.ll.buildSub(i, this.ll.constInt(i64t, 1, false), "jm"), jSlot);
+        this.ll.buildBr(innerC);
+
+        this.ll.positionAtEnd(innerC);
+        const j = this.ll.buildLoad(i64t, jSlot, "j");
+        this.ll.buildCondBr(this.ll.buildICmp(ICMP_SGE, j, this.ll.constInt(i64t, 0, false), "srt.jg"), innerT, innerE);
+
+        this.ll.positionAtEnd(innerT);
+        const jp = this.arrayElemPtr(obj.v0, j, et);
+        const jv = this.loadElementAt(et, jp, false, span);
+        const curKey = this.loadRawSlot(keySlot);
+        let swapCond = this.ll.constInt(i8t, 0, false);
+        if (hasCmp) {
+          const cr = this.callClosureVals(cmpCb, [jv, curKey], tySimple(TY.Float64), span);
+          const cf = this.convert(cr, tySimple(TY.Float64), span).v0;
+          const b = this.ll.buildFCmp(FCMP_OGT, cf, this.ll.constReal(this.ll.f64Ty(), 0.0), "srt.gt");
+          swapCond = this.ll.buildZExt(b, i8t, "srt.sw");
+        } else {
+          swapCond = this.emitBinary(BOP.GreaterThan, jv, curKey, span).v0;
+        }
+        this.ll.buildCondBr(this.ll.buildICmp(ICMP_NE, swapCond, this.ll.constInt(i8t, 0, false), "srt.do"), innerB, innerE);
+
+        this.ll.positionAtEnd(innerB);
+        const j1 = this.ll.buildAdd(j, this.ll.constInt(i64t, 1, false), "j1");
+        const j1p = this.arrayElemPtr(obj.v0, j1, et);
+        this.storeElementAt(et, j1p, jv, true, span);
+        this.ll.buildStore(this.ll.buildSub(j, this.ll.constInt(i64t, 1, false), "jdec"), jSlot);
+        this.ll.buildBr(innerC);
+
+        this.ll.positionAtEnd(innerE);
+        const insIdx = this.ll.buildAdd(this.ll.buildLoad(i64t, jSlot, "jf"), this.ll.constInt(i64t, 1, false), "ins");
+        const insP = this.arrayElemPtr(obj.v0, insIdx, et);
+        const finalKey = this.loadRawSlot(keySlot);
+        this.storeElementAt(et, insP, finalKey, true, span);
+        this.ll.buildStore(this.ll.buildAdd(i, this.ll.constInt(i64t, 1, false), "i1"), iSlot);
+        this.ll.buildBr(outerC);
+
+        this.ll.positionAtEnd(outerE);
+        this.retainVal(obj);
+        return obj;
+      }
       throw failCG(span, `Stage 5a array method unsupported: ${name}`);
     }
     // ---- String methods ----
