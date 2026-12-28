@@ -2533,7 +2533,7 @@ class Codegen {
         this.ll.positionAtEnd(okBB);
         const ep = this.arrayElemPtr(obj.v0, norm, et);
         const elem = this.loadElementAt(et, ep, true, span);
-        const wrapped = this.wrapNullable(elem, outTy);
+        const wrapped = elem.ty.kind === TY.Nullable ? elem : this.wrapNullable(elem, outTy);
         this.storeRawSlot(outSlot, wrapped);
         this.ll.buildBr(endBB);
         this.ll.positionAtEnd(noBB);
@@ -3478,13 +3478,74 @@ class Codegen {
           const ks = this.ll.constInt(i64t, this.elemSize(kTy), false);
           const vk = this.ll.constInt(i64t, this.elemKind(vTy), false);
           const vs = this.ll.constInt(i64t, this.elemSize(vTy), false);
-          return tvHeap(dstTy, this.callRuntime("eris_map_new", pt, [i64t, i64t, i64t, i64t], [kk, ks, vk, vs]));
+          const mapObj = this.callRuntime("eris_map_new", pt, [i64t, i64t, i64t, i64t], [kk, ks, vk, vs]);
+          if (op.args.length === 1) {
+            const srcV = this.loadRawSlot(this.wLocals[op.args[0].local]);
+            if (srcV.ty.kind === TY.Array) {
+              const i8t = this.ll.i8Ty();
+              const eTy = innerOf(srcV.ty);
+              const len = this.loadU64At(srcV.v0, ARR_LEN_OFF);
+              const idxSlot = this.entryAlloca(i64t, "nm.i");
+              this.ll.buildStore(this.ll.constInt(i64t, 0, false), idxSlot);
+              const kBuf = this.entryAlloca(this.ll.arrayTy(i8t, this.elemSize(kTy)), "nm.k");
+              const vBuf = this.entryAlloca(this.ll.arrayTy(i8t, this.elemSize(vTy)), "nm.v");
+              const condBB = this.ll.appendBB(this.currentFn, `nm.c${this.bbCounter++}`);
+              const bodyBB = this.ll.appendBB(this.currentFn, `nm.b${this.bbCounter++}`);
+              const endBB = this.ll.appendBB(this.currentFn, `nm.e${this.bbCounter++}`);
+              this.ll.buildBr(condBB);
+              this.ll.positionAtEnd(condBB);
+              const i = this.ll.buildLoad(i64t, idxSlot, "i");
+              this.ll.buildCondBr(this.ll.buildICmp(ICMP_SLT, i, len, "nm.has"), bodyBB, endBB);
+              this.ll.positionAtEnd(bodyBB);
+              const ep = this.arrayElemPtr(srcV.v0, i, eTy);
+              const tup = this.loadElementAt(eTy, ep, false, span);
+              const kLts = this.leafTypes(kTy);
+              const vLts = this.leafTypes(vTy);
+              const kRaw = this.ll.buildLoad(kLts[0], this.gepBytes(tup.v0, STRUCT_FIELDS_OFF, "nm.kp"), "nm.kv");
+              const vRaw = this.ll.buildLoad(vLts[0], this.gepBytes(tup.v0, STRUCT_FIELDS_OFF + 8, "nm.vp"), "nm.vv");
+              const kVal = isHeapOrNullableHeap(kTy) ? tvHeap(kTy, kRaw) : tvScalar(kTy, kRaw);
+              const vVal = isHeapOrNullableHeap(vTy) ? tvHeap(vTy, vRaw) : tvScalar(vTy, vRaw);
+              this.storeElementAt(kTy, kBuf, kVal, false, span);
+              this.storeElementAt(vTy, vBuf, vVal, false, span);
+              this.callRuntime("eris_map_set", null, [pt, pt, pt], [mapObj, kBuf, vBuf]);
+              this.ll.buildStore(this.ll.buildAdd(i, this.ll.constInt(i64t, 1, false), "i1"), idxSlot);
+              this.ll.buildBr(condBB);
+              this.ll.positionAtEnd(endBB);
+            }
+          }
+          return tvHeap(dstTy, mapObj);
         }
         if (kind === "Set") {
           const kTy = op.typeArgs.length > 0 ? op.typeArgs[0] : (dstTy.kind === TY.Set ? innerOf(dstTy) : tySimple(TY.Int64));
           const kk = this.ll.constInt(i64t, this.elemKind(kTy), false);
           const ks = this.ll.constInt(i64t, this.elemSize(kTy), false);
-          return tvHeap(dstTy, this.callRuntime("eris_set_new", pt, [i64t, i64t], [kk, ks]));
+          const setObj = this.callRuntime("eris_set_new", pt, [i64t, i64t], [kk, ks]);
+          if (op.args.length === 1) {
+            const srcV = this.loadRawSlot(this.wLocals[op.args[0].local]);
+            if (srcV.ty.kind === TY.Array) {
+              const i8t = this.ll.i8Ty();
+              const len = this.loadU64At(srcV.v0, ARR_LEN_OFF);
+              const idxSlot = this.entryAlloca(i64t, "ns.i");
+              this.ll.buildStore(this.ll.constInt(i64t, 0, false), idxSlot);
+              const kBuf = this.entryAlloca(this.ll.arrayTy(i8t, this.elemSize(kTy)), "ns.k");
+              const condBB = this.ll.appendBB(this.currentFn, `ns.c${this.bbCounter++}`);
+              const bodyBB = this.ll.appendBB(this.currentFn, `ns.b${this.bbCounter++}`);
+              const endBB = this.ll.appendBB(this.currentFn, `ns.e${this.bbCounter++}`);
+              this.ll.buildBr(condBB);
+              this.ll.positionAtEnd(condBB);
+              const i = this.ll.buildLoad(i64t, idxSlot, "i");
+              this.ll.buildCondBr(this.ll.buildICmp(ICMP_SLT, i, len, "ns.has"), bodyBB, endBB);
+              this.ll.positionAtEnd(bodyBB);
+              const ep = this.arrayElemPtr(srcV.v0, i, kTy);
+              const el = this.loadElementAt(kTy, ep, false, span);
+              this.storeElementAt(kTy, kBuf, el, false, span);
+              this.callRuntime("eris_set_add", i8t, [pt, pt], [setObj, kBuf]);
+              this.ll.buildStore(this.ll.buildAdd(i, this.ll.constInt(i64t, 1, false), "i1"), idxSlot);
+              this.ll.buildBr(condBB);
+              this.ll.positionAtEnd(endBB);
+            }
+          }
+          return tvHeap(dstTy, setObj);
         }
         throw failCG(span, `Stage 5a new ${kind} unsupported`);
       }
