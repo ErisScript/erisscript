@@ -1,0 +1,329 @@
+// selfhost/cheader.ers — C header binding generator (Phase 11 Stage 6).
+// Preprocesses C headers via `cc -E -P`, extracts typedefs, value structs,
+// and `extern` function prototypes, and emits an ErisScript binding module.
+
+import { existsSync, writeFileSync, removeSync } from "std:fs";
+import { env, spawnSync } from "std:process";
+
+function isIdentStart(ch: string): bool {
+  return (ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z") || ch === "_";
+}
+
+function isIdentChar(ch: string): bool {
+  return isIdentStart(ch) || (ch >= "0" && ch <= "9");
+}
+
+function lastIndexOfChar(s: string, ch: string): int {
+  for (let i = s.length - 1; i >= 0; i--) {
+    if (s[i] === ch) { return i; }
+  }
+  return -1;
+}
+
+function trimStr(s: string): string {
+  return s.trim();
+}
+
+function stripAttrs(s: string): string {
+  let out = s;
+  while (true) {
+    const idx = out.indexOf("__attribute__");
+    if (idx < 0) { break; }
+    let i = idx + 13;
+    while (i < out.length && (out[i] === " " || out[i] === "\t" || out[i] === "\n")) { i++; }
+    if (i < out.length && out[i] === "(") {
+      let depth = 1;
+      i++;
+      while (i < out.length && depth > 0) {
+        if (out[i] === "(") { depth++; }
+        else if (out[i] === ")") { depth--; }
+        i++;
+      }
+      out = out.slice(0, idx) + " " + out.slice(i);
+    } else {
+      break;
+    }
+  }
+  const asmIdx = out.indexOf("__asm__");
+  if (asmIdx >= 0) {
+    out = out.slice(0, asmIdx);
+  }
+  return out.trim();
+}
+
+function stripQuals(s: string): string {
+  let out = "";
+  let i = 0;
+  while (i < s.length) {
+    if (isIdentStart(s[i])) {
+      let j = i + 1;
+      while (j < s.length && isIdentChar(s[j])) { j++; }
+      const w = s.slice(i, j);
+      if (w !== "const" && w !== "volatile" && w !== "restrict" && w !== "__restrict" && w !== "__restrict__" && w !== "struct" && w !== "enum" && w !== "signed" && w !== "register" && w !== "extern") {
+        if (out.length > 0 && out[out.length - 1] !== " " && out[out.length - 1] !== "*") {
+          out += " ";
+        }
+        out += w;
+      }
+      i = j;
+    } else if (s[i] === "*") {
+      out += "*";
+      i++;
+    } else {
+      i++;
+    }
+  }
+  return out.trim();
+}
+
+function mapCType(raw: string, typedefs: Map<string, string>, structs: Map<string, string>): string? {
+  let t = stripAttrs(raw).trim();
+  // Count trailing pointers
+  let ptrs = 0;
+  let hasChar = false;
+  while (true) {
+    const t2 = t.trim();
+    if (t2.endsWith("*")) {
+      ptrs++;
+      t = t2.slice(0, t2.length - 1).trim();
+    } else if (t2.endsWith("const") && (t2.length === 5 || !isIdentChar(t2[t2.length - 6]))) {
+      t = t2.slice(0, t2.length - 5).trim();
+    } else if (t2.endsWith("__restrict") && (t2.length === 10 || !isIdentChar(t2[t2.length - 11]))) {
+      t = t2.slice(0, t2.length - 10).trim();
+    } else if (t2.endsWith("restrict") && (t2.length === 8 || !isIdentChar(t2[t2.length - 9]))) {
+      t = t2.slice(0, t2.length - 8).trim();
+    } else {
+      t = t2;
+      break;
+    }
+  }
+  // Remove leading qualifiers while keeping signedness
+  const signedPrefix = t.indexOf("signed ") >= 0 && t.indexOf("unsigned ") < 0;
+  let base = stripQuals(t);
+  // Follow typedefs
+  for (let steps = 0; steps < 8; steps++) {
+    const st = structs.get(base);
+    if (st !== null) {
+      let res = base;
+      for (let p = 0; p < ptrs; p++) { res = `ptr<${res}>`; }
+      return res;
+    }
+    const td = typedefs.get(base);
+    if (td === null) { break; }
+    let next = td.trim();
+    while (next.endsWith("*")) {
+      ptrs++;
+      next = next.slice(0, next.length - 1).trim();
+    }
+    base = stripQuals(next);
+  }
+  if (base === "char") { hasChar = true; }
+
+  let mapped: string? = null;
+  if (base === "void") { mapped = "void"; }
+  else if (base === "_Bool" || base === "bool") { mapped = "bool"; }
+  else if (base === "float") { mapped = "float32"; }
+  else if (base === "double" || base === "long double") { mapped = "float64"; }
+  else if (structs.get(base) !== null) { mapped = base; }
+  else {
+    const words = base.split(" ");
+    let isUns = false;
+    let isLong = false;
+    let isShort = false;
+    let isCharW = false;
+    let isIntW = false;
+    let allKnown = words.length > 0;
+    for (const w of words) {
+      if (w.length === 0) { continue; }
+      if (w === "unsigned") { isUns = true; }
+      else if (w === "long") { isLong = true; }
+      else if (w === "short") { isShort = true; }
+      else if (w === "char") { isCharW = true; }
+      else if (w === "int") { isIntW = true; }
+      else { allKnown = false; }
+    }
+    if (allKnown) {
+      if (isCharW) { mapped = isUns ? "uint8" : "int8"; }
+      else if (isShort) { mapped = isUns ? "uint16" : "int16"; }
+      else if (isLong) { mapped = isUns ? "uint64" : "int64"; }
+      else if (isIntW || isUns) { mapped = isUns ? "uint32" : "int32"; }
+    }
+  }
+
+  if (mapped === null) { return null; }
+  if (ptrs === 1 && hasChar) { return "cstr"; }
+  if (ptrs > 0) {
+    let r: string = mapped;
+    for (let p = 0; p < ptrs; p++) {
+      r = `ptr<${r}>`;
+    }
+    return r;
+  }
+  return mapped;
+}
+
+function splitTopLevel(s: string, sep: string): string[] {
+  const out: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === "(" || ch === "{" || ch === "[") { depth++; }
+    else if (ch === ")" || ch === "}" || ch === "]") { depth--; }
+    else if (ch === sep && depth === 0) {
+      out.push(s.slice(start, i));
+      start = i + 1;
+    }
+  }
+  if (start < s.length) {
+    out.push(s.slice(start));
+  }
+  return out;
+}
+
+function splitTypeAndName(decl: string): [string, string]? {
+  let s = stripAttrs(decl).trim();
+  if (s.length === 0 || s === "void" || s === "...") { return null; }
+  let end = s.length;
+  while (end > 0 && (s[end - 1] === " " || s[end - 1] === "\t")) { end--; }
+  let start = end;
+  while (start > 0 && isIdentChar(s[start - 1])) { start--; }
+  if (start === end) { return null; }
+  const name = s.slice(start, end);
+  const ty = s.slice(0, start).trim();
+  if (ty.length === 0) { return null; }
+  return [ty, name];
+}
+
+export function generateCHeaderSource(header: string, wantedNames: string[]): [string?, string?] {
+  const ccArgs: string[] = ["-E", "-P", "-x", "c"];
+  const incEnv = env("ERIS_C_INCLUDE");
+  if (incEnv !== null && incEnv.length > 0) {
+    for (const d of incEnv.split(":")) {
+      if (d.length > 0) {
+        ccArgs.push("-I");
+        ccArgs.push(d);
+      }
+    }
+  }
+  const tmpFile = "/tmp/eris_cheader_in.c";
+  writeFileSync(tmpFile, `#include <${header}>\n`);
+  ccArgs.push(tmpFile);
+  const res = spawnSync("cc", ccArgs);
+  try { removeSync(tmpFile); } catch (e) {}
+  if (res.status !== 0) {
+    return [null, `failed to preprocess C header '${header}': ${res.stderr.trim()}`];
+  }
+  const wanted = new Map<string, bool>();
+  for (const w of wantedNames) { wanted.set(w, true); }
+
+  const typedefs = new Map<string, string>();
+  const structs = new Map<string, string>();
+  const structDefs: string[] = [];
+  const fnDecls: string[] = [];
+  const stmts = splitTopLevel(res.stdout, ";");
+
+  for (const rawStmt of stmts) {
+    const st = stripAttrs(rawStmt).replace("\n", " ").trim();
+    if (st.length === 0) { continue; }
+
+    // typedef struct { ... } Name;
+    if (st.startsWith("typedef struct")) {
+      const lb = st.indexOf("{");
+      const rb = lastIndexOfChar(st, "}");
+      if (lb >= 0 && rb > lb) {
+        const sname = st.slice(rb + 1).trim();
+        if (sname.length > 0 && isIdentStart(sname[0])) {
+          let ok = true;
+          let bad = false;
+          for (let ci = 0; ci < sname.length; ci++) {
+            if (!isIdentChar(sname[ci])) { bad = true; break; }
+          }
+          if (!bad) {
+            const body = st.slice(lb + 1, rb).trim();
+            const fparts = splitTopLevel(body, ";");
+            const fieldsOut: string[] = [];
+            for (const fp of fparts) {
+              const ftr = fp.trim();
+              if (ftr.length === 0) { continue; }
+              if (ftr.indexOf(":") >= 0 || ftr.indexOf("[") >= 0 || ftr.indexOf("(") >= 0) {
+                ok = false; break;
+              }
+              const sp = splitTypeAndName(ftr);
+              if (sp === null) { ok = false; break; }
+              const spv: [string, string] = sp;
+              const mty = mapCType(spv[0], typedefs, structs);
+              if (mty === null || mty === "void") { ok = false; break; }
+              fieldsOut.push(`  ${spv[1]}: ${mty};`);
+            }
+            if (ok && fieldsOut.length > 0) {
+              const def = `export struct ${sname} {\n${fieldsOut.join("\n")}\n}`;
+              structs.set(sname, def);
+              structDefs.push(def);
+            }
+          }
+        }
+      }
+      continue;
+    }
+
+    // Simple typedef <existing> <name>;
+    if (st.startsWith("typedef ") && st.indexOf("{") < 0 && st.indexOf("(") < 0 && st.indexOf("[") < 0) {
+      const rest = st.slice(8).trim();
+      const sp = splitTypeAndName(rest);
+      if (sp !== null) {
+        const spv: [string, string] = sp;
+        typedefs.set(spv[1], spv[0]);
+      }
+      continue;
+    }
+
+    // extern <ret> <name> (<params>);
+    if (st.startsWith("extern ") && st.indexOf("(") >= 0 && st.indexOf(")") >= 0 && st.indexOf("{") < 0) {
+      const lp = st.indexOf("(");
+      const rp = lastIndexOfChar(st, ")");
+      if (lp < 0 || rp < lp) { continue; }
+      const head = st.slice(7, lp).trim();
+      const sp = splitTypeAndName(head);
+      if (sp === null) { continue; }
+      const spv: [string, string] = sp;
+      const fnName = spv[1];
+      if (wantedNames.length > 0 && wanted.get(fnName) === null) { continue; }
+      const retTy = mapCType(spv[0], typedefs, structs);
+      if (retTy === null) { continue; }
+      const paramsRaw = st.slice(lp + 1, rp).trim();
+      const paramList: string[] = [];
+      let pOk = true;
+      if (paramsRaw.length > 0 && paramsRaw !== "void") {
+        const parts = splitTopLevel(paramsRaw, ",");
+        for (let pi = 0; pi < parts.length; pi++) {
+          const pr = parts[pi].trim();
+          if (pr === "...") { pOk = false; break; }
+          const psp = splitTypeAndName(pr);
+          if (psp !== null) {
+            const pspv: [string, string] = psp;
+            const pty = mapCType(pspv[0], typedefs, structs);
+            if (pty === null || pty === "void") { pOk = false; break; }
+            paramList.push(`_a${pi}: ${pty}`);
+          } else {
+            const pty = mapCType(pr, typedefs, structs);
+            if (pty === null || pty === "void") { pOk = false; break; }
+            paramList.push(`_a${pi}: ${pty}`);
+          }
+        }
+      }
+      if (pOk) {
+        fnDecls.push(`export declare function ${fnName}(${paramList.join(", ")}): ${retTy};`);
+      }
+    }
+  }
+
+  let out = "";
+  for (const sd of structDefs) {
+    out += sd + "\n";
+  }
+  for (const fd of fnDecls) {
+    out += fd + "\n";
+  }
+  return [out, null];
+}

@@ -107,6 +107,14 @@ function failCG(span: Span, msg: string): Error {
 }
 
 function nativeSymbol(merged: string): string? {
+  if (merged.startsWith("c$")) {
+    const restC = merged.slice(2);
+    const idxC = restC.indexOf("$");
+    if (idxC < 0) {
+      return null;
+    }
+    return restC.slice(idxC + 1);
+  }
   if (!merged.startsWith("std$")) {
     return null;
   }
@@ -1061,6 +1069,9 @@ class Codegen {
     if (val.ty.kind === TY.Null) {
       return this.ll.constInt(this.ll.i1Ty(), 0, false);
     }
+    if (val.ty.kind === TY.Pointer || val.ty.kind === TY.CString) {
+      return this.ll.buildICmp(ICMP_NE, val.v0, this.ll.constNull(this.ll.ptrTy()), "ptr_not_null");
+    }
     if (val.ty.kind !== TY.Nullable) {
       return this.ll.constInt(this.ll.i1Ty(), 1, false);
     }
@@ -1106,6 +1117,12 @@ class Codegen {
       return tvScalar(target, val.v0);
     }
     // Null -> T?
+    if (val.ty.kind === TY.Null && (target.kind === TY.Pointer || target.kind === TY.CString)) {
+      return tvScalar(target, this.ll.constNull(this.ll.ptrTy()));
+    }
+    if ((val.ty.kind === TY.Pointer || val.ty.kind === TY.CString) && (target.kind === TY.Pointer || target.kind === TY.CString)) {
+      return tvScalar(target, val.v0);
+    }
     if (val.ty.kind === TY.Null && target.kind === TY.Nullable) {
       return this.zeroVal(target);
     }
@@ -2122,7 +2139,16 @@ class Codegen {
     } else if (name === "main") {
       sym = `__eris_user_main_${declIdx}`;
     }
-    const fty = this.llvmFnType(paramTys, retTy);
+    let fty: ptr<void> = null;
+    if (decl.isNative && name.startsWith("c$") && retTy.kind === TY.ValueStruct && this.valueTypeSize(retTy) <= 8) {
+      const pTypes: ptr<void>[] = [];
+      for (const pt0 of paramTys) {
+        for (const lt of this.leafTypes(pt0)) { pTypes.push(lt); }
+      }
+      fty = this.ll.fnTy(this.ll.i64Ty(), pTypes, false);
+    } else {
+      fty = this.llvmFnType(paramTys, retTy);
+    }
     let fn = this.ll.getNamedFunction(sym);
     if (fn === null) {
       fn = this.ll.addFunction(sym, fty);
@@ -5019,6 +5045,44 @@ class Codegen {
         const info = this.declareFn(op.num);
         return this.emitCallWithArgs(info, op.args, span);
       }
+      case OP.CallC: {
+        const info = this.declareFn(op.num);
+        const pt = this.ll.ptrTy();
+        const i64t = this.ll.i64Ty();
+        const llvmArgs: ptr<void>[] = [];
+        const scopedCstrs: ptr<void>[] = [];
+        for (let i = 0; i < op.args.length; i++) {
+          const val = this.loadRawSlot(this.wLocals[op.args[i].local]);
+          const tTy = i < info.paramTys.length ? info.paramTys[i] : val.ty;
+          if (tTy.kind === TY.CString && (val.ty.kind === TY.String || val.ty.kind === TY.StringView || val.ty.kind === TY.StrLit)) {
+            const [sp, sl] = this.strBytes(val, span);
+            const buf = this.callRuntime("eris_string_to_cstr", pt, [pt, i64t], [sp, sl]);
+            scopedCstrs.push(buf);
+            llvmArgs.push(buf);
+          } else {
+            const conv = this.convert(val, tTy, span);
+            for (const lf of valLeaves(conv)) { llvmArgs.push(lf); }
+          }
+        }
+        const rname = info.retTy.kind === TY.Void ? "" : `cc${this.tmpCounter++}`;
+        const res = this.ll.buildCall(info.fnTy, info.llvmFn, llvmArgs, rname);
+        for (const buf of scopedCstrs) {
+          this.callRuntime("free", null, [pt], [buf]);
+        }
+        if (info.retTy.kind === TY.ValueStruct && this.valueTypeSize(info.retTy) <= 8) {
+          const stTy = this.valueStructLlvmTy(info.retTy);
+          const tmp = this.entryAlloca(stTy, `cs.${this.tmpCounter++}`);
+          this.ll.buildStore(res, tmp);
+          const stVal = this.ll.buildLoad(stTy, tmp, "cs.v");
+          return tvScalar(info.retTy, stVal);
+        }
+        const lts = this.leafTypes(info.retTy);
+        if (lts.length === 0) { return tvVoid(info.retTy); }
+        if (lts.length === 1) { return isHeapOrNullableHeap(info.retTy) ? tvHeap(info.retTy, res) : tvScalar(info.retTy, res); }
+        const l0 = this.ll.buildExtractValue(res, 0, "ce0");
+        const l1 = this.ll.buildExtractValue(res, 1, "ce1");
+        return tvPair(info.retTy, l0, l1);
+      }
       case OP.CallGeneric: {
         let fnIdx = -1;
         for (let fi = 0; fi < this.mir.fnDecls.length; fi++) {
@@ -6121,6 +6185,25 @@ class Codegen {
           }
         }
         return tvVoid(tySimple(TY.Void));
+      }
+      case OP.PtrAdd: {
+        const i64t = this.ll.i64Ty();
+        const pv = this.loadRawSlot(this.wLocals[op.a]);
+        const ov = this.loadRawSlot(this.wLocals[op.b]);
+        let off64 = ov.v0;
+        const ow = intWidth(ov.ty);
+        if (ow < 64) {
+          off64 = isSignedInt(ov.ty) ? this.ll.buildSExt(ov.v0, i64t, "pa.s") : this.ll.buildZExt(ov.v0, i64t, "pa.z");
+        }
+        if (op.flag) {
+          off64 = this.ll.buildSub(this.ll.constInt(i64t, 0, false), off64, "pa.neg");
+        }
+        const rawElemTy = op.ty;
+        const elemTy: Ty = rawElemTy !== null ? rawElemTy : tySimple(TY.Int8);
+        const esz = this.valueTypeSize(elemTy);
+        const scaled = this.ll.buildMul(off64, this.ll.constInt(i64t, esz > 0 ? esz : 1, false), "pa.sc");
+        const p2 = this.ll.buildGEP(this.ll.i8Ty(), pv.v0, [scaled], "pa.gep");
+        return tvScalar(dstTy, p2);
       }
       case OP.PtrFieldGet: {
         const pv = this.loadRawSlot(this.wLocals[op.a]);

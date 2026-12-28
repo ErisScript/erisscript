@@ -5,6 +5,7 @@
 
 import { readFileSync, existsSync } from "std:fs";
 import { dirname, join, normalize } from "std:path";
+import { generateCHeaderSource } from "./cheader.ers";
 import { Span } from "./diag.ers";
 import {
   EK, SK, TK, PK, PEK, PPK,
@@ -29,14 +30,16 @@ class LoadedMod {
   path: string;
   program: Program;
   stdName: string;
+  cName: string = "";
   prefix: string = "";
   topNames: string[] = [];
   deps: ModDep[] = [];
   exportFinals: Map<string, string> = new Map<string, string>();
-  constructor(path: string, program: Program, stdName: string) {
+  constructor(path: string, program: Program, stdName: string, cName: string) {
     this.path = path;
     this.program = program;
     this.stdName = stdName;
+    this.cName = cName;
   }
 }
 
@@ -800,7 +803,7 @@ class ModuleLoader {
       return -1;
     }
     const idx = this.mods.length;
-    const mod = new LoadedMod(path, prog, stdName);
+    const mod = new LoadedMod(path, prog, stdName, "");
     mod.topNames = collectTopNames(prog);
     this.mods.push(mod);
     this.byPath.set(key, idx);
@@ -813,6 +816,11 @@ class ModuleLoader {
         const sn = spec.slice(4);
         const sp = `std/${sn}.ers`;
         depIdx = this.load(sp, sn);
+      } else if (spec.startsWith("c:")) {
+        const hdr = spec.slice(2);
+        const wanted: string[] = [];
+        for (const pair of imp.names) { wanted.push(pair.a); }
+        depIdx = this.loadC(hdr, wanted);
       } else if (spec.startsWith("./") || spec.startsWith("../")) {
         const rp = normalize(join(dir, spec));
         depIdx = this.load(rp, "");
@@ -824,6 +832,31 @@ class ModuleLoader {
         mod.deps.push(new ModDep(depIdx, imp));
       }
     }
+    this.order.push(idx);
+    return idx;
+  }
+
+  loadC(header: string, wanted: string[]): int {
+    const key = `c:${header}`;
+    const existing = this.byPath.get(key);
+    if (existing !== null) { return existing; }
+    const [src, err] = generateCHeaderSource(header, wanted);
+    if (err !== null || src === null) {
+      this.errors.push(err !== null ? err : `failed to load C header '${header}'`);
+      return -1;
+    }
+    const [prog, perrs] = parse(src);
+    if (perrs.length > 0 || prog === null) {
+      for (const e of perrs) {
+        this.errors.push(`c:${header}:${e.span.line}:${e.span.col}: ${e.code}: ${e.message}`);
+      }
+      return -1;
+    }
+    const idx = this.mods.length;
+    const mod = new LoadedMod(key, prog, "", header);
+    mod.topNames = collectTopNames(prog);
+    this.mods.push(mod);
+    this.byPath.set(key, idx);
     this.order.push(idx);
     return idx;
   }
@@ -846,6 +879,8 @@ export function linkModules(entryPath: string): [Program?, string[]] {
       const m = loader.mods[idx];
       if (m.stdName.length > 0) {
         m.prefix = `std$${m.stdName}$`;
+      } else if (m.cName.length > 0) {
+        m.prefix = `c$${m.cName}$`;
       } else {
         m.prefix = `m${counter}$`;
         counter++;

@@ -5939,13 +5939,17 @@ export class Checker {
         this.error(expr.span, "writing through a raw pointer (`*p = ...`) is only allowed inside `unsafe {}`");
       }
       const innerTy = this.checkExpr(inner);
-      this.exprTypes.set(expr.span.start, innerTy);
       if (innerTy.kind === TY.Pointer) {
-        return innerTy.inner ?? tySimple(TY.Never);
+        const pointee = innerTy.inner ?? tySimple(TY.Never);
+        this.exprTypes.set(expr.span.start, pointee);
+        return pointee;
       }
       if (innerTy.kind === TY.CString) {
-        return tySimple(TY.UInt8);
+        const pointee = tySimple(TY.UInt8);
+        this.exprTypes.set(expr.span.start, pointee);
+        return pointee;
       }
+      this.exprTypes.set(expr.span.start, innerTy);
       if (innerTy.kind === TY.Never) {
         return tySimple(TY.Never);
       }
