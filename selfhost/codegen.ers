@@ -1358,7 +1358,18 @@ class Codegen {
       return tvHeap(tySimple(TY.String), this.stringLiteral("null"));
     }
     if (val.ty.kind === TY.Union) {
-      return val;
+      let allStr = val.ty.items.length > 0;
+      for (const it of val.ty.items) {
+        if (it.kind !== TY.String && it.kind !== TY.StrLit) {
+          allStr = false;
+          break;
+        }
+      }
+      if (allStr) {
+        this.retainVal(val);
+        return tvHeap(tySimple(TY.String), val.v0);
+      }
+      return tvHeap(tySimple(TY.String), this.stringLiteral("[object Object]"));
     }
     if (val.ty.kind === TY.Object || val.ty.kind === TY.Named) {
       return tvHeap(tySimple(TY.String), this.stringLiteral("[object Object]"));
@@ -1399,10 +1410,12 @@ class Codegen {
       const items = val.ty.items;
       let acc = this.stringLiteral("");
       this.callRetain(acc);
+      let off = STRUCT_FIELDS_OFF;
       for (let i = 0; i < items.length; i++) {
         const ft = items[i];
         const lts = this.leafTypes(ft);
-        const p = this.gepBytes(val.v0, STRUCT_FIELDS_OFF + i * 8, "tts.f");
+        const p = this.gepBytes(val.v0, off, "tts.f");
+        off += lts.length * 8;
         let fv: TVal = tvVoid(ft);
         if (lts.length === 1) {
           const raw = this.ll.buildLoad(lts[0], p, "tts.v");
@@ -3535,14 +3548,16 @@ class Codegen {
           const i64t = this.ll.i64Ty();
           const n = op.elems.length;
           const childOffsets: int[] = [];
+          let curOff = STRUCT_FIELDS_OFF;
           for (let i = 0; i < n; i++) {
             const it = i < tupTyRaw.length ? tupTyRaw[i] : this.wLocals[op.elems[i].local].ty;
             if (isHeapOwning(it) || (it.kind === TY.Nullable && isHeapOwning(innerOf(it)))) {
-              childOffsets.push(STRUCT_FIELDS_OFF + i * 8);
+              childOffsets.push(curOff);
             }
+            curOff += this.leafTypes(it).length * 8;
           }
           const cid = this.nextClassId++;
-          const totalSize = alignUp(STRUCT_FIELDS_OFF + n * 8, 8);
+          const totalSize = alignUp(curOff, 8);
           const descVals: ptr<void>[] = [
             this.ll.constInt(i64t, totalSize, false),
             this.ll.constInt(i64t, cid, false),
@@ -3558,11 +3573,16 @@ class Codegen {
           this.ll.setGlobalConstant(descG, true);
           this.ll.setLinkage(descG, LINK_INTERNAL);
           const tupObj = this.callRuntime("eris_struct_new", pt, [pt], [descG]);
+          let storeOff = STRUCT_FIELDS_OFF;
           for (let i = 0; i < n; i++) {
             const it = i < tupTyRaw.length ? tupTyRaw[i] : this.wLocals[op.elems[i].local].ty;
             const v = this.convert(this.loadRawSlot(this.wLocals[op.elems[i].local]), it, span);
             this.retainVal(v);
-            this.ll.buildStore(v.v0, this.gepBytes(tupObj, STRUCT_FIELDS_OFF + i * 8, "tup.f"));
+            const leaves = valLeaves(v);
+            for (let li = 0; li < leaves.length; li++) {
+              this.ll.buildStore(leaves[li], this.gepBytes(tupObj, storeOff + li * 8, "tup.f"));
+            }
+            storeOff += this.leafTypes(it).length * 8;
           }
           return tvHeap(dstTy, tupObj);
         }
@@ -3904,8 +3924,21 @@ class Codegen {
       }
       case OP.LoadTupleField: {
         const obj = this.loadRawSlot(this.wLocals[op.a]);
-        const p = this.gepBytes(obj.v0, STRUCT_FIELDS_OFF + op.num * 8, "tup.fld");
+        let fOff = STRUCT_FIELDS_OFF;
+        if (obj.ty.kind === TY.Tuple) {
+          for (let i = 0; i < op.num && i < obj.ty.items.length; i++) {
+            fOff += this.leafTypes(obj.ty.items[i]).length * 8;
+          }
+        } else {
+          fOff = STRUCT_FIELDS_OFF + op.num * 8;
+        }
+        const p = this.gepBytes(obj.v0, fOff, "tup.fld");
         const lts = this.leafTypes(dstTy);
+        if (lts.length === 2) {
+          const l0 = this.ll.buildLoad(lts[0], p, "tup.v0");
+          const l1 = this.ll.buildLoad(lts[1], this.gepBytes(p, 8, "tup.p1"), "tup.v1");
+          return dstTy.kind === TY.StringView ? tvStr(dstTy, l0, l1) : tvPair(dstTy, l0, l1);
+        }
         const rawV = this.ll.buildLoad(lts[0], p, "tup.v");
         const res = isHeapOrNullableHeap(dstTy) ? tvHeap(dstTy, rawV) : tvScalar(dstTy, rawV);
         this.retainVal(res);
