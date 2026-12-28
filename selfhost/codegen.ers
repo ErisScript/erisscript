@@ -17,7 +17,7 @@ import {
 import {
   isStringy, isHeapType, isHeapOwning, isSignedInt, isUnsignedInt,
   isInt, isFloat, isNumeric, intWidth, promoteNumeric, alignUp,
-  resolveTypeExprAs, innerOf, keyOf,
+  resolveTypeExprAs, substTypeMap, innerOf, keyOf,
 } from "./mir_types.ers";
 import {
   MirProgram, MirGlobal, MirFnDecl, MirParam, MirClass, MirMember,
@@ -392,6 +392,9 @@ class Codegen {
   inSplice: bool = false;
   spliceResult: VarSlot? = null;
   spliceCont: ptr<void> = null;
+  wTypeSubst: Map<string, Ty> = new Map<string, Ty>();
+  wHasTypeSubst: bool = false;
+  genFnInfos: Map<string, FnInfo> = new Map<string, FnInfo>();
   wBodiesDone: Set<int> = new Set<int>();
   wClassesDone: Set<string> = new Set<string>();
 
@@ -1589,7 +1592,7 @@ class Codegen {
     if (te === null) {
       return tySimple(TY.Void);
     }
-    return resolveTypeExprAs(te, this.aliases, new Map<string, Ty>());
+    return resolveTypeExprAs(te, this.aliases, this.wTypeSubst);
   }
 
   ensureStaticSlot(cls: string, field: string, fallbackTy: Ty): VarSlot {
@@ -1976,6 +1979,10 @@ class Codegen {
       return;
     }
     this.wBodiesDone.add(bodyId);
+    this.emitMirBodyForce(bodyId, info);
+  }
+
+  emitMirBodyForce(bodyId: int, info: FnInfo): void {
     const body = this.mir.bodies[bodyId];
     const savedFn = this.currentFn;
     const savedName = this.currentFnName;
@@ -1985,6 +1992,8 @@ class Codegen {
     const savedExc = this.wExcSlots;
     const savedLastExc = this.wLastExcSlot;
     const savedCurBlk = this.wCurBlockIdx;
+    const savedSubst = this.wTypeSubst;
+    const savedHasSubst = this.wHasTypeSubst;
     const savedBB = this.ll.getInsertBlock();
 
     this.currentFn = info.llvmFn;
@@ -2008,19 +2017,21 @@ class Codegen {
 
     for (let i = 0; i < body.locals.length; i++) {
       const loc = body.locals[i];
+      let locTy: Ty = loc.ty;
+      if (this.wHasTypeSubst) { locTy = substTypeMap(loc.ty, this.wTypeSubst); }
       if (loc.kind === LOK.Cell) {
         const pt = this.ll.ptrTy();
         const cellSlot = this.entryAlloca(pt, `cell${i}`);
         if (body.prefix === BP.Env && i < body.captureCount) {
           this.ll.buildStore(this.ll.constNull(pt), cellSlot);
         } else {
-          const descG = this.makeCellDesc(loc.ty);
+          const descG = this.makeCellDesc(locTy);
           const cellObj = this.callRuntime("eris_struct_new", pt, [pt], [descG]);
           this.ll.buildStore(cellObj, cellSlot);
         }
-        this.wLocals.push(new VarSlot(loc.ty, [cellSlot], true));
+        this.wLocals.push(new VarSlot(locTy, [cellSlot], true));
       } else {
-        this.wLocals.push(this.makeVarSlots(loc.ty, `l${i}`, null));
+        this.wLocals.push(this.makeVarSlots(locTy, `l${i}`, null));
       }
     }
 
@@ -2105,6 +2116,8 @@ class Codegen {
     this.wExcSlots = savedExc;
     this.wLastExcSlot = savedLastExc;
     this.wCurBlockIdx = savedCurBlk;
+    this.wTypeSubst = savedSubst;
+    this.wHasTypeSubst = savedHasSubst;
     if (savedBB !== null) {
       this.ll.positionAtEnd(savedBB);
     }
@@ -3288,6 +3301,88 @@ class Codegen {
       }
       throw failCG(span, `Stage 5a Set method unsupported: ${name}`);
     }
+    if (obj.ty.kind === TY.Named && obj.ty.args.length > 0) {
+      const gdecl = this.classDecls.get(obj.ty.name);
+      if (gdecl !== null && gdecl.typeParams.length > 0) {
+        let mDeclIdx = -1;
+        for (const m of gdecl.members) {
+          if (m.kind === MMK.Method && !m.isStatic) {
+            const fd = this.mir.fnDecls[m.decl];
+            const fnName = fd.name;
+            if (fnName !== null && fnName === name) {
+              mDeclIdx = m.decl;
+              break;
+            }
+          }
+        }
+        if (mDeclIdx >= 0) {
+          const subst = new Map<string, Ty>();
+          let key = `M:${obj.ty.name}:${name}`;
+          for (let ti = 0; ti < gdecl.typeParams.length && ti < obj.ty.args.length; ti++) {
+            subst.set(gdecl.typeParams[ti], obj.ty.args[ti]);
+            key += `__${typeToString(obj.ty.args[ti])}`;
+          }
+          let ginfo = this.genFnInfos.get(key);
+          if (ginfo === null) {
+            const fd = this.mir.fnDecls[mDeclIdx];
+            const mname = `__eris_gm_${obj.ty.name}_${name}_${this.tmpCounter++}`;
+            const savedS = this.wTypeSubst;
+            const savedHS = this.wHasTypeSubst;
+            this.wTypeSubst = subst;
+            this.wHasTypeSubst = true;
+            const pTys: Ty[] = [obj.ty];
+            const pNames: string[] = ["this"];
+            const pDefs: int[] = [-1];
+            for (const p of fd.params) {
+              pTys.push(this.resolveTe(p.ty));
+              pNames.push(p.bindName);
+              pDefs.push(p.def);
+            }
+            const rTy = this.resolveTe(fd.returnType);
+            this.wTypeSubst = savedS;
+            this.wHasTypeSubst = savedHS;
+            const fty = this.llvmFnType(pTys, rTy);
+            const fn = this.ll.addFunction(mname, fty);
+            const created = new FnInfo(fn, fty, `${obj.ty.name}.${name}`, pTys, pNames, pDefs, rTy, false);
+            this.genFnInfos.set(key, created);
+            const bi = fd.body;
+            if (bi !== null) {
+              const bIdx: int = bi;
+              if (bIdx >= 0) {
+                const savedS2 = this.wTypeSubst;
+                const savedHS2 = this.wHasTypeSubst;
+                this.wTypeSubst = subst;
+                this.wHasTypeSubst = true;
+                this.emitMirBodyForce(bIdx, created);
+                this.wTypeSubst = savedS2;
+                this.wHasTypeSubst = savedHS2;
+              }
+            }
+            ginfo = created;
+          }
+          if (ginfo === null) { throw failCG(span, "internal: generic method missing"); }
+          const minfo: FnInfo = ginfo;
+          const llvmArgs: ptr<void>[] = [obj.v0];
+          for (let i = 0; i < args.length; i++) {
+            const val = this.loadRawSlot(this.wLocals[args[i].local]);
+            const targetTy = (i + 1) < minfo.paramTys.length ? minfo.paramTys[i + 1] : val.ty;
+            const conv = this.convert(val, targetTy, span);
+            for (const leaf of valLeaves(conv)) { llvmArgs.push(leaf); }
+          }
+          this.framePush(minfo.name, span);
+          const rname = minfo.retTy.kind === TY.Void ? "" : `gcm${this.tmpCounter++}`;
+          const res = this.ll.buildCall(minfo.fnTy, minfo.llvmFn, llvmArgs, rname);
+          this.framePop();
+          const lts = this.leafTypes(minfo.retTy);
+          if (lts.length === 0) { return tvVoid(minfo.retTy); }
+          if (lts.length === 1) { return isHeapOrNullableHeap(minfo.retTy) ? tvHeap(minfo.retTy, res) : tvScalar(minfo.retTy, res); }
+          const l0 = this.ll.buildExtractValue(res, 0, "ge0");
+          const l1 = this.ll.buildExtractValue(res, 1, "ge1");
+          if (minfo.retTy.kind === TY.StringView) { return tvStr(minfo.retTy, l0, l1); }
+          return tvPair(minfo.retTy, l0, l1);
+        }
+      }
+    }
     if (obj.ty.kind === TY.Named) {
       let hasOverride = false;
       const baseName = obj.ty.name;
@@ -3501,7 +3596,9 @@ class Codegen {
     return tvVoid(tySimple(TY.Void));
   }
 
-  emitOp(op: MirOp, dstTy: Ty, span: Span): TVal {
+  emitOp(op: MirOp, rawDstTy: Ty, span: Span): TVal {
+    let dstTy: Ty = rawDstTy;
+    if (this.wHasTypeSubst) { dstTy = substTypeMap(rawDstTy, this.wTypeSubst); }
     switch (op.kind) {
       case OP.ConstInt: {
         const it = isInt(dstTy) ? this.scalarLlvmTy(dstTy) : this.ll.i64Ty();
@@ -3676,6 +3773,67 @@ class Codegen {
         const info = this.declareFn(op.num);
         return this.emitCallWithArgs(info, op.args, span);
       }
+      case OP.CallGeneric: {
+        let fnIdx = -1;
+        for (let fi = 0; fi < this.mir.fnDecls.length; fi++) {
+          if (this.mir.fnDecls[fi].span.start === op.num) {
+            fnIdx = fi;
+            break;
+          }
+        }
+        if (fnIdx < 0) {
+          throw failCG(span, `internal: unknown generic fn span ${op.num}`);
+        }
+        const decl = this.mir.fnDecls[fnIdx];
+        const subst = new Map<string, Ty>();
+        let key = `${fnIdx}`;
+        for (let ti = 0; ti < decl.typeParams.length && ti < op.typeArgs.length; ti++) {
+          subst.set(decl.typeParams[ti], op.typeArgs[ti]);
+          key += `__${typeToString(op.typeArgs[ti])}`;
+        }
+        let infoOpt = this.genFnInfos.get(key);
+        if (infoOpt === null) {
+          const baseName = decl.name ?? `gfn_${fnIdx}`;
+          const mname = `__eris_g_${baseName}_${this.tmpCounter++}`;
+          const savedSubst = this.wTypeSubst;
+          const savedHasS = this.wHasTypeSubst;
+          this.wTypeSubst = subst;
+          this.wHasTypeSubst = true;
+          const pTys: Ty[] = [];
+          const pNames: string[] = [];
+          const pDefs: int[] = [];
+          for (const p of decl.params) {
+            pTys.push(this.resolveTe(p.ty));
+            pNames.push(p.bindName);
+            pDefs.push(p.def);
+          }
+          const rTy = this.resolveTe(decl.returnType);
+          this.wTypeSubst = savedSubst;
+          this.wHasTypeSubst = savedHasS;
+          const fty = this.llvmFnType(pTys, rTy);
+          const fn = this.ll.addFunction(mname, fty);
+          const created = new FnInfo(fn, fty, baseName, pTys, pNames, pDefs, rTy, false);
+          if (decl.params.length > 0 && decl.params[decl.params.length - 1].rest) {
+            created.hasRest = true;
+          }
+          this.genFnInfos.set(key, created);
+          const bi = decl.body;
+          if (bi !== null) {
+            const bIdx: int = bi;
+            if (bIdx >= 0) {
+              const savedS2 = this.wTypeSubst;
+              const savedHasS2 = this.wHasTypeSubst;
+              this.wTypeSubst = subst;
+              this.wHasTypeSubst = true;
+              this.emitMirBodyForce(bIdx, created);
+              this.wTypeSubst = savedS2;
+              this.wHasTypeSubst = savedHasS2;
+            }
+          }
+          return this.emitCallWithArgs(created, op.args, span);
+        }
+        return this.emitCallWithArgs(infoOpt, op.args, span);
+      }
       case OP.CallNative: {
         const sym = op.s1;
         const paramTys: ptr<void>[] = [];
@@ -3700,7 +3858,34 @@ class Codegen {
         const ctor = cl.ctorFn;
         const initF = cl.initFn;
         if (initF !== null && ctor === null) {
-          this.ll.buildCall(initF.fnTy, initF.llvmFn, [obj], "");
+          const gdecl = this.classDecls.get(op.s1);
+          if (gdecl !== null && gdecl.typeParams.length > 0 && dstTy.kind === TY.Named && dstTy.args.length > 0) {
+            const subst = new Map<string, Ty>();
+            let key = `INIT:${op.s1}`;
+            for (let ti = 0; ti < gdecl.typeParams.length && ti < dstTy.args.length; ti++) {
+              subst.set(gdecl.typeParams[ti], dstTy.args[ti]);
+              key += `__${typeToString(dstTy.args[ti])}`;
+            }
+            let gi = this.genFnInfos.get(key);
+            if (gi === null) {
+              const iTys: Ty[] = [dstTy];
+              const iFty = this.llvmFnType(iTys, tySimple(TY.Void));
+              const iFn = this.ll.addFunction(`__eris_ginit_${op.s1}_${this.tmpCounter++}`, iFty);
+              const created = new FnInfo(iFn, iFty, `init ${op.s1}`, iTys, ["this"], [], tySimple(TY.Void), false);
+              this.genFnInfos.set(key, created);
+              const savedS = this.wTypeSubst;
+              const savedHS = this.wHasTypeSubst;
+              this.wTypeSubst = subst;
+              this.wHasTypeSubst = true;
+              this.emitMirBodyForce(gdecl.ctorInit, created);
+              this.wTypeSubst = savedS;
+              this.wHasTypeSubst = savedHS;
+              gi = created;
+            }
+            if (gi !== null) { this.ll.buildCall(gi.fnTy, gi.llvmFn, [obj], ""); }
+          } else {
+            this.ll.buildCall(initF.fnTy, initF.llvmFn, [obj], "");
+          }
         } else if (cl.parentName !== "" && ctor === null) {
           const pcl = this.classLayouts.get(cl.parentName);
           if (pcl !== null) {
