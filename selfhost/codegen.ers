@@ -379,6 +379,9 @@ class Codegen {
   isMainPreamble: bool = false;
   wLocals: VarSlot[] = [];
   wBlocks: ptr<void>[] = [];
+  inSplice: bool = false;
+  spliceResult: VarSlot? = null;
+  spliceCont: ptr<void> = null;
   wBodiesDone: Set<int> = new Set<int>();
   wClassesDone: Set<string> = new Set<string>();
 
@@ -1776,6 +1779,16 @@ class Codegen {
         break;
       }
       case MTK.Return: {
+        if (this.inSplice) {
+          const sr = this.spliceResult;
+          if (k.value >= 0 && sr !== null) {
+            const rawS = this.loadRawSlot(this.wLocals[k.value]);
+            const convS = this.convert(rawS, this.retTy, term.span);
+            this.storeRawSlot(sr, convS);
+          }
+          this.ll.buildBr(this.spliceCont);
+          break;
+        }
         if (this.currentFnName === "main" && this.retTy.kind === TY.Int32 && k.value < 0) {
           this.ll.buildRet(this.ll.constInt(this.ll.i32Ty(), 0, false));
           break;
@@ -2317,6 +2330,74 @@ class Codegen {
     throw failCG(span, `Stage 5a call_member unsupported for ${typeToString(obj.ty)}.${name}`);
   }
 
+  genSplicedBody(bodyIdx: int, dstTy: Ty, span: Span): TVal {
+    const body = this.mir.bodies[bodyIdx];
+    const shared: VarSlot[] = [];
+    if (body.prefix === BP.This) {
+      const nShared = 1 + body.paramCount;
+      for (let i = 0; i < nShared && i < this.wLocals.length; i++) {
+        shared.push(this.wLocals[i]);
+      }
+    }
+    const savedLocals = this.wLocals;
+    const savedBlocks = this.wBlocks;
+    const savedRet = this.retTy;
+    const savedInSplice = this.inSplice;
+    const savedRes = this.spliceResult;
+    const savedCont = this.spliceCont;
+
+    const targetTy = body.retTy.kind !== TY.Void ? body.retTy : dstTy;
+    const contBB = this.ll.appendBB(this.currentFn, `sp.cont${this.bbCounter++}`);
+    const resSlot: VarSlot? = targetTy.kind !== TY.Void ? this.makeVarSlots(targetTy, `sp.r${this.tmpCounter++}`, null) : null;
+
+    this.wLocals = [];
+    for (let i = 0; i < body.locals.length; i++) {
+      if (i < shared.length) {
+        this.wLocals.push(shared[i]);
+      } else {
+        this.wLocals.push(this.makeVarSlots(body.locals[i].ty, `spl${bodyIdx}_${i}`, null));
+      }
+    }
+    this.wBlocks = [];
+    for (let i = 0; i < body.blocks.length; i++) {
+      this.wBlocks.push(this.ll.appendBB(this.currentFn, `spb${this.bbCounter++}`));
+    }
+    this.retTy = targetTy;
+    this.inSplice = true;
+    this.spliceResult = resSlot;
+    this.spliceCont = contBB;
+
+    if (body.blocks.length > 0) {
+      this.ll.buildBr(this.wBlocks[0]);
+      for (let i = 0; i < body.blocks.length; i++) {
+        const blk = body.blocks[i];
+        this.ll.positionAtEnd(this.wBlocks[i]);
+        for (const st of blk.stmts) {
+          this.emitStmt(st);
+        }
+        const curBB = this.ll.getInsertBlock();
+        if (curBB !== null && this.ll.getBBTerminator(curBB) === null) {
+          this.emitTerm(blk.term);
+        }
+      }
+    } else {
+      this.ll.buildBr(contBB);
+    }
+
+    this.wLocals = savedLocals;
+    this.wBlocks = savedBlocks;
+    this.retTy = savedRet;
+    this.inSplice = savedInSplice;
+    this.spliceResult = savedRes;
+    this.spliceCont = savedCont;
+
+    this.ll.positionAtEnd(contBB);
+    if (resSlot !== null) {
+      return this.loadRawSlot(resSlot);
+    }
+    return tvVoid(tySimple(TY.Void));
+  }
+
   emitOp(op: MirOp, dstTy: Ty, span: Span): TVal {
     switch (op.kind) {
       case OP.ConstInt: {
@@ -2600,6 +2681,9 @@ class Codegen {
         const ep = this.arrayElemPtr(arr.v0, idx, et);
         this.storeElementAt(et, ep, val, op.flag, span);
         return tvVoid(tySimple(TY.Void));
+      }
+      case OP.Splice: {
+        return this.genSplicedBody(op.num, dstTy, span);
       }
       case OP.StringCall: {
         if (op.s1 === "fromCodePoint" || op.s1 === "fromCharCode") {
