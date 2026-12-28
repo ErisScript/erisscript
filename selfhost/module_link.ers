@@ -119,6 +119,7 @@ function hasName(arr: string[], name: string): bool {
 }
 
 function rebaseSpan(sp: Span, off: int): void {
+  if (sp.start >= off) { return; }
   sp.start = sp.start + off;
   sp.end = sp.end + off;
 }
