@@ -6,7 +6,7 @@ import { readFileSync, existsSync, readdirSync, statSync } from "std:fs";
 import { writeStdout, writeStderr } from "std:io";
 import { platform } from "std:os";
 import { args, env, exit, spawnSync, runSync } from "std:process";
-import { parse } from "./parser.ers";
+import { linkModules } from "./module_link.ers";
 import { checkWithOutput } from "./checker.ers";
 import { lowerProgramRaw } from "./mir_lower.ers";
 import { markShared, transformProgram } from "./mir_async_lower.ers";
@@ -227,12 +227,11 @@ function main(): void {
     }
   }
 
-  const source = readFileSync(inputPath);
-  const [program, parseErrs] = parse(source);
-  if (parseErrs.length > 0 || program === null) {
-    writeStderr(`parse failed (${parseErrs.length} errors)\n`);
-    for (const e of parseErrs) {
-      writeStderr(`${inputPath}:${e.span.line}:${e.span.col}: ${e.code}: ${e.message}\n`);
+  const [program, linkErrs] = linkModules(inputPath);
+  if (linkErrs.length > 0 || program === null) {
+    writeStderr(`link/parse failed (${linkErrs.length} errors)\n`);
+    for (const e of linkErrs) {
+      writeStderr(`${e}\n`);
     }
     exit(1);
     return;

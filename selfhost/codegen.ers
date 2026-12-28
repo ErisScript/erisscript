@@ -118,90 +118,74 @@ function nativeSymbol(merged: string): string? {
   const mod = rest.slice(0, idx);
   const fname = rest.slice(idx + 1);
   if (mod === "fs") {
-    switch (fname) {
-      case "readFileSync": return "eris_std_fs_read";
-      case "writeFileSync": return "eris_std_fs_write";
-      case "readFileBytes": return "eris_std_fs_read_bytes";
-      case "writeFileBytes": return "eris_std_fs_write_bytes";
-      case "appendFileSync": return "eris_std_fs_append";
-      case "existsSync": return "eris_std_fs_exists";
-      case "mkdirSync": return "eris_std_fs_mkdir";
-      case "readdirSync": return "eris_std_fs_readdir";
-      case "_statRaw": return "eris_std_fs_stat";
-      case "removeSync": return "eris_std_fs_remove";
-      case "removeDirSync": return "eris_std_fs_rmdir";
-      case "copyFileSync": return "eris_std_fs_copy";
-      case "renameSync": return "eris_std_fs_rename";
-      default: return null;
-    }
+    if (fname === "readFileSync") { return "eris_std_fs_read"; }
+    if (fname === "writeFileSync") { return "eris_std_fs_write"; }
+    if (fname === "readFileBytes") { return "eris_std_fs_read_bytes"; }
+    if (fname === "writeFileBytes") { return "eris_std_fs_write_bytes"; }
+    if (fname === "appendFileSync") { return "eris_std_fs_append"; }
+    if (fname === "existsSync") { return "eris_std_fs_exists"; }
+    if (fname === "mkdirSync") { return "eris_std_fs_mkdir"; }
+    if (fname === "readdirSync") { return "eris_std_fs_readdir"; }
+    if (fname === "_statRaw") { return "eris_std_fs_stat"; }
+    if (fname === "removeSync") { return "eris_std_fs_remove"; }
+    if (fname === "removeDirSync") { return "eris_std_fs_rmdir"; }
+    if (fname === "copyFileSync") { return "eris_std_fs_copy"; }
+    if (fname === "renameSync") { return "eris_std_fs_rename"; }
+    return null;
   }
   if (mod === "path" && fname === "canonicalize") {
     return "eris_std_path_canonicalize";
   }
   if (mod === "io") {
-    switch (fname) {
-      case "_readLine": return "eris_std_io_read_line";
-      case "_readAll": return "eris_std_io_read_all";
-      case "_write": return "eris_std_io_write";
-      default: return null;
-    }
+    if (fname === "_readLine") { return "eris_std_io_read_line"; }
+    if (fname === "_readAll") { return "eris_std_io_read_all"; }
+    if (fname === "_write") { return "eris_std_io_write"; }
+    return null;
   }
   if (mod === "os") {
-    switch (fname) {
-      case "platform": return "eris_std_os_platform";
-      case "arch": return "eris_std_os_arch";
-      case "homeDir": return "eris_std_os_home";
-      case "tmpDir": return "eris_std_os_tmp";
-      case "cpuCount": return "eris_std_os_cpus";
-      default: return null;
-    }
+    if (fname === "platform") { return "eris_std_os_platform"; }
+    if (fname === "arch") { return "eris_std_os_arch"; }
+    if (fname === "homeDir") { return "eris_std_os_home"; }
+    if (fname === "tmpDir") { return "eris_std_os_tmp"; }
+    if (fname === "cpuCount") { return "eris_std_os_cpus"; }
+    return null;
   }
   if (mod === "process") {
-    switch (fname) {
-      case "_args": return "eris_std_process_args";
-      case "env": return "eris_std_process_env";
-      case "cwd": return "eris_std_process_cwd";
-      case "exit": return "eris_std_process_exit";
-      case "pid": return "eris_std_process_pid";
-      case "_spawnSync": return "eris_std_process_spawn_sync";
-      default: return null;
-    }
+    if (fname === "_args") { return "eris_std_process_args"; }
+    if (fname === "env") { return "eris_std_process_env"; }
+    if (fname === "cwd") { return "eris_std_process_cwd"; }
+    if (fname === "exit") { return "eris_std_process_exit"; }
+    if (fname === "pid") { return "eris_std_process_pid"; }
+    if (fname === "_spawnSync") { return "eris_std_process_spawn_sync"; }
+    return null;
   }
   if (mod === "time") {
-    switch (fname) {
-      case "now": return "eris_std_time_now";
-      case "sleep": return "eris_std_time_sleep";
-      case "_partsRaw": return "eris_std_time_parts";
-      default: return null;
-    }
+    if (fname === "now") { return "eris_std_time_now"; }
+    if (fname === "sleep") { return "eris_std_time_sleep"; }
+    if (fname === "_partsRaw") { return "eris_std_time_parts"; }
+    return null;
   }
   if (mod === "c") {
-    switch (fname) {
-      case "_toCstrRaw": return "eris_std_c_to_cstr";
-      case "_freeCstr": return "eris_free_cstr";
-      case "_cstrToString": return "eris_cstr_to_string";
-      default: return null;
-    }
+    if (fname === "_toCstrRaw") { return "eris_std_c_to_cstr"; }
+    if (fname === "_freeCstr") { return "eris_free_cstr"; }
+    if (fname === "_cstrToString") { return "eris_cstr_to_string"; }
+    return null;
   }
   if (mod === "json" && fname === "_isValid") {
     return "eris_json_is_valid";
   }
   if (mod === "regex") {
-    switch (fname) {
-      case "_test": return "eris_std_regex_test";
-      case "_match": return "eris_std_regex_match";
-      case "_captures": return "eris_std_regex_captures";
-      case "_replace": return "eris_std_regex_replace";
-      case "_split": return "eris_std_regex_split";
-      default: return null;
-    }
+    if (fname === "_test") { return "eris_std_regex_test"; }
+    if (fname === "_match") { return "eris_std_regex_match"; }
+    if (fname === "_captures") { return "eris_std_regex_captures"; }
+    if (fname === "_replace") { return "eris_std_regex_replace"; }
+    if (fname === "_split") { return "eris_std_regex_split"; }
+    return null;
   }
   if (mod === "encoding") {
-    switch (fname) {
-      case "_encodeUtf8": return "eris_std_encoding_encode";
-      case "_decodeUtf8": return "eris_std_encoding_decode";
-      default: return null;
-    }
+    if (fname === "_encodeUtf8") { return "eris_std_encoding_encode"; }
+    if (fname === "_decodeUtf8") { return "eris_std_encoding_decode"; }
+    return null;
   }
   return null;
 }

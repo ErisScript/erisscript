@@ -1,0 +1,909 @@
+// selfhost/module_link.ers — Module loader, span rebaser, and AST renamer.
+// Resolves relative (`./`, `../`) and bundled `std:<name>` imports into a
+// single merged Program AST so single-file checker/lowerer/codegen can handle
+// multi-module programs and `std:*` tests.
+
+import { readFileSync, existsSync } from "std:fs";
+import { dirname, join, normalize } from "std:path";
+import { Span } from "./diag.ers";
+import {
+  EK, SK, TK, PK, PEK, PPK,
+  Ident, Pair, Import, Program, Pattern, PatternElem, PatternProp,
+  Stmt, SwitchCase, ClassDecl, ClassMember, InterfaceDecl, InterfaceMember,
+  TypeAlias, ForInit, ForEachHead, CatchClause, VariableDeclaration,
+  VariableDeclarator, Function, Param, Expr, ArrayElement, ObjectProperty,
+  ObjectKey, CallArgument, TypeExpr, ObjectTypeMember, FunctionTypeParam,
+  parse,
+} from "./parser.ers";
+
+class ModDep {
+  idx: int;
+  imp: Import;
+  constructor(idx: int, imp: Import) {
+    this.idx = idx;
+    this.imp = imp;
+  }
+}
+
+class LoadedMod {
+  path: string;
+  program: Program;
+  stdName: string;
+  prefix: string = "";
+  topNames: string[] = [];
+  deps: ModDep[] = [];
+  exportFinals: Map<string, string> = new Map<string, string>();
+  constructor(path: string, program: Program, stdName: string) {
+    this.path = path;
+    this.program = program;
+    this.stdName = stdName;
+  }
+}
+
+function collectPatternNames(p: Pattern, out: string[]): void {
+  if (p.kind === PK.Identifier) {
+    const id = p.ident;
+    if (id !== null) {
+      out.push(id.name);
+    }
+  } else if (p.kind === PK.Array) {
+    for (const el of p.elements) {
+      if (el.kind === PEK.Pattern || el.kind === PEK.Rest) {
+        const inner = el.pattern;
+        if (inner !== null) {
+          collectPatternNames(inner, out);
+        }
+      }
+    }
+  } else if (p.kind === PK.Object) {
+    for (const pr of p.props) {
+      const val = pr.pattern;
+      if (pr.kind === PPK.Field && val !== null) {
+        collectPatternNames(val, out);
+      } else if (pr.kind === PPK.Rest) {
+        const rid = pr.ident;
+        if (rid !== null) {
+          out.push(rid.name);
+        }
+      }
+    }
+  }
+}
+
+function collectTopNames(prog: Program): string[] {
+  const out: string[] = [];
+  for (const st of prog.body) {
+    if (st.kind === SK.VariableDeclaration) {
+      const vd = st.decl;
+      if (vd !== null) {
+        for (const d of vd.declarations) {
+          collectPatternNames(d.pattern, out);
+        }
+      }
+    } else if (st.kind === SK.FunctionDeclaration) {
+      const fn = st.func;
+      if (fn !== null) {
+        const nm = fn.name;
+        if (nm !== null) {
+          out.push(nm.name);
+        }
+      }
+    } else if (st.kind === SK.ClassDeclaration) {
+      const cl = st.classDecl;
+      if (cl !== null) {
+        out.push(cl.name.name);
+      }
+    } else if (st.kind === SK.InterfaceDeclaration) {
+      const inf = st.ifaceDecl;
+      if (inf !== null) {
+        out.push(inf.name.name);
+      }
+    } else if (st.kind === SK.TypeAliasDeclaration) {
+      const ta = st.aliasDecl;
+      if (ta !== null) {
+        out.push(ta.name.name);
+      }
+    }
+  }
+  return out;
+}
+
+function hasName(arr: string[], name: string): bool {
+  for (const x of arr) {
+    if (x === name) { return true; }
+  }
+  return false;
+}
+
+function rebaseSpan(sp: Span, off: int): void {
+  sp.start = sp.start + off;
+  sp.end = sp.end + off;
+}
+
+function rebasePattern(p: Pattern, off: int): void {
+  if (p.kind === PK.Identifier) {
+    const id = p.ident;
+    if (id !== null) { rebaseSpan(id.span, off); }
+  } else if (p.kind === PK.Array) {
+    for (const el of p.elements) {
+      const inner = el.pattern;
+      if (inner !== null) { rebasePattern(inner, off); }
+    }
+  } else if (p.kind === PK.Object) {
+    for (const pr of p.props) {
+      rebaseSpan(pr.keySpan, off);
+      const val = pr.pattern;
+      if (val !== null) { rebasePattern(val, off); }
+      const def = pr.def;
+      if (def !== null) { rebaseExpr(def, off); }
+      const rid = pr.ident;
+      if (rid !== null) { rebaseSpan(rid.span, off); }
+    }
+  }
+}
+
+function rebaseTypeExpr(te: TypeExpr, off: int): void {
+  rebaseSpan(te.span, off);
+  for (const a of te.args) { rebaseTypeExpr(a, off); }
+  const inn = te.inner;
+  if (inn !== null) { rebaseTypeExpr(inn, off); }
+  for (const t of te.types) { rebaseTypeExpr(t, off); }
+  for (const m of te.members) {
+    rebaseSpan(m.span, off);
+    rebaseTypeExpr(m.ty, off);
+  }
+  for (const fp of te.fnParams) {
+    const nm = fp.name;
+    if (nm !== null) { rebaseSpan(nm.span, off); }
+    rebaseTypeExpr(fp.ty, off);
+  }
+  const fr = te.fnReturn;
+  if (fr !== null) { rebaseTypeExpr(fr, off); }
+}
+
+function rebaseParam(p: Param, off: int): void {
+  rebaseSpan(p.span, off);
+  rebasePattern(p.pattern, off);
+  const ty = p.ty;
+  if (ty !== null) { rebaseTypeExpr(ty, off); }
+  const def = p.def;
+  if (def !== null) { rebaseExpr(def, off); }
+}
+
+function rebaseFn(fn: Function, off: int): void {
+  rebaseSpan(fn.span, off);
+  const nm = fn.name;
+  if (nm !== null) { rebaseSpan(nm.span, off); }
+  for (const tp of fn.typeParams) { rebaseSpan(tp.span, off); }
+  for (const p of fn.params) { rebaseParam(p, off); }
+  const rt = fn.returnType;
+  if (rt !== null) { rebaseTypeExpr(rt, off); }
+  for (const s of fn.body) { rebaseStmt(s, off); }
+}
+
+function rebaseVarDecl(vd: VariableDeclaration, off: int): void {
+  rebaseSpan(vd.span, off);
+  for (const d of vd.declarations) {
+    rebaseSpan(d.span, off);
+    rebasePattern(d.pattern, off);
+    const ty = d.ty;
+    if (ty !== null) { rebaseTypeExpr(ty, off); }
+    const init = d.init;
+    if (init !== null) { rebaseExpr(init, off); }
+  }
+}
+
+function rebaseExpr(e: Expr, off: int): void {
+  rebaseSpan(e.span, off);
+  const id = e.ident;
+  if (id !== null) { rebaseSpan(id.span, off); }
+  for (const el of e.elements) { rebaseExpr(el.expr, off); }
+  for (const pr of e.properties) {
+    const k = pr.key;
+    if (k !== null) {
+      rebaseSpan(k.span, off);
+      const ke = k.expr;
+      if (ke !== null) { rebaseExpr(ke, off); }
+    }
+    const v = pr.value;
+    if (v !== null) { rebaseExpr(v, off); }
+    const pi = pr.ident;
+    if (pi !== null) { rebaseSpan(pi.span, off); }
+    const pf = pr.func;
+    if (pf !== null) { rebaseFn(pf, off); }
+  }
+  const fn = e.func;
+  if (fn !== null) { rebaseFn(fn, off); }
+  if (e.kind === EK.ArrowFunction) {
+    for (const p of e.params) { rebaseParam(p, off); }
+    const rt = e.returnType;
+    if (rt !== null) { rebaseTypeExpr(rt, off); }
+    const ae = e.arrowExpr;
+    if (ae !== null) { rebaseExpr(ae, off); }
+    for (const s of e.body) { rebaseStmt(s, off); }
+  }
+  for (const ex of e.expressions) { rebaseExpr(ex, off); }
+  const arg = e.argument;
+  if (arg !== null) { rebaseExpr(arg, off); }
+  const l = e.left;
+  if (l !== null) { rebaseExpr(l, off); }
+  const r = e.right;
+  if (r !== null) { rebaseExpr(r, off); }
+  const tgt = e.target;
+  if (tgt !== null) { rebaseExpr(tgt, off); }
+  const val = e.value;
+  if (val !== null) { rebaseExpr(val, off); }
+  const cond = e.condition;
+  if (cond !== null) { rebaseExpr(cond, off); }
+  const cons = e.consequent;
+  if (cons !== null) { rebaseExpr(cons, off); }
+  const alt = e.alternate;
+  if (alt !== null) { rebaseExpr(alt, off); }
+  const cal = e.callee;
+  if (cal !== null) { rebaseExpr(cal, off); }
+  for (const ta of e.typeArgs) { rebaseTypeExpr(ta, off); }
+  for (const ca of e.args) { rebaseExpr(ca.expr, off); }
+  const obj = e.object;
+  if (obj !== null) { rebaseExpr(obj, off); }
+  const pid = e.propIdent;
+  if (pid !== null) { rebaseSpan(pid.span, off); }
+  const pe = e.propExpr;
+  if (pe !== null) { rebaseExpr(pe, off); }
+}
+
+function rebaseStmt(st: Stmt, off: int): void {
+  rebaseSpan(st.span, off);
+  for (const s of st.body) { rebaseStmt(s, off); }
+  const ex = st.expr;
+  if (ex !== null) { rebaseExpr(ex, off); }
+  const vd = st.decl;
+  if (vd !== null) { rebaseVarDecl(vd, off); }
+  const fn = st.func;
+  if (fn !== null) { rebaseFn(fn, off); }
+  const val = st.value;
+  if (val !== null) { rebaseExpr(val, off); }
+  const cond = st.condition;
+  if (cond !== null) { rebaseExpr(cond, off); }
+  const cons = st.consequent;
+  if (cons !== null) { rebaseStmt(cons, off); }
+  const alt = st.alternate;
+  if (alt !== null) { rebaseStmt(alt, off); }
+  const bs = st.bodyStmt;
+  if (bs !== null) { rebaseStmt(bs, off); }
+  const fi = st.forInit;
+  if (fi !== null) {
+    const fd = fi.decl;
+    if (fd !== null) { rebaseVarDecl(fd, off); }
+    const fe = fi.expr;
+    if (fe !== null) { rebaseExpr(fe, off); }
+  }
+  const up = st.update;
+  if (up !== null) { rebaseExpr(up, off); }
+  const hd = st.head;
+  if (hd !== null) {
+    const hp = hd.pattern;
+    if (hp !== null) { rebasePattern(hp, off); }
+    const ht = hd.ty;
+    if (ht !== null) { rebaseTypeExpr(ht, off); }
+    const he = hd.expr;
+    if (he !== null) { rebaseExpr(he, off); }
+  }
+  const it = st.iterable;
+  if (it !== null) { rebaseExpr(it, off); }
+  const lbl = st.label;
+  if (lbl !== null) { rebaseSpan(lbl.span, off); }
+  const h = st.handler;
+  if (h !== null) {
+    rebaseSpan(h.span, off);
+    const hp = h.param;
+    if (hp !== null) { rebasePattern(hp, off); }
+    for (const s of h.body) { rebaseStmt(s, off); }
+  }
+  for (const s of st.finalizer) { rebaseStmt(s, off); }
+  const cl = st.classDecl;
+  if (cl !== null) {
+    rebaseSpan(cl.span, off);
+    rebaseSpan(cl.name.span, off);
+    for (const tp of cl.typeParams) { rebaseSpan(tp.span, off); }
+    const et = cl.extendsTy;
+    if (et !== null) { rebaseTypeExpr(et, off); }
+    for (const im of cl.implements) { rebaseTypeExpr(im, off); }
+    for (const m of cl.members) {
+      rebaseSpan(m.span, off);
+      const mn = m.name;
+      if (mn !== null) { rebaseSpan(mn.span, off); }
+      const mt = m.ty;
+      if (mt !== null) { rebaseTypeExpr(mt, off); }
+      const mi = m.init;
+      if (mi !== null) { rebaseExpr(mi, off); }
+      const mf = m.func;
+      if (mf !== null) { rebaseFn(mf, off); }
+    }
+  }
+  const inf = st.ifaceDecl;
+  if (inf !== null) {
+    rebaseSpan(inf.span, off);
+    rebaseSpan(inf.name.span, off);
+    for (const tp of inf.typeParams) { rebaseSpan(tp.span, off); }
+    for (const et of inf.extendsTy) { rebaseTypeExpr(et, off); }
+    for (const m of inf.members) {
+      rebaseSpan(m.span, off);
+      const mn = m.name;
+      if (mn !== null) { rebaseSpan(mn.span, off); }
+      const mt = m.ty;
+      if (mt !== null) { rebaseTypeExpr(mt, off); }
+      for (const mp of m.params) { rebaseParam(mp, off); }
+      const mrt = m.returnType;
+      if (mrt !== null) { rebaseTypeExpr(mrt, off); }
+    }
+  }
+  const ta = st.aliasDecl;
+  if (ta !== null) {
+    rebaseSpan(ta.span, off);
+    rebaseSpan(ta.name.span, off);
+    for (const tp of ta.typeParams) { rebaseSpan(tp.span, off); }
+    rebaseTypeExpr(ta.target, off);
+  }
+  for (const c of st.cases) {
+    rebaseSpan(c.span, off);
+    const ct = c.test;
+    if (ct !== null) { rebaseExpr(ct, off); }
+    for (const s of c.body) { rebaseStmt(s, off); }
+  }
+}
+
+class Renamer {
+  map: Map<string, string>;
+  scopes: string[][];
+  typeScopes: string[][];
+  constructor(map: Map<string, string>) {
+    this.map = map;
+    this.scopes = [];
+    this.typeScopes = [];
+  }
+
+  isShadowed(name: string): bool {
+    for (let i = this.scopes.length - 1; i >= 0; i--) {
+      if (hasName(this.scopes[i], name)) { return true; }
+    }
+    return false;
+  }
+
+  isTypeShadowed(name: string): bool {
+    for (let i = this.typeScopes.length - 1; i >= 0; i--) {
+      if (hasName(this.typeScopes[i], name)) { return true; }
+    }
+    return false;
+  }
+
+  bind(name: string): void {
+    if (this.scopes.length > 0) {
+      this.scopes[this.scopes.length - 1].push(name);
+    }
+  }
+
+  bindPattern(p: Pattern): void {
+    const names: string[] = [];
+    collectPatternNames(p, names);
+    for (const n of names) { this.bind(n); }
+  }
+
+  lookupVal(name: string): string {
+    if (this.isShadowed(name)) { return name; }
+    const mapped = this.map.get(name);
+    return mapped !== null ? mapped : name;
+  }
+
+  lookupTy(name: string): string {
+    if (this.isTypeShadowed(name)) { return name; }
+    const mapped = this.map.get(name);
+    return mapped !== null ? mapped : name;
+  }
+
+  pushScope(): void { this.scopes.push([]); }
+  popScope(): void { this.scopes.pop(); }
+
+  pushTypeParams(tps: Ident[]): void {
+    const names: string[] = [];
+    for (const tp of tps) { names.push(tp.name); }
+    this.typeScopes.push(names);
+  }
+  popTypeParams(): void { this.typeScopes.pop(); }
+
+  renameTypeExpr(te: TypeExpr): void {
+    if (te.kind === TK.Named) {
+      te.name = this.lookupTy(te.name);
+    }
+    for (const a of te.args) { this.renameTypeExpr(a); }
+    const inn = te.inner;
+    if (inn !== null) { this.renameTypeExpr(inn); }
+    for (const t of te.types) { this.renameTypeExpr(t); }
+    for (const m of te.members) { this.renameTypeExpr(m.ty); }
+    for (const fp of te.fnParams) { this.renameTypeExpr(fp.ty); }
+    const fr = te.fnReturn;
+    if (fr !== null) { this.renameTypeExpr(fr); }
+  }
+
+  renamePattern(p: Pattern): void {
+    if (p.kind === PK.Identifier) {
+      const id = p.ident;
+      if (id !== null && this.scopes.length === 0) {
+        const idObj: Ident = id;
+        const mapped = this.map.get(idObj.name);
+        if (mapped !== null) { idObj.name = mapped; }
+      }
+    } else if (p.kind === PK.Array) {
+      for (const el of p.elements) {
+        const inner = el.pattern;
+        if (inner !== null) { this.renamePattern(inner); }
+      }
+    } else if (p.kind === PK.Object) {
+      for (const pr of p.props) {
+        const val = pr.pattern;
+        if (val !== null) { this.renamePattern(val); }
+        const rid = pr.ident;
+        if (rid !== null && this.scopes.length === 0) {
+          const ridObj: Ident = rid;
+          const mapped = this.map.get(ridObj.name);
+          if (mapped !== null) { ridObj.name = mapped; }
+        }
+      }
+    }
+  }
+
+  renameExpr(e: Expr): void {
+    if (e.kind === EK.Identifier) {
+      const id = e.ident;
+      if (id !== null) {
+        const idObj: Ident = id;
+        idObj.name = this.lookupVal(idObj.name);
+      }
+      return;
+    }
+    if (e.kind === EK.Function) {
+      const fn = e.func;
+      if (fn !== null) {
+        this.renameFn(fn, false);
+      }
+      return;
+    }
+    if (e.kind === EK.ArrowFunction) {
+      this.pushScope();
+      for (const p of e.params) {
+        const ty = p.ty;
+        if (ty !== null) { this.renameTypeExpr(ty); }
+        const def = p.def;
+        if (def !== null) { this.renameExpr(def); }
+        this.bindPattern(p.pattern);
+      }
+      const rt = e.returnType;
+      if (rt !== null) { this.renameTypeExpr(rt); }
+      const ae = e.arrowExpr;
+      if (ae !== null) { this.renameExpr(ae); }
+      this.renameBlockBody(e.body);
+      this.popScope();
+      return;
+    }
+    for (const el of e.elements) { this.renameExpr(el.expr); }
+    for (const pr of e.properties) {
+      const k = pr.key;
+      if (k !== null) {
+        const ke = k.expr;
+        if (ke !== null) { this.renameExpr(ke); }
+      }
+      if (pr.kind === 1) {
+        // Shorthand: { x } -> { x: mapped_x }
+        const pi = pr.ident;
+        if (pi !== null) {
+          const orig = pi.name;
+          const mapped = this.lookupVal(orig);
+          if (mapped !== orig) {
+            const ok = new ObjectKey(0, pi.span);
+            ok.name = orig;
+            pr.key = ok;
+            const ve = new Expr(EK.Identifier, pi.span);
+            ve.ident = new Ident(mapped, pi.span);
+            pr.value = ve;
+            pr.kind = 0;
+          }
+        }
+      } else {
+        const v = pr.value;
+        if (v !== null) { this.renameExpr(v); }
+      }
+      const pf = pr.func;
+      if (pf !== null) { this.renameFn(pf, false); }
+    }
+    for (const ex of e.expressions) { this.renameExpr(ex); }
+    const arg = e.argument;
+    if (arg !== null) { this.renameExpr(arg); }
+    const l = e.left;
+    if (l !== null) { this.renameExpr(l); }
+    const r = e.right;
+    if (r !== null) { this.renameExpr(r); }
+    const tgt = e.target;
+    if (tgt !== null) { this.renameExpr(tgt); }
+    const val = e.value;
+    if (val !== null) { this.renameExpr(val); }
+    const cond = e.condition;
+    if (cond !== null) { this.renameExpr(cond); }
+    const cons = e.consequent;
+    if (cons !== null) { this.renameExpr(cons); }
+    const alt = e.alternate;
+    if (alt !== null) { this.renameExpr(alt); }
+    const cal = e.callee;
+    if (cal !== null) { this.renameExpr(cal); }
+    for (const ta of e.typeArgs) { this.renameTypeExpr(ta); }
+    for (const ca of e.args) { this.renameExpr(ca.expr); }
+    const obj = e.object;
+    if (obj !== null) { this.renameExpr(obj); }
+    const pe = e.propExpr;
+    if (pe !== null && e.propKind === 1) { this.renameExpr(pe); }
+  }
+
+  renameFn(fn: Function, renameName: bool): void {
+    const nm = fn.name;
+    if (renameName && nm !== null && this.scopes.length === 0) {
+      const nmObj: Ident = nm;
+      const mapped = this.map.get(nmObj.name);
+      if (mapped !== null) { nmObj.name = mapped; }
+    }
+    this.pushTypeParams(fn.typeParams);
+    this.pushScope();
+    if (!renameName && nm !== null) {
+      this.bind(nm.name);
+    }
+    for (const p of fn.params) {
+      const ty = p.ty;
+      if (ty !== null) { this.renameTypeExpr(ty); }
+      const def = p.def;
+      if (def !== null) { this.renameExpr(def); }
+      this.bindPattern(p.pattern);
+    }
+    const rt = fn.returnType;
+    if (rt !== null) { this.renameTypeExpr(rt); }
+    this.renameBlockBody(fn.body);
+    this.popScope();
+    this.popTypeParams();
+  }
+
+  renameBlockBody(stmts: Stmt[]): void {
+    // Hoist local declarations in block scope so mutual refs shadow properly
+    for (const st of stmts) {
+      if (st.kind === SK.FunctionDeclaration) {
+        const fn = st.func;
+        if (fn !== null) { const nm = fn.name; if (nm !== null) { this.bind(nm.name); } }
+      } else if (st.kind === SK.ClassDeclaration) {
+        const cl = st.classDecl;
+        if (cl !== null) { this.bind(cl.name.name); }
+      } else if (st.kind === SK.InterfaceDeclaration) {
+        const inf = st.ifaceDecl;
+        if (inf !== null) { this.bind(inf.name.name); }
+      } else if (st.kind === SK.TypeAliasDeclaration) {
+        const ta = st.aliasDecl;
+        if (ta !== null) { this.bind(ta.name.name); }
+      }
+    }
+    for (const st of stmts) {
+      this.renameStmt(st);
+    }
+  }
+
+  renameVarDecl(vd: VariableDeclaration): void {
+    for (const d of vd.declarations) {
+      const ty = d.ty;
+      if (ty !== null) { this.renameTypeExpr(ty); }
+      const init = d.init;
+      if (init !== null) { this.renameExpr(init); }
+      if (this.scopes.length === 0) {
+        this.renamePattern(d.pattern);
+      } else {
+        this.bindPattern(d.pattern);
+      }
+    }
+  }
+
+  renameStmt(st: Stmt): void {
+    if (st.kind === SK.Block || st.kind === SK.Unsafe) {
+      this.pushScope();
+      this.renameBlockBody(st.body);
+      this.popScope();
+      return;
+    }
+    if (st.kind === SK.VariableDeclaration) {
+      const vd = st.decl;
+      if (vd !== null) { this.renameVarDecl(vd); }
+      return;
+    }
+    if (st.kind === SK.FunctionDeclaration) {
+      const fn = st.func;
+      if (fn !== null) { this.renameFn(fn, true); }
+      return;
+    }
+    if (st.kind === SK.ClassDeclaration) {
+      const cl = st.classDecl;
+      if (cl !== null) {
+        if (this.scopes.length === 0) {
+          const mapped = this.map.get(cl.name.name);
+          if (mapped !== null) { cl.name.name = mapped; }
+        }
+        this.pushTypeParams(cl.typeParams);
+        const et = cl.extendsTy;
+        if (et !== null) { this.renameTypeExpr(et); }
+        for (const im of cl.implements) { this.renameTypeExpr(im); }
+        for (const m of cl.members) {
+          const mt = m.ty;
+          if (mt !== null) { this.renameTypeExpr(mt); }
+          const mi = m.init;
+          if (mi !== null) { this.renameExpr(mi); }
+          const mf = m.func;
+          if (mf !== null) { this.renameFn(mf, false); }
+        }
+        this.popTypeParams();
+      }
+      return;
+    }
+    if (st.kind === SK.InterfaceDeclaration) {
+      const inf = st.ifaceDecl;
+      if (inf !== null) {
+        if (this.scopes.length === 0) {
+          const mapped = this.map.get(inf.name.name);
+          if (mapped !== null) { inf.name.name = mapped; }
+        }
+        this.pushTypeParams(inf.typeParams);
+        for (const et of inf.extendsTy) { this.renameTypeExpr(et); }
+        for (const m of inf.members) {
+          const mt = m.ty;
+          if (mt !== null) { this.renameTypeExpr(mt); }
+          for (const mp of m.params) {
+            const mpt = mp.ty;
+            if (mpt !== null) { this.renameTypeExpr(mpt); }
+            const mpd = mp.def;
+            if (mpd !== null) { this.renameExpr(mpd); }
+          }
+          const mrt = m.returnType;
+          if (mrt !== null) { this.renameTypeExpr(mrt); }
+        }
+        this.popTypeParams();
+      }
+      return;
+    }
+    if (st.kind === SK.TypeAliasDeclaration) {
+      const ta = st.aliasDecl;
+      if (ta !== null) {
+        if (this.scopes.length === 0) {
+          const mapped = this.map.get(ta.name.name);
+          if (mapped !== null) { ta.name.name = mapped; }
+        }
+        this.pushTypeParams(ta.typeParams);
+        this.renameTypeExpr(ta.target);
+        this.popTypeParams();
+      }
+      return;
+    }
+    if (st.kind === SK.Expression || st.kind === SK.Throw) {
+      const ex = st.expr;
+      if (ex !== null) { this.renameExpr(ex); }
+      return;
+    }
+    if (st.kind === SK.Return) {
+      const val = st.value;
+      if (val !== null) { this.renameExpr(val); }
+      return;
+    }
+    if (st.kind === SK.If) {
+      const cond = st.condition;
+      if (cond !== null) { this.renameExpr(cond); }
+      const cons = st.consequent;
+      if (cons !== null) { this.renameStmt(cons); }
+      const alt = st.alternate;
+      if (alt !== null) { this.renameStmt(alt); }
+      return;
+    }
+    if (st.kind === SK.While || st.kind === SK.DoWhile) {
+      const cond = st.condition;
+      if (cond !== null) { this.renameExpr(cond); }
+      const bs = st.bodyStmt;
+      if (bs !== null) { this.renameStmt(bs); }
+      return;
+    }
+    if (st.kind === SK.For) {
+      this.pushScope();
+      const fi = st.forInit;
+      if (fi !== null) {
+        const fd = fi.decl;
+        if (fd !== null) { this.renameVarDecl(fd); }
+        const fe = fi.expr;
+        if (fe !== null) { this.renameExpr(fe); }
+      }
+      const cond = st.condition;
+      if (cond !== null) { this.renameExpr(cond); }
+      const up = st.update;
+      if (up !== null) { this.renameExpr(up); }
+      const bs = st.bodyStmt;
+      if (bs !== null) { this.renameStmt(bs); }
+      this.popScope();
+      return;
+    }
+    if (st.kind === SK.ForEach) {
+      const it = st.iterable;
+      if (it !== null) { this.renameExpr(it); }
+      this.pushScope();
+      const hd = st.head;
+      if (hd !== null) {
+        const ht = hd.ty;
+        if (ht !== null) { this.renameTypeExpr(ht); }
+        const hp = hd.pattern;
+        if (hp !== null) { this.bindPattern(hp); }
+        const he = hd.expr;
+        if (he !== null) { this.renameExpr(he); }
+      }
+      const bs = st.bodyStmt;
+      if (bs !== null) { this.renameStmt(bs); }
+      this.popScope();
+      return;
+    }
+    if (st.kind === SK.Try) {
+      this.pushScope();
+      this.renameBlockBody(st.body);
+      this.popScope();
+      const h = st.handler;
+      if (h !== null) {
+        this.pushScope();
+        const hp = h.param;
+        if (hp !== null) { this.bindPattern(hp); }
+        this.renameBlockBody(h.body);
+        this.popScope();
+      }
+      if (st.hasFinalizer) {
+        this.pushScope();
+        this.renameBlockBody(st.finalizer);
+        this.popScope();
+      }
+      return;
+    }
+    if (st.kind === SK.Switch) {
+      const ex = st.expr;
+      if (ex !== null) { this.renameExpr(ex); }
+      for (const c of st.cases) {
+        const ct = c.test;
+        if (ct !== null) { this.renameExpr(ct); }
+        this.pushScope();
+        this.renameBlockBody(c.body);
+        this.popScope();
+      }
+      return;
+    }
+  }
+}
+
+class ModuleLoader {
+  mods: LoadedMod[] = [];
+  byPath: Map<string, int> = new Map<string, int>();
+  order: int[] = [];
+  errors: string[] = [];
+
+  load(path: string, stdName: string): int {
+    const key = normalize(path);
+    const existing = this.byPath.get(key);
+    if (existing !== null) { return existing; }
+    if (!existsSync(path)) {
+      this.errors.push(`cannot find module '${path}'`);
+      return -1;
+    }
+    const source = readFileSync(path);
+    const [prog, perrs] = parse(source);
+    if (perrs.length > 0 || prog === null) {
+      for (const e of perrs) {
+        this.errors.push(`${path}:${e.span.line}:${e.span.col}: ${e.code}: ${e.message}`);
+      }
+      return -1;
+    }
+    const idx = this.mods.length;
+    const mod = new LoadedMod(path, prog, stdName);
+    mod.topNames = collectTopNames(prog);
+    this.mods.push(mod);
+    this.byPath.set(key, idx);
+
+    const dir = dirname(path);
+    for (const imp of prog.imports) {
+      const spec = imp.source;
+      let depIdx = -1;
+      if (spec.startsWith("std:")) {
+        const sn = spec.slice(4);
+        const sp = `std/${sn}.ers`;
+        depIdx = this.load(sp, sn);
+      } else if (spec.startsWith("./") || spec.startsWith("../")) {
+        const rp = normalize(join(dir, spec));
+        depIdx = this.load(rp, "");
+      } else {
+        this.errors.push(`${path}:${imp.span.line}:${imp.span.col}: unsupported import '${spec}'`);
+        continue;
+      }
+      if (depIdx >= 0) {
+        mod.deps.push(new ModDep(depIdx, imp));
+      }
+    }
+    this.order.push(idx);
+    return idx;
+  }
+}
+
+export function linkModules(entryPath: string): [Program?, string[]] {
+  const loader = new ModuleLoader();
+  const entryIdx = loader.load(entryPath, "");
+  if (entryIdx < 0 || loader.errors.length > 0) {
+    return [null, loader.errors];
+  }
+  // If single file with no imports, return directly with no span rebasing
+  if (loader.mods.length === 1) {
+    return [loader.mods[0].program, []];
+  }
+
+  let counter = 0;
+  for (const idx of loader.order) {
+    if (idx !== entryIdx) {
+      const m = loader.mods[idx];
+      if (m.stdName.length > 0) {
+        m.prefix = `std$${m.stdName}$`;
+      } else {
+        m.prefix = `m${counter}$`;
+        counter++;
+      }
+    }
+  }
+
+  const mergedBody: Stmt[] = [];
+  let spanOff = 0;
+  for (const idx of loader.order) {
+    const isEntry = idx === entryIdx;
+    const mod = loader.mods[idx];
+    const map = new Map<string, string>();
+    if (!isEntry) {
+      for (const name of mod.topNames) {
+        map.set(name, `${mod.prefix}${name}`);
+      }
+    }
+    for (const dep of mod.deps) {
+      const dmod = loader.mods[dep.idx];
+      for (const pair of dep.imp.names) {
+        const fnm = dmod.exportFinals.get(pair.a);
+        if (fnm !== null) {
+          map.set(pair.b, fnm);
+        } else {
+          loader.errors.push(`'${dmod.path}' does not export '${pair.a}'`);
+        }
+      }
+    }
+    const finals = new Map<string, string>();
+    for (const pair of mod.program.exports) {
+      const mapped = map.get(pair.b);
+      if (mapped !== null) {
+        finals.set(pair.a, mapped);
+      } else if (hasName(mod.topNames, pair.b)) {
+        finals.set(pair.a, isEntry ? pair.b : `${mod.prefix}${pair.b}`);
+      }
+    }
+    mod.exportFinals = finals;
+
+    const renamer = new Renamer(map);
+    for (const st of mod.program.body) {
+      renamer.renameStmt(st);
+    }
+    if (spanOff > 0) {
+      for (const st of mod.program.body) {
+        rebaseStmt(st, spanOff);
+      }
+    }
+    spanOff += 1000000;
+    for (const st of mod.program.body) {
+      mergedBody.push(st);
+    }
+  }
+
+  if (loader.errors.length > 0) {
+    return [null, loader.errors];
+  }
+  const merged = new Program(mergedBody, loader.mods[entryIdx].program.span, [], []);
+  return [merged, []];
+}
