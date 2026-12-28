@@ -275,6 +275,7 @@ class FnInfo {
   paramDefaults: int[];
   retTy: Ty;
   isNative: bool;
+  hasRest: bool = false;
   constructor(
     llvmFn: ptr<void>,
     fnTy: ptr<void>,
@@ -1916,6 +1917,9 @@ class Codegen {
       fn = this.ll.addFunction(sym, fty);
     }
     const info = new FnInfo(fn, fty, traceName, paramTys, paramNames, paramDefaults, retTy, decl.isNative);
+    if (decl.params.length > 0 && decl.params[decl.params.length - 1].rest) {
+      info.hasRest = true;
+    }
     this.fnInfos.set(declIdx, info);
     return info;
   }
@@ -2310,6 +2314,107 @@ class Codegen {
   }
 
   emitCallWithArgs(info: FnInfo, args: MirCallArg[], span: Span): TVal {
+    const pt = this.ll.ptrTy();
+    const i64t = this.ll.i64Ty();
+    const i8t = this.ll.i8Ty();
+    const hasSpread = args.some((a) => a.kind === CAK.Spread);
+    if (info.hasRest && info.paramTys.length > 0) {
+      const fixedCount = info.paramTys.length - 1;
+      const restArrTy = info.paramTys[fixedCount];
+      const restElemTy = restArrTy.kind === TY.Array ? innerOf(restArrTy) : tySimple(TY.Int64);
+      const restArr = this.callRuntime("eris_array_new", pt, [i64t, i64t], [this.ll.constInt(i64t, this.elemSize(restElemTy), false), this.ll.constInt(i64t, this.elemKind(restElemTy), false)]);
+      const llvmArgs: ptr<void>[] = [];
+      let fixedIdx = 0;
+      for (let i = 0; i < args.length; i++) {
+        const a = args[i];
+        const val = this.loadRawSlot(this.wLocals[a.local]);
+        if (a.kind === CAK.Spread && val.ty.kind === TY.Array) {
+          const slen = this.loadU64At(val.v0, ARR_LEN_OFF);
+          const sElemTy = innerOf(val.ty);
+          const idxSlot = this.entryAlloca(i64t, "sp.i");
+          this.ll.buildStore(this.ll.constInt(i64t, 0, false), idxSlot);
+          const condBB = this.ll.appendBB(this.currentFn, `sp.c${this.bbCounter++}`);
+          const bodyBB = this.ll.appendBB(this.currentFn, `sp.b${this.bbCounter++}`);
+          const endBB = this.ll.appendBB(this.currentFn, `sp.e${this.bbCounter++}`);
+          this.ll.buildBr(condBB);
+          this.ll.positionAtEnd(condBB);
+          const idx = this.ll.buildLoad(i64t, idxSlot, "idx");
+          this.ll.buildCondBr(this.ll.buildICmp(ICMP_SLT, idx, slen, "sp.has"), bodyBB, endBB);
+          this.ll.positionAtEnd(bodyBB);
+          const ep = this.arrayElemPtr(val.v0, idx, sElemTy);
+          const ev = this.loadElementAt(sElemTy, ep, false, span);
+          if (fixedIdx < fixedCount && i === 0) {
+            // Single spread supplying fixed + rest args
+          }
+          const ebuf = this.entryAlloca(this.ll.arrayTy(i8t, this.elemSize(restElemTy)), "sp.e");
+          this.storeElementAt(restElemTy, ebuf, this.convert(ev, restElemTy, span), false, span);
+          this.callRuntime("eris_array_push", null, [pt, pt], [restArr, ebuf]);
+          this.ll.buildStore(this.ll.buildAdd(idx, this.ll.constInt(i64t, 1, false), "idx1"), idxSlot);
+          this.ll.buildBr(condBB);
+          this.ll.positionAtEnd(endBB);
+        } else if (fixedIdx < fixedCount) {
+          const conv = this.convert(val, info.paramTys[fixedIdx], span);
+          for (const leaf of valLeaves(conv)) { llvmArgs.push(leaf); }
+          fixedIdx++;
+        } else {
+          const ebuf = this.entryAlloca(this.ll.arrayTy(i8t, this.elemSize(restElemTy)), "rs.e");
+          this.storeElementAt(restElemTy, ebuf, this.convert(val, restElemTy, span), false, span);
+          this.callRuntime("eris_array_push", null, [pt, pt], [restArr, ebuf]);
+        }
+      }
+      // If a single spread covered fixed params (e.g. sum(...[5, 6])), pull fixedCount elements from restArr
+      if (hasSpread && fixedIdx < fixedCount) {
+        for (let fi = fixedIdx; fi < fixedCount; fi++) {
+          const fty = info.paramTys[fi];
+          const ep = this.arrayElemPtr(restArr, this.ll.constInt(i64t, fi - fixedIdx, false), restElemTy);
+          const fv = this.convert(this.loadElementAt(restElemTy, ep, false, span), fty, span);
+          for (const leaf of valLeaves(fv)) { llvmArgs.push(leaf); }
+        }
+        // Build tail array for remaining elements
+        const tailArr = this.callRuntime("eris_array_new", pt, [i64t, i64t], [this.ll.constInt(i64t, this.elemSize(restElemTy), false), this.ll.constInt(i64t, this.elemKind(restElemTy), false)]);
+        const shift = fixedCount - fixedIdx;
+        const rlen = this.loadU64At(restArr, ARR_LEN_OFF);
+        const idxSlot = this.entryAlloca(i64t, "st.i");
+        this.ll.buildStore(this.ll.constInt(i64t, shift, false), idxSlot);
+        const condBB = this.ll.appendBB(this.currentFn, `st.c${this.bbCounter++}`);
+        const bodyBB = this.ll.appendBB(this.currentFn, `st.b${this.bbCounter++}`);
+        const endBB = this.ll.appendBB(this.currentFn, `st.e${this.bbCounter++}`);
+        this.ll.buildBr(condBB);
+        this.ll.positionAtEnd(condBB);
+        const idx = this.ll.buildLoad(i64t, idxSlot, "idx");
+        this.ll.buildCondBr(this.ll.buildICmp(ICMP_SLT, idx, rlen, "st.has"), bodyBB, endBB);
+        this.ll.positionAtEnd(bodyBB);
+        const ep = this.arrayElemPtr(restArr, idx, restElemTy);
+        const ev = this.loadElementAt(restElemTy, ep, false, span);
+        const ebuf = this.entryAlloca(this.ll.arrayTy(i8t, this.elemSize(restElemTy)), "st.e");
+        this.storeElementAt(restElemTy, ebuf, ev, false, span);
+        this.callRuntime("eris_array_push", null, [pt, pt], [tailArr, ebuf]);
+        this.ll.buildStore(this.ll.buildAdd(idx, this.ll.constInt(i64t, 1, false), "idx1"), idxSlot);
+        this.ll.buildBr(condBB);
+        this.ll.positionAtEnd(endBB);
+        this.callRelease(restArr);
+        llvmArgs.push(tailArr);
+      } else {
+        for (let fi = fixedIdx; fi < fixedCount; fi++) {
+          const defBody = fi < info.paramDefaults.length ? info.paramDefaults[fi] : -1;
+          const dv = defBody >= 0 ? this.evalDefaultBody(defBody, info.paramTys[fi], span) : this.zeroVal(info.paramTys[fi]);
+          for (const leaf of valLeaves(dv)) { llvmArgs.push(leaf); }
+        }
+        llvmArgs.push(restArr);
+      }
+      if (!info.isNative) { this.framePush(info.name, span); }
+      const rname = info.retTy.kind === TY.Void ? "" : `c${this.tmpCounter++}`;
+      const res = this.ll.buildCall(info.fnTy, info.llvmFn, llvmArgs, rname);
+      if (!info.isNative) { this.framePop(); }
+      this.callRelease(llvmArgs[llvmArgs.length - 1]);
+      const lts = this.leafTypes(info.retTy);
+      if (lts.length === 0) { return tvVoid(info.retTy); }
+      if (lts.length === 1) { return isHeapOrNullableHeap(info.retTy) ? tvHeap(info.retTy, res) : tvScalar(info.retTy, res); }
+      const l0 = this.ll.buildExtractValue(res, 0, "e0");
+      const l1 = this.ll.buildExtractValue(res, 1, "e1");
+      if (info.retTy.kind === TY.StringView) { return tvStr(info.retTy, l0, l1); }
+      return tvPair(info.retTy, l0, l1);
+    }
     const llvmArgs: ptr<void>[] = [];
     for (let i = 0; i < args.length; i++) {
       const a = args[i];
