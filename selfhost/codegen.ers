@@ -361,6 +361,9 @@ class Codegen {
   encoder: TextEncoder = new TextEncoder();
 
   globals: Map<string, VarSlot> = new Map<string, VarSlot>();
+  staticSlots: Map<string, VarSlot> = new Map<string, VarSlot>();
+  methodFns: Map<string, FnInfo> = new Map<string, FnInfo>();
+  methodBodies: Map<string, int> = new Map<string, int>();
   rtFns: Map<string, RtFn> = new Map<string, RtFn>();
   fnInfos: Map<int, FnInfo> = new Map<int, FnInfo>();
   classDecls: Map<string, MirClass> = new Map<string, MirClass>();
@@ -1408,6 +1411,46 @@ class Codegen {
     return resolveTypeExprAs(te, this.aliases, new Map<string, Ty>());
   }
 
+  ensureStaticSlot(cls: string, field: string, fallbackTy: Ty): VarSlot {
+    const key = `${cls}.${field}`;
+    const existing = this.staticSlots.get(key);
+    if (existing !== null) {
+      return existing;
+    }
+    let ty = fallbackTy;
+    const decl = this.classDecls.get(cls);
+    if (decl !== null) {
+      for (const m of decl.members) {
+        if (m.kind === MMK.Field && m.isStatic && m.name === field) {
+          ty = this.resolveTe(m.ty);
+          break;
+        }
+      }
+    }
+    const slot = this.makeVarSlots(ty, key, `eris_static_${cls}_${field}`);
+    this.staticSlots.set(key, slot);
+    return slot;
+  }
+
+  findMethodFn(cls: string, mname: string, span: Span): FnInfo? {
+    let cur: string? = cls;
+    while (cur !== null) {
+      this.ensureClassLayout(cur, span);
+      const info = this.methodFns.get(`${cur}.${mname}`);
+      if (info !== null) {
+        return info;
+      }
+      const d = this.classDecls.get(cur);
+      if (d !== null && d.extendsTy !== null) {
+        const pty = this.resolveTe(d.extendsTy);
+        cur = pty.kind === TY.Named ? pty.name : null;
+      } else {
+        cur = null;
+      }
+    }
+    return null;
+  }
+
   ensureClassLayout(name: string, span: Span): ClassLayout {
     const existing = this.classLayouts.get(name);
     if (existing !== null) {
@@ -1476,10 +1519,10 @@ class Codegen {
     layout.ctorInitBody = decl.ctorInit;
     this.classLayouts.set(name, layout);
 
+    const selfTy = new Ty(TY.Named);
+    selfTy.name = name;
     if (ctorDeclIdx >= 0) {
       const fd = this.mir.fnDecls[ctorDeclIdx];
-      const selfTy = new Ty(TY.Named);
-      selfTy.name = name;
       const pTys: Ty[] = [selfTy];
       const pNames: string[] = ["this"];
       for (const p of fd.params) {
@@ -1489,6 +1532,43 @@ class Codegen {
       const fty = this.llvmFnType(pTys, tySimple(TY.Void));
       const fn = this.ll.addFunction(`eris_ctor_${name}`, fty);
       layout.ctorFn = new FnInfo(fn, fty, `new ${name}`, pTys, pNames, [], tySimple(TY.Void), false);
+    }
+    for (const m of decl.members) {
+      if (m.kind === MMK.Method) {
+        const fd = this.mir.fnDecls[m.decl];
+        const mname = fd.name ?? "";
+        if (mname === "" || mname === "constructor") { continue; }
+        const pTys: Ty[] = [];
+        const pNames: string[] = [];
+        const pDefs: int[] = [];
+        if (!m.isStatic) {
+          pTys.push(selfTy);
+          pNames.push("this");
+          pDefs.push(-1);
+        }
+        for (const p of fd.params) {
+          pTys.push(this.resolveTe(p.ty));
+          pNames.push(p.bindName);
+          pDefs.push(p.def);
+        }
+        const rty = this.resolveTe(fd.returnType);
+        const fty = this.llvmFnType(pTys, rty);
+        const sym = m.isStatic ? `eris_sm_${name}_${mname}` : `eris_m_${name}_${mname}`;
+        let fn = this.ll.getNamedFunction(sym);
+        if (fn === null) {
+          fn = this.ll.addFunction(sym, fty);
+        }
+        const info = new FnInfo(fn, fty, `${name}.${mname}`, pTys, pNames, pDefs, rty, false);
+        const key = m.isStatic ? `${name}::${mname}` : `${name}.${mname}`;
+        this.methodFns.set(key, info);
+        const mb = fd.body;
+        if (mb !== null) {
+          const mbVal: int = mb;
+          if (mbVal >= 0) {
+            this.methodBodies.set(key, mbVal);
+          }
+        }
+      }
     }
     return layout;
   }
@@ -1724,6 +1804,13 @@ class Codegen {
         }
         const src = this.loadRawSlot(this.wLocals[k.src]);
         this.storeOwnedSlot(g, src);
+        break;
+      }
+      case MSK.StoreStatic: {
+        const src = this.loadRawSlot(this.wLocals[k.src]);
+        const slot = this.ensureStaticSlot(k.cls, k.field, src.ty);
+        const conv = this.convert(src, slot.ty, st.span);
+        this.storeOwnedSlot(slot, conv);
         break;
       }
       case MSK.Retain: {
@@ -2327,6 +2414,41 @@ class Codegen {
     if ((isInt(obj.ty) || isFloat(obj.ty) || obj.ty.kind === TY.Bool || obj.ty.kind === TY.BoolLit) && name === "toString") {
       return this.emitToString(obj, span);
     }
+    if (obj.ty.kind === TY.Named) {
+      const minfo = this.findMethodFn(obj.ty.name, name, span);
+      if (minfo !== null) {
+        const llvmArgs: ptr<void>[] = [obj.v0];
+        for (let i = 0; i < args.length; i++) {
+          const val = this.loadRawSlot(this.wLocals[args[i].local]);
+          const targetTy = (i + 1) < minfo.paramTys.length ? minfo.paramTys[i + 1] : val.ty;
+          const conv = this.convert(val, targetTy, span);
+          for (const leaf of valLeaves(conv)) {
+            llvmArgs.push(leaf);
+          }
+        }
+        for (let i = args.length + 1; i < minfo.paramTys.length; i++) {
+          const defBody = i < minfo.paramDefaults.length ? minfo.paramDefaults[i] : -1;
+          if (defBody >= 0) {
+            const dv = this.evalDefaultBody(defBody, minfo.paramTys[i], span);
+            for (const leaf of valLeaves(dv)) { llvmArgs.push(leaf); }
+          } else {
+            const zv = this.zeroVal(minfo.paramTys[i]);
+            for (const leaf of valLeaves(zv)) { llvmArgs.push(leaf); }
+          }
+        }
+        this.framePush(minfo.name, span);
+        const rname = minfo.retTy.kind === TY.Void ? "" : `cm${this.tmpCounter++}`;
+        const res = this.ll.buildCall(minfo.fnTy, minfo.llvmFn, llvmArgs, rname);
+        this.framePop();
+        const lts = this.leafTypes(minfo.retTy);
+        if (lts.length === 0) { return tvVoid(minfo.retTy); }
+        if (lts.length === 1) { return isHeapOrNullableHeap(minfo.retTy) ? tvHeap(minfo.retTy, res) : tvScalar(minfo.retTy, res); }
+        const l0 = this.ll.buildExtractValue(res, 0, "e0");
+        const l1 = this.ll.buildExtractValue(res, 1, "e1");
+        if (minfo.retTy.kind === TY.StringView) { return tvStr(minfo.retTy, l0, l1); }
+        return tvPair(minfo.retTy, l0, l1);
+      }
+    }
     throw failCG(span, `Stage 5a call_member unsupported for ${typeToString(obj.ty)}.${name}`);
   }
 
@@ -2682,6 +2804,18 @@ class Codegen {
         this.storeElementAt(et, ep, val, op.flag, span);
         return tvVoid(tySimple(TY.Void));
       }
+      case OP.LoadStaticField: {
+        const slot = this.ensureStaticSlot(op.s1, op.s2, dstTy);
+        return this.loadCopySlot(slot);
+      }
+      case OP.CallStatic: {
+        this.ensureClassLayout(op.s1, span);
+        const info = this.methodFns.get(`${op.s1}::${op.s2}`);
+        if (info === null) {
+          throw failCG(span, `Stage 5a unknown static method ${op.s1}.${op.s2}`);
+        }
+        return this.emitCallWithArgs(info, op.args, span);
+      }
       case OP.Splice: {
         return this.genSplicedBody(op.num, dstTy, span);
       }
@@ -2784,6 +2918,25 @@ class Codegen {
           const ctor = cl.ctorFn;
           if (ctor !== null && cl.ctorBody >= 0) {
             this.emitMirBody(cl.ctorBody, ctor);
+          }
+          const decl = this.classDecls.get(op.s1);
+          if (decl !== null) {
+            for (const m of decl.members) {
+              if (m.kind === MMK.Method) {
+                const fd = this.mir.fnDecls[m.decl];
+                const mname = fd.name ?? "";
+                if (mname === "" || mname === "constructor") { continue; }
+                const key = m.isStatic ? `${op.s1}::${mname}` : `${op.s1}.${mname}`;
+                const minfo = this.methodFns.get(key);
+                const mb = this.methodBodies.get(key);
+                if (minfo !== null && mb !== null) {
+                  const mbVal: int = mb;
+                  if (mbVal >= 0) {
+                    this.emitMirBody(mbVal, minfo);
+                  }
+                }
+              }
+            }
           }
         }
         return tvVoid(tySimple(TY.Void));
