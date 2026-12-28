@@ -12,18 +12,18 @@ import { Span } from "./diag.ers";
 import { BOP, UOP, AOP, TypeExpr, TypeAlias } from "./parser.ers";
 import {
   Ty, TY, TyField, typeToString, typeEquals,
-  tySimple, tyInner,
+  tySimple, tyValueStruct, tyInner,
 } from "./checker.ers";
 import {
   isStringy, isHeapType, isHeapOwning, isSignedInt, isUnsignedInt,
   isInt, isFloat, isNumeric, intWidth, promoteNumeric, alignUp,
-  resolveTypeExprAs, substTypeMap, innerOf, keyOf,
+  resolveTypeExprAs, substTypeMap, fixValueTypes, innerOf, keyOf,
 } from "./mir_types.ers";
 import {
   MirProgram, MirGlobal, MirFnDecl, MirParam, MirClass, MirMember,
   MMK, MirBody, MirBlock, MirStmt, MirStmtKind, MSK, MirTerm,
   MirTermKind, MTK, MirLocal, LOK, MirOp, OP, MirCallArg, CAK, AEK,
-  MirProp, PRK, BP,
+  MirProp, PRK, BP, PRoot, PStep, MirPlaceRoot, MirPlaceStep,
 } from "./mir.ers";
 import {
   Llvm, LINK_EXTERNAL, LINK_INTERNAL, LINK_PRIVATE, TLS_INITIAL_EXEC,
@@ -426,9 +426,141 @@ class Codegen {
       case TY.Null:
       case TY.Pointer:
       case TY.CString: return this.ll.ptrTy();
+      case TY.ValueStruct: return this.valueStructLlvmTy(ty);
       default:
         return this.ll.ptrTy();
     }
+  }
+
+  valueTypeAlign(ty: Ty): int {
+    switch (ty.kind) {
+      case TY.Int8:
+      case TY.UInt8:
+      case TY.Bool:
+      case TY.BoolLit: return 1;
+      case TY.Int16:
+      case TY.UInt16: return 2;
+      case TY.Int32:
+      case TY.UInt32:
+      case TY.Float32:
+      case TY.Char32: return 4;
+      case TY.Int128:
+      case TY.UInt128: return 16;
+      case TY.ValueStruct: {
+        let m = 1;
+        for (const f of ty.fields) {
+          const a = this.valueTypeAlign(f.ty);
+          if (a > m) { m = a; }
+        }
+        return m;
+      }
+      default: return 8;
+    }
+  }
+
+  valueTypeSize(ty: Ty): int {
+    switch (ty.kind) {
+      case TY.Int8:
+      case TY.UInt8:
+      case TY.Bool:
+      case TY.BoolLit: return 1;
+      case TY.Int16:
+      case TY.UInt16: return 2;
+      case TY.Int32:
+      case TY.UInt32:
+      case TY.Float32:
+      case TY.Char32: return 4;
+      case TY.Int128:
+      case TY.UInt128: return 16;
+      case TY.ValueStruct: {
+        let off = 0;
+        let maxA = 1;
+        for (const f of ty.fields) {
+          const a = this.valueTypeAlign(f.ty);
+          if (a > maxA) { maxA = a; }
+          off = alignUp(off, a) + this.valueTypeSize(f.ty);
+        }
+        return alignUp(off, maxA);
+      }
+      default: return 8;
+    }
+  }
+
+  valueStructLlvmTy(ty: Ty): ptr<void> {
+    const fts: ptr<void>[] = [];
+    for (const f of ty.fields) {
+      fts.push(this.scalarLlvmTy(f.ty));
+    }
+    return this.ll.structTy(fts, false);
+  }
+
+  valueStructFieldOffset(ty: Ty, name: string, span: Span): int {
+    let off = 0;
+    for (const f of ty.fields) {
+      const a = this.valueTypeAlign(f.ty);
+      off = alignUp(off, a);
+      if (f.name === name) {
+        return off;
+      }
+      off += this.valueTypeSize(f.ty);
+    }
+    throw failCG(span, `value struct ${typeToString(ty)} has no field ${name}`);
+  }
+
+  valueStructFieldTy(ty: Ty, name: string, span: Span): Ty {
+    for (const f of ty.fields) {
+      if (f.name === name) {
+        return f.ty;
+      }
+    }
+    throw failCG(span, `value struct ${typeToString(ty)} has no field ${name}`);
+  }
+
+  resolvePlacePtr(root: MirPlaceRoot, steps: MirPlaceStep[], span: Span): [ptr<void>, Ty] {
+    let p: ptr<void> = this.ll.constNull(this.ll.ptrTy());
+    let curTy: Ty = tySimple(TY.Void);
+    if (root.kind === PRoot.Local) {
+      const slot = this.wLocals[root.local];
+      p = slot.slots[0];
+      curTy = slot.ty;
+    } else if (root.kind === PRoot.Global) {
+      const g = this.globals.get(root.name);
+      if (g === null) { throw failCG(span, `unknown global ${root.name}`); }
+      p = g.slots[0];
+      curTy = g.ty;
+    } else {
+      throw failCG(span, `Stage 5a place root unsupported: ${root.kind}`);
+    }
+    for (const st of steps) {
+      if (curTy.kind === TY.Pointer) {
+        p = this.ll.buildLoad(this.ll.ptrTy(), p, "pl.dr");
+        curTy = innerOf(curTy);
+      }
+      if (st.kind === PStep.Field) {
+        if (curTy.kind === TY.ValueStruct) {
+          const off = this.valueStructFieldOffset(curTy, st.name, span);
+          curTy = this.valueStructFieldTy(curTy, st.name, span);
+          p = this.gepBytes(p, off, "pl.vf");
+        } else if (curTy.kind === TY.Named || curTy.kind === TY.Object) {
+          const objPtr = this.ll.buildLoad(this.ll.ptrTy(), p, "pl.op");
+          const fl = this.fieldLayoutForTy(curTy, st.name, span);
+          curTy = fl.ty;
+          p = this.gepBytes(objPtr, fl.offset, "pl.cf");
+        } else {
+          throw failCG(span, `Stage 5a place field on ${typeToString(curTy)}.${st.name}`);
+        }
+      } else if (st.kind === PStep.Index) {
+        const arrPtr = this.ll.buildLoad(this.ll.ptrTy(), p, "pl.ap");
+        const idx = this.convert(this.loadRawSlot(this.wLocals[st.local]), tySimple(TY.Int64), span).v0;
+        this.arrayBoundsCheck(arrPtr, idx, span);
+        const et = innerOf(curTy);
+        p = this.arrayElemPtr(arrPtr, idx, et);
+        curTy = et;
+      } else {
+        throw failCG(span, `Stage 5a place step unsupported: ${st.kind}`);
+      }
+    }
+    return [p, curTy];
   }
 
   leafTypes(ty: Ty): ptr<void>[] {
@@ -1060,6 +1192,16 @@ class Codegen {
     if (target.kind === TY.String && (isInt(val.ty) || isFloat(val.ty) || val.ty.kind === TY.Bool || val.ty.kind === TY.BoolLit || val.ty.kind === TY.Null || val.ty.kind === TY.Char32)) {
       return this.emitToString(val, span);
     }
+    // ValueStruct <-> ValueStruct / Named (class field annotations may stay Named)
+    if (val.ty.kind === TY.ValueStruct && target.kind === TY.ValueStruct && val.ty.name === target.name) {
+      return tvScalar(target, val.v0);
+    }
+    if (val.ty.kind === TY.ValueStruct && target.kind === TY.Named && val.ty.name === target.name) {
+      return tvScalar(target, val.v0);
+    }
+    if (val.ty.kind === TY.Named && target.kind === TY.ValueStruct && val.ty.name === target.name) {
+      return tvScalar(target, val.v0);
+    }
     // Same-shape fallback for identical LLVM leaf count.
     const fl = this.leafTypes(val.ty);
     const tl = this.leafTypes(target);
@@ -1559,6 +1701,33 @@ class Codegen {
       this.ll.positionAtEnd(endBB);
       return;
     }
+    if (val.ty.kind === TY.ValueStruct) {
+      const [lb, ll] = this.stringLiteralBytes("{ ");
+      const [rb, rl] = this.stringLiteralBytes(" }");
+      const [cb, cl] = this.stringLiteralBytes(", ");
+      const [col, coll] = this.stringLiteralBytes(": ");
+      const sTy = this.valueStructLlvmTy(val.ty);
+      const tmp = this.entryAlloca(sTy, "pvs");
+      this.ll.buildStore(val.v0, tmp);
+      this.callRuntime("eris_print_str", null, [pt, i64t], [lb, ll]);
+      const flds = val.ty.fields;
+      for (let i = 0; i < flds.length; i++) {
+        if (i > 0) {
+          this.callRuntime("eris_print_str", null, [pt, i64t], [cb, cl]);
+        }
+        const f = flds[i];
+        const [kb, kl] = this.stringLiteralBytes(f.name);
+        this.callRuntime("eris_print_str", null, [pt, i64t], [kb, kl]);
+        this.callRuntime("eris_print_str", null, [pt, i64t], [col, coll]);
+        const off = this.valueStructFieldOffset(val.ty, f.name, span);
+        const fp = this.gepBytes(tmp, off, "pvs.f");
+        const raw = this.ll.buildLoad(this.scalarLlvmTy(f.ty), fp, "pvs.v");
+        const fv = isHeapOrNullableHeap(f.ty) ? tvHeap(f.ty, raw) : tvScalar(f.ty, raw);
+        this.emitConsolePrint(fv, span);
+      }
+      this.callRuntime("eris_print_str", null, [pt, i64t], [rb, rl]);
+      return;
+    }
     if (val.ty.kind === TY.Object) {
       const [lb, ll] = this.stringLiteralBytes("{ ");
       const [rb, rl] = this.stringLiteralBytes(" }");
@@ -1592,7 +1761,20 @@ class Codegen {
     if (te === null) {
       return tySimple(TY.Void);
     }
-    return resolveTypeExprAs(te, this.aliases, this.wTypeSubst);
+    const raw = resolveTypeExprAs(te, this.aliases, this.wTypeSubst);
+    if (raw.kind === TY.Named) {
+      const decl = this.classDecls.get(raw.name);
+      if (decl !== null && decl.isValue) {
+        const flds: TyField[] = [];
+        for (const m of decl.members) {
+          if (m.kind === MMK.Field && !m.isStatic) {
+            flds.push(new TyField(m.name, this.resolveTe(m.ty)));
+          }
+        }
+        return tyValueStruct(raw.name, flds);
+      }
+    }
+    return raw;
   }
 
   ensureStaticSlot(cls: string, field: string, fallbackTy: Ty): VarSlot {
@@ -1699,8 +1881,9 @@ class Codegen {
           if (isHeapOwning(pf.ty) || (pf.ty.kind === TY.Nullable && isHeapOwning(innerOf(pf.ty)))) {
             childOffsets.push(pf.offset);
           }
-          if (pf.offset + 8 > off) {
-            off = pf.offset + 8;
+          const pfSize = pf.ty.kind === TY.ValueStruct ? alignUp(this.valueTypeSize(pf.ty), 8) : 8;
+          if (pf.offset + pfSize > off) {
+            off = pf.offset + pfSize;
           }
         }
       }
@@ -1713,7 +1896,7 @@ class Codegen {
         if (isHeapOwning(fty) || (fty.kind === TY.Nullable && isHeapOwning(innerOf(fty)))) {
           childOffsets.push(off);
         }
-        off += 8;
+        off += fty.kind === TY.ValueStruct ? alignUp(this.valueTypeSize(fty), 8) : 8;
       } else if (m.kind === MMK.Method && !m.isStatic) {
         const fd = this.mir.fnDecls[m.decl];
         if (fd.name === "constructor") {
@@ -2492,6 +2675,7 @@ class Codegen {
       case TY.Float64: return EK_F64;
       case TY.Bool: return EK_BOOL;
       case TY.Char32: return EK_CHAR;
+      case TY.ValueStruct: return EK_BLOB;
       case TY.String:
       case TY.StrLit: return EK_STRING;
       case TY.StringView: return EK_STRVIEW;
@@ -2523,6 +2707,7 @@ class Codegen {
       case TY.Float64:
       case TY.Pointer:
       case TY.CString: return 8;
+      case TY.ValueStruct: return this.valueTypeSize(ty);
       case TY.Int128:
       case TY.UInt128:
       case TY.StringView: return 16;
@@ -4348,6 +4533,18 @@ class Codegen {
       case OP.ObjectLiteral: {
         const rawTy = op.ty;
         const objTy: Ty = rawTy !== null ? rawTy : dstTy;
+        if (objTy.kind === TY.ValueStruct) {
+          const sTy = this.valueStructLlvmTy(objTy);
+          const tmp = this.entryAlloca(sTy, "vs.lit");
+          this.ll.buildStore(this.ll.constNull(sTy), tmp);
+          for (const mf of op.fields) {
+            const off = this.valueStructFieldOffset(objTy, mf.name, span);
+            const fTy = this.valueStructFieldTy(objTy, mf.name, span);
+            const fv = this.convert(this.loadRawSlot(this.wLocals[mf.value]), fTy, span);
+            this.ll.buildStore(fv.v0, this.gepBytes(tmp, off, "vs.f"));
+          }
+          return tvScalar(objTy, this.ll.buildLoad(sTy, tmp, "vs.v"));
+        }
         if (objTy.kind !== TY.Object && objTy.kind !== TY.Named) {
           throw failCG(span, `Stage 5a object literal unsupported for ${typeToString(objTy)}`);
         }
@@ -4648,6 +4845,13 @@ class Codegen {
           throw failCG(span, "Stage 5a member_get missing property");
         }
         if (prop.kind === PRK.Computed) {
+          if (obj.ty.kind === TY.Nullable && innerOf(obj.ty).kind === TY.Array) {
+            const idx = this.convert(this.loadRawSlot(this.wLocals[prop.local]), tySimple(TY.Int64), span).v0;
+            this.arrayBoundsCheck(obj.v0, idx, span);
+            const et = innerOf(innerOf(obj.ty));
+            const ep = this.arrayElemPtr(obj.v0, idx, et);
+            return this.loadElementAt(et, ep, true, span);
+          }
           if (obj.ty.kind === TY.Array) {
             const idx = this.convert(this.loadRawSlot(this.wLocals[prop.local]), tySimple(TY.Int64), span).v0;
             this.arrayBoundsCheck(obj.v0, idx, span);
@@ -4679,7 +4883,16 @@ class Codegen {
           this.ll.positionAtEnd(someBB);
           const u = this.unwrapNullable(obj, inner);
           let val = this.zeroVal(dstTy);
-          if (u.ty.kind === TY.Named || u.ty.kind === TY.Object) {
+          if (u.ty.kind === TY.ValueStruct) {
+            const sTy = this.valueStructLlvmTy(u.ty);
+            const tmp = this.entryAlloca(sTy, "ovsmg");
+            this.ll.buildStore(u.v0, tmp);
+            const off = this.valueStructFieldOffset(u.ty, prop.name, span);
+            const fTy = this.valueStructFieldTy(u.ty, prop.name, span);
+            const rawV = this.ll.buildLoad(this.scalarLlvmTy(fTy), this.gepBytes(tmp, off, "ovsmg.f"), "ovsmg.v");
+            const fv = isHeapOrNullableHeap(fTy) ? tvHeap(fTy, rawV) : tvScalar(fTy, rawV);
+            val = dstTy.kind === TY.Nullable && fv.ty.kind !== TY.Nullable ? this.wrapNullable(fv, dstTy) : this.convert(fv, dstTy, span);
+          } else if (u.ty.kind === TY.Named || u.ty.kind === TY.Object) {
             const fl = this.fieldLayoutForTy(u.ty, prop.name, span);
             const p = this.gepBytes(u.v0, fl.offset, "fld");
             const lts = this.leafTypes(fl.ty);
@@ -4750,6 +4963,17 @@ class Codegen {
           this.ll.buildBr(endBB);
           this.ll.positionAtEnd(endBB);
           return this.loadRawSlot(resSlot);
+        }
+        if (obj.ty.kind === TY.ValueStruct) {
+          const sTy = this.valueStructLlvmTy(obj.ty);
+          const tmp = this.entryAlloca(sTy, "vsmg");
+          this.ll.buildStore(obj.v0, tmp);
+          const off = this.valueStructFieldOffset(obj.ty, prop.name, span);
+          const fTy = this.valueStructFieldTy(obj.ty, prop.name, span);
+          const rawV = this.ll.buildLoad(this.scalarLlvmTy(fTy), this.gepBytes(tmp, off, "vsmg.f"), "vsmg.v");
+          const fv = isHeapOrNullableHeap(fTy) ? tvHeap(fTy, rawV) : tvScalar(fTy, rawV);
+          this.retainVal(fv);
+          return this.convert(fv, dstTy, span);
         }
         if (obj.ty.kind === TY.Named || obj.ty.kind === TY.Object) {
           const fl = this.fieldLayoutForTy(obj.ty, prop.name, span);
@@ -4832,6 +5056,120 @@ class Codegen {
           }
         }
         return tvVoid(tySimple(TY.Void));
+      }
+      case OP.PtrFieldGet: {
+        const pv = this.loadRawSlot(this.wLocals[op.a]);
+        const pointee = pv.ty.kind === TY.Pointer ? innerOf(pv.ty) : pv.ty;
+        const off = this.valueStructFieldOffset(pointee, op.s1, span);
+        const fTy = this.valueStructFieldTy(pointee, op.s1, span);
+        const raw = this.ll.buildLoad(this.scalarLlvmTy(fTy), this.gepBytes(pv.v0, off, "pfg"), "pfg.v");
+        return isHeapOrNullableHeap(fTy) ? tvHeap(fTy, raw) : tvScalar(fTy, raw);
+      }
+      case OP.PtrFieldSet: {
+        const pv = this.loadRawSlot(this.wLocals[op.a]);
+        const pointee = pv.ty.kind === TY.Pointer ? innerOf(pv.ty) : pv.ty;
+        const off = this.valueStructFieldOffset(pointee, op.s1, span);
+        const fTy = this.valueStructFieldTy(pointee, op.s1, span);
+        const val = this.convert(this.loadRawSlot(this.wLocals[op.b]), fTy, span);
+        this.ll.buildStore(val.v0, this.gepBytes(pv.v0, off, "pfs"));
+        return tvVoid(tySimple(TY.Void));
+      }
+      case OP.AddrOf: {
+        const root = op.root;
+        if (root === null) { throw failCG(span, "internal: AddrOf missing root"); }
+        const [p, _ct] = this.resolvePlacePtr(root, op.steps, span);
+        return tvScalar(dstTy, p);
+      }
+      case OP.DerefLoad: {
+        const pv = this.loadRawSlot(this.wLocals[op.a]);
+        const pointee = pv.ty.kind === TY.Pointer ? innerOf(pv.ty) : dstTy;
+        const raw = this.ll.buildLoad(this.scalarLlvmTy(pointee), pv.v0, "dl");
+        return isHeapOrNullableHeap(pointee) ? tvHeap(pointee, raw) : tvScalar(pointee, raw);
+      }
+      case OP.DerefStore: {
+        const pv = this.loadRawSlot(this.wLocals[op.a]);
+        const pointee = pv.ty.kind === TY.Pointer ? innerOf(pv.ty) : this.wLocals[op.b].ty;
+        const val = this.convert(this.loadRawSlot(this.wLocals[op.b]), pointee, span);
+        this.ll.buildStore(val.v0, pv.v0);
+        return tvVoid(tySimple(TY.Void));
+      }
+      case OP.PlaceLoad: {
+        const root = op.root;
+        if (root === null) { throw failCG(span, "internal: PlaceLoad missing root"); }
+        const [p, ct] = this.resolvePlacePtr(root, op.steps, span);
+        const raw = this.ll.buildLoad(this.scalarLlvmTy(ct), p, "pl.v");
+        return isHeapOrNullableHeap(ct) ? tvHeap(ct, raw) : tvScalar(ct, raw);
+      }
+      case OP.PlaceStore: {
+        const root = op.root;
+        if (root === null) { throw failCG(span, "internal: PlaceStore missing root"); }
+        const [p, ct] = this.resolvePlacePtr(root, op.steps, span);
+        const val = this.convert(this.loadRawSlot(this.wLocals[op.a]), ct, span);
+        this.ll.buildStore(val.v0, p);
+        return tvVoid(tySimple(TY.Void));
+      }
+      case OP.PlaceCall: {
+        const root = op.root;
+        if (root === null) { throw failCG(span, "internal: PlaceCall missing root"); }
+        const [p, ct] = this.resolvePlacePtr(root, op.steps, span);
+        if (ct.kind !== TY.ValueStruct) {
+          throw failCG(span, `Stage 5a PlaceCall unsupported on ${typeToString(ct)}.${op.s1}`);
+        }
+        const decl = this.classDecls.get(ct.name);
+        if (decl === null) { throw failCG(span, `unknown struct ${ct.name}`); }
+        let mDeclIdx = -1;
+        for (const m of decl.members) {
+          if (m.kind === MMK.Method && !m.isStatic) {
+            const fd = this.mir.fnDecls[m.decl];
+            const fnName = fd.name;
+            if (fnName !== null && fnName === op.s1) { mDeclIdx = m.decl; break; }
+          }
+        }
+        if (mDeclIdx < 0) { throw failCG(span, `struct ${ct.name} has no method ${op.s1}`); }
+        const key = `VS:${ct.name}.${op.s1}`;
+        let info = this.genFnInfos.get(key);
+        if (info === null) {
+          const fd = this.mir.fnDecls[mDeclIdx];
+          const pTys: Ty[] = [tyInner(TY.Pointer, ct)];
+          const pNames: string[] = ["this"];
+          const pDefs: int[] = [-1];
+          for (const prm of fd.params) {
+            pTys.push(this.resolveTe(prm.ty));
+            pNames.push(prm.bindName);
+            pDefs.push(prm.def);
+          }
+          const rTy = this.resolveTe(fd.returnType);
+          const fty = this.llvmFnType(pTys, rTy);
+          const fn = this.ll.addFunction(`eris_vs_${ct.name}_${op.s1}`, fty);
+          const created = new FnInfo(fn, fty, `${ct.name}.${op.s1}`, pTys, pNames, pDefs, rTy, false);
+          this.genFnInfos.set(key, created);
+          const bi = fd.body;
+          if (bi !== null) {
+            const bIdx: int = bi;
+            if (bIdx >= 0) { this.emitMirBodyForce(bIdx, created); }
+          }
+          info = created;
+        }
+        if (info === null) { throw failCG(span, `internal: missing struct method ${key}`); }
+        const minfo: FnInfo = info;
+        const llvmArgs: ptr<void>[] = [p];
+        for (let i = 0; i < op.args.length; i++) {
+          const val = this.loadRawSlot(this.wLocals[op.args[i].local]);
+          const tTy = (i + 1) < minfo.paramTys.length ? minfo.paramTys[i + 1] : val.ty;
+          const conv = this.convert(val, tTy, span);
+          for (const lf of valLeaves(conv)) { llvmArgs.push(lf); }
+        }
+        this.framePush(minfo.name, span);
+        const rname = minfo.retTy.kind === TY.Void ? "" : `vsc${this.tmpCounter++}`;
+        const res = this.ll.buildCall(minfo.fnTy, minfo.llvmFn, llvmArgs, rname);
+        this.framePop();
+        const lts = this.leafTypes(minfo.retTy);
+        if (lts.length === 0) { return tvVoid(minfo.retTy); }
+        if (lts.length === 1) { return isHeapOrNullableHeap(minfo.retTy) ? tvHeap(minfo.retTy, res) : tvScalar(minfo.retTy, res); }
+        const l0 = this.ll.buildExtractValue(res, 0, "ve0");
+        const l1 = this.ll.buildExtractValue(res, 1, "ve1");
+        if (minfo.retTy.kind === TY.StringView) { return tvStr(minfo.retTy, l0, l1); }
+        return tvPair(minfo.retTy, l0, l1);
       }
       default:
         throw failCG(span, `Stage 5a op unsupported: OP#${op.kind}`);
