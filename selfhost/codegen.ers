@@ -1719,7 +1719,24 @@ class Codegen {
   }
 
   ensureObjectLayout(objTy: Ty, span: Span): ClassLayout {
-    const key = `__obj__${typeToString(objTy)}`;
+    const sorted: TyField[] = [];
+    for (const f of objTy.fields) {
+      sorted.push(f);
+    }
+    for (let i = 1; i < sorted.length; i++) {
+      const cur = sorted[i];
+      let j = i - 1;
+      while (j >= 0 && sorted[j].name > cur.name) {
+        sorted[j + 1] = sorted[j];
+        j--;
+      }
+      sorted[j + 1] = cur;
+    }
+    let key = "__obj__";
+    for (let i = 0; i < sorted.length; i++) {
+      if (i > 0) { key += ","; }
+      key += `${sorted[i].name}:${sorted[i].ty.kind === TY.StrLit ? "string" : typeToString(sorted[i].ty)}`;
+    }
     const existing = this.classLayouts.get(key);
     if (existing !== null) {
       return existing;
@@ -1727,7 +1744,7 @@ class Codegen {
     const fields: ClassFieldLayout[] = [];
     const childOffsets: int[] = [];
     let off = STRUCT_FIELDS_OFF;
-    for (const f of objTy.fields) {
+    for (const f of sorted) {
       off = alignUp(off, 8);
       fields.push(new ClassFieldLayout(f.name, f.ty, off));
       if (isHeapOwning(f.ty) || (f.ty.kind === TY.Nullable && isHeapOwning(innerOf(f.ty)))) {
