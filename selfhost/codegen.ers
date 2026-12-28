@@ -2352,6 +2352,35 @@ class Codegen {
     this.callRuntime("eris_array_push", null, [pt, pt], [arrPtr, tmp]);
   }
 
+  callClosureVals(callee: TVal, rawArgs: TVal[], retFallback: Ty, span: Span): TVal {
+    const pt = this.ll.ptrTy();
+    const fnPtr = this.ll.buildLoad(pt, this.gepBytes(callee.v0, STRUCT_FIELDS_OFF, "cl.fn"), "cl.fp");
+    const paramTys: Ty[] = callee.ty.kind === TY.Function ? callee.ty.items : [];
+    const retTy: Ty = (callee.ty.kind === TY.Function && callee.ty.inner !== null) ? innerOf(callee.ty) : retFallback;
+    const llvmParamTys: ptr<void>[] = [pt];
+    const llvmArgs: ptr<void>[] = [callee.v0];
+    const nArgs = paramTys.length < rawArgs.length ? paramTys.length : rawArgs.length;
+    for (let i = 0; i < nArgs; i++) {
+      const av = rawArgs[i];
+      const tTy = i < paramTys.length ? paramTys[i] : av.ty;
+      const conv = this.convert(av, tTy, span);
+      for (const lt of this.leafTypes(tTy)) {
+        llvmParamTys.push(lt);
+      }
+      for (const lf of valLeaves(conv)) {
+        llvmArgs.push(lf);
+      }
+    }
+    const retLeaves = this.leafTypes(retTy);
+    const llvmRet = retLeaves.length === 0 ? this.ll.voidTy() : retLeaves[0];
+    const clFty = this.ll.fnTy(llvmRet, llvmParamTys, false);
+    const res = this.ll.buildCall(clFty, fnPtr, llvmArgs, retLeaves.length === 0 ? "" : "ccall");
+    if (retLeaves.length === 0) {
+      return tvVoid(retTy);
+    }
+    return isHeapOrNullableHeap(retTy) ? tvHeap(retTy, res) : tvScalar(retTy, res);
+  }
+
   emitCallMember(obj: TVal, prop: MirProp, args: MirCallArg[], optional: bool, dstTy: Ty, span: Span): TVal {
     if (obj.ty.kind === TY.Nullable) {
       const inner = innerOf(obj.ty);
@@ -2559,6 +2588,149 @@ class Codegen {
         }
         return tvScalar(tySimple(TY.Int64), found);
       }
+      if (name === "map" || name === "filter" || name === "forEach" || name === "find" || name === "findIndex" || name === "some" || name === "every") {
+        const cb = this.loadRawSlot(this.wLocals[args[0].local]);
+        const len = this.loadU64At(obj.v0, ARR_LEN_OFF);
+        const idxSlot = this.entryAlloca(i64t, "hof.i");
+        this.ll.buildStore(this.ll.constInt(i64t, 0, false), idxSlot);
+        const condBB = this.ll.appendBB(this.currentFn, `hof.c${this.bbCounter++}`);
+        const bodyBB = this.ll.appendBB(this.currentFn, `hof.b${this.bbCounter++}`);
+        const stepBB = this.ll.appendBB(this.currentFn, `hof.s${this.bbCounter++}`);
+        const endBB = this.ll.appendBB(this.currentFn, `hof.e${this.bbCounter++}`);
+
+        let outArr = this.ll.constNull(pt);
+        let outEt = et;
+        let resSlot = this.ll.constNull(pt);
+        let foundVar: VarSlot? = null;
+        if (name === "map") {
+          outEt = dstTy.kind === TY.Array ? innerOf(dstTy) : (cb.ty.kind === TY.Function && cb.ty.inner !== null ? innerOf(cb.ty) : et);
+          outArr = this.newArray(outEt);
+        } else if (name === "filter") {
+          outArr = this.newArray(et);
+        } else if (name === "findIndex") {
+          resSlot = this.entryAlloca(i64t, "fi.r");
+          this.ll.buildStore(this.ll.constInt(i64t, -1, false), resSlot);
+        } else if (name === "some") {
+          resSlot = this.entryAlloca(i8t, "sm.r");
+          this.ll.buildStore(this.ll.constInt(i8t, 0, false), resSlot);
+        } else if (name === "every") {
+          resSlot = this.entryAlloca(i8t, "ev.r");
+          this.ll.buildStore(this.ll.constInt(i8t, 1, false), resSlot);
+        } else if (name === "find") {
+          const outTy = dstTy.kind === TY.Nullable ? dstTy : tyInner(TY.Nullable, et);
+          const fv = this.makeVarSlots(outTy, `fnd.r${this.tmpCounter++}`, null);
+          this.storeRawSlot(fv, this.zeroVal(outTy));
+          foundVar = fv;
+        }
+
+        this.ll.buildBr(condBB);
+        this.ll.positionAtEnd(condBB);
+        const i = this.ll.buildLoad(i64t, idxSlot, "i");
+        this.ll.buildCondBr(this.ll.buildICmp(ICMP_SLT, i, len, "hof.has"), bodyBB, endBB);
+        this.ll.positionAtEnd(bodyBB);
+        const ep = this.arrayElemPtr(obj.v0, i, et);
+        const ev = this.loadElementAt(et, ep, false, span);
+        const iv = tvScalar(tySimple(TY.Int64), i);
+        const cr = this.callClosureVals(cb, [ev, iv], tySimple(TY.Void), span);
+
+        if (name === "map") {
+          const mv = this.convert(cr, outEt, span);
+          this.arrayPushValue(outArr, outEt, mv, span);
+          this.ll.buildBr(stepBB);
+        } else if (name === "filter") {
+          const hitBB = this.ll.appendBB(this.currentFn, `flt.h${this.bbCounter++}`);
+          this.ll.buildCondBr(this.ll.buildICmp(ICMP_NE, cr.v0, this.ll.constInt(i8t, 0, false), "flt.ok"), hitBB, stepBB);
+          this.ll.positionAtEnd(hitBB);
+          this.arrayPushValue(outArr, et, ev, span);
+          this.ll.buildBr(stepBB);
+        } else if (name === "forEach") {
+          this.ll.buildBr(stepBB);
+        } else if (name === "findIndex") {
+          const hitBB = this.ll.appendBB(this.currentFn, `fi.h${this.bbCounter++}`);
+          this.ll.buildCondBr(this.ll.buildICmp(ICMP_NE, cr.v0, this.ll.constInt(i8t, 0, false), "fi.ok"), hitBB, stepBB);
+          this.ll.positionAtEnd(hitBB);
+          this.ll.buildStore(i, resSlot);
+          this.ll.buildBr(endBB);
+        } else if (name === "find") {
+          const hitBB = this.ll.appendBB(this.currentFn, `fnd.h${this.bbCounter++}`);
+          this.ll.buildCondBr(this.ll.buildICmp(ICMP_NE, cr.v0, this.ll.constInt(i8t, 0, false), "fnd.ok"), hitBB, stepBB);
+          this.ll.positionAtEnd(hitBB);
+          const fv = foundVar;
+          if (fv !== null) {
+            this.retainVal(ev);
+            const wrapped = fv.ty.kind === TY.Nullable && ev.ty.kind !== TY.Nullable ? this.wrapNullable(ev, fv.ty) : this.convert(ev, fv.ty, span);
+            this.storeRawSlot(fv, wrapped);
+          }
+          this.ll.buildBr(endBB);
+        } else if (name === "some") {
+          const hitBB = this.ll.appendBB(this.currentFn, `sm.h${this.bbCounter++}`);
+          this.ll.buildCondBr(this.ll.buildICmp(ICMP_NE, cr.v0, this.ll.constInt(i8t, 0, false), "sm.ok"), hitBB, stepBB);
+          this.ll.positionAtEnd(hitBB);
+          this.ll.buildStore(this.ll.constInt(i8t, 1, false), resSlot);
+          this.ll.buildBr(endBB);
+        } else if (name === "every") {
+          const missBB = this.ll.appendBB(this.currentFn, `ev.m${this.bbCounter++}`);
+          this.ll.buildCondBr(this.ll.buildICmp(ICMP_NE, cr.v0, this.ll.constInt(i8t, 0, false), "ev.ok"), stepBB, missBB);
+          this.ll.positionAtEnd(missBB);
+          this.ll.buildStore(this.ll.constInt(i8t, 0, false), resSlot);
+          this.ll.buildBr(endBB);
+        }
+
+        this.ll.positionAtEnd(stepBB);
+        this.ll.buildStore(this.ll.buildAdd(i, this.ll.constInt(i64t, 1, false), "i1"), idxSlot);
+        this.ll.buildBr(condBB);
+        this.ll.positionAtEnd(endBB);
+
+        if (name === "map") { return tvHeap(tyInner(TY.Array, outEt), outArr); }
+        if (name === "filter") { return tvHeap(obj.ty, outArr); }
+        if (name === "forEach") { return tvVoid(tySimple(TY.Void)); }
+        if (name === "findIndex") { return tvScalar(tySimple(TY.Int64), this.ll.buildLoad(i64t, resSlot, "fi.res")); }
+        if (name === "some" || name === "every") { return tvScalar(tySimple(TY.Bool), this.ll.buildLoad(i8t, resSlot, "b.res")); }
+        if (name === "find") {
+          const fv = foundVar;
+          if (fv !== null) {
+            return this.loadRawSlot(fv);
+          }
+        }
+      }
+      if (name === "reduce") {
+        const cb = this.loadRawSlot(this.wLocals[args[0].local]);
+        const len = this.loadU64At(obj.v0, ARR_LEN_OFF);
+        const accTy: Ty = args.length > 1 ? dstTy : et;
+        const accSlot = this.makeVarSlots(accTy, `red.a${this.tmpCounter++}`, null);
+        const idxSlot = this.entryAlloca(i64t, "red.i");
+        if (args.length > 1) {
+          const initV = this.convert(this.loadRawSlot(this.wLocals[args[1].local]), accTy, span);
+          this.retainVal(initV);
+          this.storeRawSlot(accSlot, initV);
+          this.ll.buildStore(this.ll.constInt(i64t, 0, false), idxSlot);
+        } else {
+          const p0 = this.arrayElemPtr(obj.v0, this.ll.constInt(i64t, 0, false), et);
+          const v0 = this.convert(this.loadElementAt(et, p0, false, span), accTy, span);
+          this.retainVal(v0);
+          this.storeRawSlot(accSlot, v0);
+          this.ll.buildStore(this.ll.constInt(i64t, 1, false), idxSlot);
+        }
+        const condBB = this.ll.appendBB(this.currentFn, `red.c${this.bbCounter++}`);
+        const bodyBB = this.ll.appendBB(this.currentFn, `red.b${this.bbCounter++}`);
+        const endBB = this.ll.appendBB(this.currentFn, `red.e${this.bbCounter++}`);
+        this.ll.buildBr(condBB);
+        this.ll.positionAtEnd(condBB);
+        const i = this.ll.buildLoad(i64t, idxSlot, "i");
+        this.ll.buildCondBr(this.ll.buildICmp(ICMP_SLT, i, len, "red.has"), bodyBB, endBB);
+        this.ll.positionAtEnd(bodyBB);
+        const curAcc = this.loadRawSlot(accSlot);
+        const ep = this.arrayElemPtr(obj.v0, i, et);
+        const ev = this.loadElementAt(et, ep, false, span);
+        const nextAcc = this.convert(this.callClosureVals(cb, [curAcc, ev, tvScalar(tySimple(TY.Int64), i)], accTy, span), accTy, span);
+        this.retainVal(nextAcc);
+        this.releaseVal(curAcc);
+        this.storeRawSlot(accSlot, nextAcc);
+        this.ll.buildStore(this.ll.buildAdd(i, this.ll.constInt(i64t, 1, false), "i1"), idxSlot);
+        this.ll.buildBr(condBB);
+        this.ll.positionAtEnd(endBB);
+        return this.loadRawSlot(accSlot);
+      }
       throw failCG(span, `Stage 5a array method unsupported: ${name}`);
     }
     // ---- String methods ----
@@ -2700,6 +2872,32 @@ class Codegen {
         this.callRuntime("eris_map_clear", null, [pt], [obj.v0]);
         return tvVoid(tySimple(TY.Void));
       }
+      if (name === "forEach") {
+        const cb = this.loadRawSlot(this.wLocals[args[0].local]);
+        const len = this.loadU64At(obj.v0, MAP_LEN_OFF);
+        const idxSlot = this.entryAlloca(i64t, "mfe.i");
+        this.ll.buildStore(this.ll.constInt(i64t, 0, false), idxSlot);
+        const kBuf = this.entryAlloca(this.ll.arrayTy(i8t, this.elemSize(kTy)), "mfe.k");
+        const vBuf = this.entryAlloca(this.ll.arrayTy(i8t, this.elemSize(vTy)), "mfe.v");
+        const condBB = this.ll.appendBB(this.currentFn, `mfe.c${this.bbCounter++}`);
+        const bodyBB = this.ll.appendBB(this.currentFn, `mfe.b${this.bbCounter++}`);
+        const endBB = this.ll.appendBB(this.currentFn, `mfe.e${this.bbCounter++}`);
+        this.ll.buildBr(condBB);
+        this.ll.positionAtEnd(condBB);
+        const i = this.ll.buildLoad(i64t, idxSlot, "i");
+        this.ll.buildCondBr(this.ll.buildICmp(ICMP_SLT, i, len, "mfe.has"), bodyBB, endBB);
+        this.ll.positionAtEnd(bodyBB);
+        this.callRuntime("eris_map_entry_at", i8t, [pt, i64t, pt, pt], [obj.v0, i, kBuf, vBuf]);
+        const kV = this.loadElementAt(kTy, kBuf, false, span);
+        const vV = this.loadElementAt(vTy, vBuf, false, span);
+        this.callClosureVals(cb, [vV, kV], tySimple(TY.Void), span);
+        this.releaseVal(kV);
+        this.releaseVal(vV);
+        this.ll.buildStore(this.ll.buildAdd(i, this.ll.constInt(i64t, 1, false), "i1"), idxSlot);
+        this.ll.buildBr(condBB);
+        this.ll.positionAtEnd(endBB);
+        return tvVoid(tySimple(TY.Void));
+      }
       throw failCG(span, `Stage 5a Map method unsupported: ${name}`);
     }
     // ---- Set methods ----
@@ -2721,6 +2919,29 @@ class Codegen {
       }
       if (name === "clear") {
         this.callRuntime("eris_map_clear", null, [pt], [obj.v0]);
+        return tvVoid(tySimple(TY.Void));
+      }
+      if (name === "forEach") {
+        const cb = this.loadRawSlot(this.wLocals[args[0].local]);
+        const len = this.loadU64At(obj.v0, MAP_LEN_OFF);
+        const idxSlot = this.entryAlloca(i64t, "sfe.i");
+        this.ll.buildStore(this.ll.constInt(i64t, 0, false), idxSlot);
+        const kBuf = this.entryAlloca(this.ll.arrayTy(i8t, this.elemSize(kTy)), "sfe.k");
+        const condBB = this.ll.appendBB(this.currentFn, `sfe.c${this.bbCounter++}`);
+        const bodyBB = this.ll.appendBB(this.currentFn, `sfe.b${this.bbCounter++}`);
+        const endBB = this.ll.appendBB(this.currentFn, `sfe.e${this.bbCounter++}`);
+        this.ll.buildBr(condBB);
+        this.ll.positionAtEnd(condBB);
+        const i = this.ll.buildLoad(i64t, idxSlot, "i");
+        this.ll.buildCondBr(this.ll.buildICmp(ICMP_SLT, i, len, "sfe.has"), bodyBB, endBB);
+        this.ll.positionAtEnd(bodyBB);
+        this.callRuntime("eris_map_entry_at", i8t, [pt, i64t, pt, pt], [obj.v0, i, kBuf, this.ll.constNull(pt)]);
+        const kV = this.loadElementAt(kTy, kBuf, false, span);
+        this.callClosureVals(cb, [kV], tySimple(TY.Void), span);
+        this.releaseVal(kV);
+        this.ll.buildStore(this.ll.buildAdd(i, this.ll.constInt(i64t, 1, false), "i1"), idxSlot);
+        this.ll.buildBr(condBB);
+        this.ll.positionAtEnd(endBB);
         return tvVoid(tySimple(TY.Void));
       }
       throw failCG(span, `Stage 5a Set method unsupported: ${name}`);
