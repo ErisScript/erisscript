@@ -1239,6 +1239,9 @@ char *eris_os_process_last_stderr_c(void) {
 }
 #ifdef _WIN32
 #include <bcrypt.h>
+#if defined(_MSC_VER) || defined(__clang__)
+#pragma comment(lib, "bcrypt.lib")
+#endif
 int32_t eris_os_random_bytes_c(uint8_t *out, int64_t len) {
     if (len < 0) return -1;
     if (len == 0) return 0;

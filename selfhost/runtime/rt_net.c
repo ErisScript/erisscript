@@ -14,6 +14,9 @@
 #endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#if defined(_MSC_VER) || defined(__clang__)
+#pragma comment(lib, "ws2_32.lib")
+#endif
 typedef SOCKET eris_sock_t;
 #define ERIS_BAD_SOCK INVALID_SOCKET
 #define eris_close_sock(s) closesocket(s)

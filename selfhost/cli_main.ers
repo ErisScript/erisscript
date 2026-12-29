@@ -368,6 +368,8 @@ function linkBinary(objPath: string, rtLib: string, outBin: string, release: boo
     for (const lib of linkLibs) {
       clangArgs.push(`-l${lib}`);
     }
+    clangArgs.push("-lws2_32");
+    clangArgs.push("-lbcrypt");
     clangArgs.push("-o");
     clangArgs.push(outBin);
     const res = spawnSync("clang", clangArgs);

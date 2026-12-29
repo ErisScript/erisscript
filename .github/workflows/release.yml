@@ -218,7 +218,7 @@ jobs:
           $env:ERIS_STD_DIR = "${{ github.workspace }}\std"
           $env:ERIS_C_INCLUDE = "${{ github.workspace }}\selfhost;$llvmDir\include;$ucrt"
           $env:PATH = "$PWD\.bootstrap\erisscript-windows-x64\bin;$env:PATH"
-          & ".bootstrap\erisscript-windows-x64\bin\eris.exe" build selfhost/cli_main.ers --release -L "$llvmDir\lib" --link LLVM-C -o dist\bin\eris.exe
+          & ".bootstrap\erisscript-windows-x64\bin\eris.exe" build selfhost/cli_main.ers --release -L "$llvmDir\lib" --link LLVM-C --link bcrypt --link ws2_32 -o dist\bin\eris.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Package All-in-One bundle and installer
