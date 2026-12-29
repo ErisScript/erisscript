@@ -1,0 +1,131 @@
+// std:ui — Decoupled zero-VDOM reactive Signals and fluent JSX-compatible UI tree nodes.
+// Backends (such as external wgpu-native UI libraries or browser DOM) can consume UiNode trees.
+
+export class Signal<T> {
+  value: T;
+  subs: ((v: T) => void)[] = [];
+
+  constructor(initial: T) {
+    this.value = initial;
+  }
+
+  get(): T {
+    return this.value;
+  }
+
+  set(next: T): void {
+    this.value = next;
+    for (let i = 0; i < this.subs.length; i++) {
+      const fn = this.subs[i];
+      fn(next);
+    }
+  }
+
+  update(fn: (v: T) => T): T {
+    const next = fn(this.value);
+    this.set(next);
+    return next;
+  }
+
+  subscribe(fn: (v: T) => void): void {
+    this.subs.push(fn);
+  }
+}
+
+export function signal<T>(initial: T): Signal<T> {
+  return new Signal<T>(initial);
+}
+
+export function onSignal<T>(s: Signal<T>, fn: (v: T) => void): void {
+  s.subscribe(fn);
+  fn(s.get());
+}
+
+export class UiNode {
+  tag: string;
+  props: Map<string, string> = new Map<string, string>();
+  children: UiNode[] = [];
+
+  constructor(tag: string) {
+    this.tag = tag;
+  }
+
+  prop(key: string, value: string): UiNode {
+    this.props.set(key, value);
+    return this;
+  }
+
+  id(value: string): UiNode {
+    return this.prop("id", value);
+  }
+
+  className(value: string): UiNode {
+    return this.prop("className", value);
+  }
+
+  padding(value: int): UiNode {
+    return this.prop("padding", `${value}`);
+  }
+
+  gap(value: int): UiNode {
+    return this.prop("gap", `${value}`);
+  }
+
+  width(value: int): UiNode {
+    return this.prop("width", `${value}`);
+  }
+
+  height(value: int): UiNode {
+    return this.prop("height", `${value}`);
+  }
+
+  text(value: string): UiNode {
+    return this.prop("text", value);
+  }
+
+  child(node: UiNode): UiNode {
+    this.children.push(node);
+    return this;
+  }
+
+  nodeCount(): int {
+    let total = 1;
+    for (let i = 0; i < this.children.length; i++) {
+      total += this.children[i].nodeCount();
+    }
+    return total;
+  }
+
+  toDebugString(): string {
+    let s = `<${this.tag}`;
+    const txt = this.props.get("text");
+    if (txt !== null) {
+      s = s + ` text="${txt}"`;
+    }
+    const pad = this.props.get("padding");
+    if (pad !== null) {
+      s = s + ` padding=${pad}`;
+    }
+    const g = this.props.get("gap");
+    if (g !== null) {
+      s = s + ` gap=${g}`;
+    }
+    if (this.children.length === 0) {
+      return s + "/>";
+    }
+    s = s + ">";
+    for (let i = 0; i < this.children.length; i++) {
+      s = s + this.children[i].toDebugString();
+    }
+    return s + `</${this.tag}>`;
+  }
+}
+
+export function Box(): UiNode { return new UiNode("Box"); }
+export function Row(): UiNode { return new UiNode("Row"); }
+export function Column(): UiNode { return new UiNode("Column"); }
+export function Label(): UiNode { return new UiNode("Label"); }
+export function Button(): UiNode { return new UiNode("Button"); }
+export function Text(): UiNode { return new UiNode("Text"); }
+export function Fragment(): UiNode { return new UiNode("Fragment"); }
+export function fragment(): UiNode { return new UiNode("Fragment"); }

@@ -1,0 +1,262 @@
+// std:net — Cross-platform TCP and UDP sockets (POSIX + Win32 via c:runtime/rt_net.h).
+import {
+  eris_net_tcp_listen_c,
+  eris_net_tcp_local_port_c,
+  eris_net_tcp_accept_c,
+  eris_net_tcp_connect_c,
+  eris_net_tcp_read_c,
+  eris_net_tcp_write_c,
+  eris_net_tcp_close_c,
+  eris_net_udp_bind_c,
+  eris_net_udp_send_to_c,
+  eris_net_udp_recv_from_c,
+  eris_net_udp_close_c,
+  eris_net_last_error_c,
+} from "c:runtime/rt_net.h";
+import { toCString, fromCString } from "std:c";
+import { TextEncoder, TextDecoder } from "std:encoding";
+
+function netLastError(): string {
+  unsafe {
+    const p = eris_net_last_error_c();
+    if (p !== null) {
+      return fromCString(p);
+    }
+  }
+  return "unknown network error";
+}
+
+export class TcpStream {
+  fd: int;
+
+  constructor(fd: int) {
+    this.fd = fd;
+  }
+
+  static connect(host: string, port: int): TcpStream {
+    const cHost = toCString(host);
+    let fd: int = -1;
+    unsafe {
+      fd = eris_net_tcp_connect_c(cHost.ptr, port);
+    }
+    cHost.free();
+    if (fd < 0) {
+      throw new Error(`TcpStream.connect(${host}:${port}) failed: ${netLastError()}`);
+    }
+    return new TcpStream(fd);
+  }
+
+  read(maxBytes: int): uint8[] {
+    if (this.fd < 0) {
+      throw new Error("TcpStream is closed");
+    }
+    if (maxBytes <= 0) {
+      return [];
+    }
+    const buf: uint8[] = [];
+    for (let i = 0; i < maxBytes; i++) {
+      buf.push(0);
+    }
+    let n: int = -1;
+    unsafe {
+      n = eris_net_tcp_read_c(this.fd, &buf[0], maxBytes);
+    }
+    if (n < 0) {
+      throw new Error(`TcpStream.read failed: ${netLastError()}`);
+    }
+    const out: uint8[] = [];
+    for (let i = 0; i < n; i++) {
+      out.push(buf[i]);
+    }
+    return out;
+  }
+
+  readAll(): uint8[] {
+    const out: uint8[] = [];
+    while (true) {
+      const chunk = this.read(4096);
+      if (chunk.length === 0) {
+        break;
+      }
+      for (let i = 0; i < chunk.length; i++) {
+        out.push(chunk[i]);
+      }
+    }
+    return out;
+  }
+
+  write(data: uint8[]): int {
+    if (this.fd < 0) {
+      throw new Error("TcpStream is closed");
+    }
+    if (data.length === 0) {
+      return 0;
+    }
+    let n: int = -1;
+    unsafe {
+      n = eris_net_tcp_write_c(this.fd, &data[0], data.length);
+    }
+    if (n < 0) {
+      throw new Error(`TcpStream.write failed: ${netLastError()}`);
+    }
+    return n;
+  }
+
+  writeString(text: string): int {
+    const enc = new TextEncoder();
+    return this.write(enc.encode(text));
+  }
+
+  readString(maxBytes: int): string {
+    const dec = new TextDecoder();
+    return dec.decode(this.read(maxBytes));
+  }
+
+  close(): void {
+    if (this.fd >= 0) {
+      const f = this.fd;
+      this.fd = -1;
+      unsafe {
+        eris_net_tcp_close_c(f);
+      }
+    }
+  }
+}
+
+export class TcpListener {
+  fd: int;
+
+  constructor(fd: int) {
+    this.fd = fd;
+  }
+
+  static bind(host: string, port: int): TcpListener {
+    const cHost = toCString(host);
+    let fd: int = -1;
+    unsafe {
+      fd = eris_net_tcp_listen_c(cHost.ptr, port, 128);
+    }
+    cHost.free();
+    if (fd < 0) {
+      throw new Error(`TcpListener.bind(${host}:${port}) failed: ${netLastError()}`);
+    }
+    return new TcpListener(fd);
+  }
+
+  localPort(): int {
+    if (this.fd < 0) {
+      return -1;
+    }
+    unsafe {
+      const p = eris_net_tcp_local_port_c(this.fd) + 0;
+      return p;
+    }
+  }
+
+  accept(): TcpStream {
+    if (this.fd < 0) {
+      throw new Error("TcpListener is closed");
+    }
+    let cfd: int = -1;
+    unsafe {
+      cfd = eris_net_tcp_accept_c(this.fd);
+    }
+    if (cfd < 0) {
+      throw new Error(`TcpListener.accept failed: ${netLastError()}`);
+    }
+    return new TcpStream(cfd);
+  }
+
+  close(): void {
+    if (this.fd >= 0) {
+      const f = this.fd;
+      this.fd = -1;
+      unsafe {
+        eris_net_tcp_close_c(f);
+      }
+    }
+  }
+}
+
+export class UdpSocket {
+  fd: int;
+
+  constructor(fd: int) {
+    this.fd = fd;
+  }
+
+  static bind(host: string, port: int): UdpSocket {
+    const cHost = toCString(host);
+    let fd: int = -1;
+    unsafe {
+      fd = eris_net_udp_bind_c(cHost.ptr, port);
+    }
+    cHost.free();
+    if (fd < 0) {
+      throw new Error(`UdpSocket.bind(${host}:${port}) failed: ${netLastError()}`);
+    }
+    return new UdpSocket(fd);
+  }
+
+  localPort(): int {
+    if (this.fd < 0) {
+      return -1;
+    }
+    unsafe {
+      const p = eris_net_tcp_local_port_c(this.fd) + 0;
+      return p;
+    }
+  }
+
+  sendTo(host: string, port: int, data: uint8[]): int {
+    if (this.fd < 0) {
+      throw new Error("UdpSocket is closed");
+    }
+    const cHost = toCString(host);
+    let n: int = -1;
+    unsafe {
+      const p: ptr<uint8> = data.length > 0 ? &data[0] : null;
+      n = eris_net_udp_send_to_c(this.fd, cHost.ptr, port, p, data.length);
+    }
+    cHost.free();
+    if (n < 0) {
+      throw new Error(`UdpSocket.sendTo(${host}:${port}) failed: ${netLastError()}`);
+    }
+    return n;
+  }
+
+  recvFrom(maxBytes: int): uint8[] {
+    if (this.fd < 0) {
+      throw new Error("UdpSocket is closed");
+    }
+    if (maxBytes <= 0) {
+      return [];
+    }
+    const buf: uint8[] = [];
+    for (let i = 0; i < maxBytes; i++) {
+      buf.push(0);
+    }
+    let n: int = -1;
+    unsafe {
+      n = eris_net_udp_recv_from_c(this.fd, &buf[0], maxBytes);
+    }
+    if (n < 0) {
+      throw new Error(`UdpSocket.recvFrom failed: ${netLastError()}`);
+    }
+    const out: uint8[] = [];
+    for (let i = 0; i < n; i++) {
+      out.push(buf[i]);
+    }
+    return out;
+  }
+
+  close(): void {
+    if (this.fd >= 0) {
+      const f = this.fd;
+      this.fd = -1;
+      unsafe {
+        eris_net_udp_close_c(f);
+      }
+    }
+  }
+}

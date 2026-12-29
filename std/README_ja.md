@@ -30,6 +30,14 @@ import { readFileSync } from "std:fs";
 | `std:encoding` | 厳格な UTF-8 `TextEncoder` / `TextDecoder` |
 | `std:regex` | 正規表現（フラグなし・先読み/後方参照なし） |
 | `std:channel` | `async` タスク間通信用チャネル |
+| `std:bytes` | ゼロコピー `ByteSlice`、可変長 `ByteBuffer`、Hex/Base64 コーデック |
+| `std:crypto` | SHA-256、HMAC-SHA256、CRC32、FNV-1a 64、定数時間比較、OS CSPRNG |
+| `std:sync` | `Mutex`、`RwLock`、`CancelSource`/`CancelToken`、`TaskGroup`（独自構文なし） |
+| `std:ui` | 外部レンダラ非依存のゼロ VDOM `Signal` と JSX 対応 `UiNode` |
+| `std:wasm` | fuel・メモリ上限および文字列マーシャリング付き `.wasm` サンドボックス実行 |
+| `std:net` | クロスプラットフォーム TCP/UDP ソケット（POSIX + Win32） |
+| `std:http` | `std:net` 上の軽量 HTTP/1.1 クライアント・サーバー |
+| `std:sqlite` | `c:sqlite3.h` 直接バインディングの SQLite ラッパー（`--link sqlite3`） |
 
 ## 各モジュール詳細
 
@@ -122,6 +130,64 @@ import { readFileSync } from "std:fs";
 - `testRegex(pattern, text)` — 単発判定
 
 先読み・後方参照・フラグは非対応です。大文字小文字は区別され、`.` は改行に一致しません。不正なパターンは捕捉可能な `Error` を投げます。
+
+### `std:bytes` — バイトビュー・コーデック
+
+- `toU8(v: int): uint8`
+- `toHex(bytes): string` / `fromHex(hex): uint8[]`
+- `toBase64(bytes): string` / `fromBase64(b64): uint8[]`
+- `ByteSlice` — `uint8[]` 上のゼロコピービュー（`ByteSlice.from`, `length`, `slice`, `readU16LE`, `readU32BE`, `toUtf8` 等）
+- `ByteBuffer` — メソッドチェーン対応の可変長バッファ（`ByteBuffer.create`, `writeU16LE`, `writeU32BE`, `writeUtf8`, `asSlice`, `toBytes`, `hex`）
+
+### `std:crypto` — ハッシュ・HMAC・OS CSPRNG
+
+- `sha256(data): uint8[]` / `sha256Hex(text): string`（FIPS 180-4）
+- `hmacSha256(key, data): uint8[]` / `hmacSha256Hex(key, data): string`（RFC 2104）
+- `crc32(data): int` / `fnv1a64(data): int`
+- `constantTimeEqual(a, b): bool`
+- `randomBytes(n): uint8[]`（POSIX `/dev/urandom`、Win32 `BCryptGenRandom`）
+
+### `std:sync` — 構造化並行性（独自構文なし）
+
+- `makeChannel<T>(): Channel<T>`
+- `Mutex<T>`（`lock`, `unlock`, `get`, `set`, `update`, `withLock`, `close`）
+- `RwLock<T>`（`read`, `write`, `close`）
+- `CancelSource` / `CancelToken`（`token`, `cancel`, `isCancelled`, `throwIfCancelled`, `close`）
+- `TaskGroup<T>`（`add`, `awaitAll`, `token`, `cancel`, `close`）
+
+### `std:ui` — 外部非依存の Signal・JSX UI ノード
+
+- `Signal<T>`, `signal<T>(initial)`, `onSignal<T>(s, fn)` — 仮想 DOM なしのリアクティブ状態
+- `UiNode` — JSX およびメソッドチェーン両対応のノードビルダー（`prop`, `id`, `child`, `toDebugString`, `nodeCount` 等）
+- コンストラクタ: `Box`, `Row`, `Column`, `Label`, `Button`, `Text`, `Fragment` / `fragment`
+- レンダリングバックエンド（外部 `wgpu-native` ライブラリ等）はコアから分離
+
+### `std:wasm` — サンドボックス `.wasm` ホスト
+
+- `WasmInstance.loadFile(path)` / `WasmInstance.loadBytes(bytes)`
+- `call(name, args: int[]): int` / `callF64(name, args: float[]): float`
+- `memorySize`, `memoryRead`, `memoryWrite`, `writeString`, `readString`, `writeCString`, `readCString`
+- サンドボックス制御: `setFuel(steps)`, `remainingFuel()`, `setMaxMemoryPages(pages)`, `close()`
+
+### `std:net` — クロスプラットフォーム TCP/UDP ソケット
+
+- `TcpStream`（`connect`, `read`, `readAll`, `readString`, `write`, `writeString`, `close`）
+- `TcpListener`（`bind`, `localPort`, `accept`, `close`）
+- `UdpSocket`（`bind`, `localPort`, `sendTo`, `recvFrom`, `close`）
+
+Linux/macOS/Android では POSIX ソケット、Windows では Winsock2（`selfhost/runtime/rt_net.c`）を利用します。
+
+### `std:http` — 軽量 HTTP/1.1
+
+- `HttpRequest`, `HttpResponse`（`text`, `json`, `notFound`）
+- `parseHttpRequest(raw)`, `formatHttpResponse(res)`
+- `HttpServer`（`bind`, `localPort`, `serveOnce`, `serve`, `close`）
+- `httpRequest(host, port, method, path, body)`, `httpGet(host, port, path)`
+
+### `std:sqlite` — SQLite バインディング（`--link sqlite3`）
+
+- `Database.open(path)` — `c:sqlite3.h` を直接利用（`prepare_v2`/`step`/`finalize`）
+- `exec(sql)`, `query(sql): SqliteRow[]`, `close()`
 
 ## 組み込みグローバル
 

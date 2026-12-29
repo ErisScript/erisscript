@@ -20,9 +20,13 @@ import {
   eris_wasm_mem_size_c,
   eris_wasm_mem_read_c,
   eris_wasm_mem_write_c,
+  eris_wasm_set_fuel_c,
+  eris_wasm_remaining_fuel_c,
+  eris_wasm_set_max_pages_c,
   eris_wasm_last_error_c,
 } from "c:runtime/wasm_host.h";
 import { toCString, fromCString } from "std:c";
+import { TextEncoder, TextDecoder } from "std:encoding";
 
 function wasmLastError(): string {
   unsafe {
@@ -146,6 +150,72 @@ export class WasmInstance {
     if (rc !== 0) {
       throw new Error(`wasm memoryWrite out of bounds (offset=${offset}, len=${data.length})`);
     }
+  }
+
+  setFuel(steps: int): void {
+    if (this.handle === null) {
+      throw new Error("wasm instance is closed");
+    }
+    unsafe {
+      eris_wasm_set_fuel_c(this.handle, steps);
+    }
+  }
+
+  remainingFuel(): int {
+    if (this.handle === null) {
+      return -1;
+    }
+    unsafe {
+      return eris_wasm_remaining_fuel_c(this.handle);
+    }
+  }
+
+  setMaxMemoryPages(pages: int): void {
+    if (this.handle === null) {
+      throw new Error("wasm instance is closed");
+    }
+    unsafe {
+      eris_wasm_set_max_pages_c(this.handle, pages);
+    }
+  }
+
+  writeString(offset: int, text: string): int {
+    const enc = new TextEncoder();
+    const bytes = enc.encode(text);
+    this.memoryWrite(offset, bytes);
+    return bytes.length;
+  }
+
+  readString(offset: int, len: int): string {
+    if (len <= 0) {
+      return "";
+    }
+    const dec = new TextDecoder();
+    return dec.decode(this.memoryRead(offset, len));
+  }
+
+  writeCString(offset: int, text: string): int {
+    const enc = new TextEncoder();
+    const bytes = enc.encode(text);
+    bytes.push(0);
+    this.memoryWrite(offset, bytes);
+    return bytes.length;
+  }
+
+  readCString(offset: int, maxLen: int): string {
+    if (maxLen <= 0) {
+      return "";
+    }
+    const raw = this.memoryRead(offset, maxLen);
+    const out: uint8[] = [];
+    for (let i = 0; i < raw.length; i++) {
+      if (raw[i] === 0) {
+        break;
+      }
+      out.push(raw[i]);
+    }
+    const dec = new TextDecoder();
+    return dec.decode(out);
   }
 
   close(): void {

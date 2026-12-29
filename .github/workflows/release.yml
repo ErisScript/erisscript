@@ -187,7 +187,8 @@ jobs:
           clang --target=${{ matrix.clang_target }} -O3 -Wall -D_CRT_SECURE_NO_WARNINGS -c selfhost\runtime\rt_abi.c -o rt_abi.obj
           clang --target=${{ matrix.clang_target }} -O3 -Wall -D_CRT_SECURE_NO_WARNINGS -c selfhost\runtime\rt_os.c -o rt_os.obj
           clang --target=${{ matrix.clang_target }} -O3 -Wall -D_CRT_SECURE_NO_WARNINGS -c selfhost\runtime\wasm_host.c -o wasm_host.obj
-          llvm-lib /out:dist\lib\eris_rt_self.lib sync_shim.obj rt_abi.obj rt_os.obj wasm_host.obj
+          clang --target=${{ matrix.clang_target }} -O3 -Wall -D_CRT_SECURE_NO_WARNINGS -c selfhost\runtime\rt_net.c -o rt_net.obj
+          llvm-lib /out:dist\lib\eris_rt_self.lib sync_shim.obj rt_abi.obj rt_os.obj wasm_host.obj rt_net.obj
           clang --target=${{ matrix.clang_target }} -O2 -fno-stack-protector -mno-stack-arg-probe -c selfhost\runtime\eris_win_entry.c -o dist\lib\eris_win_entry.obj
           if ("${{ matrix.build_compiler }}" -eq "true") {
             clang --target=wasm32-unknown-unknown -nostdlib -O2 -Wall -fno-builtin -c selfhost\runtime\wasm\rt_wasm.c -o rt_wasm.o
@@ -341,7 +342,8 @@ jobs:
           "$TC/${{ matrix.ndk_triple }}-clang" -O3 -Wall -c selfhost/runtime/rt_abi.c -o rt_abi.o
           "$TC/${{ matrix.ndk_triple }}-clang" -O3 -Wall -c selfhost/runtime/rt_os.c -o rt_os.o
           "$TC/${{ matrix.ndk_triple }}-clang" -O3 -Wall -c selfhost/runtime/wasm_host.c -o wasm_host.o
-          "$TC/llvm-ar" rcs dist/lib/liberis_rt_self.a sync_shim.o rt_abi.o rt_os.o wasm_host.o
+          "$TC/${{ matrix.ndk_triple }}-clang" -O3 -Wall -c selfhost/runtime/rt_net.c -o rt_net.o
+          "$TC/llvm-ar" rcs dist/lib/liberis_rt_self.a sync_shim.o rt_abi.o rt_os.o wasm_host.o rt_net.o
 
       - name: Package bundle and installer
         run: |

@@ -11,6 +11,9 @@ double eris_wasm_call_f64_c(void *inst, const char *name, const double *args, in
 int64_t eris_wasm_mem_size_c(void *inst);
 int32_t eris_wasm_mem_read_c(void *inst, int64_t offset, uint8_t *out, int64_t len);
 int32_t eris_wasm_mem_write_c(void *inst, int64_t offset, const uint8_t *data, int64_t len);
+void eris_wasm_set_fuel_c(void *inst, int64_t fuel);
+int64_t eris_wasm_remaining_fuel_c(void *inst);
+void eris_wasm_set_max_pages_c(void *inst, int64_t max_pages);
 const char *eris_wasm_last_error_c(void);
 
 #endif

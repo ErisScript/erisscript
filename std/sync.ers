@@ -1,0 +1,180 @@
+// std:sync — Structured concurrency and thread synchronization primitives (zero custom syntax).
+import {
+  eris_rt_mutex_new,
+  eris_rt_mutex_lock,
+  eris_rt_mutex_unlock,
+  eris_rt_mutex_free,
+} from "c:runtime/sync_shim.h";
+import { channel as stdChannel } from "std:channel";
+
+export function makeChannel<T>(): Channel<T> {
+  return stdChannel<T>();
+}
+
+export class Mutex<T> {
+  handle: ptr<void>;
+  value: T;
+
+  constructor(initial: T) {
+    this.value = initial;
+    unsafe {
+      this.handle = eris_rt_mutex_new();
+    }
+  }
+
+  lock(): void {
+    if (this.handle === null) {
+      throw new Error("Mutex is closed");
+    }
+    unsafe {
+      eris_rt_mutex_lock(this.handle);
+    }
+  }
+
+  unlock(): void {
+    if (this.handle === null) {
+      return;
+    }
+    unsafe {
+      eris_rt_mutex_unlock(this.handle);
+    }
+  }
+
+  get(): T {
+    this.lock();
+    try {
+      return this.value;
+    } finally {
+      this.unlock();
+    }
+  }
+
+  set(next: T): void {
+    this.lock();
+    try {
+      this.value = next;
+    } finally {
+      this.unlock();
+    }
+  }
+
+  update(fn: (v: T) => T): T {
+    this.lock();
+    try {
+      this.value = fn(this.value);
+      return this.value;
+    } finally {
+      this.unlock();
+    }
+  }
+
+  withLock(fn: (v: T) => T): T {
+    this.lock();
+    try {
+      return fn(this.value);
+    } finally {
+      this.unlock();
+    }
+  }
+
+  close(): void {
+    if (this.handle !== null) {
+      const h = this.handle;
+      this.handle = null;
+      unsafe {
+        eris_rt_mutex_free(h);
+      }
+    }
+  }
+}
+
+export class RwLock<T> {
+  inner: Mutex<T>;
+
+  constructor(initial: T) {
+    this.inner = new Mutex<T>(initial);
+  }
+
+  read(fn: (v: T) => T): T {
+    return this.inner.withLock(fn);
+  }
+
+  write(fn: (v: T) => T): void {
+    this.inner.update(fn);
+  }
+
+  close(): void {
+    this.inner.close();
+  }
+}
+
+export class CancelToken {
+  flag: Mutex<bool>;
+
+  constructor(flag: Mutex<bool>) {
+    this.flag = flag;
+  }
+
+  isCancelled(): bool {
+    return this.flag.get();
+  }
+
+  throwIfCancelled(): void {
+    if (this.flag.get()) {
+      throw new Error("task cancelled");
+    }
+  }
+}
+
+export class CancelSource {
+  flag: Mutex<bool>;
+
+  constructor() {
+    this.flag = new Mutex<bool>(false);
+  }
+
+  token(): CancelToken {
+    return new CancelToken(this.flag);
+  }
+
+  cancel(): void {
+    this.flag.set(true);
+  }
+
+  isCancelled(): bool {
+    return this.flag.get();
+  }
+
+  close(): void {
+    this.flag.close();
+  }
+}
+
+export class TaskGroup<T> {
+  tasks: Promise<T>[] = [];
+  cancelSrc: CancelSource;
+
+  constructor() {
+    this.cancelSrc = new CancelSource();
+  }
+
+  token(): CancelToken {
+    return this.cancelSrc.token();
+  }
+
+  cancel(): void {
+    this.cancelSrc.cancel();
+  }
+
+  add(task: Promise<T>): void {
+    this.tasks.push(task);
+  }
+
+  async awaitAll(): Promise<T[]> {
+    return await Promise.all(this.tasks);
+  }
+
+  close(): void {
+    this.cancelSrc.close();
+  }
+}

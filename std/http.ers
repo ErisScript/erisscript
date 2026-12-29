@@ -1,0 +1,182 @@
+// std:http — Lightweight HTTP/1.1 client and server built on std:net.
+import { TcpListener, TcpStream } from "std:net";
+import { TextEncoder, TextDecoder } from "std:encoding";
+
+export class HttpRequest {
+  method: string;
+  path: string;
+  version: string;
+  headerKeys: string[];
+  headerValues: string[];
+  body: string;
+
+  constructor(
+    method: string,
+    path: string,
+    version: string,
+    headerKeys: string[],
+    headerValues: string[],
+    body: string,
+  ) {
+    this.method = method;
+    this.path = path;
+    this.version = version;
+    this.headerKeys = headerKeys;
+    this.headerValues = headerValues;
+    this.body = body;
+  }
+
+  header(name: string): string? {
+    const target = name.toLowerCase();
+    for (let i = 0; i < this.headerKeys.length; i++) {
+      if (this.headerKeys[i].toLowerCase() === target) {
+        return this.headerValues[i];
+      }
+    }
+    return null;
+  }
+}
+
+export class HttpResponse {
+  status: int;
+  statusText: string;
+  contentType: string;
+  body: string;
+
+  constructor(status: int, statusText: string, contentType: string, body: string) {
+    this.status = status;
+    this.statusText = statusText;
+    this.contentType = contentType;
+    this.body = body;
+  }
+
+  static text(body: string): HttpResponse {
+    return new HttpResponse(200, "OK", "text/plain; charset=utf-8", body);
+  }
+
+  static json(body: string): HttpResponse {
+    return new HttpResponse(200, "OK", "application/json; charset=utf-8", body);
+  }
+
+  static notFound(): HttpResponse {
+    return new HttpResponse(404, "Not Found", "text/plain; charset=utf-8", "Not Found");
+  }
+}
+
+export function parseHttpRequest(raw: string): HttpRequest {
+  const sepIdx = raw.indexOf("\r\n\r\n");
+  const head = sepIdx >= 0 ? raw.slice(0, sepIdx) : raw;
+  const body = sepIdx >= 0 ? raw.slice(sepIdx + 4, raw.length) : "";
+  const lines = head.split("\r\n");
+  if (lines.length === 0) {
+    return new HttpRequest("GET", "/", "HTTP/1.1", [], [], "");
+  }
+  const reqParts = lines[0].split(" ");
+  const method = reqParts.length > 0 ? reqParts[0] : "GET";
+  const path = reqParts.length > 1 ? reqParts[1] : "/";
+  const version = reqParts.length > 2 ? reqParts[2] : "HTTP/1.1";
+  const keys: string[] = [];
+  const vals: string[] = [];
+  for (let i = 1; i < lines.length; i++) {
+    const ln = lines[i];
+    const colon = ln.indexOf(":");
+    if (colon > 0) {
+      keys.push(ln.slice(0, colon).trim());
+      vals.push(ln.slice(colon + 1, ln.length).trim());
+    }
+  }
+  return new HttpRequest(method, path, version, keys, vals, body);
+}
+
+export function formatHttpResponse(res: HttpResponse): string {
+  const enc = new TextEncoder();
+  const bodyBytes = enc.encode(res.body);
+  return `HTTP/1.1 ${res.status} ${res.statusText}\r\nContent-Type: ${res.contentType}\r\nContent-Length: ${bodyBytes.length}\r\nConnection: close\r\n\r\n${res.body}`;
+}
+
+export class HttpServer {
+  listener: TcpListener;
+
+  constructor(listener: TcpListener) {
+    this.listener = listener;
+  }
+
+  static bind(host: string, port: int): HttpServer {
+    return new HttpServer(TcpListener.bind(host, port));
+  }
+
+  localPort(): int {
+    return this.listener.localPort();
+  }
+
+  serveOnce(handler: (req: HttpRequest) => HttpResponse): void {
+    const conn = this.listener.accept();
+    try {
+      const raw = conn.readString(65536);
+      if (raw.length > 0) {
+        const req = parseHttpRequest(raw);
+        const res = handler(req);
+        conn.writeString(formatHttpResponse(res));
+      }
+    } finally {
+      conn.close();
+    }
+  }
+
+  serve(handler: (req: HttpRequest) => HttpResponse): void {
+    while (this.listener.fd >= 0) {
+      this.serveOnce(handler);
+    }
+  }
+
+  close(): void {
+    this.listener.close();
+  }
+}
+
+export function httpRequest(host: string, port: int, method: string, path: string, body: string): HttpResponse {
+  const enc = new TextEncoder();
+  const bodyBytes = enc.encode(body);
+  let reqStr = `${method} ${path} HTTP/1.1\r\nHost: ${host}:${port}\r\nConnection: close\r\n`;
+  if (bodyBytes.length > 0) {
+    reqStr = reqStr + `Content-Length: ${bodyBytes.length}\r\n`;
+  }
+  reqStr = reqStr + `\r\n${body}`;
+  const stream = TcpStream.connect(host, port);
+  let raw = "";
+  try {
+    stream.writeString(reqStr);
+    const dec = new TextDecoder();
+    raw = dec.decode(stream.readAll());
+  } finally {
+    stream.close();
+  }
+  const sepIdx = raw.indexOf("\r\n\r\n");
+  const head = sepIdx >= 0 ? raw.slice(0, sepIdx) : raw;
+  const respBody = sepIdx >= 0 ? raw.slice(sepIdx + 4, raw.length) : "";
+  const lines = head.split("\r\n");
+  let status = 0;
+  let statusText = "";
+  if (lines.length > 0) {
+    const parts = lines[0].split(" ");
+    if (parts.length > 1) {
+      const parsed = parseInt(parts[1]) ?? 0;
+      status = parsed;
+    }
+    if (parts.length > 2) {
+      statusText = parts[2];
+    }
+  }
+  let ctype = "text/plain";
+  for (let i = 1; i < lines.length; i++) {
+    const ln = lines[i];
+    if (ln.toLowerCase().startsWith("content-type:")) {
+      ctype = ln.slice(13, ln.length).trim();
+    }
+  }
+  return new HttpResponse(status, statusText, ctype, respBody);
+}
+
+export function httpGet(host: string, port: int, path: string): HttpResponse {
+  return httpRequest(host, port, "GET", path, "");
+}

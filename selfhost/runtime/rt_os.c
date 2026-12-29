@@ -1209,4 +1209,48 @@ char *eris_os_process_last_stderr_c(void) {
     g_last_spawn_stderr = NULL;
     return p;
 }
+#ifdef _WIN32
+#include <bcrypt.h>
+int32_t eris_os_random_bytes_c(uint8_t *out, int64_t len) {
+    if (len < 0) return -1;
+    if (len == 0) return 0;
+    if (!out) return -1;
+    int64_t off = 0;
+    while (off < len) {
+        int64_t rem = len - off;
+        ULONG chunk = rem > 0x7FFFFFFFLL ? 0x7FFFFFFFU : (ULONG)rem;
+        if (BCryptGenRandom(NULL, out + off, chunk, BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) {
+            return -1;
+        }
+        off += (int64_t)chunk;
+    }
+    return 0;
+}
+#else
+#include <fcntl.h>
+#include <unistd.h>
+int32_t eris_os_random_bytes_c(uint8_t *out, int64_t len) {
+    if (len < 0) return -1;
+    if (len == 0) return 0;
+    if (!out) return -1;
+    int fd = open("/dev/urandom", O_RDONLY);
+    if (fd < 0) return -1;
+    int64_t off = 0;
+    while (off < len) {
+        ssize_t n = read(fd, out + off, (size_t)(len - off));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return -1;
+        }
+        if (n == 0) {
+            close(fd);
+            return -1;
+        }
+        off += (int64_t)n;
+    }
+    close(fd);
+    return 0;
+}
+#endif
 void eris_os_free_c(void *p) { free(p); }

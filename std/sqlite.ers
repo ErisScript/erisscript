@@ -1,0 +1,197 @@
+// std:sqlite — Direct SQLite3 bindings via C header interop (`c:sqlite3.h`).
+// Link with `--link sqlite3` when building.
+import {
+  sqlite3_open,
+  sqlite3_close,
+  sqlite3_prepare_v2,
+  sqlite3_step,
+  sqlite3_column_count,
+  sqlite3_column_name,
+  sqlite3_column_text,
+  sqlite3_column_bytes,
+  sqlite3_finalize,
+  sqlite3_errmsg,
+} from "c:sqlite3.h";
+import { toCString, fromCString } from "std:c";
+import { TextDecoder } from "std:encoding";
+
+const SQLITE_OK: int32 = 0;
+const SQLITE_ROW: int32 = 100;
+const SQLITE_DONE: int32 = 101;
+
+export class SqliteRow {
+  columns: string[];
+  values: string[];
+
+  constructor(columns: string[], values: string[]) {
+    this.columns = columns;
+    this.values = values;
+  }
+
+  get(column: string): string? {
+    for (let i = 0; i < this.columns.length; i++) {
+      if (this.columns[i] === column) {
+        return this.values[i];
+      }
+    }
+    return null;
+  }
+}
+
+export class Database {
+  handle: ptr<void>;
+
+  constructor(handle: ptr<void>) {
+    this.handle = handle;
+  }
+
+  static open(path: string): Database {
+    const cPath = toCString(path);
+    let db: ptr<void> = null;
+    let rc: int32 = 1;
+    unsafe {
+      rc = sqlite3_open(cPath.ptr, &db);
+    }
+    cPath.free();
+    if (rc !== SQLITE_OK || db === null) {
+      let msg = `sqlite3_open failed (rc=${rc})`;
+      if (db !== null) {
+        unsafe {
+          const ep = sqlite3_errmsg(db);
+          if (ep !== null) {
+            msg = fromCString(ep);
+          }
+          sqlite3_close(db);
+        }
+      }
+      throw new Error(msg);
+    }
+    return new Database(db);
+  }
+
+  lastError(): string {
+    if (this.handle === null) {
+      return "database is closed";
+    }
+    unsafe {
+      const p = sqlite3_errmsg(this.handle);
+      if (p !== null) {
+        return fromCString(p);
+      }
+    }
+    return "unknown sqlite error";
+  }
+
+  exec(sql: string): void {
+    if (this.handle === null) {
+      throw new Error("database is closed");
+    }
+    const cSql = toCString(sql);
+    let stmt: ptr<void> = null;
+    let rc: int32 = 1;
+    unsafe {
+      rc = sqlite3_prepare_v2(this.handle, cSql.ptr, -1, &stmt, null);
+    }
+    cSql.free();
+    if (rc !== SQLITE_OK || stmt === null) {
+      throw new Error(`sqlite exec prepare failed: ${this.lastError()}`);
+    }
+    try {
+      while (true) {
+        let stepRc: int32 = 0;
+        unsafe {
+          stepRc = sqlite3_step(stmt);
+        }
+        if (stepRc === SQLITE_DONE) {
+          break;
+        }
+        if (stepRc !== SQLITE_ROW) {
+          throw new Error(`sqlite exec step failed: ${this.lastError()}`);
+        }
+      }
+    } finally {
+      unsafe {
+        sqlite3_finalize(stmt);
+      }
+    }
+  }
+
+  query(sql: string): SqliteRow[] {
+    if (this.handle === null) {
+      throw new Error("database is closed");
+    }
+    const cSql = toCString(sql);
+    let stmt: ptr<void> = null;
+    let rc: int32 = 1;
+    unsafe {
+      rc = sqlite3_prepare_v2(this.handle, cSql.ptr, -1, &stmt, null);
+    }
+    cSql.free();
+    if (rc !== SQLITE_OK || stmt === null) {
+      throw new Error(`sqlite prepare failed: ${this.lastError()}`);
+    }
+    const rows: SqliteRow[] = [];
+    try {
+      let ncols: int32 = 0;
+      unsafe {
+        ncols = sqlite3_column_count(stmt);
+      }
+      const cols: string[] = [];
+      for (let i = 0; i < ncols; i++) {
+        let cname = "";
+        unsafe {
+          const np = sqlite3_column_name(stmt, i);
+          if (np !== null) {
+            cname = fromCString(np);
+          }
+        }
+        cols.push(cname);
+      }
+      while (true) {
+        let stepRc: int32 = 0;
+        unsafe {
+          stepRc = sqlite3_step(stmt);
+        }
+        if (stepRc === SQLITE_ROW) {
+          const vals: string[] = [];
+          for (let i = 0; i < ncols; i++) {
+            let vstr = "";
+            unsafe {
+              const tp = sqlite3_column_text(stmt, i);
+              const blen = sqlite3_column_bytes(stmt, i);
+              if (tp !== null && blen > 0) {
+                const raw: uint8[] = [];
+                for (let bi = 0; bi < blen; bi++) {
+                  raw.push(tp[bi]);
+                }
+                const dec = new TextDecoder();
+                vstr = dec.decode(raw);
+              }
+            }
+            vals.push(vstr);
+          }
+          rows.push(new SqliteRow(cols, vals));
+        } else if (stepRc === SQLITE_DONE) {
+          break;
+        } else {
+          throw new Error(`sqlite step failed: ${this.lastError()}`);
+        }
+      }
+    } finally {
+      unsafe {
+        sqlite3_finalize(stmt);
+      }
+    }
+    return rows;
+  }
+
+  close(): void {
+    if (this.handle !== null) {
+      const h = this.handle;
+      this.handle = null;
+      unsafe {
+        sqlite3_close(h);
+      }
+    }
+  }
+}

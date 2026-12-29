@@ -2115,6 +2115,98 @@ class Codegen {
     return layout;
   }
 
+  ensureClassLayoutForTy(ty: Ty, span: Span): ClassLayout {
+    if (ty.kind === TY.Named && ty.args.length > 0) {
+      const gdecl = this.classDecls.get(ty.name);
+      if (gdecl !== null && gdecl.typeParams.length > 0) {
+        let key = `GCLS:${ty.name}`;
+        for (const a of ty.args) {
+          key += `__${typeToString(a)}`;
+        }
+        const existing = this.classLayouts.get(key);
+        if (existing !== null) {
+          return existing;
+        }
+        const subst = new Map<string, Ty>();
+        for (let ti = 0; ti < gdecl.typeParams.length && ti < ty.args.length; ti++) {
+          subst.set(gdecl.typeParams[ti], ty.args[ti]);
+        }
+        const savedS = this.wTypeSubst;
+        const savedHS = this.wHasTypeSubst;
+        this.wTypeSubst = subst;
+        this.wHasTypeSubst = true;
+
+        const fields: ClassFieldLayout[] = [];
+        const childOffsets: int[] = [];
+        let off = STRUCT_FIELDS_OFF;
+        let ctorBody = -1;
+        let parentName = "";
+        if (gdecl.extendsTy !== null) {
+          const pty = this.resolveTe(gdecl.extendsTy);
+          if (pty.kind === TY.Named) {
+            parentName = pty.name;
+            const playout = this.ensureClassLayoutForTy(pty, span);
+            for (const pf of playout.fields) {
+              fields.push(new ClassFieldLayout(pf.name, pf.ty, pf.offset));
+              if (isHeapOwning(pf.ty) || (pf.ty.kind === TY.Nullable && isHeapOwning(innerOf(pf.ty)))) {
+                childOffsets.push(pf.offset);
+              }
+              const pfLeaves = this.leafTypes(pf.ty).length;
+              const pfSize = pf.ty.kind === TY.ValueStruct ? alignUp(this.valueTypeSize(pf.ty), 8) : (pfLeaves > 1 ? pfLeaves * 8 : 8);
+              if (pf.offset + pfSize > off) {
+                off = pf.offset + pfSize;
+              }
+            }
+          }
+        }
+        for (const m of gdecl.members) {
+          if (m.kind === MMK.Field && !m.isStatic) {
+            const fty = this.resolveTe(m.ty);
+            off = alignUp(off, 8);
+            fields.push(new ClassFieldLayout(m.name, fty, off));
+            if (isHeapOwning(fty) || (fty.kind === TY.Nullable && isHeapOwning(innerOf(fty)))) {
+              childOffsets.push(off);
+            }
+            const fLeaves = this.leafTypes(fty).length;
+            off += fty.kind === TY.ValueStruct ? alignUp(this.valueTypeSize(fty), 8) : (fLeaves > 1 ? fLeaves * 8 : 8);
+          } else if (m.kind === MMK.Method && !m.isStatic) {
+            const fd = this.mir.fnDecls[m.decl];
+            if (fd.name === "constructor") {
+              ctorBody = fd.body ?? -1;
+            }
+          }
+        }
+        const totalSize = alignUp(off, 8);
+        const classId = this.nextClassId++;
+        const i64t = this.ll.i64Ty();
+        const descVals: ptr<void>[] = [
+          this.ll.constInt(i64t, totalSize, false),
+          this.ll.constInt(i64t, classId, false),
+          this.ll.constInt(i64t, childOffsets.length, false),
+        ];
+        for (const co of childOffsets) {
+          descVals.push(this.ll.constInt(i64t, co, false));
+        }
+        const descArr = this.ll.constArray(i64t, descVals);
+        const descTy = this.ll.arrayTy(i64t, descVals.length);
+        const descG = this.ll.addGlobal(descTy, `eris_gdesc_${classId}`);
+        this.ll.setInitializer(descG, descArr);
+        this.ll.setGlobalConstant(descG, true);
+        this.ll.setLinkage(descG, LINK_INTERNAL);
+        const layout = new ClassLayout(key, classId, totalSize, fields, descG);
+        layout.ctorBody = ctorBody;
+        layout.ctorInitBody = gdecl.ctorInit;
+        layout.parentName = parentName;
+
+        this.wTypeSubst = savedS;
+        this.wHasTypeSubst = savedHS;
+        this.classLayouts.set(key, layout);
+        return layout;
+      }
+    }
+    return this.ensureClassLayout(ty.name, span);
+  }
+
   fieldLayout(className: string, fieldName: string, span: Span): ClassFieldLayout {
     const cl = this.ensureClassLayout(className, span);
     for (const f of cl.fields) {
@@ -2191,7 +2283,13 @@ class Codegen {
       }
       throw failCG(span, `object ${typeToString(ty)} has no field ${fieldName}`);
     }
-    return this.fieldLayout(ty.name, fieldName, span);
+    const cl = this.ensureClassLayoutForTy(ty, span);
+    for (const f of cl.fields) {
+      if (f.name === fieldName) {
+        return f;
+      }
+    }
+    throw failCG(span, `class ${typeToString(ty)} has no field ${fieldName}`);
   }
 
   // ---- Function declaration ----
@@ -2594,7 +2692,7 @@ class Codegen {
     if (ty.kind === TY.Object || ty.kind === TY.Named) {
       const kind = this.jsonKind(node);
       this.jsonUnless(this.ll.buildICmp(ICMP_EQ, kind, this.ll.constInt(i64t, JSON_KIND_OBJECT, false), "j.iso"), node, "object");
-      const cl = ty.kind === TY.Object ? this.ensureObjectLayout(ty, span) : this.ensureClassLayout(ty.name, span);
+      const cl = ty.kind === TY.Object ? this.ensureObjectLayout(ty, span) : this.ensureClassLayoutForTy(ty, span);
       const obj = this.callRuntime("eris_struct_new", pt, [pt], [cl.descGlobal]);
       for (const fl of cl.fields) {
         const [kp, kl] = this.stringLiteralBytes(fl.name);
@@ -2811,7 +2909,7 @@ class Codegen {
     }
     if (ty.kind === TY.Object || ty.kind === TY.Named) {
       const objNode = this.callRuntime("eris_json_new_object", pt, [], []);
-      const cl = ty.kind === TY.Object ? this.ensureObjectLayout(ty, span) : this.ensureClassLayout(ty.name, span);
+      const cl = ty.kind === TY.Object ? this.ensureObjectLayout(ty, span) : this.ensureClassLayoutForTy(ty, span);
       for (const fl of cl.fields) {
         const lts = this.leafTypes(fl.ty);
         const p = this.gepBytes(val.v0, fl.offset, "jso.p");
@@ -5396,7 +5494,9 @@ class Codegen {
         return isHeapType(dstTy) ? tvHeap(dstTy, res) : tvScalar(dstTy, res);
       }
       case OP.New: {
-        const cl = this.ensureClassLayout(op.s1, span);
+        const gdecl = this.classDecls.get(op.s1);
+        const isGenClass = gdecl !== null && gdecl.typeParams.length > 0 && dstTy.kind === TY.Named && dstTy.args.length > 0;
+        const cl = isGenClass ? this.ensureClassLayoutForTy(dstTy, span) : this.ensureClassLayout(op.s1, span);
         const pt = this.ll.ptrTy();
         let obj: ptr<void>;
         if (op.flag) {
@@ -5419,17 +5519,77 @@ class Codegen {
         } else {
           obj = this.callRuntime("eris_struct_new", pt, [pt], [cl.descGlobal]);
         }
-        const ctor = cl.ctorFn;
-        const initF = cl.initFn;
-        if (initF !== null && ctor === null) {
-          const gdecl = this.classDecls.get(op.s1);
-          if (gdecl !== null && gdecl.typeParams.length > 0 && dstTy.kind === TY.Named && dstTy.args.length > 0) {
-            const subst = new Map<string, Ty>();
-            let key = `INIT:${op.s1}`;
-            for (let ti = 0; ti < gdecl.typeParams.length && ti < dstTy.args.length; ti++) {
-              subst.set(gdecl.typeParams[ti], dstTy.args[ti]);
-              key += `__${typeToString(dstTy.args[ti])}`;
+        if (isGenClass && gdecl !== null) {
+          const subst = new Map<string, Ty>();
+          let typeSuffix = "";
+          for (let ti = 0; ti < gdecl.typeParams.length && ti < dstTy.args.length; ti++) {
+            subst.set(gdecl.typeParams[ti], dstTy.args[ti]);
+            typeSuffix += `__${typeToString(dstTy.args[ti])}`;
+          }
+          let ctorDeclIdx = -1;
+          for (const m of gdecl.members) {
+            if (m.kind === MMK.Method && !m.isStatic) {
+              const fd = this.mir.fnDecls[m.decl];
+              if (fd.name === "constructor") {
+                ctorDeclIdx = m.decl;
+                break;
+              }
             }
+          }
+          if (ctorDeclIdx >= 0) {
+            const ckey = `CTOR:${op.s1}${typeSuffix}`;
+            let gc = this.genFnInfos.get(ckey);
+            if (gc === null) {
+              const fd = this.mir.fnDecls[ctorDeclIdx];
+              const savedS = this.wTypeSubst;
+              const savedHS = this.wHasTypeSubst;
+              this.wTypeSubst = subst;
+              this.wHasTypeSubst = true;
+              const pTys: Ty[] = [dstTy];
+              const pNames: string[] = ["this"];
+              const pDefs: int[] = [-1];
+              for (const p of fd.params) {
+                pTys.push(this.resolveTe(p.ty));
+                pNames.push(p.bindName);
+                pDefs.push(p.def);
+              }
+              this.wTypeSubst = savedS;
+              this.wHasTypeSubst = savedHS;
+              const fty = this.llvmFnType(pTys, tySimple(TY.Void));
+              const fn = this.ll.addFunction(`__eris_gctor_${op.s1}_${this.tmpCounter++}`, fty);
+              const created = new FnInfo(fn, fty, `new ${op.s1}`, pTys, pNames, pDefs, tySimple(TY.Void), false);
+              this.genFnInfos.set(ckey, created);
+              const bi = fd.body;
+              if (bi !== null) {
+                const bIdx: int = bi;
+                if (bIdx >= 0) {
+                  const savedS2 = this.wTypeSubst;
+                  const savedHS2 = this.wHasTypeSubst;
+                  this.wTypeSubst = subst;
+                  this.wHasTypeSubst = true;
+                  this.emitMirBodyForce(bIdx, created);
+                  this.wTypeSubst = savedS2;
+                  this.wHasTypeSubst = savedHS2;
+                }
+              }
+              gc = created;
+            }
+            if (gc !== null) {
+              const llvmArgs: ptr<void>[] = [obj];
+              for (let i = 0; i < op.args.length; i++) {
+                const val = this.loadRawSlot(this.wLocals[op.args[i].local]);
+                const tTy = i + 1 < gc.paramTys.length ? gc.paramTys[i + 1] : val.ty;
+                const conv = this.convert(val, tTy, span);
+                for (const lf of valLeaves(conv)) {
+                  llvmArgs.push(lf);
+                }
+              }
+              this.framePush(gc.name, span);
+              this.ll.buildCall(gc.fnTy, gc.llvmFn, llvmArgs, "");
+              this.framePop();
+            }
+          } else if (gdecl.ctorInit >= 0) {
+            const key = `INIT:${op.s1}${typeSuffix}`;
             let gi = this.genFnInfos.get(key);
             if (gi === null) {
               const iTys: Ty[] = [dstTy];
@@ -5447,9 +5607,13 @@ class Codegen {
               gi = created;
             }
             if (gi !== null) { this.ll.buildCall(gi.fnTy, gi.llvmFn, [obj], ""); }
-          } else {
-            this.ll.buildCall(initF.fnTy, initF.llvmFn, [obj], "");
           }
+          return tvHeap(dstTy, obj);
+        }
+        const ctor = cl.ctorFn;
+        const initF = cl.initFn;
+        if (initF !== null && ctor === null) {
+          this.ll.buildCall(initF.fnTy, initF.llvmFn, [obj], "");
         } else if (cl.parentName !== "" && ctor === null) {
           const pcl = this.classLayouts.get(cl.parentName);
           if (pcl !== null) {
@@ -5931,7 +6095,7 @@ class Codegen {
         if (objTy.kind !== TY.Object && objTy.kind !== TY.Named) {
           throw failCG(span, `Stage 5a object literal unsupported for ${typeToString(objTy)}`);
         }
-        const cl = objTy.kind === TY.Object ? this.ensureObjectLayout(objTy, span) : this.ensureClassLayout(objTy.name, span);
+        const cl = objTy.kind === TY.Object ? this.ensureObjectLayout(objTy, span) : this.ensureClassLayoutForTy(objTy, span);
         const pt = this.ll.ptrTy();
         const obj = this.callRuntime("eris_struct_new", pt, [pt], [cl.descGlobal]);
         for (const mf of op.fields) {

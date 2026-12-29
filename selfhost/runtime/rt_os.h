@@ -36,6 +36,7 @@ char *eris_os_process_spawn_sync_c(
 );
 int32_t eris_os_process_last_exit_c(void);
 char *eris_os_process_last_stderr_c(void);
+int32_t eris_os_random_bytes_c(uint8_t *out, int64_t len);
 void eris_os_free_c(void *p);
 
 #endif

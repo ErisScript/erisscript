@@ -1,0 +1,292 @@
+// std:bytes — Zero-copy byte views (ByteSlice), growable ByteBuffer, and Hex/Base64 codecs.
+import { TextEncoder, TextDecoder } from "std:encoding";
+
+const U8_LUT: uint8[] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 178, 179, 180, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195, 196, 197, 198, 199, 200, 201, 202, 203, 204, 205, 206, 207, 208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224, 225, 226, 227, 228, 229, 230, 231, 232, 233, 234, 235, 236, 237, 238, 239, 240, 241, 242, 243, 244, 245, 246, 247, 248, 249, 250, 251, 252, 253, 254, 255];
+
+export function toU8(v: int): uint8 {
+  return U8_LUT[v & 255];
+}
+
+function u8ToInt(b: uint8): int {
+  return b + 0;
+}
+
+const HEX_CHARS: string = "0123456789abcdef";
+const B64_CHARS: string = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+function hexNibble(code: int): int {
+  if (code >= 48 && code <= 57) { return code - 48; }
+  if (code >= 97 && code <= 102) { return code - 87; }
+  if (code >= 65 && code <= 70) { return code - 55; }
+  throw new Error("invalid hex character");
+}
+
+function b64Val(code: int): int {
+  if (code >= 65 && code <= 90) { return code - 65; }
+  if (code >= 97 && code <= 122) { return code - 71; }
+  if (code >= 48 && code <= 57) { return code + 4; }
+  if (code === 43) { return 62; }
+  if (code === 47) { return 63; }
+  return -1;
+}
+
+export function toHex(bytes: uint8[]): string {
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) {
+    const b = u8ToInt(bytes[i]);
+    out = out + HEX_CHARS.charAt((b >> 4) & 15) + HEX_CHARS.charAt(b & 15);
+  }
+  return out;
+}
+
+export function fromHex(hex: string): uint8[] {
+  const enc = new TextEncoder();
+  const raw = enc.encode(hex);
+  if (raw.length % 2 !== 0) {
+    throw new Error("fromHex: input length must be even");
+  }
+  const out: uint8[] = [];
+  for (let i = 0; i < raw.length; i += 2) {
+    const hi = hexNibble(u8ToInt(raw[i]));
+    const lo = hexNibble(u8ToInt(raw[i + 1]));
+    out.push(toU8((hi << 4) | lo));
+  }
+  return out;
+}
+
+export function toBase64(bytes: uint8[]): string {
+  let out = "";
+  let i = 0;
+  const n = bytes.length;
+  while (i < n) {
+    const b0 = u8ToInt(bytes[i]);
+    const has1 = i + 1 < n;
+    const has2 = i + 2 < n;
+    const b1 = has1 ? u8ToInt(bytes[i + 1]) : 0;
+    const b2 = has2 ? u8ToInt(bytes[i + 2]) : 0;
+    const triple = (b0 << 16) | (b1 << 8) | b2;
+    out = out + B64_CHARS.charAt((triple >> 18) & 63);
+    out = out + B64_CHARS.charAt((triple >> 12) & 63);
+    out = out + (has1 ? B64_CHARS.charAt((triple >> 6) & 63) : "=");
+    out = out + (has2 ? B64_CHARS.charAt(triple & 63) : "=");
+    i += 3;
+  }
+  return out;
+}
+
+export function fromBase64(b64: string): uint8[] {
+  const enc = new TextEncoder();
+  const raw = enc.encode(b64);
+  const out: uint8[] = [];
+  let i = 0;
+  while (i < raw.length) {
+    const c0 = u8ToInt(raw[i]);
+    if (c0 === 32 || c0 === 10 || c0 === 13 || c0 === 9) {
+      i += 1;
+      continue;
+    }
+    if (i + 3 >= raw.length) {
+      throw new Error("fromBase64: truncated input");
+    }
+    const c1 = u8ToInt(raw[i + 1]);
+    const c2 = u8ToInt(raw[i + 2]);
+    const c3 = u8ToInt(raw[i + 3]);
+    const v0 = b64Val(c0);
+    const v1 = b64Val(c1);
+    if (v0 < 0 || v1 < 0) {
+      throw new Error("fromBase64: invalid character");
+    }
+    const pad2 = c2 === 61;
+    const pad3 = c3 === 61;
+    const v2 = pad2 ? 0 : b64Val(c2);
+    const v3 = pad3 ? 0 : b64Val(c3);
+    if ((!pad2 && v2 < 0) || (!pad3 && v3 < 0)) {
+      throw new Error("fromBase64: invalid character");
+    }
+    const triple = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
+    out.push(toU8(triple >> 16));
+    if (!pad2) { out.push(toU8(triple >> 8)); }
+    if (!pad3) { out.push(toU8(triple)); }
+    i += 4;
+  }
+  return out;
+}
+
+export class ByteSlice {
+  data: uint8[];
+  offset: int;
+  len: int;
+
+  constructor(data: uint8[], offset: int, len: int) {
+    const start = offset < 0 ? 0 : (offset > data.length ? data.length : offset);
+    const maxLen = data.length - start;
+    const clampedLen = len < 0 ? 0 : (len > maxLen ? maxLen : len);
+    this.data = data;
+    this.offset = start;
+    this.len = clampedLen;
+  }
+
+  static from(data: uint8[]): ByteSlice {
+    return new ByteSlice(data, 0, data.length);
+  }
+
+  length(): int { return this.len; }
+
+  at(index: int): uint8 {
+    if (index < 0 || index >= this.len) {
+      throw new Error(`ByteSlice index out of bounds: ${index} (len=${this.len})`);
+    }
+    return this.data[this.offset + index];
+  }
+
+  slice(start: int, end: int): ByteSlice {
+    const s = start < 0 ? 0 : (start > this.len ? this.len : start);
+    const e = end < s ? s : (end > this.len ? this.len : end);
+    return new ByteSlice(this.data, this.offset + s, e - s);
+  }
+
+  readU16LE(pos: int): int {
+    if (pos < 0 || pos + 2 > this.len) { throw new Error("readU16LE out of bounds"); }
+    return u8ToInt(this.data[this.offset + pos]) | (u8ToInt(this.data[this.offset + pos + 1]) << 8);
+  }
+
+  readU16BE(pos: int): int {
+    if (pos < 0 || pos + 2 > this.len) { throw new Error("readU16BE out of bounds"); }
+    return (u8ToInt(this.data[this.offset + pos]) << 8) | u8ToInt(this.data[this.offset + pos + 1]);
+  }
+
+  readU32LE(pos: int): int {
+    if (pos < 0 || pos + 4 > this.len) { throw new Error("readU32LE out of bounds"); }
+    return u8ToInt(this.data[this.offset + pos]) |
+      (u8ToInt(this.data[this.offset + pos + 1]) << 8) |
+      (u8ToInt(this.data[this.offset + pos + 2]) << 16) |
+      (u8ToInt(this.data[this.offset + pos + 3]) << 24);
+  }
+
+  readU32BE(pos: int): int {
+    if (pos < 0 || pos + 4 > this.len) { throw new Error("readU32BE out of bounds"); }
+    return (u8ToInt(this.data[this.offset + pos]) << 24) |
+      (u8ToInt(this.data[this.offset + pos + 1]) << 16) |
+      (u8ToInt(this.data[this.offset + pos + 2]) << 8) |
+      u8ToInt(this.data[this.offset + pos + 3]);
+  }
+
+  readI64LE(pos: int): int {
+    if (pos < 0 || pos + 8 > this.len) { throw new Error("readI64LE out of bounds"); }
+    let v = 0;
+    for (let i = 7; i >= 0; i--) {
+      v = (v << 8) | u8ToInt(this.data[this.offset + pos + i]);
+    }
+    return v;
+  }
+
+  readI64BE(pos: int): int {
+    if (pos < 0 || pos + 8 > this.len) { throw new Error("readI64BE out of bounds"); }
+    let v = 0;
+    for (let i = 0; i < 8; i++) {
+      v = (v << 8) | u8ToInt(this.data[this.offset + pos + i]);
+    }
+    return v;
+  }
+
+  equals(other: ByteSlice): bool {
+    if (this.len !== other.len) { return false; }
+    for (let i = 0; i < this.len; i++) {
+      if (this.data[this.offset + i] !== other.data[other.offset + i]) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  startsWith(prefix: uint8[]): bool {
+    if (prefix.length > this.len) { return false; }
+    for (let i = 0; i < prefix.length; i++) {
+      if (this.data[this.offset + i] !== prefix[i]) { return false; }
+    }
+    return true;
+  }
+
+  indexOf(needle: uint8[], fromIdx: int): int {
+    const start = fromIdx < 0 ? 0 : fromIdx;
+    if (needle.length === 0) { return start <= this.len ? start : -1; }
+    if (needle.length > this.len) { return -1; }
+    const limit = this.len - needle.length;
+    for (let i = start; i <= limit; i++) {
+      let ok = true;
+      for (let j = 0; j < needle.length; j++) {
+        if (this.data[this.offset + i + j] !== needle[j]) { ok = false; break; }
+      }
+      if (ok) { return i; }
+    }
+    return -1;
+  }
+
+  toBytes(): uint8[] {
+    const out: uint8[] = [];
+    for (let i = 0; i < this.len; i++) { out.push(this.data[this.offset + i]); }
+    return out;
+  }
+
+  toUtf8(): string {
+    const dec = new TextDecoder();
+    return dec.decode(this.toBytes());
+  }
+
+  hex(): string {
+    return toHex(this.toBytes());
+  }
+}
+
+export class ByteBuffer {
+  buf: uint8[] = [];
+
+  static create(): ByteBuffer { return new ByteBuffer(); }
+  length(): int { return this.buf.length; }
+  clear(): void { while (this.buf.length > 0) { this.buf.pop(); } }
+
+  writeU8(v: int): ByteBuffer { this.buf.push(toU8(v)); return this; }
+  writeU16LE(v: int): ByteBuffer { this.buf.push(toU8(v)); this.buf.push(toU8(v >> 8)); return this; }
+  writeU16BE(v: int): ByteBuffer { this.buf.push(toU8(v >> 8)); this.buf.push(toU8(v)); return this; }
+  writeU32LE(v: int): ByteBuffer {
+    this.buf.push(toU8(v)); this.buf.push(toU8(v >> 8)); this.buf.push(toU8(v >> 16)); this.buf.push(toU8(v >> 24));
+    return this;
+  }
+  writeU32BE(v: int): ByteBuffer {
+    this.buf.push(toU8(v >> 24)); this.buf.push(toU8(v >> 16)); this.buf.push(toU8(v >> 8)); this.buf.push(toU8(v));
+    return this;
+  }
+  writeI64LE(v: int): ByteBuffer {
+    for (let i = 0; i < 8; i++) { this.buf.push(toU8(v >> (i * 8))); }
+    return this;
+  }
+  writeI64BE(v: int): ByteBuffer {
+    for (let i = 7; i >= 0; i--) { this.buf.push(toU8(v >> (i * 8))); }
+    return this;
+  }
+  writeBytes(data: uint8[]): ByteBuffer {
+    for (let i = 0; i < data.length; i++) { this.buf.push(data[i]); }
+    return this;
+  }
+  writeSlice(slice: ByteSlice): ByteBuffer {
+    for (let i = 0; i < slice.len; i++) { this.buf.push(slice.data[slice.offset + i]); }
+    return this;
+  }
+  writeUtf8(text: string): ByteBuffer {
+    const enc = new TextEncoder();
+    return this.writeBytes(enc.encode(text));
+  }
+  asSlice(): ByteSlice { return new ByteSlice(this.buf, 0, this.buf.length); }
+  toBytes(): uint8[] {
+    const out: uint8[] = [];
+    for (let i = 0; i < this.buf.length; i++) { out.push(this.buf[i]); }
+    return out;
+  }
+  toUtf8(): string {
+    const dec = new TextDecoder();
+    return dec.decode(this.buf);
+  }
+  hex(): string {
+    return toHex(this.buf);
+  }
+}

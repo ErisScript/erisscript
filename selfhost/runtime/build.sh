@@ -12,7 +12,8 @@ TMP_SYNC="$(mktemp /tmp/eris_sync_shim.XXXXXX.o)"
 TMP_ABI="$(mktemp /tmp/eris_rt_abi.XXXXXX.o)"
 TMP_OS="$(mktemp /tmp/eris_rt_os.XXXXXX.o)"
 TMP_WASM="$(mktemp /tmp/eris_wasm_host.XXXXXX.o)"
-trap 'rm -f "$TMP_SYNC" "$TMP_ABI" "$TMP_OS" "$TMP_WASM"' EXIT
+TMP_NET="$(mktemp /tmp/eris_rt_net.XXXXXX.o)"
+trap 'rm -f "$TMP_SYNC" "$TMP_ABI" "$TMP_OS" "$TMP_WASM" "$TMP_NET"' EXIT
 
 CC="${CC:-cc}"
 CFLAGS="${CFLAGS:--O3 -Wall}"
@@ -21,6 +22,7 @@ CFLAGS="${CFLAGS:--O3 -Wall}"
 "$CC" $CFLAGS -c "$SCRIPT_DIR/rt_abi.c" -o "$TMP_ABI"
 "$CC" $CFLAGS -c "$SCRIPT_DIR/rt_os.c" -o "$TMP_OS"
 "$CC" $CFLAGS -c "$SCRIPT_DIR/wasm_host.c" -o "$TMP_WASM"
+"$CC" $CFLAGS -c "$SCRIPT_DIR/rt_net.c" -o "$TMP_NET"
 rm -f "$OUT_ARCHIVE"
-ar rcs "$OUT_ARCHIVE" "$TMP_SYNC" "$TMP_ABI" "$TMP_OS" "$TMP_WASM"
+ar rcs "$OUT_ARCHIVE" "$TMP_SYNC" "$TMP_ABI" "$TMP_OS" "$TMP_WASM" "$TMP_NET"
 echo "Built $OUT_ARCHIVE"

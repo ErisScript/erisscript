@@ -118,6 +118,9 @@ typedef struct WasmInstance {
     int has_mem_max;
 
     int has_start;
+    uint64_t fuel_remaining;
+    int fuel_enabled;
+    size_t custom_max_pages;
     uint32_t start_func;
 } WasmInstance;
 
@@ -336,6 +339,7 @@ static int mem_grow(WasmInstance *inst, uint32_t delta) {
     if (inst->mem_pages > WASM_MAX_PAGES || delta > WASM_MAX_PAGES - inst->mem_pages) return -1;
     size_t npages = inst->mem_pages + delta;
     if (inst->has_mem_max && npages > inst->mem_max_pages) return -1;
+    if (inst->custom_max_pages > 0 && npages > inst->custom_max_pages) return -1;
     size_t new_bytes = npages * (size_t)WASM_PAGE_BYTES;
     uint8_t *nm = (uint8_t *)realloc(inst->mem, new_bytes);
     if (!nm) return -1;
@@ -442,6 +446,14 @@ static int exec_func(WasmInstance *inst, uint32_t func_idx, const WasmVal *args,
 
     int ok = 1;
     while (r.pos < r.len && cp > 0) {
+        if (inst->fuel_enabled) {
+            if (inst->fuel_remaining == 0) {
+                wasm_set_err("wasm fuel exhausted");
+                ok = 0;
+                goto done;
+            }
+            inst->fuel_remaining--;
+        }
         uint8_t op = r.p[r.pos++];
         switch (op) {
             case 0x00: /* unreachable */
@@ -1238,4 +1250,35 @@ int32_t eris_wasm_mem_write_c(void *ptr, int64_t offset, const uint8_t *data, in
     if (!mem_bounds_ok(inst, (uint64_t)offset, (size_t)len)) return -1;
     if (len > 0) memcpy(inst->mem + (size_t)offset, data, (size_t)len);
     return 0;
+}
+
+void eris_wasm_set_fuel_c(void *ptr, int64_t fuel) {
+    WasmInstance *inst = (WasmInstance *)ptr;
+    if (!inst) return;
+    if (fuel < 0) {
+        inst->fuel_enabled = 0;
+        inst->fuel_remaining = 0;
+    } else {
+        inst->fuel_enabled = 1;
+        inst->fuel_remaining = (uint64_t)fuel;
+    }
+}
+
+int64_t eris_wasm_remaining_fuel_c(void *ptr) {
+    WasmInstance *inst = (WasmInstance *)ptr;
+    if (!inst || !inst->fuel_enabled) return -1;
+    if (inst->fuel_remaining > (uint64_t)INT64_MAX) return INT64_MAX;
+    return (int64_t)inst->fuel_remaining;
+}
+
+void eris_wasm_set_max_pages_c(void *ptr, int64_t max_pages) {
+    WasmInstance *inst = (WasmInstance *)ptr;
+    if (!inst) return;
+    if (max_pages <= 0) {
+        inst->custom_max_pages = 0;
+    } else if ((uint64_t)max_pages > WASM_MAX_PAGES) {
+        inst->custom_max_pages = WASM_MAX_PAGES;
+    } else {
+        inst->custom_max_pages = (size_t)max_pages;
+    }
 }

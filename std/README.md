@@ -30,6 +30,14 @@ The compiler locates this directory in the following order:
 | `std:encoding` | Strict UTF-8 `TextEncoder` / `TextDecoder` |
 | `std:regex` | Regular expressions (no flags, no look-around/backreferences) |
 | `std:channel` | Channels for `async` task communication |
+| `std:bytes` | Zero-copy `ByteSlice`, growable `ByteBuffer`, Hex/Base64 codecs |
+| `std:crypto` | SHA-256, HMAC-SHA256, CRC32, FNV-1a 64, constant-time equal, OS CSPRNG |
+| `std:sync` | `Mutex`, `RwLock`, `CancelSource`/`CancelToken`, `TaskGroup` (zero custom syntax) |
+| `std:ui` | Decoupled zero-VDOM reactive `Signal` and fluent JSX `UiNode` tree builders |
+| `std:wasm` | Sandboxed `.wasm` loader with fuel/memory limits and string marshaling |
+| `std:net` | Cross-platform TCP and UDP sockets (POSIX + Win32) |
+| `std:http` | Lightweight HTTP/1.1 client and server built on `std:net` |
+| `std:sqlite` | Direct `c:sqlite3.h` SQLite database wrapper (`--link sqlite3`) |
 
 ## Modules
 
@@ -122,6 +130,64 @@ UTF-8 only — no labels or options in this version.
 - `testRegex(pattern, text)` — one-shot match
 
 No look-around, no backreferences, no flags; matching is case-sensitive and `.` does not match a newline. Invalid patterns throw a catchable `Error`.
+
+### `std:bytes` — Byte Views & Codecs
+
+- `toU8(v: int): uint8`
+- `toHex(bytes): string` / `fromHex(hex): uint8[]`
+- `toBase64(bytes): string` / `fromBase64(b64): uint8[]`
+- `ByteSlice` — zero-copy view over `uint8[]` (`ByteSlice.from`, `length`, `slice`, `readU16LE`, `readU32BE`, `toUtf8`, etc.)
+- `ByteBuffer` — growable fluent builder (`ByteBuffer.create`, `writeU16LE`, `writeU32BE`, `writeUtf8`, `asSlice`, `toBytes`, `hex`)
+
+### `std:crypto` — Hashing, HMAC & OS CSPRNG
+
+- `sha256(data): uint8[]` / `sha256Hex(text): string` (FIPS 180-4)
+- `hmacSha256(key, data): uint8[]` / `hmacSha256Hex(key, data): string` (RFC 2104)
+- `crc32(data): int` / `fnv1a64(data): int`
+- `constantTimeEqual(a, b): bool`
+- `randomBytes(n): uint8[]` (POSIX `/dev/urandom`, Win32 `BCryptGenRandom`)
+
+### `std:sync` — Structured Concurrency (Zero Custom Syntax)
+
+- `makeChannel<T>(): Channel<T>`
+- `Mutex<T>` (`lock`, `unlock`, `get`, `set`, `update`, `withLock`, `close`)
+- `RwLock<T>` (`read`, `write`, `close`)
+- `CancelSource` / `CancelToken` (`token`, `cancel`, `isCancelled`, `throwIfCancelled`, `close`)
+- `TaskGroup<T>` (`add`, `awaitAll`, `token`, `cancel`, `close`)
+
+### `std:ui` — Decoupled Signals & JSX UI Nodes
+
+- `Signal<T>`, `signal<T>(initial)`, `onSignal<T>(s, fn)` — reactive state without virtual DOM
+- `UiNode` — fluent builder (`prop`, `id`, `child`, `toDebugString`, `nodeCount`, etc.) usable directly from JSX or chained calls
+- Constructors: `Box`, `Row`, `Column`, `Label`, `Button`, `Text`, `Fragment` / `fragment`
+- Render backends (such as external `wgpu-native` libraries) remain decoupled outside core
+
+### `std:wasm` — Sandboxed WebAssembly Host
+
+- `WasmInstance.loadFile(path)` / `WasmInstance.loadBytes(bytes)`
+- `call(name, args: int[]): int` / `callF64(name, args: float[]): float`
+- `memorySize`, `memoryRead`, `memoryWrite`, `writeString`, `readString`, `writeCString`, `readCString`
+- Sandbox controls: `setFuel(steps)`, `remainingFuel()`, `setMaxMemoryPages(pages)`, `close()`
+
+### `std:net` — Cross-Platform TCP & UDP Sockets
+
+- `TcpStream` (`connect`, `read`, `readAll`, `readString`, `write`, `writeString`, `close`)
+- `TcpListener` (`bind`, `localPort`, `accept`, `close`)
+- `UdpSocket` (`bind`, `localPort`, `sendTo`, `recvFrom`, `close`)
+
+Backed by POSIX sockets on Linux/macOS/Android and Winsock2 on Windows (`selfhost/runtime/rt_net.c`).
+
+### `std:http` — Lightweight HTTP/1.1
+
+- `HttpRequest`, `HttpResponse` (`text`, `json`, `notFound`)
+- `parseHttpRequest(raw)`, `formatHttpResponse(res)`
+- `HttpServer` (`bind`, `localPort`, `serveOnce`, `serve`, `close`)
+- `httpRequest(host, port, method, path, body)`, `httpGet(host, port, path)`
+
+### `std:sqlite` — SQLite Bindings (`--link sqlite3`)
+
+- `Database.open(path)` — wraps `c:sqlite3.h` directly via `prepare_v2`/`step`/`finalize`
+- `exec(sql)`, `query(sql): SqliteRow[]`, `close()`
 
 ## Core Globals
 
