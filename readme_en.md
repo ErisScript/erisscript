@@ -1,4 +1,4 @@
-&lt;div align=&quot;center&quot;&gt;
+<div align="center">
 
 # ErisScript
 
@@ -8,7 +8,7 @@ Statically typed · AOT compiled · Fully self-hosted (v1.0.0 / zero Rust)
 
 English | [日本語](README.md)
 
-&lt;/div&gt;
+</div>
 
 ## Overview
 

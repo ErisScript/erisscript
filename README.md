@@ -1,4 +1,4 @@
-&lt;div align=&quot;center&quot;&gt;
+<div align="center">
 
 # ErisScript
 
@@ -8,7 +8,8 @@
 
 [English](README_en.md) | 日本語
 
-&lt;/div&gt;
+</div>
+
 
 ## 概要
 
