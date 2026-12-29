@@ -161,8 +161,9 @@ import {
   LLVMInitializeX86Target,
   LLVMInitializeX86TargetMC,
   LLVMInitializeX86AsmPrinter,
+  malloc,
+  free,
 } from "c:llvm_target_init.h";
-import { malloc, free } from "c:stdlib.h";
 import { fromCString } from "std:c";
 import { TextEncoder } from "std:encoding";
 
