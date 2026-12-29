@@ -251,10 +251,39 @@ jobs:
 
           Compress-Archive -Path "$pkg" -DestinationPath "$pkg.zip" -Force
 
+      - name: Build Windows Setup Installer (Inno Setup)
+        if: matrix.name == 'windows-x64'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command iscc -ErrorAction SilentlyContinue)) {
+            $isccPaths = @(
+              "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+              "${env:ProgramFiles}\Inno Setup 6\ISCC.exe"
+            )
+            $found = $isccPaths | Where-Object { Test-Path $_ } | Select-Object -First 1
+            if ($found) {
+              $env:Path = "$(Split-Path -Parent $found);$env:Path"
+            } else {
+              choco install innosetup -y --no-progress
+              $env:Path = "${env:ProgramFiles(x86)}\Inno Setup 6;$env:Path"
+            }
+          }
+          $ver = if ($env:GITHUB_REF_NAME -match '^v(.+)$') { $matches[1] } else { "0.1.0" }
+          iscc "/DMyAppVersion=$ver" "/DSourceDir=erisscript-windows-x64" "/DOutputDir=." scripts\eris_installer.iss
+          if (-not (Test-Path "erisscript-windows-x64-setup.exe")) {
+            throw "Installer exe was not generated"
+          }
+
       - uses: actions/upload-artifact@v4
         with:
           name: erisscript-${{ matrix.name }}
           path: erisscript-${{ matrix.name }}.zip
+
+      - uses: actions/upload-artifact@v4
+        if: matrix.name == 'windows-x64'
+        with:
+          name: erisscript-windows-x64-setup
+          path: erisscript-windows-x64-setup.exe
 
   build-android-termux:
     strategy:
