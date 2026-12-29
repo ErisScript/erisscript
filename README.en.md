@@ -126,16 +126,18 @@ unsafe {
 
 ## Benchmarks
 
-Measured execution and compile times against Rust, C, and Node.js are in [BENCH.md](BENCH.md).
+Measured execution and compile times against Rust, C, and Node.js are in [BENCH.md](BENCH.md) (currently Phase 10.5 figures; re-measurement with the `v1.0.0` self-hosted compiler pending).
 
-## Self-Hosting (Phase 11 Complete)
+## Self-Hosting & Zero-Rust (v1.0.0)
 
-The ErisScript compiler and core runtime are now self-hosted with zero runtime dependency on Rust.
+The ErisScript compiler and core runtime are **fully self-hosted**. As of `v1.0.0`, the Rust bootstrap compiler (`compiler/`) has been removed; both CI and releases build purely with ErisScript.
 
-- **Bootstrap reproducibility**: `stage1_nr == stage2_nr` bit-for-bit identical (`sha256: 76773dbf6b695d957a8fef62c48b7578c21fa24e4bf30b5a0a0a0987f6ad59e6`, `5.7M`)
-- **Rust symbols in `stage2_nr`**: `0` (`core::`, `alloc::`, `std::`, `rust_eh_personality`)
-- **Test suite**: `tests/cases/*.ers` **80 / 80** link and exact stdout/stderr match against `stage0`
-- **Default runtime**: `selfhost/runtime/build/liberis_rt_self.a` (override via `ERIS_RUNTIME`)
+- **Bootstrap seed**: prebuilt `v0.1.1` binaries on GitHub Releases (all subsequent releases compile with ErisScript itself)
+- **Windows support**: `stage1` → `stage2` → `stage3` self-host verified. Distributed with an Inno Setup installer (`erisscript-windows-x64-setup.exe`, no admin rights required, installs to `%LOCALAPPDATA%\ErisScript`)
+- **Linux verification**: `stage1_nr == stage2_nr` bit-for-bit identical (`sha256: 76773dbf6b695d957a8fef62c48b7578c21fa24e4bf30b5a0a0a0987f6ad59e6`, `5.7M`), `0` Rust symbols, `tests/cases/*.ers` **80 / 80** exact match
+- **Optimization & caching**: `-O0`–`-O3` (`--debug` / `--release`), `LLVMCodeGenLevelNone` fast codegen at `-O0`, and a content-addressed `.obj` build cache (`ERIS_NO_CACHE=1` to disable, `ERIS_BUILD_CACHE` to override path)
+  - Windows 11 self-host timings (`selfhost/cli_main.ers`, `-O0`): `180.4s` → `128.6s` (cold) → **`400ms` (cache hit, 451×)**
+- **Diagnostics & profiling**: cross-platform crash handler (`ERIS_NO_CRASH_HANDLER=1` to disable), `ERIS_TIMINGS=1`, `ERIS_VERIFY_IR=1`
 
 ```bash
 # 1. Build the self-hosted C ABI runtime archive (cc -O2 -Wall, zero warnings)
@@ -145,4 +147,18 @@ The ErisScript compiler and core runtime are now self-hosted with zero runtime d
 eris build selfhost/cli_main.ers --link LLVM-18 --release -o /tmp/eris_stage1
 /tmp/eris_stage1 build selfhost/cli_main.ers --link LLVM-18 --release -o /tmp/eris_stage2
 sha256sum /tmp/eris_stage1 /tmp/eris_stage2
+```
+
+Windows (PowerShell):
+```powershell
+# Build eris_rt_self.lib
+.\selfhost\runtime\build_win.ps1
+
+# Self-compile (example: LLVM-18 + Windows SDK UCRT)
+$llvmDir = "A:\Tools\llvm-18\Library"
+$ucrt = (Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\Include" -Directory | Sort-Object Name -Descending | Select-Object -First 1).FullName + "\ucrt"
+$env:PATH = "$llvmDir\bin;$env:PATH"
+$env:ERIS_C_INCLUDE = "$PWD\selfhost;$llvmDir\include;$ucrt"
+$env:ERIS_RUNTIME = "$PWD\selfhost\runtime\build\eris_rt_self.lib"
+eris build selfhost/cli_main.ers --release -L "$llvmDir\lib" --link LLVM-C -o .\eris_next.exe
 ```

@@ -126,16 +126,18 @@ unsafe {
 
 ## ベンチマーク
 
-他言語（Rust / C / Node.js）との実行速度・コンパイル時間の実測は [BENCH.md](BENCH.md) にあります。
+他言語（Rust / C / Node.js）との実行速度・コンパイル時間の実測は [BENCH.md](BENCH.md) にあります（現在は Phase 10.5 時点の計測値。`v1.0.0` セルフホスト版での再計測待ち）。
 
-## セルフホスティング（Phase 11 完了）
+## セルフホスティング・脱 Rust（v1.0.0）
 
-ErisScript コンパイラとランタイムコアのセルフホスティングを達成しました（Rust ランタイム・Rust コンパイラへの実行時依存なし）。
+ErisScript コンパイラとランタイムコアは **完全にセルフホスト化済み** です（`v1.0.0` で Rust 製ブートストラップ `compiler/` を削除し、CI・リリースとも純 ErisScript でビルドします）。
 
-- **ブートストラップ一致**: `stage1_nr == stage2_nr` ビット完全一致（`sha256: 76773dbf6b695d957a8fef62c48b7578c21fa24e4bf30b5a0a0a0987f6ad59e6`、`5.7M`）
-- **Rust シンボル混入**: `0`（`core::` / `alloc::` / `std::` / `rust_eh_personality`）
-- **回帰テスト**: `tests/cases/*.ers` **80 / 80** リンク・実行出力完全一致（`stage0` 比）
-- **標準ランタイム**: デフォルトでセルフホスト版 C ABI ランタイム（`selfhost/runtime/build/liberis_rt_self.a`）を使用（`ERIS_RUNTIME` 環境変数で切替可）
+- **ブートストラップ種**: GitHub Releases の `v0.1.1` バイナリ（以降の全リリースは ErisScript 自身でコンパイル）
+- **Windows 対応**: `stage1` → `stage2` → `stage3` セルフホスト通過済み。Inno Setup インストーラ `erisscript-windows-x64-setup.exe` を配布（管理者権限不要、`%LOCALAPPDATA%\ErisScript`）
+- **Linux 検証**: `stage1_nr == stage2_nr` ビット完全一致（`sha256: 76773dbf6b695d957a8fef62c48b7578c21fa24e4bf30b5a0a0a0987f6ad59e6`、`5.7M`）、Rust シンボル混入 `0`、回帰テスト `tests/cases/*.ers` **80 / 80** 完全一致
+- **最適化・キャッシュ**: `-O0`〜`-O3`（`--debug` / `--release`）、`-O0` の `LLVMCodeGenLevelNone` 高速化、内容ハッシュ式ビルド `.obj` キャッシュ（`ERIS_NO_CACHE=1` で無効化、`ERIS_BUILD_CACHE` で保存先変更）
+  - Windows 11 セルフホスト実測（`selfhost/cli_main.ers`, `-O0`）: 初回 `180.4s` → `128.6s`（cold）→ **`400ms`（cache hit, 451x）**
+- **診断・計測**: クロスプラットフォームのクラッシュ診断（`ERIS_NO_CRASH_HANDLER=1` で無効化）、`ERIS_TIMINGS=1`、`ERIS_VERIFY_IR=1`
 
 ```bash
 # 1. セルフホスト版ランタイムのビルド（cc -O2 -Wall、警告 0）
@@ -145,4 +147,18 @@ ErisScript コンパイラとランタイムコアのセルフホスティング
 eris build selfhost/cli_main.ers --link LLVM-18 --release -o /tmp/eris_stage1
 /tmp/eris_stage1 build selfhost/cli_main.ers --link LLVM-18 --release -o /tmp/eris_stage2
 sha256sum /tmp/eris_stage1 /tmp/eris_stage2
+```
+
+Windows（PowerShell）:
+```powershell
+# eris_rt_self.lib のビルド
+.\selfhost\runtime\build_win.ps1
+
+# セルフコンパイル（例: LLVM-18 + Windows SDK UCRT）
+$llvmDir = "A:\Tools\llvm-18\Library"
+$ucrt = (Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\Include" -Directory | Sort-Object Name -Descending | Select-Object -First 1).FullName + "\ucrt"
+$env:PATH = "$llvmDir\bin;$env:PATH"
+$env:ERIS_C_INCLUDE = "$PWD\selfhost;$llvmDir\include;$ucrt"
+$env:ERIS_RUNTIME = "$PWD\selfhost\runtime\build\eris_rt_self.lib"
+eris build selfhost/cli_main.ers --release -L "$llvmDir\lib" --link LLVM-C -o .\eris_next.exe
 ```
