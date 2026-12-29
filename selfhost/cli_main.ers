@@ -10,7 +10,7 @@
 import { copyFileSync, existsSync, mkdirSync, readFileSync, removeSync, writeFileSync } from "std:fs";
 import { writeStdout, writeStderr } from "std:io";
 import { platform, tmpDir } from "std:os";
-import { dirname, join } from "std:path";
+import { canonicalize, dirname, join, normalize } from "std:path";
 import { args, env, exit, pid, spawnSync, runSync } from "std:process";
 import { now } from "std:time";
 import { linkModules, linkModulesWithDeps } from "./module_link.ers";
@@ -54,10 +54,23 @@ function buildCacheDir(): string {
   return join(erisHome(), "build-cache");
 }
 
+function withExeExt(p: string): string {
+  if (platform() !== "win32") {
+    return p;
+  }
+  const low = p.toLowerCase();
+  if (low.endsWith(".exe")) {
+    return p;
+  }
+  return `${p}.exe`;
+}
+
 function buildCacheKey(inputPath: string, release: bool, optLevel: int): string {
   const incRaw = env("ERIS_C_INCLUDE");
   const inc = incRaw !== null ? incRaw : "";
-  const raw = `${ERIS_VERSION}|${platform()}|${release ? "rel" : "dbg"}|O${optLevel}|${inc}|${inputPath}`;
+  const canon = canonicalize(inputPath);
+  const normInput = canon !== null ? canon : normalize(inputPath);
+  const raw = `${ERIS_VERSION}|${platform()}|${release ? "rel" : "dbg"}|O${optLevel}|${inc}|${normInput}`;
   return hashStrPair(raw);
 }
 
@@ -469,7 +482,7 @@ function main(): void {
       if (rest.length >= 4 && rest[2] === "-o") {
         outPath = rest[3];
       } else if (rest.length === 2) {
-        outPath = stripErsExt(file);
+        outPath = withExeExt(stripErsExt(file));
       } else {
         usage();
         exit(1);
@@ -484,7 +497,7 @@ function main(): void {
       }
       file = entry;
       const pout = projectOutput(".");
-      outPath = pout !== null ? pout : stripErsExt(file);
+      outPath = pout !== null ? pout : withExeExt(stripErsExt(file));
     }
     const optLevel = optOverride >= 0 ? optOverride : (release ? 3 : 0);
     exit(runBuild(file, outPath, release, optLevel, emitIr, doDumpMir, linkLibs, linkDirs) ? 0 : 1);
@@ -502,7 +515,7 @@ function main(): void {
     for (let i = 2; i < rest.length; i++) {
       runArgs.push(rest[i]);
     }
-    const binPath = join(tmpDir(), `eris-run-${pid()}`);
+    const binPath = withExeExt(join(tmpDir(), `eris-run-${pid()}`));
     const optLevel = optOverride >= 0 ? optOverride : (release ? 3 : 0);
     if (!runBuild(file, binPath, release, optLevel, false, false, linkLibs, linkDirs)) {
       exit(1);

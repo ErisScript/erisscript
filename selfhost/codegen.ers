@@ -409,6 +409,7 @@ class Codegen {
   wPollRetTy: Ty = tySimple(TY.Void);
   resumeTrampoline: ptr<void>? = null;
   genFnInfos: Map<string, FnInfo> = new Map<string, FnInfo>();
+  hasAsync: bool = false;
   wBodiesDone: Set<int> = new Set<int>();
   wClassesDone: Set<string> = new Set<string>();
 
@@ -417,6 +418,14 @@ class Codegen {
     this.mir = mir;
     this.sourceName = sourceName;
     this.checked = opts.checked;
+    for (const b of mir.bodies) {
+      if (b.isAsync) { this.hasAsync = true; break; }
+    }
+    if (!this.hasAsync) {
+      for (const fd of mir.fnDecls) {
+        if (fd.isAsync) { this.hasAsync = true; break; }
+      }
+    }
   }
 
   // ---- Types ----
@@ -771,23 +780,16 @@ class Codegen {
 
   // ---- Ownership ----
   callRetain(obj: ptr<void>): void {
-    if (this.checked) {
+    if (this.checked || this.hasAsync) {
       this.callRuntime("eris_retain", null, [this.ll.ptrTy()], [obj]);
       return;
     }
     const i64t = this.ll.i64Ty();
     const pt = this.ll.ptrTy();
     const nonNull = this.ll.buildICmp(ICMP_NE, obj, this.ll.constNull(pt), "rc.nn");
-    const chkBB = this.ll.appendBB(this.currentFn, `rt.c${this.bbCounter++}`);
     const fastBB = this.ll.appendBB(this.currentFn, `rt.f${this.bbCounter++}`);
-    const slowBB = this.ll.appendBB(this.currentFn, `rt.s${this.bbCounter++}`);
     const doneBB = this.ll.appendBB(this.currentFn, `rt.d${this.bbCounter++}`);
-    this.ll.buildCondBr(nonNull, chkBB, doneBB);
-    this.ll.positionAtEnd(chkBB);
-    const flags = this.ll.buildLoad(i64t, this.gepBytes(obj, 40, "rt.fp"), "rt.fl");
-    this.ll.setTbaaArrHdr(flags);
-    const isLocal = this.ll.buildICmp(ICMP_EQ, this.ll.buildAnd(flags, this.ll.constInt(i64t, 2, false), "rt.sh"), this.ll.constInt(i64t, 0, false), "rt.loc");
-    this.ll.buildCondBr(isLocal, fastBB, slowBB);
+    this.ll.buildCondBr(nonNull, fastBB, doneBB);
     this.ll.positionAtEnd(fastBB);
     const rc = this.ll.buildLoad(i64t, obj, "rt.rc");
     this.ll.setTbaaArrHdr(rc);
@@ -797,13 +799,10 @@ class Codegen {
     const st = this.ll.buildStore(nextRc, obj);
     this.ll.setTbaaArrHdr(st);
     this.ll.buildBr(doneBB);
-    this.ll.positionAtEnd(slowBB);
-    this.callRuntime("eris_retain", null, [pt], [obj]);
-    this.ll.buildBr(doneBB);
     this.ll.positionAtEnd(doneBB);
   }
   callRelease(obj: ptr<void>): void {
-    if (this.checked) {
+    if (this.checked || this.hasAsync) {
       this.callRuntime("eris_release", null, [this.ll.ptrTy()], [obj]);
       return;
     }
@@ -816,12 +815,9 @@ class Codegen {
     const doneBB = this.ll.appendBB(this.currentFn, `rl.d${this.bbCounter++}`);
     this.ll.buildCondBr(nonNull, chkBB, doneBB);
     this.ll.positionAtEnd(chkBB);
-    const flags = this.ll.buildLoad(i64t, this.gepBytes(obj, 40, "rl.fp"), "rl.fl");
-    this.ll.setTbaaArrHdr(flags);
-    const isLocal = this.ll.buildICmp(ICMP_EQ, this.ll.buildAnd(flags, this.ll.constInt(i64t, 2, false), "rl.sh"), this.ll.constInt(i64t, 0, false), "rl.loc");
     const rc = this.ll.buildLoad(i64t, obj, "rl.rc");
     this.ll.setTbaaArrHdr(rc);
-    const canFast = this.ll.buildAnd(isLocal, this.ll.buildICmp(ICMP_SGT, rc, this.ll.constInt(i64t, 1, false), "rl.gt1"), "rl.fast");
+    const canFast = this.ll.buildICmp(ICMP_SGT, rc, this.ll.constInt(i64t, 1, false), "rl.gt1");
     this.ll.buildCondBr(canFast, fastBB, slowBB);
     this.ll.positionAtEnd(fastBB);
     const st = this.ll.buildStore(this.ll.buildSub(rc, this.ll.constInt(i64t, 1, false), "rl.dec"), obj);
@@ -3955,7 +3951,9 @@ class Codegen {
       this.retainVal(conv);
       const stInst = this.ll.buildStore(leaves[0], elemPtr);
       this.ll.setTbaaArrElem(stInst);
+      return;
     }
+    throw failCG(span, `internal: unsupported multi-leaf array element store (${leaves.length} leaves) for ${typeToString(elemTy)}`);
   }
 
   loadElementAt(elemTy: Ty, elemPtr: ptr<void>, retain: bool, span: Span): TVal {

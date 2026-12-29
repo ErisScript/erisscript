@@ -4,7 +4,7 @@
 
 **JavaScript syntax, compiled to native code.**
 
-Statically typed · AOT compiled · Fully self-hosted (v1.0.0 release / v1.0.1 source / zero Rust)
+Statically typed · AOT compiled · Fully self-hosted (v1.0.0 release / v1.0.2 source / zero Rust)
 
 English | [日本語](README.md)
 

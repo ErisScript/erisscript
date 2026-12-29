@@ -7,7 +7,7 @@ import { homeDir, tmpDir, platform } from "std:os";
 import { join, dirname, canonicalize } from "std:path";
 import { env, spawnSync } from "std:process";
 
-export const ERIS_VERSION: string = "1.0.1";
+export const ERIS_VERSION: string = "1.0.2";
 
 export class Dep {
   name: string = "";

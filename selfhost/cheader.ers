@@ -3,9 +3,12 @@
 // and `extern` function prototypes, and emits an ErisScript binding module.
 
 import { existsSync, writeFileSync, removeSync } from "std:fs";
-import { env, spawnSync } from "std:process";
+import { env, pid, spawnSync } from "std:process";
 import { platform, tmpDir } from "std:os";
 import { join } from "std:path";
+import { now } from "std:time";
+
+let gCheaderSeq: int = 0;
 
 function isIdentStart(ch: string): bool {
   return (ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z") || ch === "_";
@@ -238,7 +241,7 @@ export function generateCHeaderSource(header: string, wantedNames: string[]): [s
       }
     }
   }
-  const tmpFile = join(tmpDir(), "eris_cheader_in.c");
+  const tmpFile = join(tmpDir(), `eris_cheader_in_${pid()}_${now()}_${gCheaderSeq++}.c`);
   writeFileSync(tmpFile, `#include <${header}>\n`);
   ccArgs.push(tmpFile);
   const res = spawnSync(cc, ccArgs);

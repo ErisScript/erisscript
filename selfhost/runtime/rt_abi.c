@@ -2,6 +2,7 @@
  * Pure C11 + libc + sync_shim (no Rust, no ARC re-entrancy).
  * Batch 1: process args, print/format (consistent stdio buffering), panic, math.
  */
+#include <limits.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -376,6 +377,12 @@ static void *rt_alloc_obj(size_t total, int64_t tag) {
     return p;
 }
 
+static void rt_release_map_or_set(void *obj);
+static void rt_release_json(void *obj);
+static void rt_release_promise(void *obj);
+static void rt_release_channel(void *obj);
+static int rt_is_heap_ek(uint64_t k);
+
 void eris_release(void *obj) {
     if (!obj) return;
     int64_t rc = eris_rt_rc_dec(obj);
@@ -393,23 +400,54 @@ void eris_release(void *obj) {
     } else if (tag == TAG_ARRAY) {
         void *data = rd_ptr(obj, ARR_DATA);
         int64_t len = rd_i64(obj, ARR_LEN);
-        int64_t ek = rd_i64(obj, ARR_EKIND);
-        if (data && ek == EK_HEAP_PTR) {
-            void **slots = (void **)data;
-            for (int64_t i = 0; i < len; i++) {
-                eris_release(slots[i]);
+        uint64_t ek = (uint64_t)rd_i64(obj, ARR_EKIND);
+        int64_t esize = rd_i64(obj, ARR_ESIZE);
+        if (data && len > 0) {
+            if (ek == EK_HEAP_PTR) {
+                void **slots = (void **)data;
+                for (int64_t i = 0; i < len; i++) {
+                    eris_release(slots[i]);
+                }
+            } else if (rt_is_heap_ek(ek)) {
+                const uint8_t *bytes = (const uint8_t *)data;
+                size_t stride = esize > 0 ? (size_t)esize : ((ek & 256ULL) ? 16U : 8U);
+                if (ek & 256ULL) {
+                    for (int64_t i = 0; i < len; i++) {
+                        const uint8_t *slot = bytes + (size_t)i * stride;
+                        if (slot[0] != 0) {
+                            void *p = NULL;
+                            memcpy(&p, slot + 8, sizeof(p));
+                            eris_release(p);
+                        }
+                    }
+                } else {
+                    for (int64_t i = 0; i < len; i++) {
+                        const uint8_t *slot = bytes + (size_t)i * stride;
+                        void *p = NULL;
+                        memcpy(&p, slot, sizeof(p));
+                        eris_release(p);
+                    }
+                }
             }
         }
         free(data);
     } else if (tag == TAG_ERROR) {
         eris_release(rd_ptr(obj, ERR_MSG));
         eris_release(rd_ptr(obj, ERR_STACK));
+    } else if (tag == 5 /* TAG_MAP */ || tag == 6 /* TAG_SET */) {
+        rt_release_map_or_set(obj);
     } else if (tag == TAG_IFACE) {
         eris_release(rd_ptr(obj, 48));
     } else if (tag == TAG_UNION) {
         eris_release(rd_ptr(obj, 56));
     } else if (tag == TAG_CELL) {
         eris_release(rd_ptr(obj, 48));
+    } else if (tag == 10 /* TAG_JSON */) {
+        rt_release_json(obj);
+    } else if (tag == 11 /* TAG_PROMISE */) {
+        rt_release_promise(obj);
+    } else if (tag == 12 /* TAG_CHANNEL */) {
+        rt_release_channel(obj);
     }
     free(obj);
 }
@@ -478,6 +516,11 @@ void *eris_str_append(void *old_obj, const uint8_t *b, int64_t blen) {
         int b_aliases = (b && blen > 0 && b >= old_bytes && b < old_bytes + alen);
         if (!b_aliases) {
             if (blen == 0) return old_obj;
+            if (blen > INT64_MAX - alen - (int64_t)STR_BYTES - 1) {
+                fputs("panic: out of memory\n", stderr);
+                fflush(stderr);
+                exit(1);
+            }
             int64_t total = alen + blen;
             if (total <= cap) {
                 if (b) memcpy(old_bytes + alen, b, (size_t)blen);
@@ -485,8 +528,9 @@ void *eris_str_append(void *old_obj, const uint8_t *b, int64_t blen) {
                 wr_i64(old_obj, STR_LEN, total);
                 return old_obj;
             }
-            int64_t new_cap = cap < 64 ? 64 : cap * 2;
+            int64_t new_cap = cap < 64 ? 64 : (cap > INT64_MAX / 2 ? total : cap * 2);
             if (new_cap < total) new_cap = total;
+            if (new_cap > INT64_MAX - (int64_t)STR_BYTES - 1) new_cap = total;
             void *grown = realloc(old_obj, STR_BYTES + (size_t)new_cap + 1);
             if (!grown) {
                 fputs("panic: out of memory\n", stderr);
@@ -988,7 +1032,18 @@ uint8_t eris_str_char_iter(const uint8_t *s, int64_t len, int64_t pos,
 
 void *eris_str_split(const uint8_t *s, int64_t slen, const uint8_t *sep, int64_t seplen) {
     void *arr = rt_array_new_cap(4, 8, EK_HEAP_PTR);
-    if (seplen <= 0 || !s || slen < seplen) {
+    if (seplen == 0) {
+        if (!s || slen <= 0) return arr;
+        int64_t pos = 0;
+        int64_t next = 0;
+        while (eris_str_char_iter(s, slen, pos, NULL, &next)) {
+            void *item = eris_str_new(s + pos, next - pos);
+            eris_array_push(arr, &item);
+            pos = next;
+        }
+        return arr;
+    }
+    if (seplen < 0 || !s || slen < seplen) {
         void *item = eris_str_new(s, slen);
         eris_array_push(arr, &item);
         return arr;
@@ -1201,6 +1256,21 @@ int32_t eris_sched_drive(void) {
     return 0;
 }
 
+static void rt_release_promise(void *obj) {
+    PromiseBox *pb = (PromiseBox *)rd_ptr(obj, 48);
+    if (!pb) return;
+    if ((pb->mask & 1ULL) && pb->payload[0]) eris_release((void *)(uintptr_t)pb->payload[0]);
+    if ((pb->mask & 2ULL) && pb->payload[1]) eris_release((void *)(uintptr_t)pb->payload[1]);
+    Waiter *w = pb->wait_head;
+    while (w) {
+        Waiter *nx = w->next;
+        free(w);
+        w = nx;
+    }
+    if (pb->mu) eris_rt_mutex_free(pb->mu);
+    free(pb);
+}
+
 void *eris_promise_new(void) {
     void *obj = rt_alloc_obj(56, TAG_PROMISE);
     PromiseBox *pb = (PromiseBox *)calloc(1, sizeof(PromiseBox));
@@ -1371,6 +1441,22 @@ typedef struct ChanBox {
     void *wait_prom;
 } ChanBox;
 
+static void rt_release_channel(void *obj) {
+    ChanBox *cb = (ChanBox *)rd_ptr(obj, 48);
+    if (!cb) return;
+    ChanMsg *m = cb->head;
+    while (m) {
+        ChanMsg *nx = m->next;
+        if ((m->mask & 1ULL) && m->s0) eris_release((void *)(uintptr_t)m->s0);
+        if ((m->mask & 2ULL) && m->s1) eris_release((void *)(uintptr_t)m->s1);
+        free(m);
+        m = nx;
+    }
+    if (cb->wait_prom) eris_release(cb->wait_prom);
+    if (cb->mu) eris_rt_mutex_free(cb->mu);
+    free(cb);
+}
+
 void *eris_channel_new(void) {
     void *obj = rt_alloc_obj(56, TAG_CHANNEL);
     ChanBox *cb = (ChanBox *)calloc(1, sizeof(ChanBox));
@@ -1470,6 +1556,10 @@ static int is_heap_kind(uint64_t k) {
     return base == EK_STRING || base == EK_ARRAY || base == EK_ERROR || base == EK_HEAP;
 }
 
+static int rt_is_heap_ek(uint64_t k) {
+    return is_heap_kind(k);
+}
+
 static void slot_retain(uint64_t k, const uint8_t *slot) {
     if (!slot || !is_heap_kind(k)) return;
     if (k & EK_NULLABLE) {
@@ -1486,6 +1576,30 @@ static void slot_release(uint64_t k, const uint8_t *slot) {
     } else {
         eris_release(*(void *const *)slot);
     }
+}
+
+static void rt_release_map_or_set(void *obj) {
+    uint8_t *entries = (uint8_t *)rd_ptr(obj, MAP_ENTRIES);
+    if (!entries) return;
+    int64_t len = rd_i64(obj, MAP_LEN);
+    int64_t tag = rd_i64(obj, OFF_TAG);
+    uint64_t kk = (uint64_t)rd_i64(obj, MAP_KEY_KIND);
+    uint64_t ks = (uint64_t)rd_i64(obj, MAP_KEY_SIZE);
+    uint64_t vk = (uint64_t)rd_i64(obj, MAP_VAL_KIND);
+    uint64_t vs = (uint64_t)rd_i64(obj, MAP_VAL_SIZE);
+    uint64_t stride = ks + vs;
+    if (len > 0) {
+        int rel_k = is_heap_kind(kk) && ks > 0;
+        int rel_v = (tag == TAG_MAP) && is_heap_kind(vk) && vs > 0;
+        if (rel_k || rel_v) {
+            for (int64_t i = 0; i < len; i++) {
+                const uint8_t *slot = entries + (size_t)i * stride;
+                if (rel_k) slot_release(kk, slot);
+                if (rel_v) slot_release(vk, slot + ks);
+            }
+        }
+    }
+    free(entries);
 }
 
 static void key_str_bytes(uint64_t kk, const uint8_t *slot, const uint8_t **p, int64_t *l) {
@@ -2210,6 +2324,34 @@ typedef struct JsonList {
     void *items; /* void** for array, JsonEntry* for object */
 } JsonList;
 
+static void rt_release_json(void *obj) {
+    int64_t k = rd_i64(obj, JSON_KIND);
+    if (k == JSON_STRING) {
+        eris_release(rd_ptr(obj, JSON_PAYLOAD));
+    } else if (k == JSON_ARRAY) {
+        JsonList *l = (JsonList *)rd_ptr(obj, JSON_PAYLOAD);
+        if (l) {
+            void **items = (void **)l->items;
+            for (size_t i = 0; i < l->len; i++) {
+                eris_release(items[i]);
+            }
+            free(l->items);
+            free(l);
+        }
+    } else if (k == JSON_OBJECT) {
+        JsonList *l = (JsonList *)rd_ptr(obj, JSON_PAYLOAD);
+        if (l) {
+            JsonEntry *es = (JsonEntry *)l->items;
+            for (size_t i = 0; i < l->len; i++) {
+                eris_release(es[i].key);
+                eris_release(es[i].val);
+            }
+            free(l->items);
+            free(l);
+        }
+    }
+}
+
 void *eris_json_new_null(void) {
     void *o = rt_alloc_obj(JSON_OBJ_SZ, TAG_JSON);
     wr_i64(o, JSON_KIND, JSON_NULL);
@@ -2688,7 +2830,7 @@ void *eris_iface_new(void *data, const void *vtable) {
     void *obj = rt_alloc_obj(IFACE_OBJ_SIZE, TAG_IFACE_ABI);
     eris_retain(data);
     wr_ptr(obj, IFACE_DATA_OFF, data);
-    wr_ptr(obj, IFACE_VTABLE_OFF, (void *)vtable);
+    wr_ptr(obj, IFACE_VTABLE_OFF, (void *)(uintptr_t)vtable);
     return obj;
 }
 

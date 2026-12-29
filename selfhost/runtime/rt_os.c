@@ -1,4 +1,5 @@
 /* Portable OS shim for selfhost/runtime/std_glue.ers (POSIX + Win32). */
+#include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -10,6 +11,7 @@ extern void *eris_array_new(int64_t esize, int64_t ekind);
 extern void eris_array_push(void *arr, const void *elem_ptr);
 extern char *eris_string_to_cstr(const uint8_t *ptr, int64_t len);
 extern void eris_free_cstr(char *p);
+extern void eris_release(void *obj);
 extern int32_t eris_process_argc_raw(void);
 extern const char *eris_process_argv_raw(int32_t i);
 
@@ -18,6 +20,44 @@ extern const char *eris_process_argv_raw(int32_t i);
 #define EK_STRING 15
 #define STR_LEN   48
 #define STR_BYTES 64
+
+#if defined(_WIN32) && defined(_MSC_VER)
+#define ERIS_TLS __declspec(thread)
+#else
+#define ERIS_TLS _Thread_local
+#endif
+
+static void *rt_grow_buf(void *buf, size_t *cap_io, size_t needed) {
+    size_t cap = *cap_io;
+    if (needed <= cap) return buf;
+    size_t ncap = cap == 0 ? 128 : cap;
+    while (ncap < needed) {
+        if (ncap > SIZE_MAX / 2) {
+            ncap = needed;
+            break;
+        }
+        ncap *= 2;
+    }
+    void *nb = realloc(buf, ncap);
+    if (!nb) {
+        free(buf);
+        *cap_io = 0;
+        return NULL;
+    }
+    *cap_io = ncap;
+    return nb;
+}
+
+static void *obj_arr_data(void *arr) {
+    void *p = NULL;
+    if (arr) memcpy(&p, (const uint8_t *)arr + 80, sizeof(p));
+    return p;
+}
+
+static int64_t obj_arr_len(void *arr) {
+    if (!arr) return 0;
+    return *(const int64_t *)((const uint8_t *)arr + 48);
+}
 
 static char *obj_to_cstr(void *str_obj) {
     if (!str_obj) return eris_string_to_cstr(NULL, 0);
@@ -32,6 +72,179 @@ static char *obj_to_cstr(void *str_obj) {
 #include <io.h>
 #include <process.h>
 
+static wchar_t *utf8_to_wide(const char *s, int slen) {
+    if (!s) return NULL;
+    if (slen == 0) {
+        wchar_t *w = (wchar_t *)malloc(sizeof(wchar_t));
+        if (w) w[0] = L'\0';
+        return w;
+    }
+    int need = MultiByteToWideChar(CP_UTF8, 0, s, slen, NULL, 0);
+    if (need <= 0) return NULL;
+    wchar_t *w = (wchar_t *)malloc(((size_t)need + 1) * sizeof(wchar_t));
+    if (!w) return NULL;
+    int got = MultiByteToWideChar(CP_UTF8, 0, s, slen, w, need);
+    if (got <= 0) { free(w); return NULL; }
+    w[got] = L'\0';
+    return w;
+}
+
+static wchar_t *obj_to_wide(void *str_obj) {
+    if (!str_obj) return utf8_to_wide("", 0);
+    int64_t len = *(const int64_t *)((const uint8_t *)str_obj + STR_LEN);
+    const char *p = (const char *)str_obj + STR_BYTES;
+    return utf8_to_wide(p, (int)len);
+}
+
+static char *wide_to_utf8(const wchar_t *w, int wlen, size_t *out_len) {
+    if (out_len) *out_len = 0;
+    if (!w) return NULL;
+    if (wlen == 0) {
+        char *s = (char *)malloc(1);
+        if (s) s[0] = '\0';
+        return s;
+    }
+    int need = WideCharToMultiByte(CP_UTF8, 0, w, wlen, NULL, 0, NULL, NULL);
+    if (need <= 0) return NULL;
+    char *s = (char *)malloc((size_t)need + 1);
+    if (!s) return NULL;
+    int got = WideCharToMultiByte(CP_UTF8, 0, w, wlen, s, need, NULL, NULL);
+    if (got <= 0) { free(s); return NULL; }
+    s[got] = '\0';
+    if (out_len) *out_len = (size_t)got;
+    return s;
+}
+
+static void *wide_to_obj(const wchar_t *w, int wlen) {
+    size_t ulen = 0;
+    char *u = wide_to_utf8(w, wlen, &ulen);
+    if (!u) return eris_str_new(NULL, 0);
+    void *obj = eris_str_new((const uint8_t *)u, (int64_t)ulen);
+    free(u);
+    return obj;
+}
+
+static int win_append_wchar(wchar_t **buf, size_t *len, size_t *cap, wchar_t ch) {
+    if (*len + 2 > *cap) {
+        size_t ncap = *cap;
+        wchar_t *nb = (wchar_t *)rt_grow_buf(*buf, &ncap, (*len + 2) * sizeof(wchar_t));
+        if (!nb) { *buf = NULL; *cap = 0; return 0; }
+        *buf = nb;
+        *cap = ncap / sizeof(wchar_t);
+    }
+    (*buf)[(*len)++] = ch;
+    return 1;
+}
+
+/* Windows CRT-compatible command-line argument quoting. */
+static int win_append_quoted_arg(wchar_t **buf, size_t *len, size_t *cap, const wchar_t *arg) {
+    if (!win_append_wchar(buf, len, cap, L'"')) return 0;
+    size_t bs = 0;
+    for (const wchar_t *p = arg; p && *p; p++) {
+        if (*p == L'\\') {
+            bs++;
+        } else if (*p == L'"') {
+            for (size_t k = 0; k < bs * 2 + 1; k++) {
+                if (!win_append_wchar(buf, len, cap, L'\\')) return 0;
+            }
+            bs = 0;
+            if (!win_append_wchar(buf, len, cap, L'"')) return 0;
+        } else {
+            for (size_t k = 0; k < bs; k++) {
+                if (!win_append_wchar(buf, len, cap, L'\\')) return 0;
+            }
+            bs = 0;
+            if (!win_append_wchar(buf, len, cap, *p)) return 0;
+        }
+    }
+    for (size_t k = 0; k < bs * 2; k++) {
+        if (!win_append_wchar(buf, len, cap, L'\\')) return 0;
+    }
+    return win_append_wchar(buf, len, cap, L'"');
+}
+
+static int win_env_key_eq(const wchar_t *a, size_t alen, const wchar_t *b, size_t blen) {
+    if (alen != blen) return 0;
+    return _wcsnicmp(a, b, alen) == 0;
+}
+
+/* Build a merged UTF-16 environment block (double-NUL terminated) from current env + env_arr. */
+static wchar_t *win_build_env_block(void *env_arr) {
+    if (!env_arr) return NULL;
+    int64_t elen = obj_arr_len(env_arr);
+    if (elen <= 0) return NULL;
+    void *const *edata = (void *const *)obj_arr_data(env_arr);
+
+    wchar_t **overrides = (wchar_t **)calloc((size_t)elen, sizeof(wchar_t *));
+    if (!overrides) return NULL;
+    size_t *ov_klen = (size_t *)calloc((size_t)elen, sizeof(size_t));
+    if (!ov_klen) { free(overrides); return NULL; }
+    for (int64_t i = 0; i < elen; i++) {
+        wchar_t *kv = obj_to_wide(edata[i]);
+        overrides[i] = kv;
+        if (kv) {
+            const wchar_t *eq = wcschr(kv, L'=');
+            ov_klen[i] = eq ? (size_t)(eq - kv) : 0;
+        }
+    }
+
+    size_t cap_bytes = 4096;
+    wchar_t *block = (wchar_t *)malloc(cap_bytes);
+    size_t cap_w = block ? (cap_bytes / sizeof(wchar_t)) : 0;
+    size_t len = 0;
+    if (!block) goto fail;
+
+    LPWCH cur = GetEnvironmentStringsW();
+    if (cur) {
+        const wchar_t *p = cur;
+        while (*p) {
+            size_t slen = wcslen(p);
+            const wchar_t *eq = wcschr(p, L'=');
+            size_t klen = eq ? (size_t)(eq - p) : 0;
+            int replaced = 0;
+            if (klen > 0) {
+                for (int64_t i = 0; i < elen; i++) {
+                    if (overrides[i] && ov_klen[i] > 0 && win_env_key_eq(p, klen, overrides[i], ov_klen[i])) {
+                        replaced = 1;
+                        break;
+                    }
+                }
+            }
+            if (!replaced) {
+                for (size_t j = 0; j < slen + 1; j++) {
+                    if (!win_append_wchar(&block, &len, &cap_w, p[j])) {
+                        FreeEnvironmentStringsW(cur);
+                        goto fail;
+                    }
+                }
+            }
+            p += slen + 1;
+        }
+        FreeEnvironmentStringsW(cur);
+    }
+
+    for (int64_t i = 0; i < elen; i++) {
+        if (!overrides[i] || ov_klen[i] == 0) continue;
+        size_t slen = wcslen(overrides[i]);
+        for (size_t j = 0; j < slen + 1; j++) {
+            if (!win_append_wchar(&block, &len, &cap_w, overrides[i][j])) goto fail;
+        }
+    }
+    if (!win_append_wchar(&block, &len, &cap_w, L'\0')) goto fail;
+
+    for (int64_t i = 0; i < elen; i++) free(overrides[i]);
+    free(overrides);
+    free(ov_klen);
+    return block;
+
+fail:
+    for (int64_t i = 0; i < elen; i++) free(overrides[i]);
+    free(overrides);
+    free(ov_klen);
+    free(block);
+    return NULL;
+}
+
 void *eris_os_platform(void) { return eris_str_new((const uint8_t *)"win32", 5); }
 void *eris_os_arch(void) { return eris_str_new((const uint8_t *)"x64", 3); }
 
@@ -42,25 +255,26 @@ int64_t eris_os_cpus(void) {
 }
 
 void *eris_os_getenv(void *name_obj) {
-    char *k = obj_to_cstr(name_obj);
-    DWORD n = GetEnvironmentVariableA(k, NULL, 0);
-    if (n == 0) { eris_free_cstr(k); return NULL; }
-    char *buf = (char *)malloc(n);
-    if (!buf) { eris_free_cstr(k); return NULL; }
-    DWORD r = GetEnvironmentVariableA(k, buf, n);
-    eris_free_cstr(k);
-    void *res = r > 0 ? eris_str_new((const uint8_t *)buf, (int64_t)r) : NULL;
+    wchar_t *k = obj_to_wide(name_obj);
+    if (!k) return NULL;
+    DWORD n = GetEnvironmentVariableW(k, NULL, 0);
+    if (n == 0) { free(k); return NULL; }
+    wchar_t *buf = (wchar_t *)malloc((size_t)n * sizeof(wchar_t));
+    if (!buf) { free(k); return NULL; }
+    DWORD r = GetEnvironmentVariableW(k, buf, n);
+    free(k);
+    void *res = r > 0 ? wide_to_obj(buf, (int)r) : NULL;
     free(buf);
     return res;
 }
 
 void *eris_os_getcwd(void) {
-    DWORD n = GetCurrentDirectoryA(0, NULL);
+    DWORD n = GetCurrentDirectoryW(0, NULL);
     if (n == 0) return NULL;
-    char *buf = (char *)malloc(n);
+    wchar_t *buf = (wchar_t *)malloc((size_t)n * sizeof(wchar_t));
     if (!buf) return NULL;
-    DWORD r = GetCurrentDirectoryA(n, buf);
-    void *res = r > 0 ? eris_str_new((const uint8_t *)buf, (int64_t)r) : NULL;
+    DWORD r = GetCurrentDirectoryW(n, buf);
+    void *res = r > 0 ? wide_to_obj(buf, (int)r) : NULL;
     free(buf);
     return res;
 }
@@ -69,77 +283,92 @@ int32_t eris_os_pid(void) { return (int32_t)GetCurrentProcessId(); }
 void eris_os_exit(int64_t code) { exit((int)code); }
 
 uint8_t eris_os_fs_exists(void *path_obj) {
-    char *p = obj_to_cstr(path_obj);
-    DWORD attr = GetFileAttributesA(p);
-    eris_free_cstr(p);
+    wchar_t *p = obj_to_wide(path_obj);
+    if (!p) return 0;
+    DWORD attr = GetFileAttributesW(p);
+    free(p);
     return attr != INVALID_FILE_ATTRIBUTES ? 1 : 0;
 }
 
 int32_t eris_os_fs_mkdir(void *path_obj) {
-    char *p = obj_to_cstr(path_obj);
-    int32_t rc = _mkdir(p) == 0 ? 0 : -1;
-    eris_free_cstr(p);
+    wchar_t *p = obj_to_wide(path_obj);
+    if (!p) return -1;
+    int32_t rc = _wmkdir(p) == 0 ? 0 : -1;
+    free(p);
     return rc;
 }
 
 int32_t eris_os_fs_remove(void *path_obj) {
-    char *p = obj_to_cstr(path_obj);
-    int32_t rc = _unlink(p) == 0 ? 0 : -1;
-    eris_free_cstr(p);
+    wchar_t *p = obj_to_wide(path_obj);
+    if (!p) return -1;
+    int32_t rc = _wunlink(p) == 0 ? 0 : -1;
+    free(p);
     return rc;
 }
 
 int32_t eris_os_fs_rmdir(void *path_obj) {
-    char *p = obj_to_cstr(path_obj);
-    int32_t rc = _rmdir(p) == 0 ? 0 : -1;
-    eris_free_cstr(p);
+    wchar_t *p = obj_to_wide(path_obj);
+    if (!p) return -1;
+    int32_t rc = _wrmdir(p) == 0 ? 0 : -1;
+    free(p);
     return rc;
 }
 
 int32_t eris_os_fs_rename(void *src_obj, void *dst_obj) {
-    char *s = obj_to_cstr(src_obj);
-    char *d = obj_to_cstr(dst_obj);
-    int32_t rc = MoveFileExA(s, d, MOVEFILE_REPLACE_EXISTING) ? 0 : -1;
-    eris_free_cstr(s);
-    eris_free_cstr(d);
+    wchar_t *s = obj_to_wide(src_obj);
+    wchar_t *d = obj_to_wide(dst_obj);
+    int32_t rc = (s && d && MoveFileExW(s, d, MOVEFILE_REPLACE_EXISTING)) ? 0 : -1;
+    free(s);
+    free(d);
     return rc;
 }
 
 void *eris_os_path_canonicalize(void *path_obj) {
-    char *p = obj_to_cstr(path_obj);
-    char buf[4096];
-    DWORD r = GetFullPathNameA(p, sizeof(buf), buf, NULL);
-    eris_free_cstr(p);
-    if (r == 0 || r >= sizeof(buf)) return NULL;
-    if (GetFileAttributesA(buf) == INVALID_FILE_ATTRIBUTES) return NULL;
-    return eris_str_new((const uint8_t *)buf, (int64_t)r);
+    wchar_t *p = obj_to_wide(path_obj);
+    if (!p) return NULL;
+    DWORD need = GetFullPathNameW(p, 0, NULL, NULL);
+    if (need == 0) { free(p); return NULL; }
+    wchar_t *buf = (wchar_t *)malloc((size_t)need * sizeof(wchar_t));
+    if (!buf) { free(p); return NULL; }
+    DWORD r = GetFullPathNameW(p, need, buf, NULL);
+    free(p);
+    if (r == 0 || r >= need || GetFileAttributesW(buf) == INVALID_FILE_ATTRIBUTES) {
+        free(buf);
+        return NULL;
+    }
+    void *res = wide_to_obj(buf, (int)r);
+    free(buf);
+    return res;
 }
 
 void *eris_os_fs_readdir(void *path_obj) {
-    char *p = obj_to_cstr(path_obj);
-    size_t plen = strlen(p);
-    char *pat = (char *)malloc(plen + 4);
-    snprintf(pat, plen + 4, "%s\\*", p);
-    eris_free_cstr(p);
-    WIN32_FIND_DATAA fd;
-    HANDLE h = FindFirstFileA(pat, &fd);
+    wchar_t *p = obj_to_wide(path_obj);
+    if (!p) return NULL;
+    size_t plen = wcslen(p);
+    wchar_t *pat = (wchar_t *)malloc((plen + 4) * sizeof(wchar_t));
+    if (!pat) { free(p); return NULL; }
+    swprintf(pat, plen + 4, L"%s\\*", p);
+    free(p);
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(pat, &fd);
     free(pat);
     if (h == INVALID_HANDLE_VALUE) return NULL;
     void *arr = eris_array_new(8, EK_STRING);
     do {
-        if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) continue;
-        void *s = eris_str_new((const uint8_t *)fd.cFileName, (int64_t)strlen(fd.cFileName));
+        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+        void *s = wide_to_obj(fd.cFileName, (int)wcslen(fd.cFileName));
         eris_array_push(arr, &s);
-    } while (FindNextFileA(h, &fd));
+    } while (FindNextFileW(h, &fd));
     FindClose(h);
     return arr;
 }
 
 void *eris_os_fs_stat(void *path_obj) {
-    char *p = obj_to_cstr(path_obj);
+    wchar_t *p = obj_to_wide(path_obj);
+    if (!p) return NULL;
     struct _stat64 st;
-    int rc = _stat64(p, &st);
-    eris_free_cstr(p);
+    int rc = _wstat64(p, &st);
+    free(p);
     if (rc != 0) return NULL;
     void *arr = eris_array_new(8, EK_I64);
     int64_t is_dir = (st.st_mode & _S_IFDIR) ? 1 : 0;
@@ -181,7 +410,11 @@ void *eris_os_io_read_line(void) {
     while ((ch = fgetc(stdin)) != EOF) {
         if (ch == '\n') break;
         if (ch == '\r') continue;
-        if (n + 1 >= cap) { cap *= 2; buf = (char *)realloc(buf, cap); }
+        if (n + 1 >= cap) {
+            char *nb = (char *)rt_grow_buf(buf, &cap, n + 2);
+            if (!nb) return NULL;
+            buf = nb;
+        }
         buf[n++] = (char)ch;
     }
     if (n == 0 && ch == EOF) { free(buf); return NULL; }
@@ -195,7 +428,11 @@ void *eris_os_io_read_all(void) {
     uint8_t *buf = (uint8_t *)malloc(cap);
     if (!buf) return eris_str_new(NULL, 0);
     for (;;) {
-        if (n + 2048 > cap) { cap *= 2; buf = (uint8_t *)realloc(buf, cap); }
+        if (n + 2048 > cap) {
+            uint8_t *nb = (uint8_t *)rt_grow_buf(buf, &cap, n + 2048);
+            if (!nb) return eris_str_new(NULL, 0);
+            buf = nb;
+        }
         size_t r = fread(buf + n, 1, cap - n, stdin);
         n += r;
         if (r == 0) break;
@@ -205,61 +442,84 @@ void *eris_os_io_read_all(void) {
     return s;
 }
 
+static int win_drain_pipe_avail(HANDLE h, char **buf, size_t *len, size_t *cap) {
+    DWORD avail = 0;
+    if (!PeekNamedPipe(h, NULL, 0, NULL, &avail, NULL)) {
+        return -1; /* Pipe closed / broken */
+    }
+    if (avail == 0) return 0;
+    if (*len + avail + 1 > *cap) {
+        char *nb = (char *)rt_grow_buf(*buf, cap, *len + avail + 1);
+        if (!nb) { *buf = NULL; return -1; }
+        *buf = nb;
+    }
+    DWORD nr = 0;
+    if (!ReadFile(h, *buf + *len, avail, &nr, NULL) || nr == 0) {
+        return -1;
+    }
+    *len += nr;
+    return 1;
+}
+
 void *eris_os_process_spawn_sync(void *prog_obj, void *argv_arr, void *cwd_obj,
                                  void *env_arr, uint8_t inherit_stdio) {
-    (void)env_arr;
-    char *prog = obj_to_cstr(prog_obj);
-    int64_t alen = argv_arr ? *(const int64_t *)((const uint8_t *)argv_arr + 48) : 0;
-    void **adata = argv_arr ? *(void ***)((const uint8_t *)argv_arr + 80) : NULL;
-    /* Build command line for CreateProcessA */
-    size_t cap = strlen(prog) + 16;
-    for (int64_t i = 0; i < alen; i++) {
-        if (adata[i]) cap += (size_t)(*(const int64_t *)((const uint8_t *)adata[i] + STR_LEN)) * 2 + 8;
-    }
-    char *cmd = (char *)malloc(cap);
-    size_t pos = 0;
-    cmd[pos++] = '"';
-    size_t pl = strlen(prog);
-    memcpy(cmd + pos, prog, pl); pos += pl;
-    cmd[pos++] = '"';
-    for (int64_t i = 0; i < alen; i++) {
-        cmd[pos++] = ' ';
-        cmd[pos++] = '"';
-        if (adata[i]) {
-            int64_t sl = *(const int64_t *)((const uint8_t *)adata[i] + STR_LEN);
-            const char *sp = (const char *)adata[i] + STR_BYTES;
-            for (int64_t j = 0; j < sl; j++) {
-                if (sp[j] == '"') cmd[pos++] = '\\';
-                cmd[pos++] = sp[j];
-            }
-        }
-        cmd[pos++] = '"';
-    }
-    cmd[pos] = '\0';
-    eris_free_cstr(prog);
+    wchar_t *prog = obj_to_wide(prog_obj);
+    if (!prog) return NULL;
+    int64_t alen = obj_arr_len(argv_arr);
+    void *const *adata = (void *const *)obj_arr_data(argv_arr);
 
-    char *cwd = (cwd_obj && *(const int64_t *)((const uint8_t *)cwd_obj + STR_LEN) > 0)
-                    ? obj_to_cstr(cwd_obj) : NULL;
+    size_t cmd_cap_bytes = 512;
+    wchar_t *cmd = (wchar_t *)malloc(cmd_cap_bytes);
+    size_t cmd_cap_w = cmd ? (cmd_cap_bytes / sizeof(wchar_t)) : 0;
+    size_t cmd_len = 0;
+    if (!cmd) { free(prog); return NULL; }
+
+    if (!win_append_quoted_arg(&cmd, &cmd_len, &cmd_cap_w, prog)) {
+        free(prog); free(cmd); return NULL;
+    }
+    free(prog);
+
+    for (int64_t i = 0; i < alen; i++) {
+        if (!win_append_wchar(&cmd, &cmd_len, &cmd_cap_w, L' ')) { free(cmd); return NULL; }
+        wchar_t *a = obj_to_wide(adata ? adata[i] : NULL);
+        int ok_q = win_append_quoted_arg(&cmd, &cmd_len, &cmd_cap_w, a ? a : L"");
+        free(a);
+        if (!ok_q) { free(cmd); return NULL; }
+    }
+    if (!win_append_wchar(&cmd, &cmd_len, &cmd_cap_w, L'\0')) { free(cmd); return NULL; }
+
+    wchar_t *cwd = (cwd_obj && *(const int64_t *)((const uint8_t *)cwd_obj + STR_LEN) > 0)
+                       ? obj_to_wide(cwd_obj) : NULL;
+    wchar_t *env_block = win_build_env_block(env_arr);
 
     SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
     HANDLE out_r = NULL, out_w = NULL, err_r = NULL, err_w = NULL;
-    STARTUPINFOA si;
+    STARTUPINFOW si;
     PROCESS_INFORMATION pi;
     ZeroMemory(&si, sizeof(si)); si.cb = sizeof(si);
     ZeroMemory(&pi, sizeof(pi));
     if (!inherit_stdio) {
-        CreatePipe(&out_r, &out_w, &sa, 0);
+        if (!CreatePipe(&out_r, &out_w, &sa, 0) ||
+            !CreatePipe(&err_r, &err_w, &sa, 0)) {
+            if (out_r) CloseHandle(out_r);
+            if (out_w) CloseHandle(out_w);
+            if (err_r) CloseHandle(err_r);
+            if (err_w) CloseHandle(err_w);
+            free(cmd); free(cwd); free(env_block);
+            return NULL;
+        }
         SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0);
-        CreatePipe(&err_r, &err_w, &sa, 0);
         SetHandleInformation(err_r, HANDLE_FLAG_INHERIT, 0);
         si.dwFlags = STARTF_USESTDHANDLES;
         si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
         si.hStdOutput = out_w;
         si.hStdError = err_w;
     }
-    BOOL ok = CreateProcessA(NULL, cmd, NULL, NULL, TRUE, 0, NULL, cwd, &si, &pi);
+    DWORD flags = env_block ? CREATE_UNICODE_ENVIRONMENT : 0;
+    BOOL ok = CreateProcessW(NULL, cmd, NULL, NULL, TRUE, flags, env_block, cwd, &si, &pi);
     free(cmd);
-    if (cwd) eris_free_cstr(cwd);
+    free(cwd);
+    free(env_block);
     if (!inherit_stdio) {
         if (out_w) CloseHandle(out_w);
         if (err_w) CloseHandle(err_w);
@@ -269,23 +529,40 @@ void *eris_os_process_spawn_sync(void *prog_obj, void *argv_arr, void *cwd_obj,
         if (err_r) CloseHandle(err_r);
         return NULL;
     }
+
     size_t ocap = 256, on = 0; char *obuf = (char *)malloc(ocap);
     size_t ecap = 256, en = 0; char *ebuf = (char *)malloc(ecap);
+    if (!obuf) ocap = 0;
+    if (!ebuf) ecap = 0;
+
     if (!inherit_stdio) {
-        DWORD nr = 0;
-        for (;;) {
-            if (on + 128 > ocap) { ocap *= 2; obuf = (char *)realloc(obuf, ocap); }
-            if (!ReadFile(out_r, obuf + on, (DWORD)(ocap - on), &nr, NULL) || nr == 0) break;
-            on += nr;
-        }
-        for (;;) {
-            if (en + 128 > ecap) { ecap *= 2; ebuf = (char *)realloc(ebuf, ecap); }
-            if (!ReadFile(err_r, ebuf + en, (DWORD)(ecap - en), &nr, NULL) || nr == 0) break;
-            en += nr;
+        int out_open = 1, err_open = 1;
+        while (out_open || err_open) {
+            int did = 0;
+            if (out_open) {
+                int r = win_drain_pipe_avail(out_r, &obuf, &on, &ocap);
+                if (r < 0) out_open = 0;
+                else if (r > 0) did = 1;
+            }
+            if (err_open) {
+                int r = win_drain_pipe_avail(err_r, &ebuf, &en, &ecap);
+                if (r < 0) err_open = 0;
+                else if (r > 0) did = 1;
+            }
+            if (!did && (out_open || err_open)) {
+                if (WaitForSingleObject(pi.hProcess, 5) == WAIT_OBJECT_0) {
+                    /* Drain any remaining buffered output after process exit. */
+                    while (out_open && win_drain_pipe_avail(out_r, &obuf, &on, &ocap) > 0) {}
+                    while (err_open && win_drain_pipe_avail(err_r, &ebuf, &en, &ecap) > 0) {}
+                    out_open = 0;
+                    err_open = 0;
+                }
+            }
         }
         if (out_r) CloseHandle(out_r);
         if (err_r) CloseHandle(err_r);
     }
+
     WaitForSingleObject(pi.hProcess, INFINITE);
     DWORD exit_code = 0;
     GetExitCodeProcess(pi.hProcess, &exit_code);
@@ -296,8 +573,8 @@ void *eris_os_process_spawn_sync(void *prog_obj, void *argv_arr, void *cwd_obj,
     int cn = snprintf(cbuf, sizeof(cbuf), "%d", (int)exit_code);
     void *arr = eris_array_new(8, EK_STRING);
     void *s0 = eris_str_new((const uint8_t *)cbuf, cn);
-    void *s1 = eris_str_new((const uint8_t *)obuf, (int64_t)on);
-    void *s2 = eris_str_new((const uint8_t *)ebuf, (int64_t)en);
+    void *s1 = eris_str_new((const uint8_t *)(obuf ? obuf : ""), (int64_t)on);
+    void *s2 = eris_str_new((const uint8_t *)(ebuf ? ebuf : ""), (int64_t)en);
     free(obuf); free(ebuf);
     eris_array_push(arr, &s0);
     eris_array_push(arr, &s1);
@@ -305,12 +582,26 @@ void *eris_os_process_spawn_sync(void *prog_obj, void *argv_arr, void *cwd_obj,
     return arr;
 }
 
+static FILE *rt_fopen_utf8(const char *path, const char *mode) {
+    wchar_t *wp = utf8_to_wide(path, -1);
+    wchar_t *wm = utf8_to_wide(mode, -1);
+    FILE *f = (wp && wm) ? _wfopen(wp, wm) : NULL;
+    free(wp);
+    free(wm);
+    return f;
+}
+
 #else
 #include <dirent.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+
+static FILE *rt_fopen_utf8(const char *path, const char *mode) {
+    return fopen(path, mode);
+}
 
 void *eris_os_platform(void) {
 #ifdef __APPLE__
@@ -461,7 +752,11 @@ void *eris_os_io_read_line(void) {
     while ((r = read(0, &ch, 1)) == 1) {
         if (ch == '\n') break;
         if (ch == '\r') continue;
-        if (n + 1 >= cap) { cap *= 2; buf = (char *)realloc(buf, cap); }
+        if (n + 1 >= cap) {
+            char *nb = (char *)rt_grow_buf(buf, &cap, n + 2);
+            if (!nb) return NULL;
+            buf = nb;
+        }
         buf[n++] = ch;
     }
     if (n == 0 && r <= 0) { free(buf); return NULL; }
@@ -475,7 +770,11 @@ void *eris_os_io_read_all(void) {
     uint8_t *buf = (uint8_t *)malloc(cap);
     if (!buf) return eris_str_new(NULL, 0);
     for (;;) {
-        if (n + 2048 > cap) { cap *= 2; buf = (uint8_t *)realloc(buf, cap); }
+        if (n + 2048 > cap) {
+            uint8_t *nb = (uint8_t *)rt_grow_buf(buf, &cap, n + 2048);
+            if (!nb) return eris_str_new(NULL, 0);
+            buf = nb;
+        }
         ssize_t r = read(0, buf + n, cap - n);
         if (r <= 0) break;
         n += (size_t)r;
@@ -485,17 +784,59 @@ void *eris_os_io_read_all(void) {
     return s;
 }
 
-static char *read_fd_all(int fd, size_t *out_len) {
-    size_t cap = 256, n = 0;
-    char *buf = (char *)malloc(cap);
-    for (;;) {
-        if (n + 128 > cap) { cap *= 2; buf = (char *)realloc(buf, cap); }
-        ssize_t r = read(fd, buf + n, cap - n);
-        if (r <= 0) break;
-        n += (size_t)r;
+static void read_two_fds(int fd0, int fd1, char **buf0, size_t *len0, char **buf1, size_t *len1) {
+    size_t cap0 = 256, cap1 = 256;
+    size_t n0 = 0, n1 = 0;
+    char *b0 = (char *)malloc(cap0);
+    char *b1 = (char *)malloc(cap1);
+    if (!b0) cap0 = 0;
+    if (!b1) cap1 = 0;
+
+    struct pollfd pfds[2];
+    pfds[0].fd = fd0;
+    pfds[0].events = POLLIN;
+    pfds[0].revents = 0;
+    pfds[1].fd = fd1;
+    pfds[1].events = POLLIN;
+    pfds[1].revents = 0;
+
+    int open_cnt = 2;
+    while (open_cnt > 0) {
+        int pr = poll(pfds, 2, -1);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        for (int i = 0; i < 2; i++) {
+            if (pfds[i].fd < 0) continue;
+            if (pfds[i].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) {
+                char **bp = (i == 0) ? &b0 : &b1;
+                size_t *np = (i == 0) ? &n0 : &n1;
+                size_t *cp = (i == 0) ? &cap0 : &cap1;
+                if (*cp == 0 || *np + 128 > *cp) {
+                    char *nb = (char *)rt_grow_buf(*bp, cp, *np + 4096);
+                    if (!nb) {
+                        *bp = NULL;
+                        pfds[i].fd = -1;
+                        open_cnt--;
+                        continue;
+                    }
+                    *bp = nb;
+                }
+                ssize_t r = read(pfds[i].fd, *bp + *np, *cp - *np);
+                if (r > 0) {
+                    *np += (size_t)r;
+                } else if (r < 0 && errno == EINTR) {
+                    continue;
+                } else {
+                    pfds[i].fd = -1;
+                    open_cnt--;
+                }
+            }
+        }
     }
-    *out_len = n;
-    return buf;
+    *buf0 = b0; *len0 = n0;
+    *buf1 = b1; *len1 = n1;
 }
 
 void *eris_os_process_spawn_sync(void *prog_obj, void *argv_arr, void *cwd_obj,
@@ -507,11 +848,16 @@ void *eris_os_process_spawn_sync(void *prog_obj, void *argv_arr, void *cwd_obj,
         if (pipe(op) != 0) { close(ep[0]); close(ep[1]); return NULL; }
         if (pipe(rp) != 0) { close(ep[0]); close(ep[1]); close(op[0]); close(op[1]); return NULL; }
     }
-    int64_t alen = argv_arr ? *(const int64_t *)((const uint8_t *)argv_arr + 48) : 0;
-    void **adata = argv_arr ? *(void ***)((const uint8_t *)argv_arr + 80) : NULL;
+    int64_t alen = obj_arr_len(argv_arr);
+    void *const *adata = (void *const *)obj_arr_data(argv_arr);
     char **av = (char **)malloc((size_t)(alen + 2) * sizeof(char *));
+    if (!av) {
+        close(ep[0]); close(ep[1]);
+        if (!inherit_stdio) { close(op[0]); close(op[1]); close(rp[0]); close(rp[1]); }
+        return NULL;
+    }
     av[0] = obj_to_cstr(prog_obj);
-    for (int64_t i = 0; i < alen; i++) av[i + 1] = obj_to_cstr(adata[i]);
+    for (int64_t i = 0; i < alen; i++) av[i + 1] = obj_to_cstr(adata ? adata[i] : NULL);
     av[alen + 1] = NULL;
     char *cwd = (cwd_obj && *(const int64_t *)((const uint8_t *)cwd_obj + STR_LEN) > 0)
                     ? obj_to_cstr(cwd_obj) : NULL;
@@ -525,14 +871,15 @@ void *eris_os_process_spawn_sync(void *prog_obj, void *argv_arr, void *cwd_obj,
         }
         if (cwd && chdir(cwd) != 0) {
             char mark = 1;
-            (void)write(ep[1], &mark, 1);
+            ssize_t wr = write(ep[1], &mark, 1);
+            (void)wr;
             _exit(127);
         }
         if (env_arr) {
-            int64_t elen = *(const int64_t *)((const uint8_t *)env_arr + 48);
-            void **edata = *(void ***)((const uint8_t *)env_arr + 80);
+            int64_t elen = obj_arr_len(env_arr);
+            void *const *edata = (void *const *)obj_arr_data(env_arr);
             for (int64_t i = 0; i < elen; i++) {
-                char *kv = obj_to_cstr(edata[i]);
+                char *kv = obj_to_cstr(edata ? edata[i] : NULL);
                 char *eq = strchr(kv, '=');
                 if (eq) { *eq = '\0'; setenv(kv, eq + 1, 1); }
                 eris_free_cstr(kv);
@@ -540,7 +887,8 @@ void *eris_os_process_spawn_sync(void *prog_obj, void *argv_arr, void *cwd_obj,
         }
         execvp(av[0], av);
         char mark = 1;
-        (void)write(ep[1], &mark, 1);
+        ssize_t wr = write(ep[1], &mark, 1);
+        (void)wr;
         _exit(127);
     }
     close(ep[1]);
@@ -559,8 +907,7 @@ void *eris_os_process_spawn_sync(void *prog_obj, void *argv_arr, void *cwd_obj,
     char *obuf = NULL, *ebuf = NULL;
     if (!inherit_stdio) {
         close(op[1]); close(rp[1]);
-        obuf = read_fd_all(op[0], &on);
-        ebuf = read_fd_all(rp[0], &en);
+        read_two_fds(op[0], rp[0], &obuf, &on, &ebuf, &en);
         close(op[0]); close(rp[0]);
     }
     int st = 0;
@@ -582,11 +929,11 @@ void *eris_os_process_spawn_sync(void *prog_obj, void *argv_arr, void *cwd_obj,
 
 int64_t eris_os_fs_write_bytes(void *path_obj, void *data_arr) {
     char *p = obj_to_cstr(path_obj);
-    FILE *f = fopen(p, "wb");
+    FILE *f = rt_fopen_utf8(p, "wb");
     eris_free_cstr(p);
     if (!f) return -1;
-    int64_t len = data_arr ? *(const int64_t *)((const uint8_t *)data_arr + 48) : 0;
-    const uint8_t *data = data_arr ? *(const uint8_t *const *)((const uint8_t *)data_arr + 80) : NULL;
+    int64_t len = obj_arr_len(data_arr);
+    const uint8_t *data = (const uint8_t *)obj_arr_data(data_arr);
     size_t w = (len > 0 && data) ? fwrite(data, 1, (size_t)len, f) : 0;
     fclose(f);
     return (int64_t)w;
@@ -594,13 +941,18 @@ int64_t eris_os_fs_write_bytes(void *path_obj, void *data_arr) {
 
 void *eris_os_fs_read_bytes(void *path_obj) {
     char *p = obj_to_cstr(path_obj);
-    FILE *f = fopen(p, "rb");
+    FILE *f = rt_fopen_utf8(p, "rb");
     eris_free_cstr(p);
     if (!f) return NULL;
     size_t cap = 4096, n = 0;
     uint8_t *buf = (uint8_t *)malloc(cap);
+    if (!buf) { fclose(f); return NULL; }
     for (;;) {
-        if (n + 2048 > cap) { cap *= 2; buf = (uint8_t *)realloc(buf, cap); }
+        if (n + 2048 > cap) {
+            uint8_t *nb = (uint8_t *)rt_grow_buf(buf, &cap, n + 2048);
+            if (!nb) { fclose(f); return NULL; }
+            buf = nb;
+        }
         size_t r = fread(buf + n, 1, cap - n, f);
         n += r;
         if (r == 0) break;
@@ -621,6 +973,13 @@ static char *dup_obj_cstr(void *s) {
     if (len > 0) memcpy(buf, (const uint8_t *)s + STR_BYTES, (size_t)len);
     buf[len] = '\0';
     return buf;
+}
+
+static char *dup_and_release_obj_cstr(void *s) {
+    if (!s) return NULL;
+    char *out = dup_obj_cstr(s);
+    eris_release(s);
+    return out;
 }
 
 const char *eris_os_platform_c(void) {
@@ -646,40 +1005,52 @@ char *eris_os_getenv_c(const char *name) {
     if (!name) return NULL;
     void *n = eris_str_new((const uint8_t *)name, (int64_t)strlen(name));
     void *v = eris_os_getenv(n);
-    return dup_obj_cstr(v);
+    eris_release(n);
+    return dup_and_release_obj_cstr(v);
 }
-char *eris_os_getcwd_c(void) { return dup_obj_cstr(eris_os_getcwd()); }
+char *eris_os_getcwd_c(void) { return dup_and_release_obj_cstr(eris_os_getcwd()); }
 int32_t eris_os_pid_c(void) { return eris_os_pid(); }
 void eris_os_exit_c(int64_t code) { eris_os_exit(code); }
 int32_t eris_os_fs_exists_c(const char *path) {
     if (!path) return 0;
     void *p = eris_str_new((const uint8_t *)path, (int64_t)strlen(path));
-    return (int32_t)eris_os_fs_exists(p);
+    int32_t rc = (int32_t)eris_os_fs_exists(p);
+    eris_release(p);
+    return rc;
 }
 int32_t eris_os_fs_mkdir_c(const char *path) {
     if (!path) return -1;
     void *p = eris_str_new((const uint8_t *)path, (int64_t)strlen(path));
-    return eris_os_fs_mkdir(p);
+    int32_t rc = eris_os_fs_mkdir(p);
+    eris_release(p);
+    return rc;
 }
 int32_t eris_os_fs_remove_c(const char *path) {
     if (!path) return -1;
     void *p = eris_str_new((const uint8_t *)path, (int64_t)strlen(path));
-    return eris_os_fs_remove(p);
+    int32_t rc = eris_os_fs_remove(p);
+    eris_release(p);
+    return rc;
 }
 int32_t eris_os_fs_rmdir_c(const char *path) {
     if (!path) return -1;
     void *p = eris_str_new((const uint8_t *)path, (int64_t)strlen(path));
-    return eris_os_fs_rmdir(p);
+    int32_t rc = eris_os_fs_rmdir(p);
+    eris_release(p);
+    return rc;
 }
 int32_t eris_os_fs_rename_c(const char *src, const char *dst) {
     if (!src || !dst) return -1;
     void *s = eris_str_new((const uint8_t *)src, (int64_t)strlen(src));
     void *d = eris_str_new((const uint8_t *)dst, (int64_t)strlen(dst));
-    return eris_os_fs_rename(s, d);
+    int32_t rc = eris_os_fs_rename(s, d);
+    eris_release(s);
+    eris_release(d);
+    return rc;
 }
 int64_t eris_os_fs_write_bytes_c(const char *path, const uint8_t *data, int64_t len) {
     if (!path) return -1;
-    FILE *f = fopen(path, "wb");
+    FILE *f = rt_fopen_utf8(path, "wb");
     if (!f) return -1;
     size_t w = (len > 0 && data) ? fwrite(data, 1, (size_t)len, f) : 0;
     fclose(f);
@@ -688,12 +1059,17 @@ int64_t eris_os_fs_write_bytes_c(const char *path, const uint8_t *data, int64_t 
 uint8_t *eris_os_fs_read_bytes_c(const char *path, int64_t *out_len) {
     if (out_len) *out_len = 0;
     if (!path) return NULL;
-    FILE *f = fopen(path, "rb");
+    FILE *f = rt_fopen_utf8(path, "rb");
     if (!f) return NULL;
     size_t cap = 4096, n = 0;
     uint8_t *buf = (uint8_t *)malloc(cap);
+    if (!buf) { fclose(f); return NULL; }
     for (;;) {
-        if (n + 2048 > cap) { cap *= 2; buf = (uint8_t *)realloc(buf, cap); }
+        if (n + 2048 > cap) {
+            uint8_t *nb = (uint8_t *)rt_grow_buf(buf, &cap, n + 2048);
+            if (!nb) { fclose(f); return NULL; }
+            buf = nb;
+        }
         size_t r = fread(buf + n, 1, cap - n, f);
         n += r;
         if (r == 0) break;
@@ -706,45 +1082,60 @@ char *eris_os_fs_readdir_c(const char *path) {
     if (!path) return NULL;
     void *p = eris_str_new((const uint8_t *)path, (int64_t)strlen(path));
     void *arr = eris_os_fs_readdir(p);
+    eris_release(p);
     if (!arr) return NULL;
-    int64_t alen = *(const int64_t *)((const uint8_t *)arr + 48);
-    void **adata = *(void ***)((const uint8_t *)arr + 80);
+    int64_t alen = obj_arr_len(arr);
+    void *const *adata = (void *const *)obj_arr_data(arr);
     size_t cap = 128, n = 0;
     char *buf = (char *)malloc(cap);
+    if (!buf) { eris_release(arr); return NULL; }
     for (int64_t i = 0; i < alen; i++) {
-        if (!adata[i]) continue;
+        if (!adata || !adata[i]) continue;
         int64_t sl = *(const int64_t *)((const uint8_t *)adata[i] + STR_LEN);
         const char *sp = (const char *)adata[i] + STR_BYTES;
-        if (n + (size_t)sl + 2 > cap) { cap = (n + (size_t)sl + 2) * 2; buf = (char *)realloc(buf, cap); }
+        if (n + (size_t)sl + 2 > cap) {
+            char *nb = (char *)rt_grow_buf(buf, &cap, n + (size_t)sl + 2);
+            if (!nb) { eris_release(arr); return NULL; }
+            buf = nb;
+        }
         if (sl > 0) memcpy(buf + n, sp, (size_t)sl);
         n += (size_t)sl;
         buf[n++] = '\n';
     }
     buf[n] = '\0';
+    eris_release(arr);
     return buf;
 }
 int32_t eris_os_fs_stat_c(const char *path, int64_t *out4) {
     if (!path || !out4) return -1;
     void *p = eris_str_new((const uint8_t *)path, (int64_t)strlen(path));
     void *arr = eris_os_fs_stat(p);
+    eris_release(p);
     if (!arr) return -1;
-    const int64_t *d = *(const int64_t *const *)((const uint8_t *)arr + 80);
-    for (int i = 0; i < 4; i++) out4[i] = d[i];
-    return 0;
+    const int64_t *d = (const int64_t *)obj_arr_data(arr);
+    if (d) {
+        for (int i = 0; i < 4; i++) out4[i] = d[i];
+    }
+    eris_release(arr);
+    return d ? 0 : -1;
 }
 int64_t eris_os_io_write_c(int32_t fd, const uint8_t *data, int64_t len) {
     if (!data || len <= 0) return 0;
     void *s = eris_str_new(data, len);
-    return eris_os_io_write(fd, s);
+    int64_t rc = eris_os_io_write(fd, s);
+    eris_release(s);
+    return rc;
 }
-char *eris_os_io_read_line_c(void) { return dup_obj_cstr(eris_os_io_read_line()); }
-char *eris_os_io_read_all_c(void) { return dup_obj_cstr(eris_os_io_read_all()); }
+char *eris_os_io_read_line_c(void) { return dup_and_release_obj_cstr(eris_os_io_read_line()); }
+char *eris_os_io_read_all_c(void) { return dup_and_release_obj_cstr(eris_os_io_read_all()); }
 int64_t eris_os_time_now_ms_c(void) { return eris_os_time_now_ms(); }
 void eris_os_time_sleep_c(int64_t ms) { eris_os_time_sleep(ms); }
 char *eris_os_path_canonicalize_c(const char *path) {
     if (!path) return NULL;
     void *p = eris_str_new((const uint8_t *)path, (int64_t)strlen(path));
-    return dup_obj_cstr(eris_os_path_canonicalize(p));
+    void *res = eris_os_path_canonicalize(p);
+    eris_release(p);
+    return dup_and_release_obj_cstr(res);
 }
 static void *unpack_nul_strings(const uint8_t *buf, int64_t len) {
     void *arr = eris_array_new(8, EK_STRING);
@@ -772,8 +1163,8 @@ const char *eris_os_process_argv_c(int32_t i) {
     return eris_process_argv_raw(i);
 }
 
-static int32_t g_last_spawn_exit = -1;
-static char *g_last_spawn_stderr = NULL;
+static ERIS_TLS int32_t g_last_spawn_exit = -1;
+static ERIS_TLS char *g_last_spawn_stderr = NULL;
 
 char *eris_os_process_spawn_sync_c(
     const char *prog,
@@ -790,14 +1181,22 @@ char *eris_os_process_spawn_sync_c(
     void *cwd_obj = (cwd && cwd[0]) ? eris_str_new((const uint8_t *)cwd, (int64_t)strlen(cwd)) : NULL;
     void *env_arr = (env_packed && env_len > 0) ? unpack_nul_strings(env_packed, env_len) : NULL;
     void *res = eris_os_process_spawn_sync(prog_obj, argv_arr, cwd_obj, env_arr, inherit_stdio ? 1 : 0);
+    eris_release(prog_obj);
+    eris_release(argv_arr);
+    eris_release(cwd_obj);
+    eris_release(env_arr);
     if (!res) return NULL;
-    int64_t rlen = *(const int64_t *)((const uint8_t *)res + 48);
-    void **rdata = *(void ***)((const uint8_t *)res + 80);
-    if (rlen < 3 || !rdata) return NULL;
+    int64_t rlen = obj_arr_len(res);
+    void *const *rdata = (void *const *)obj_arr_data(res);
+    if (rlen < 3 || !rdata) {
+        eris_release(res);
+        return NULL;
+    }
     char *code_s = dup_obj_cstr(rdata[0]);
     if (code_s) { g_last_spawn_exit = (int32_t)atoi(code_s); free(code_s); }
     char *out_s = dup_obj_cstr(rdata[1]);
     g_last_spawn_stderr = dup_obj_cstr(rdata[2]);
+    eris_release(res);
     return out_s;
 }
 
