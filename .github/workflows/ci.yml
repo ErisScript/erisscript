@@ -41,10 +41,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Setup LLVM-18
+        id: llvm
         uses: KyleMayes/install-llvm-action@v2
         with:
           version: "18.1.8"
           cached: true
+      - name: Export LLVM_SYS_181_PREFIX
+        shell: pwsh
+        run: |
+          $p = "${{ steps.llvm.outputs.path }}"
+          if (-not $p -or -not (Test-Path "$p\bin\llvm-config.exe")) {
+            $p = "C:\Program Files\LLVM"
+          }
+          "LLVM_SYS_181_PREFIX=$p" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Using LLVM_SYS_181_PREFIX=$p"
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
       - name: Build self-hosted C ABI runtime (Win32)
