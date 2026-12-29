@@ -83,7 +83,7 @@ jobs:
           ERIS_RUNTIME: ${{ github.workspace }}/dist/lib/liberis_rt_self.a
         run: |
           LLVM_PREFIX="$(brew --prefix llvm@18)"
-          export ERIS_C_INCLUDE="${{ github.workspace }}/selfhost:$LLVM_PREFIX/include"
+          export ERIS_C_INCLUDE="${{ github.workspace }}/selfhost:$LLVM_PREFIX/include:$(xcrun --show-sdk-path)/usr/include"
           "./.bootstrap/erisscript-${{ matrix.name }}/bin/eris" build selfhost/cli_main.ers --release -L "$LLVM_PREFIX/lib" --link LLVM-18 -o dist/bin/eris
 
       - name: Package self-contained bundle and installer
