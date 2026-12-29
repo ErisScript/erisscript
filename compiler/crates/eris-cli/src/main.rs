@@ -601,6 +601,16 @@ fn c_include_dirs() -> Vec<PathBuf> {
             }
         }
     }
+    // Self-contained bundle layout: <exe_dir>/../include (and <exe_dir>/include)
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for inc in [dir.join("..").join("include"), dir.join("include")] {
+                if inc.is_dir() {
+                    dirs.push(inc);
+                }
+            }
+        }
+    }
     dirs
 }
 
@@ -1871,6 +1881,12 @@ fn find_runtime() -> Option<PathBuf> {
     }
     if let Ok(exe) = env::current_exe() {
         if let Some(dir) = exe.parent() {
+            // Self-contained bundle layout: <exe_dir>/../lib/liberis_rt_self.a (or eris_rt_self.lib)
+            for self_name in ["liberis_rt_self.a", "eris_rt_self.lib"] {
+                candidates.push(dir.join("..").join("lib").join(self_name));
+                candidates.push(dir.join("lib").join(self_name));
+                candidates.push(dir.join(self_name));
+            }
             for lib_name in lib_names {
                 candidates.push(dir.join(lib_name));
             }
@@ -2017,6 +2033,16 @@ fn find_ld_lld() -> Option<PathBuf> {
         let p = PathBuf::from(p);
         if p.exists() {
             return Some(p);
+        }
+    }
+    // Self-contained bundle layout: prefer ld.lld next to the compiler binary.
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for cand in [dir.join("ld.lld"), dir.join("lld")] {
+                if cand.exists() {
+                    return Some(cand);
+                }
+            }
         }
     }
     for cand in ["/usr/lib/llvm-18/bin/ld.lld", "/usr/local/bin/ld.lld"] {
@@ -2242,7 +2268,18 @@ fn find_lld_link() -> Option<PathBuf> {
             return Some(p);
         }
     }
-    for env_key in ["LLVM_SYS_180_PREFIX", "LIBCLANG_PATH"] {
+    // Self-contained bundle layout: prefer lld-link.exe next to eris.exe.
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for rel in ["lld-link.exe", "ld.lld.exe", "lld.exe"] {
+                let cand = dir.join(rel);
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+    for env_key in ["LLVM_SYS_181_PREFIX", "LLVM_SYS_180_PREFIX", "LIBCLANG_PATH"] {
         if let Ok(base) = env::var(env_key) {
             let b = PathBuf::from(base);
             for rel in ["bin/lld-link.exe", "Library/bin/lld-link.exe", "lld-link.exe", "../bin/lld-link.exe"] {
@@ -2280,7 +2317,16 @@ fn find_cc_windows() -> Option<PathBuf> {
             return Some(p);
         }
     }
-    for env_key in ["LLVM_SYS_180_PREFIX", "LIBCLANG_PATH"] {
+    // Self-contained bundle layout: prefer clang.exe next to eris.exe.
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let cand = dir.join("clang.exe");
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    for env_key in ["LLVM_SYS_181_PREFIX", "LLVM_SYS_180_PREFIX", "LIBCLANG_PATH"] {
         if let Ok(base) = env::var(env_key) {
             let b = PathBuf::from(base);
             for rel in ["bin/clang.exe", "Library/bin/clang.exe", "clang.exe", "../bin/clang.exe"] {

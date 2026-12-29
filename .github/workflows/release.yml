@@ -81,9 +81,10 @@ jobs:
       - name: Package self-contained bundle and installer
         run: |
           PKG="erisscript-${{ matrix.name }}"
-          mkdir -p "$PKG/bin" "$PKG/lib"
+          mkdir -p "$PKG/bin" "$PKG/lib" "$PKG/include/runtime"
           cp dist/lib/liberis_rt_self.a "$PKG/lib/"
           cp -r std "$PKG/"
+          cp selfhost/runtime/*.h "$PKG/include/runtime/" 2>/dev/null || true
           cp scripts/install.sh "$PKG/install.sh"
           chmod +x "$PKG/install.sh"
 
@@ -92,23 +93,46 @@ jobs:
             chmod +x "$PKG/bin/eris"
 
             if [[ "${{ matrix.os }}" == ubuntu* ]]; then
+              for lld_bin in /usr/lib/llvm-18/bin/ld.lld /usr/lib/llvm-18/bin/lld; do
+                if [ -e "$lld_bin" ]; then
+                  cp -L "$lld_bin" "$PKG/bin/$(basename "$lld_bin")"
+                  chmod +x "$PKG/bin/$(basename "$lld_bin")"
+                fi
+              done
               for so in /usr/lib/llvm-18/lib/libLLVM-18.so* /usr/lib/x86_64-linux-gnu/libLLVM-18.so*; do
                 if [ -e "$so" ]; then
                   cp -L "$so" "$PKG/lib/"
                 fi
               done
+              for dep in libxml2.so.* libzstd.so.* libffi.so.* libedit.so.* libtinfo.so.*; do
+                for f in /usr/lib/x86_64-linux-gnu/$dep; do
+                  if [ -e "$f" ]; then
+                    cp -L "$f" "$PKG/lib/"
+                  fi
+                done
+              done
               patchelf --set-rpath '$ORIGIN/../lib' "$PKG/bin/eris"
+              if [ -f "$PKG/bin/ld.lld" ]; then
+                patchelf --set-rpath '$ORIGIN/../lib' "$PKG/bin/ld.lld" || true
+              fi
               ldd "$PKG/bin/eris" || true
             elif [[ "${{ matrix.os }}" == macos* ]]; then
               LLVM_PREFIX="$(brew --prefix llvm@18)"
-              if [ -e "$LLVM_PREFIX/lib/libLLVM.dylib" ]; then
-                cp -L "$LLVM_PREFIX/lib/libLLVM.dylib" "$PKG/lib/libLLVM.dylib"
-              fi
+              for lld_bin in "$LLVM_PREFIX/bin/ld.lld" "$LLVM_PREFIX/bin/lld"; do
+                if [ -e "$lld_bin" ]; then
+                  cp -L "$lld_bin" "$PKG/bin/$(basename "$lld_bin")"
+                  chmod +x "$PKG/bin/$(basename "$lld_bin")"
+                fi
+              done
               install_name_tool -add_rpath "@executable_path/../lib" "$PKG/bin/eris" || true
-              OLD_LLVM="$(otool -L "$PKG/bin/eris" | awk '/libLLVM.*\.dylib/{print $1; exit}')"
-              if [ -n "$OLD_LLVM" ]; then
-                install_name_tool -change "$OLD_LLVM" "@rpath/libLLVM.dylib" "$PKG/bin/eris"
-              fi
+              for dep in $(otool -L "$PKG/bin/eris" | awk '/\/(usr\/local\/opt|opt\/homebrew)\//{print $1}'); do
+                base="$(basename "$dep")"
+                if [ -e "$dep" ]; then
+                  cp -L "$dep" "$PKG/lib/$base"
+                  install_name_tool -change "$dep" "@rpath/$base" "$PKG/bin/eris"
+                fi
+              done
+              codesign --force --sign - "$PKG/bin/eris" || true
               otool -L "$PKG/bin/eris" || true
             fi
           fi
@@ -150,10 +174,13 @@ jobs:
         if: matrix.build_compiler
         shell: pwsh
         run: |
-          conda install -y -c conda-forge llvmdev=18.1.8
+          conda install -y -c conda-forge llvmdev=18.1.8 lld=18.1.8 zlib zstd libxml2
           $prefix = Join-Path $env:CONDA_PREFIX "Library"
           if (-not (Test-Path "$prefix\bin\llvm-config.exe")) {
             throw "llvm-config.exe not found in $prefix\bin"
+          }
+          if (-not (Test-Path "$prefix\lib\z.lib") -and (Test-Path "$prefix\lib\zlib.lib")) {
+            Copy-Item "$prefix\lib\zlib.lib" "$prefix\lib\z.lib" -Force
           }
           "LLVM_SYS_181_PREFIX=$prefix" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "$prefix\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
@@ -180,15 +207,20 @@ jobs:
         shell: pwsh
         run: |
           $pkg = "erisscript-${{ matrix.name }}"
-          New-Item -ItemType Directory -Force -Path "$pkg\bin","$pkg\lib" | Out-Null
+          New-Item -ItemType Directory -Force -Path "$pkg\bin","$pkg\lib","$pkg\include\runtime" | Out-Null
           Copy-Item dist\lib\eris_rt_self.lib "$pkg\lib\"
           Copy-Item -Recurse std "$pkg\std"
+          Copy-Item "selfhost\runtime\*.h" "$pkg\include\runtime\" -Force
           Copy-Item scripts\install.ps1 "$pkg\install.ps1"
 
           if ("${{ matrix.build_compiler }}" -eq "true" -and (Test-Path "compiler\target\release\eris.exe")) {
             Copy-Item "compiler\target\release\eris.exe" "$pkg\bin\eris.exe"
             $llvmPrefix = $env:LLVM_SYS_181_PREFIX
             if (Test-Path "$llvmPrefix\bin") {
+              foreach ($tool in @("lld-link.exe", "ld.lld.exe", "lld.exe")) {
+                $tp = Join-Path "$llvmPrefix\bin" $tool
+                if (Test-Path $tp) { Copy-Item $tp "$pkg\bin\" -Force }
+              }
               Get-ChildItem "$llvmPrefix\bin" -Filter "*.dll" |
                 Where-Object { $_.Name -match '^(LLVM|libLLVM|libxml2|zstd|zlib|libz|iconv|charset|ffi)' } |
                 ForEach-Object { Copy-Item $_.FullName "$pkg\bin\" -Force }
