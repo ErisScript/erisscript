@@ -913,6 +913,7 @@ class Codegen {
   }
 
   framePush(callee: string, span: Span): void {
+    if (!this.checked) { return; }
     const fs = this.ensureFrameSupport();
     const i64t = this.ll.i64Ty();
     const i32t = this.ll.i32Ty();
@@ -943,6 +944,7 @@ class Codegen {
   }
 
   framePop(): void {
+    if (!this.checked) { return; }
     const fs = this.ensureFrameSupport();
     const i64t = this.ll.i64Ty();
     const sp = this.ll.buildLoad(i64t, fs.sp, "f.sp");
@@ -3855,12 +3857,8 @@ class Codegen {
   }
 
   arrayBoundsCheck(arrPtr: ptr<void>, idx: ptr<void>, span: Span): void {
-    const i64t = this.ll.i64Ty();
     const len = this.loadU64At(arrPtr, ARR_LEN_OFF);
-    const neg = this.ll.buildICmp(ICMP_SLT, idx, this.ll.constInt(i64t, 0, false), "idx.neg");
-    const big = this.ll.buildICmp(ICMP_SGE, idx, len, "idx.big");
-    const oob = this.ll.buildOr(neg, big, "idx.oob");
-    const ok = this.ll.buildICmp(ICMP_EQ, oob, this.ll.constInt(this.ll.i1Ty(), 0, false), "idx.ok");
+    const ok = this.ll.buildICmp(ICMP_ULT, idx, len, "idx.ok");
     this.panicUnless(ok, () => {
       const [mp, ml] = this.stringLiteralBytes("index out of bounds");
       this.callRuntime("eris_throw_error", null, [this.ll.ptrTy(), this.ll.i64Ty()], [mp, ml]);
@@ -3930,10 +3928,25 @@ class Codegen {
   arrayPushValue(arrPtr: ptr<void>, elemTy: Ty, val: TVal, span: Span): void {
     const i64t = this.ll.i64Ty();
     const pt = this.ll.ptrTy();
+    const len = this.loadU64At(arrPtr, ARR_LEN_OFF);
+    const cap = this.loadU64At(arrPtr, ARR_CAP_OFF);
+    const hasSpace = this.ll.buildICmp(ICMP_ULT, len, cap, "ap.fit");
+    const fastBB = this.ll.appendBB(this.currentFn, `ap.f${this.bbCounter++}`);
+    const slowBB = this.ll.appendBB(this.currentFn, `ap.s${this.bbCounter++}`);
+    const doneBB = this.ll.appendBB(this.currentFn, `ap.d${this.bbCounter++}`);
+    this.ll.buildCondBr(hasSpace, fastBB, slowBB);
+    this.ll.positionAtEnd(fastBB);
+    const ep = this.arrayElemPtr(arrPtr, len, elemTy);
+    this.storeElementAt(elemTy, ep, val, false, span);
+    this.ll.buildStore(this.ll.buildAdd(len, this.ll.constInt(i64t, 1, false), "ap.l1"), this.gepBytes(arrPtr, ARR_LEN_OFF, "ap.lp"));
+    this.ll.buildBr(doneBB);
+    this.ll.positionAtEnd(slowBB);
     const es = this.elemSize(elemTy);
     const tmp = this.entryAlloca(this.ll.arrayTy(this.ll.i8Ty(), es), "apush.tmp");
     this.storeElementAt(elemTy, tmp, val, false, span);
     this.callRuntime("eris_array_push", null, [pt, pt], [arrPtr, tmp]);
+    this.ll.buildBr(doneBB);
+    this.ll.positionAtEnd(doneBB);
   }
 
   callClosureVals(callee: TVal, rawArgs: TVal[], retFallback: Ty, span: Span): TVal {
