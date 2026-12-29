@@ -4,7 +4,7 @@
 
 **JavaScript syntax, compiled to native code.**
 
-Statically typed · AOT compiled · Fully self-hosted (v1.1.0 release / All-in-One package / zero Rust)
+Statically typed · AOT compiled · Fully self-hosted (v1.2.0 release / All-in-One package / zero Rust)
 
 English | [日本語](README.md)
 
@@ -45,7 +45,7 @@ console.log(square(12)); // 144
 
 ## Install
 
-Download All-in-One packages for your platform from [GitHub Releases](https://github.com/sofia-gros/erisscript/releases/tag/v1.1.0).
+Download All-in-One packages for your platform from [GitHub Releases](https://github.com/sofia-gros/erisscript/releases/tag/v1.2.0).
 
 - **Windows (x64)**: Run `erisscript-windows-x64-setup.exe` (no admin rights required; installs to `%LOCALAPPDATA%\ErisScript` and updates your user `PATH`)
 - **Linux (x64)** / **macOS (arm64, x64)**: Extract the archive and run `./install.sh` (macOS releases are built by an independent workflow so runner queue delays do not block Linux/Windows/Android)
@@ -351,6 +351,12 @@ A runnable demo lives in `examples/pkg-demo/`.
 | [std/README.md](std/README.md) / [std/README_ja.md](std/README_ja.md) | Standard library (`std:*`), built-in globals, and internal native bindings |
 | [docs/build-and-packages.md](docs/build-and-packages.md) / [docs/build-and-packages_ja.md](docs/build-and-packages_ja.md) | Build modes, linking, cross-compiling, packages, and caching |
 | `examples/` | `libc_demo.ers`, `sdl_window.ers`, `jsx_wgpu_style.ers`, `wgpu_gui_jsx.ers`, `wasm_browser/`, `wasm_import_demo.ers`, `export/`, `pkg-demo/` |
+
+## What's New in v1.2.0
+
+- **Compiler & Runtime Performance (Phases 1 & 4)**: Inter-procedural borrow inference (Rule D), non-escaping class stack allocation (Rule E, **232.9× faster** `new Point()`), LLVM `noalias` return attributes, SSO short-string optimization (`57 ms` for 2M allocations), bounded-step incremental Bacon-Rajan cycle GC (`<= 1 ms` max step latency), and parallel C-header preprocessing. Stripped `hello` binary is **`90.2 KB`** (`< 100 KB` target met, **~48.6× smaller than Rust**)
+- **Standard Library Ecosystem (Phase 2)**: Added/expanded `std:bytes`, `std:crypto`, `std:sync` (zero custom syntax), `std:ui` (decoupled zero-VDOM `Signal` & JSX `UiNode`), `std:wasm` (fuel/memory limits & string marshaling), `std:net` (POSIX + Win32), `std:http`, and `std:sqlite`, plus generic class layout and constructor monomorphization fixes
+- **Developer Experience & Editor Tooling (Phase 3)**: Added `eris fmt`, `eris lsp` (LSP 3.17 over stdio), VS Code extension (`editors/vscode/`), Zed extension written in ErisScript compiled to Wasm (`editors/zed/`), multi-importer `c:` header merging, and Wasm top-level function exports
 
 ## What's New in v1.1.0
 

@@ -37,6 +37,28 @@ Measured with self-hosted ErisScript (`eris build --release`, `ERIS_NO_CACHE=1` 
 | structs | 0.416 | 0.0264 | 223,744 | `8750060` |
 | hello | 0.360 | 0.0251 | 222,720 | `hello` |
 
+## Linux x64 — v1.2.0 Self-Hosted Benchmarks (2026-12-29)
+
+Measured on Linux x64 (Ubuntu 24.04 VM) with the self-hosted `eris 1.2.0` compiler (`--release`, `ERIS_NO_CACHE=1`, interleaved warmup + 5 rounds median; all stdouts verified identical across Eris, C, and Rust).
+
+**`hello` binary size**: `102.8 KB` (**`90.2 KB` stripped** — `< 100 KB` target met; vs C `15.6 KB`, Rust `4,387.1 KB` — **48.6× smaller than Rust**).
+
+| Benchmark | ErisScript v1.2.0 | C (`clang-18 -O2`) | Rust (`rustc -O`) | Node.js | Python | Eris / C | Eris / Rust | Output |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| fib(38) | **0.1799** | 0.1790 | 0.1635 | 0.9650 | - | 1.005× | 1.101× | `39088169` |
+| sieve 10⁷ | **0.0722** | 0.0628 | 0.0676 | 0.2113 | - | 1.150× | 1.068× | `664579` |
+| intloop 10⁸ | **0.6067** | 0.6106 | 0.6107 | 2.0936 | - | **0.994×** | **0.993×** | `681967468` |
+| strings | **0.0064** | 0.0058 | 0.0063 | 0.0925 | 8.8480 | 1.102× | 1.017× | `800000 / 50001 / true` |
+| structs | **0.0092** | 0.0063 | 0.0090 | 0.1121 | 2.6885 | 1.469× | 1.026× | `8750060` |
+| hello | **0.0027** | 0.0025 | 0.0029 | 0.0604 | 0.0258 | 1.090× | **0.957×** | `hello` |
+
+### Phase 1–4 Microbenchmark Highlights
+
+- **Rule E non-escaping class stack allocation** (10M `new Point()`): `493.67 ms` → **`2.12 ms`** (**232.9× faster**, matching value `struct` at `2.09 ms`)
+- **SSO short strings** (2M short-string allocations): **`57 ms`** (immortal `""` & ASCII 1-char strings, thread-local 96-byte pool for `cap <= 31`)
+- **Incremental Bacon-Rajan cycle GC**: **100% cyclic graph reclamation** with bounded max step latency **`<= 1 ms`**
+- **Parallel C-header preprocessing** (`selfhost/cli_main.ers` check): `55.44s` → **`53.12s`** (`-2.32s`)
+
 ## Linux x64 — v1.1.0 Self-Hosted Benchmarks (2026-12-29)
 
 Measured on Linux x64 (Ubuntu 24.04 VM) with the self-hosted `eris 1.1.0` compiler (`--release`, `ERIS_NO_CACHE=1`, interleaved warmup + median of 9 runs / 15 runs for `strings`, `structs`, `hello`; Node.js median of 3 / 5 for `hello`; Python 1 run / 5 for `hello`). Key optimizations in v1.1.0: `mainOnlyGlobals` stack promotion, immortal RC branch skipping, `LINK_INTERNAL` on non-native functions, `FLAG_LAZY_SPLIT` zero-copy split views with batched/direct join & release, `eris_array_push_repeat_byte` bulk fill loop idiom, 8-byte SWAR ASCII `len_chars`, and `4×` large array growth.

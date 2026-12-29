@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to attach macOS assets to (e.g. v1.1.0)"
+        description: "Release tag to attach macOS assets to (e.g. v1.2.0)"
         required: false
         type: string
 
@@ -20,7 +20,7 @@ jobs:
       matrix:
         include:
           - name: macos-arm64
-            os: macos-latest
+            os: macos-14
             target: aarch64-apple-darwin
           - name: macos-x64
             os: macos-15-intel
@@ -41,16 +41,18 @@ jobs:
           CLANG="$LLVM_PREFIX/bin/clang" AR="$LLVM_PREFIX/bin/llvm-ar" \
             bash ./selfhost/runtime/wasm/build_wasm.sh "dist/lib/liberis_rt_wasm.a"
 
-      - name: Download ErisScript bootstrap (v1.0.0)
+      - name: Download ErisScript bootstrap (v1.1.0 with v1.0.0 fallback)
         run: |
           mkdir -p .bootstrap dist/bin
-          curl -fSL "https://github.com/${{ github.repository }}/releases/download/v1.0.0/erisscript-${{ matrix.name }}.tar.gz" -o .bootstrap/eris.tar.gz
+          curl -fSL "https://github.com/${{ github.repository }}/releases/download/v1.1.0/erisscript-${{ matrix.name }}.tar.gz" -o .bootstrap/eris.tar.gz \
+            || curl -fSL "https://github.com/${{ github.repository }}/releases/download/v1.0.0/erisscript-${{ matrix.name }}.tar.gz" -o .bootstrap/eris.tar.gz
           tar -xzf .bootstrap/eris.tar.gz -C .bootstrap
           chmod +x ".bootstrap/erisscript-${{ matrix.name }}/bin/eris"
 
       - name: Build ErisScript compiler (macOS, zero-Rust self-host)
         env:
           ERIS_RUNTIME: ${{ github.workspace }}/dist/lib/liberis_rt_self.a
+          ERIS_STD_DIR: ${{ github.workspace }}/std
         run: |
           LLVM_PREFIX="$(brew --prefix llvm@18)"
           mkdir -p .bootstrap/shim
@@ -58,6 +60,7 @@ jobs:
           chmod +x .bootstrap/shim/cc
           export PATH="$PWD/.bootstrap/shim:$PATH"
           export DYLD_LIBRARY_PATH="$LLVM_PREFIX/lib"
+          export ERIS_STD_DIR="${{ github.workspace }}/std"
           export ERIS_C_INCLUDE="${{ github.workspace }}/selfhost:$LLVM_PREFIX/include:$(xcrun --show-sdk-path)/usr/include"
           "./.bootstrap/erisscript-${{ matrix.name }}/bin/eris" build selfhost/cli_main.ers --release --emit-ir > dist/cli_main.ll
           "$LLVM_PREFIX/bin/clang" -O3 -Wno-override-module -c dist/cli_main.ll -o dist/cli_main.o

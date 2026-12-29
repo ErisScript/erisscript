@@ -4,7 +4,7 @@
 
 **JavaScript の構文のまま、ネイティブへ。**
 
-静的型付け・AOT コンパイル・完全セルフホスト（v1.1.0 リリース / All-in-One パッケージ / 脱 Rust）
+静的型付け・AOT コンパイル・完全セルフホスト（v1.2.0 リリース / All-in-One パッケージ / 脱 Rust）
 
 [English](readme_en.md) | 日本語
 
@@ -45,7 +45,7 @@ console.log(square(12)); // 144
 
 ## インストール
 
-[GitHub Releases](https://github.com/sofia-gros/erisscript/releases/tag/v1.1.0) から各 OS 向け All-in-One パッケージを取得できます。
+[GitHub Releases](https://github.com/sofia-gros/erisscript/releases/tag/v1.2.0) から各 OS 向け All-in-One パッケージを取得できます。
 
 - **Windows (x64)**: `erisscript-windows-x64-setup.exe` を実行（管理者権限不要、`%LOCALAPPDATA%\ErisScript` にインストールしユーザー `PATH` を自動設定）
 - **Linux (x64)** / **macOS (arm64, x64)**: 配布アーカイブを展開し、`./install.sh` を実行（macOS ビルドはランナー混雑の影響を分離するため独立ワークフローで公開）
@@ -351,6 +351,12 @@ greeter = { version = "0.1.0", path = "../greeter" }
 | [std/README_ja.md](std/README_ja.md) / [std/README.md](std/README.md) | 標準ライブラリ（`std:*`）・組み込みグローバル・内部ネイティブバインディング仕様 |
 | [docs/build-and-packages_ja.md](docs/build-and-packages_ja.md) / [docs/build-and-packages.md](docs/build-and-packages.md) | ビルドモード・リンカ・クロスコンパイル・パッケージ管理・キャッシュ |
 | `examples/` | `libc_demo.ers` / `sdl_window.ers` / `jsx_wgpu_style.ers` / `wgpu_gui_jsx.ers` / `wasm_browser/` / `wasm_import_demo.ers` / `export/` / `pkg-demo/` |
+
+## v1.2.0 の主な新機能
+
+- **最適化 & ランタイム強化（Phase 1 & 4）**: 自動借用推論（Rule D）・非エスケープクラスのスタック割り当て（Rule E、`new Point()` **232.9× 高速化**）・LLVM `noalias` 戻り値属性・SSO 短文字列最適化（2M 生成 `57 ms`）・インクリメンタル循環参照回収（Bacon-Rajan、最大遅延 `<= 1 ms`）・並列 C ヘッダ前処理。`hello` バイナリは **stripped `90.2 KB`**（`< 100 KB` 達成、Rust 比 **約 1/48**）
+- **標準ライブラリ大幅拡充（Phase 2）**: `std:bytes` / `std:crypto` / `std:sync`（独自構文なし） / `std:ui`（外部レンダラ非依存 `Signal` & JSX `UiNode`） / `std:wasm`（fuel 制限・メモリ上限・文字列マーシャリング） / `std:net`（POSIX + Win32） / `std:http` / `std:sqlite` を追加。ジェネリッククラスのレイアウト・コンストラクタ単相化も修正
+- **開発体験 & エディタ拡張（Phase 3）**: `eris fmt`・`eris lsp`（LSP 3.17 stdio）・VS Code 拡張（`editors/vscode/`）・ErisScript 製 Wasm による Zed 拡張（`editors/zed/`）、複数モジュールからの `c:` ヘッダ再マージ・Wasm トップレベル関数エクスポートに対応
 
 ## v1.1.0 の主な新機能
 
