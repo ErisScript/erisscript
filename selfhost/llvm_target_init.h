@@ -13,6 +13,9 @@ void LLVMInitializeX86TargetInfo(void);
 void LLVMInitializeX86Target(void);
 void LLVMInitializeX86TargetMC(void);
 void LLVMInitializeX86AsmPrinter(void);
+#include <stddef.h>
+void *malloc(size_t size);
+void free(void *ptr);
 
 #ifdef __cplusplus
 }
