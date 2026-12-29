@@ -7,8 +7,41 @@ import { env, pid, spawnSync } from "std:process";
 import { platform, tmpDir } from "std:os";
 import { join } from "std:path";
 import { now } from "std:time";
+import { rtParallelPreprocess } from "./runtime/std_glue.ers";
 
 let gCheaderSeq: int = 0;
+const gPreprocessCache = new Map<string, string>();
+
+export function prefetchCHeaders(headers: string[]): void {
+  if (env("ERIS_NO_PARALLEL") === "1" || headers.length < 2) {
+    return;
+  }
+  const missing: string[] = [];
+  for (let i = 0; i < headers.length; i++) {
+    const h = headers[i];
+    if (gPreprocessCache.get(h) === null) {
+      let dup = false;
+      for (let j = 0; j < missing.length; j++) {
+        if (missing[j] === h) { dup = true; break; }
+      }
+      if (!dup) { missing.push(h); }
+    }
+  }
+  if (missing.length < 2) {
+    return;
+  }
+  const incRaw = env("ERIS_C_INCLUDE");
+  const incEnv = incRaw !== null ? incRaw : "";
+  const results = rtParallelPreprocess(missing, incEnv);
+  if (results === null || results.length !== missing.length * 2) {
+    return;
+  }
+  for (let i = 0; i < missing.length; i++) {
+    if (results[i * 2] === "OK") {
+      gPreprocessCache.set(missing[i], results[i * 2 + 1]);
+    }
+  }
+}
 
 function isIdentStart(ch: string): bool {
   return (ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z") || ch === "_";
@@ -228,26 +261,34 @@ function splitTypeAndName(decl: string): [string, string]? {
 }
 
 export function generateCHeaderSource(header: string, wantedNames: string[]): [string?, string?] {
-  const isWin = platform() === "win32";
-  const sep = isWin ? ";" : ":";
-  const cc = isWin ? "clang" : "cc";
-  const ccArgs: string[] = ["-E", "-P", "-x", "c"];
-  const incEnv = env("ERIS_C_INCLUDE");
-  if (incEnv !== null && incEnv.length > 0) {
-    for (const d of incEnv.split(sep)) {
-      if (d.length > 0) {
-        ccArgs.push("-I");
-        ccArgs.push(d);
+  const cached = gPreprocessCache.get(header);
+  let stdoutText = "";
+  if (cached !== null) {
+    stdoutText = cached;
+  } else {
+    const isWin = platform() === "win32";
+    const sep = isWin ? ";" : ":";
+    const cc = isWin ? "clang" : "cc";
+    const ccArgs: string[] = ["-E", "-P", "-x", "c"];
+    const incEnv = env("ERIS_C_INCLUDE");
+    if (incEnv !== null && incEnv.length > 0) {
+      for (const d of incEnv.split(sep)) {
+        if (d.length > 0) {
+          ccArgs.push("-I");
+          ccArgs.push(d);
+        }
       }
     }
-  }
-  const tmpFile = join(tmpDir(), `eris_cheader_in_${pid()}_${now()}_${gCheaderSeq++}.c`);
-  writeFileSync(tmpFile, `#include <${header}>\n`);
-  ccArgs.push(tmpFile);
-  const res = spawnSync(cc, ccArgs);
-  try { removeSync(tmpFile); } catch (e) {}
-  if (res.status !== 0) {
-    return [null, `failed to preprocess C header '${header}': ${res.stderr.trim()}`];
+    const tmpFile = join(tmpDir(), `eris_cheader_in_${pid()}_${now()}_${gCheaderSeq++}.c`);
+    writeFileSync(tmpFile, `#include <${header}>\n`);
+    ccArgs.push(tmpFile);
+    const res = spawnSync(cc, ccArgs);
+    try { removeSync(tmpFile); } catch (e) {}
+    if (res.status !== 0) {
+      return [null, `failed to preprocess C header '${header}': ${res.stderr.trim()}`];
+    }
+    stdoutText = res.stdout;
+    gPreprocessCache.set(header, stdoutText);
   }
   const wanted = new Map<string, bool>();
   for (const w of wantedNames) { wanted.set(w, true); }
@@ -259,7 +300,7 @@ export function generateCHeaderSource(header: string, wantedNames: string[]): [s
   const seenFns = new Map<string, bool>();
   // Drop `#pragma ...` / preprocessor lines left by clang -E -P on MSVC headers
   const cleanLines: string[] = [];
-  for (const rawLine of res.stdout.replaceAll("\r", "").split("\n")) {
+  for (const rawLine of stdoutText.replaceAll("\r", "").split("\n")) {
     const tr = rawLine.trim();
     if (!tr.startsWith("#")) {
       cleanLines.push(rawLine);

@@ -5,6 +5,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include "rt_os.h"
+#include "sync_shim.h"
 
 extern void *eris_str_new(const uint8_t *ptr, int64_t len);
 extern void *eris_array_new(int64_t esize, int64_t ekind);
@@ -1279,4 +1281,259 @@ int32_t eris_os_random_bytes_c(uint8_t *out, int64_t len) {
     return 0;
 }
 #endif
+/* ---- Phase 4: Parallel C header preprocessing ---- */
+typedef struct PreprocCtx {
+    void *mu;
+    int64_t next_idx;
+    int64_t count;
+    char **headers;
+    const char *inc_env;
+    char *tmp_dir;
+    int32_t pid_val;
+    int64_t ts_val;
+    char **out_bufs;
+    size_t *out_lens;
+    int *out_ok;
+} PreprocCtx;
+
+static int pp_append_nul(uint8_t **buf, size_t *len, size_t *cap, const char *s) {
+    size_t sl = strlen(s) + 1;
+    if (*len + sl > *cap) {
+        size_t ncap = *cap < 256 ? 256 : *cap;
+        while (ncap < *len + sl) ncap *= 2;
+        uint8_t *nb = (uint8_t *)realloc(*buf, ncap);
+        if (!nb) return 0;
+        *buf = nb;
+        *cap = ncap;
+    }
+    memcpy(*buf + *len, s, sl);
+    *len += sl;
+    return 1;
+}
+
+static char *pp_pick_tmpdir(void) {
+    const char *t = getenv("TMPDIR");
+    if (!t || !t[0]) t = getenv("TEMP");
+    if (!t || !t[0]) t = getenv("TMP");
+    if (!t || !t[0]) {
+#ifdef _WIN32
+        t = ".";
+#else
+        t = "/tmp";
+#endif
+    }
+    size_t n = strlen(t);
+    char *out = (char *)malloc(n + 1);
+    if (!out) return NULL;
+    memcpy(out, t, n + 1);
+    return out;
+}
+
+static void *pp_worker(void *arg) {
+    PreprocCtx *ctx = (PreprocCtx *)arg;
+#ifdef _WIN32
+    const char *cc = "clang";
+    const char sep = ';';
+    const char dir_sep = '\\';
+#else
+    const char *cc = "cc";
+    const char sep = ':';
+    const char dir_sep = '/';
+#endif
+    for (;;) {
+        eris_rt_mutex_lock(ctx->mu);
+        int64_t idx = ctx->next_idx;
+        if (idx >= ctx->count) {
+            eris_rt_mutex_unlock(ctx->mu);
+            break;
+        }
+        ctx->next_idx = idx + 1;
+        eris_rt_mutex_unlock(ctx->mu);
+
+        const char *hdr = ctx->headers[idx];
+        char tmp_path[1024];
+        snprintf(tmp_path, sizeof(tmp_path), "%s%ceris_pp_%d_%lld_%lld.c",
+                 ctx->tmp_dir, dir_sep, (int)ctx->pid_val,
+                 (long long)ctx->ts_val, (long long)idx);
+        FILE *fp = fopen(tmp_path, "wb");
+        if (!fp) {
+            const char *msg = "failed to create temp header file";
+            size_t ml = strlen(msg);
+            char *eb = (char *)malloc(ml + 1);
+            if (eb) { memcpy(eb, msg, ml + 1); }
+            ctx->out_bufs[idx] = eb;
+            ctx->out_lens[idx] = ml;
+            ctx->out_ok[idx] = 0;
+            continue;
+        }
+        fprintf(fp, "#include <%s>\n", hdr);
+        fclose(fp);
+
+        uint8_t *argv_buf = NULL;
+        size_t argv_len = 0, argv_cap = 0;
+        int ok_build = pp_append_nul(&argv_buf, &argv_len, &argv_cap, "-E") &&
+                       pp_append_nul(&argv_buf, &argv_len, &argv_cap, "-P") &&
+                       pp_append_nul(&argv_buf, &argv_len, &argv_cap, "-x") &&
+                       pp_append_nul(&argv_buf, &argv_len, &argv_cap, "c");
+        if (ok_build && ctx->inc_env && ctx->inc_env[0]) {
+            const char *p = ctx->inc_env;
+            while (*p && ok_build) {
+                const char *q = strchr(p, sep);
+                size_t dlen = q ? (size_t)(q - p) : strlen(p);
+                if (dlen > 0) {
+                    char *dir = (char *)malloc(dlen + 1);
+                    if (!dir) { ok_build = 0; break; }
+                    memcpy(dir, p, dlen);
+                    dir[dlen] = '\0';
+                    ok_build = pp_append_nul(&argv_buf, &argv_len, &argv_cap, "-I") &&
+                               pp_append_nul(&argv_buf, &argv_len, &argv_cap, dir);
+                    free(dir);
+                }
+                if (!q) break;
+                p = q + 1;
+            }
+        }
+        if (ok_build) {
+            ok_build = pp_append_nul(&argv_buf, &argv_len, &argv_cap, tmp_path);
+        }
+        if (!ok_build) {
+            free(argv_buf);
+            remove(tmp_path);
+            ctx->out_bufs[idx] = NULL;
+            ctx->out_lens[idx] = 0;
+            ctx->out_ok[idx] = 0;
+            continue;
+        }
+        char *stdout_s = eris_os_process_spawn_sync_c(
+            cc, argv_buf, (int64_t)argv_len, NULL, NULL, 0, 0
+        );
+        int32_t rc = eris_os_process_last_exit_c();
+        char *stderr_s = eris_os_process_last_stderr_c();
+        free(argv_buf);
+        remove(tmp_path);
+        if (rc == 0 && stdout_s) {
+            ctx->out_bufs[idx] = stdout_s;
+            ctx->out_lens[idx] = strlen(stdout_s);
+            ctx->out_ok[idx] = 1;
+            free(stderr_s);
+        } else {
+            free(stdout_s);
+            ctx->out_bufs[idx] = stderr_s;
+            ctx->out_lens[idx] = stderr_s ? strlen(stderr_s) : 0;
+            ctx->out_ok[idx] = 0;
+        }
+    }
+    return NULL;
+}
+
+char *eris_os_parallel_preprocess_c(const uint8_t *headers_packed, int64_t headers_len, const char *inc_env) {
+    if (!headers_packed || headers_len <= 0) return NULL;
+    int64_t count = 0;
+    int64_t start = 0;
+    for (int64_t i = 0; i < headers_len; i++) {
+        if (headers_packed[i] == 0) {
+            if (i > start) count++;
+            start = i + 1;
+        }
+    }
+    if (start < headers_len) count++;
+    if (count <= 0) return NULL;
+
+    char **headers = (char **)calloc((size_t)count, sizeof(char *));
+    char **out_bufs = (char **)calloc((size_t)count, sizeof(char *));
+    size_t *out_lens = (size_t *)calloc((size_t)count, sizeof(size_t));
+    int *out_ok = (int *)calloc((size_t)count, sizeof(int));
+    char *tmp_dir = pp_pick_tmpdir();
+    if (!headers || !out_bufs || !out_lens || !out_ok || !tmp_dir) {
+        free(headers); free(out_bufs); free(out_lens); free(out_ok); free(tmp_dir);
+        return NULL;
+    }
+
+    int64_t hi = 0;
+    start = 0;
+    for (int64_t i = 0; i <= headers_len; i++) {
+        if (i == headers_len || headers_packed[i] == 0) {
+            if (i > start && hi < count) {
+                size_t hl = (size_t)(i - start);
+                headers[hi] = (char *)malloc(hl + 1);
+                if (headers[hi]) {
+                    memcpy(headers[hi], headers_packed + start, hl);
+                    headers[hi][hl] = '\0';
+                }
+                hi++;
+            }
+            start = i + 1;
+        }
+    }
+
+    PreprocCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.mu = eris_rt_mutex_new();
+    ctx.next_idx = 0;
+    ctx.count = hi;
+    ctx.headers = headers;
+    ctx.inc_env = inc_env;
+    ctx.tmp_dir = tmp_dir;
+    ctx.pid_val = eris_os_pid_c();
+    ctx.ts_val = eris_os_time_now_ms_c();
+    ctx.out_bufs = out_bufs;
+    ctx.out_lens = out_lens;
+    ctx.out_ok = out_ok;
+
+    int64_t ncpu = eris_os_cpus_c();
+    if (ncpu < 1) ncpu = 1;
+    if (ncpu > 8) ncpu = 8;
+    int64_t nthreads = hi < ncpu ? hi : ncpu;
+
+    if (nthreads <= 1) {
+        pp_worker(&ctx);
+    } else {
+        void *threads[8];
+        int spawned = 0;
+        for (int64_t t = 0; t < nthreads; t++) {
+            threads[t] = eris_rt_thread_spawn((void *)(uintptr_t)pp_worker, &ctx);
+            if (threads[t]) spawned++;
+        }
+        if (spawned == 0) {
+            pp_worker(&ctx);
+        } else {
+            for (int64_t t = 0; t < nthreads; t++) {
+                if (threads[t]) eris_rt_thread_join(threads[t]);
+            }
+        }
+    }
+
+    size_t total = 1;
+    for (int64_t i = 0; i < hi; i++) {
+        total += 64 + out_lens[i];
+    }
+    char *packed = (char *)malloc(total);
+    if (packed) {
+        size_t pos = 0;
+        for (int64_t i = 0; i < hi; i++) {
+            int hdr_n = snprintf(packed + pos, total - pos, "%s\n%llu\n",
+                                 out_ok[i] ? "OK" : "ERR",
+                                 (unsigned long long)out_lens[i]);
+            if (hdr_n > 0) pos += (size_t)hdr_n;
+            if (out_lens[i] > 0 && out_bufs[i]) {
+                memcpy(packed + pos, out_bufs[i], out_lens[i]);
+                pos += out_lens[i];
+            }
+        }
+        packed[pos] = '\0';
+    }
+
+    eris_rt_mutex_free(ctx.mu);
+    for (int64_t i = 0; i < hi; i++) {
+        free(headers[i]);
+        free(out_bufs[i]);
+    }
+    free(headers);
+    free(out_bufs);
+    free(out_lens);
+    free(out_ok);
+    free(tmp_dir);
+    return packed;
+}
+
 void eris_os_free_c(void *p) { free(p); }

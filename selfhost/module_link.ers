@@ -5,7 +5,7 @@
 
 import { readFileSync, existsSync } from "std:fs";
 import { dirname, join, normalize } from "std:path";
-import { generateCHeaderSource } from "./cheader.ers";
+import { generateCHeaderSource, prefetchCHeaders } from "./cheader.ers";
 import { generateWasmImportSource } from "./wasm_import.ers";
 import { Span } from "./diag.ers";
 import {
@@ -812,6 +812,15 @@ class ModuleLoader {
     this.byPath.set(key, idx);
 
     const dir = dirname(path);
+    const cHeaders: string[] = [];
+    for (const imp of prog.imports) {
+      if (imp.source.startsWith("c:")) {
+        cHeaders.push(imp.source.slice(2));
+      }
+    }
+    if (cHeaders.length >= 2) {
+      prefetchCHeaders(cHeaders);
+    }
     for (const imp of prog.imports) {
       const spec = imp.source;
       let depIdx = -1;

@@ -31,6 +31,7 @@ import {
   eris_os_process_spawn_sync_c,
   eris_os_process_last_exit_c,
   eris_os_process_last_stderr_c,
+  eris_os_parallel_preprocess_c,
   eris_os_free_c,
 } from "c:runtime/rt_os.h";
 import { toCString, fromCString } from "std:c";
@@ -316,4 +317,42 @@ export function rtProcessSpawnSync(
   }
   if (!ok) return null;
   return [exitCode.toString(), outStr, errStr];
+}
+
+export function rtParallelPreprocess(headers: string[], incEnv: string): string[]? {
+  if (headers.length === 0) return [];
+  const packed = packNulStrings(headers);
+  const cInc = toCString(incEnv);
+  let raw: string? = null;
+  unsafe {
+    const hp: ptr<uint8> = packed.length > 0 ? &packed[0] : null;
+    const p = eris_os_parallel_preprocess_c(hp, packed.length, cInc.ptr);
+    if (p !== null) {
+      raw = fromCString(p);
+      eris_os_free_c(p);
+    }
+  }
+  if (raw === null) return null;
+  const s: string = raw;
+  const out: string[] = [];
+  let pos = 0;
+  for (let i = 0; i < headers.length; i++) {
+    const nl1 = s.slice(pos, s.length).indexOf("\n");
+    if (nl1 < 0) return null;
+    const status = s.slice(pos, pos + nl1);
+    pos = pos + nl1 + 1;
+    const nl2 = s.slice(pos, s.length).indexOf("\n");
+    if (nl2 < 0) return null;
+    const lenStr = s.slice(pos, pos + nl2);
+    pos = pos + nl2 + 1;
+    const parsedLen = parseInt(lenStr);
+    if (parsedLen === null) return null;
+    const pLen: int = parsedLen;
+    if (pLen < 0 || pos + pLen > s.length) return null;
+    const payload = s.slice(pos, pos + pLen);
+    pos = pos + pLen;
+    out.push(status);
+    out.push(payload);
+  }
+  return out;
 }

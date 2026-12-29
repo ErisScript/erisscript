@@ -299,14 +299,63 @@ double eris_math_min(double a, double b) { return a < b ? a : b; }
 double eris_math_max(double a, double b) { return a > b ? a : b; }
 double eris_math_sign(double x) { return isnan(x) ? x : (x > 0.0 ? 1.0 : (x < 0.0 ? -1.0 : x)); }
 
+/* Object layout constants (exact 48-byte header ABI matching selfhost/runtime/layout.ers). */
+#define OFF_RC           0
+#define OFF_TAG          8
+#define OFF_GC_ROOT_SLOT 16
+#define OFF_GC_TRIAL_RC  24
+#define OFF_GC_WORK_SLOT 32
+#define OFF_SLAB_OWNER   32
+#define OFF_FLAGS        40
+
+#define TAG_STRING  1
+#define TAG_ARRAY   2
+#define TAG_ERROR   3
+#define TAG_STRUCT  4
+#define TAG_MAP     5
+#define TAG_SET     6
+#define TAG_IFACE   7
+#define TAG_UNION   8
+#define TAG_CELL    9
+#define TAG_JSON    10
+#define TAG_PROMISE 11
+#define TAG_CHANNEL 12
+#define TAG_SLAB    13
+
+#define FLAG_SHARED      2ULL
+#define FLAG_SLAB_CHILD  4ULL
+#define FLAG_LAZY_SPLIT  8ULL
+#define FLAG_SSO_SLOT    16ULL
+#define FLAG_GC_BUFFERED 32ULL
+#define FLAG_GC_PURPLE   64ULL
+#define FLAG_GC_GRAY     128ULL
+#define FLAG_GC_WHITE    256ULL
+#define FLAG_GC_IN_WORK  512ULL
+
+#if defined(_MSC_VER)
+#define ERIS_ABI_TLS __declspec(thread)
+#else
+#define ERIS_ABI_TLS _Thread_local
+#endif
+
+static volatile int32_t g_cc_phase = 0;
+static void cc_on_retain(void *obj);
+
 void eris_retain(void *obj) {
     if (!obj) return;
+    int64_t flags = 0;
+    if (g_cc_phase != 0) {
+        memcpy(&flags, (const uint8_t *)obj + OFF_FLAGS, sizeof(flags));
+        if ((flags & (int64_t)FLAG_GC_IN_WORK) != 0) {
+            cc_on_retain(obj);
+        }
+    }
     eris_rt_rc_inc(obj);
 }
 
 void eris_mark_shared(void *obj) {
     if (!obj) return;
-    eris_rt_flags_or((uint8_t *)obj + 40, 2ULL);
+    eris_rt_flags_or((uint8_t *)obj + OFF_FLAGS, FLAG_SHARED);
 }
 
 /* =====================================================================
@@ -316,17 +365,9 @@ void eris_mark_shared(void *obj) {
 #include <ctype.h>
 #include <errno.h>
 #include <setjmp.h>
-
-#define OFF_RC     0
-#define OFF_TAG    8
-#define OFF_FLAGS  40
-#define TAG_STRING 1
-#define TAG_ARRAY  2
-#define TAG_ERROR  3
-#define TAG_STRUCT 4
-#define TAG_IFACE  7
-#define TAG_UNION  8
-#define TAG_CELL   9
+#ifndef _WIN32
+#include <pthread.h>
+#endif
 
 #define STR_LEN    48
 #define STR_CAP    56
@@ -377,16 +418,12 @@ static void *rt_alloc_obj(size_t total, int64_t tag) {
     return p;
 }
 
+void eris_release(void *obj);
 static void rt_release_map_or_set(void *obj);
 static void rt_release_json(void *obj);
 static void rt_release_promise(void *obj);
 static void rt_release_channel(void *obj);
 static int rt_is_heap_ek(uint64_t k);
-
-#define TAG_SLAB        13
-#define OFF_SLAB_OWNER  32
-#define FLAG_SLAB_CHILD 4ULL
-#define FLAG_LAZY_SPLIT 8ULL
 
 typedef struct ErisSplitView {
     uint8_t *buf;
@@ -398,16 +435,632 @@ typedef struct ErisSplitView {
 void eris_array_materialize(void *arr);
 void eris_array_push_repeat_byte(void *arr, int64_t count, uint8_t val);
 
+/* ---- Phase 4: Small String Optimization (SSO) ---- */
+#define SSO_MAX_CAP    31
+#define SSO_ALLOC_SIZE (STR_BYTES + 32)
+#define SSO_POOL_MAX   256
+
+static uint8_t g_empty_str[STR_BYTES + 1];
+static uint8_t g_ascii1_str[128][STR_BYTES + 2];
+
+static ERIS_ABI_TLS void *g_sso_free_head = NULL;
+static ERIS_ABI_TLS int32_t g_sso_free_count = 0;
+
+/* ---- Phase 4: Incremental Cycle Collector (bounded-step Bacon-Rajan) ---- */
+#define CC_IDLE       0
+#define CC_MARK_GRAY  1
+#define CC_SCAN       2
+#define CC_SCAN_BLACK 3
+#define CC_CLEAR      4
+#define CC_FREE       5
+
+#define CC_MAP_ENTRIES  48
+#define CC_MAP_LEN      56
+#define CC_MAP_KEY_KIND 88
+#define CC_MAP_KEY_SIZE 96
+#define CC_MAP_VAL_KIND 104
+#define CC_MAP_VAL_SIZE 112
+#define CC_EK_NULLABLE  256ULL
+
+static void *g_cc_mu = NULL;
+static void **g_cc_roots = NULL;
+static int64_t g_cc_roots_len = 0;
+static int64_t g_cc_roots_cap = 0;
+
+static void **g_cc_visited = NULL;
+static int64_t g_cc_visited_len = 0;
+static int64_t g_cc_visited_cap = 0;
+
+static void **g_cc_gray_q = NULL;
+static int64_t g_cc_gray_head = 0;
+static int64_t g_cc_gray_len = 0;
+static int64_t g_cc_gray_cap = 0;
+
+static void **g_cc_black_q = NULL;
+static int64_t g_cc_black_head = 0;
+static int64_t g_cc_black_len = 0;
+static int64_t g_cc_black_cap = 0;
+
+static int64_t g_cc_scan_idx = 0;
+static int64_t g_cc_collect_idx = 0;
+static int32_t g_cc_abort = 0;
+static ERIS_ABI_TLS int32_t g_cc_in_step = 0;
+
+static void rt_once_init_impl(void) {
+    memset(g_empty_str, 0, sizeof(g_empty_str));
+    wr_i64(g_empty_str, OFF_RC, -1);
+    wr_i64(g_empty_str, OFF_TAG, TAG_STRING);
+    wr_i64(g_empty_str, STR_LEN, 0);
+    wr_i64(g_empty_str, STR_CAP, 0);
+    for (int i = 0; i < 128; i++) {
+        memset(g_ascii1_str[i], 0, sizeof(g_ascii1_str[i]));
+        wr_i64(g_ascii1_str[i], OFF_RC, -1);
+        wr_i64(g_ascii1_str[i], OFF_TAG, TAG_STRING);
+        wr_i64(g_ascii1_str[i], STR_LEN, 1);
+        wr_i64(g_ascii1_str[i], STR_CAP, 1);
+        g_ascii1_str[i][STR_BYTES] = (uint8_t)i;
+        g_ascii1_str[i][STR_BYTES + 1] = 0;
+    }
+    g_cc_mu = eris_rt_mutex_new();
+}
+
+#ifdef _WIN32
+static INIT_ONCE g_rt_once = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK rt_once_win_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once; (void)param; (void)ctx;
+    rt_once_init_impl();
+    return TRUE;
+}
+static inline void rt_ensure_init(void) {
+    InitOnceExecuteOnce(&g_rt_once, rt_once_win_cb, NULL, NULL);
+}
+#else
+static pthread_once_t g_rt_once = PTHREAD_ONCE_INIT;
+static inline void rt_ensure_init(void) {
+    pthread_once(&g_rt_once, rt_once_init_impl);
+}
+#endif
+
+static int cc_vec_push(void ***arr, int64_t *len, int64_t *cap, void *val) {
+    if (*len >= *cap) {
+        int64_t ncap = *cap < 64 ? 64 : (*cap * 2);
+        void **nb = (void **)realloc(*arr, (size_t)ncap * sizeof(void *));
+        if (!nb) return 0;
+        *arr = nb;
+        *cap = ncap;
+    }
+    (*arr)[(*len)++] = val;
+    return 1;
+}
+
+static int rt_obj_is_cycle_candidate(void *obj) {
+    if (!obj) return 0;
+    int64_t flags = rd_i64(obj, OFF_FLAGS);
+    if ((flags & (int64_t)(FLAG_SLAB_CHILD | FLAG_SSO_SLOT)) != 0) return 0;
+    int64_t tag = rd_i64(obj, OFF_TAG);
+    if (tag == TAG_STRUCT) {
+        void *desc = rd_ptr(obj, STRUCT_DESC);
+        return desc != NULL && rd_i64(desc, 16) > 0;
+    }
+    if (tag == TAG_ARRAY) {
+        if ((flags & (int64_t)FLAG_LAZY_SPLIT) != 0) return 0;
+        uint64_t ek = (uint64_t)rd_i64(obj, ARR_EKIND);
+        return ek == EK_HEAP_PTR || rt_is_heap_ek(ek);
+    }
+    if (tag == TAG_MAP || tag == TAG_SET || tag == TAG_CELL) {
+        return 1;
+    }
+    return 0;
+}
+
+typedef void (*CcVisitFn)(void *child, void *ctx);
+
+static void rt_visit_children(void *obj, CcVisitFn cb, void *ctx) {
+    int64_t tag = rd_i64(obj, OFF_TAG);
+    if (tag == TAG_STRUCT) {
+        void *desc = rd_ptr(obj, STRUCT_DESC);
+        if (desc) {
+            int64_t n = rd_i64(desc, 16);
+            for (int64_t i = 0; i < n; i++) {
+                int64_t off = rd_i64(desc, 24 + (size_t)i * 8);
+                void *c = rd_ptr(obj, (size_t)off);
+                if (c) cb(c, ctx);
+            }
+        }
+    } else if (tag == TAG_ARRAY) {
+        if ((rd_i64(obj, OFF_FLAGS) & (int64_t)FLAG_LAZY_SPLIT) != 0) return;
+        void *data = rd_ptr(obj, ARR_DATA);
+        int64_t len = rd_i64(obj, ARR_LEN);
+        uint64_t ek = (uint64_t)rd_i64(obj, ARR_EKIND);
+        int64_t esize = rd_i64(obj, ARR_ESIZE);
+        if (!data || len <= 0) return;
+        if (ek == EK_HEAP_PTR) {
+            void **slots = (void **)data;
+            for (int64_t i = 0; i < len; i++) {
+                if (slots[i]) cb(slots[i], ctx);
+            }
+        } else if (rt_is_heap_ek(ek)) {
+            const uint8_t *bytes = (const uint8_t *)data;
+            size_t stride = esize > 0 ? (size_t)esize : ((ek & CC_EK_NULLABLE) ? 16U : 8U);
+            if (ek & CC_EK_NULLABLE) {
+                for (int64_t i = 0; i < len; i++) {
+                    const uint8_t *slot = bytes + (size_t)i * stride;
+                    if (slot[0] != 0) {
+                        void *c = NULL;
+                        memcpy(&c, slot + 8, sizeof(c));
+                        if (c) cb(c, ctx);
+                    }
+                }
+            } else {
+                for (int64_t i = 0; i < len; i++) {
+                    const uint8_t *slot = bytes + (size_t)i * stride;
+                    void *c = NULL;
+                    memcpy(&c, slot, sizeof(c));
+                    if (c) cb(c, ctx);
+                }
+            }
+        }
+    } else if (tag == TAG_MAP || tag == TAG_SET) {
+        uint8_t *entries = (uint8_t *)rd_ptr(obj, CC_MAP_ENTRIES);
+        if (!entries) return;
+        int64_t len = rd_i64(obj, CC_MAP_LEN);
+        uint64_t kk = (uint64_t)rd_i64(obj, CC_MAP_KEY_KIND);
+        uint64_t ks = (uint64_t)rd_i64(obj, CC_MAP_KEY_SIZE);
+        uint64_t vk = (uint64_t)rd_i64(obj, CC_MAP_VAL_KIND);
+        uint64_t vs = (uint64_t)rd_i64(obj, CC_MAP_VAL_SIZE);
+        uint64_t stride = ks + vs;
+        int vk_k = rt_is_heap_ek(kk) && ks > 0;
+        int vk_v = (tag == TAG_MAP) && rt_is_heap_ek(vk) && vs > 0;
+        if (len > 0 && (vk_k || vk_v)) {
+            for (int64_t i = 0; i < len; i++) {
+                const uint8_t *slot = entries + (size_t)i * stride;
+                if (vk_k) {
+                    void *c = NULL;
+                    if (kk & CC_EK_NULLABLE) {
+                        if (slot[0] != 0) memcpy(&c, slot + 8, sizeof(c));
+                    } else {
+                        memcpy(&c, slot, sizeof(c));
+                    }
+                    if (c) cb(c, ctx);
+                }
+                if (vk_v) {
+                    const uint8_t *vslot = slot + ks;
+                    void *c = NULL;
+                    if (vk & CC_EK_NULLABLE) {
+                        if (vslot[0] != 0) memcpy(&c, vslot + 8, sizeof(c));
+                    } else {
+                        memcpy(&c, vslot, sizeof(c));
+                    }
+                    if (c) cb(c, ctx);
+                }
+            }
+        }
+    } else if (tag == TAG_CELL) {
+        void *c = rd_ptr(obj, 48);
+        if (c) cb(c, ctx);
+    }
+}
+
+static void cc_on_retain(void *obj) {
+    if (g_cc_in_step) return;
+    rt_ensure_init();
+    eris_rt_mutex_lock(g_cc_mu);
+    int64_t flags = rd_i64(obj, OFF_FLAGS);
+    if ((flags & (int64_t)FLAG_GC_IN_WORK) != 0) {
+        wr_i64(obj, OFF_FLAGS, flags & ~(int64_t)FLAG_GC_WHITE);
+        g_cc_abort = 1;
+    }
+    eris_rt_mutex_unlock(g_cc_mu);
+}
+
+static void cc_mark_gray_child(void *c, void *ctx) {
+    (void)ctx;
+    int64_t rc = rd_i64(c, OFF_RC);
+    if (rc <= 0) return;
+    if (!rt_obj_is_cycle_candidate(c)) return;
+    int64_t cf = rd_i64(c, OFF_FLAGS);
+    if ((cf & (int64_t)FLAG_GC_IN_WORK) == 0) {
+        int64_t widx = g_cc_visited_len;
+        if (!cc_vec_push(&g_cc_visited, &g_cc_visited_len, &g_cc_visited_cap, c)) {
+            g_cc_abort = 1;
+            return;
+        }
+        if (!cc_vec_push(&g_cc_gray_q, &g_cc_gray_len, &g_cc_gray_cap, c)) {
+            g_cc_visited_len--;
+            g_cc_abort = 1;
+            return;
+        }
+        wr_i64(c, OFF_GC_WORK_SLOT, widx + 1);
+        wr_i64(c, OFF_GC_TRIAL_RC, rc);
+        wr_i64(c, OFF_FLAGS, (cf & ~(int64_t)FLAG_GC_WHITE) | (int64_t)(FLAG_GC_GRAY | FLAG_GC_IN_WORK));
+    }
+    wr_i64(c, OFF_GC_TRIAL_RC, rd_i64(c, OFF_GC_TRIAL_RC) - 1);
+}
+
+static void cc_scan_black_child(void *c, void *ctx) {
+    (void)ctx;
+    int64_t cf = rd_i64(c, OFF_FLAGS);
+    if ((cf & (int64_t)FLAG_GC_IN_WORK) == 0) return;
+    wr_i64(c, OFF_GC_TRIAL_RC, rd_i64(c, OFF_GC_TRIAL_RC) + 1);
+    if ((cf & (int64_t)FLAG_GC_WHITE) != 0) {
+        wr_i64(c, OFF_FLAGS, cf & ~(int64_t)(FLAG_GC_WHITE | FLAG_GC_GRAY));
+        cc_vec_push(&g_cc_black_q, &g_cc_black_len, &g_cc_black_cap, c);
+    }
+}
+
+static void cc_release_slot_if_external(void **slot_ptr) {
+    void *c = *slot_ptr;
+    if (!c) return;
+    int64_t cf = rd_i64(c, OFF_FLAGS);
+    *slot_ptr = NULL;
+    if ((cf & (int64_t)FLAG_GC_WHITE) == 0) {
+        eris_release(c);
+    }
+}
+
+static void rt_clear_white_children_and_release_external(void *obj) {
+    int64_t tag = rd_i64(obj, OFF_TAG);
+    if (tag == TAG_STRUCT) {
+        void *desc = rd_ptr(obj, STRUCT_DESC);
+        if (desc) {
+            int64_t n = rd_i64(desc, 16);
+            for (int64_t i = 0; i < n; i++) {
+                int64_t off = rd_i64(desc, 24 + (size_t)i * 8);
+                void *c = rd_ptr(obj, (size_t)off);
+                if (c) {
+                    wr_ptr(obj, (size_t)off, NULL);
+                    if ((rd_i64(c, OFF_FLAGS) & (int64_t)FLAG_GC_WHITE) == 0) {
+                        eris_release(c);
+                    }
+                }
+            }
+        }
+    } else if (tag == TAG_ARRAY) {
+        if ((rd_i64(obj, OFF_FLAGS) & (int64_t)FLAG_LAZY_SPLIT) != 0) return;
+        void *data = rd_ptr(obj, ARR_DATA);
+        int64_t len = rd_i64(obj, ARR_LEN);
+        uint64_t ek = (uint64_t)rd_i64(obj, ARR_EKIND);
+        int64_t esize = rd_i64(obj, ARR_ESIZE);
+        if (!data || len <= 0) return;
+        if (ek == EK_HEAP_PTR) {
+            void **slots = (void **)data;
+            for (int64_t i = 0; i < len; i++) {
+                cc_release_slot_if_external(&slots[i]);
+            }
+        } else if (rt_is_heap_ek(ek)) {
+            uint8_t *bytes = (uint8_t *)data;
+            size_t stride = esize > 0 ? (size_t)esize : ((ek & CC_EK_NULLABLE) ? 16U : 8U);
+            if (ek & CC_EK_NULLABLE) {
+                for (int64_t i = 0; i < len; i++) {
+                    uint8_t *slot = bytes + (size_t)i * stride;
+                    if (slot[0] != 0) {
+                        void *c = NULL;
+                        memcpy(&c, slot + 8, sizeof(c));
+                        slot[0] = 0;
+                        memset(slot + 8, 0, sizeof(c));
+                        if (c && (rd_i64(c, OFF_FLAGS) & (int64_t)FLAG_GC_WHITE) == 0) {
+                            eris_release(c);
+                        }
+                    }
+                }
+            } else {
+                for (int64_t i = 0; i < len; i++) {
+                    uint8_t *slot = bytes + (size_t)i * stride;
+                    void *c = NULL;
+                    memcpy(&c, slot, sizeof(c));
+                    memset(slot, 0, sizeof(c));
+                    if (c && (rd_i64(c, OFF_FLAGS) & (int64_t)FLAG_GC_WHITE) == 0) {
+                        eris_release(c);
+                    }
+                }
+            }
+        }
+    } else if (tag == TAG_MAP || tag == TAG_SET) {
+        uint8_t *entries = (uint8_t *)rd_ptr(obj, CC_MAP_ENTRIES);
+        if (!entries) return;
+        int64_t len = rd_i64(obj, CC_MAP_LEN);
+        uint64_t kk = (uint64_t)rd_i64(obj, CC_MAP_KEY_KIND);
+        uint64_t ks = (uint64_t)rd_i64(obj, CC_MAP_KEY_SIZE);
+        uint64_t vk = (uint64_t)rd_i64(obj, CC_MAP_VAL_KIND);
+        uint64_t vs = (uint64_t)rd_i64(obj, CC_MAP_VAL_SIZE);
+        uint64_t stride = ks + vs;
+        int rel_k = rt_is_heap_ek(kk) && ks > 0;
+        int rel_v = (tag == TAG_MAP) && rt_is_heap_ek(vk) && vs > 0;
+        if (len > 0 && (rel_k || rel_v)) {
+            for (int64_t i = 0; i < len; i++) {
+                uint8_t *slot = entries + (size_t)i * stride;
+                if (rel_k) {
+                    void *c = NULL;
+                    if (kk & CC_EK_NULLABLE) {
+                        if (slot[0] != 0) {
+                            memcpy(&c, slot + 8, sizeof(c));
+                            slot[0] = 0;
+                            memset(slot + 8, 0, sizeof(c));
+                        }
+                    } else {
+                        memcpy(&c, slot, sizeof(c));
+                        memset(slot, 0, sizeof(c));
+                    }
+                    if (c && (rd_i64(c, OFF_FLAGS) & (int64_t)FLAG_GC_WHITE) == 0) eris_release(c);
+                }
+                if (rel_v) {
+                    uint8_t *vslot = slot + ks;
+                    void *c = NULL;
+                    if (vk & CC_EK_NULLABLE) {
+                        if (vslot[0] != 0) {
+                            memcpy(&c, vslot + 8, sizeof(c));
+                            vslot[0] = 0;
+                            memset(vslot + 8, 0, sizeof(c));
+                        }
+                    } else {
+                        memcpy(&c, vslot, sizeof(c));
+                        memset(vslot, 0, sizeof(c));
+                    }
+                    if (c && (rd_i64(c, OFF_FLAGS) & (int64_t)FLAG_GC_WHITE) == 0) eris_release(c);
+                }
+            }
+        }
+    } else if (tag == TAG_CELL) {
+        void *c = rd_ptr(obj, 48);
+        if (c) {
+            wr_ptr(obj, 48, NULL);
+            if ((rd_i64(c, OFF_FLAGS) & (int64_t)FLAG_GC_WHITE) == 0) {
+                eris_release(c);
+            }
+        }
+    }
+}
+
+static void cc_reset_work_locked(void) {
+    for (int64_t i = 0; i < g_cc_visited_len; i++) {
+        void *obj = g_cc_visited[i];
+        if (!obj) continue;
+        int64_t f = rd_i64(obj, OFF_FLAGS);
+        wr_i64(obj, OFF_FLAGS, f & ~(int64_t)(FLAG_GC_GRAY | FLAG_GC_WHITE | FLAG_GC_IN_WORK));
+        wr_i64(obj, OFF_GC_WORK_SLOT, 0);
+    }
+    g_cc_visited_len = 0;
+    g_cc_gray_head = 0;
+    g_cc_gray_len = 0;
+    g_cc_black_head = 0;
+    g_cc_black_len = 0;
+    g_cc_scan_idx = 0;
+    g_cc_collect_idx = 0;
+    g_cc_abort = 0;
+    g_cc_phase = CC_IDLE;
+}
+
+static void cc_unlink_root_locked(void *obj) {
+    int64_t slot_p1 = rd_i64(obj, OFF_GC_ROOT_SLOT);
+    if (slot_p1 > 0 && slot_p1 <= g_cc_roots_len) {
+        int64_t slot = slot_p1 - 1;
+        int64_t last = g_cc_roots_len - 1;
+        void *moved = g_cc_roots[last];
+        g_cc_roots[slot] = moved;
+        if (moved && slot != last) {
+            wr_i64(moved, OFF_GC_ROOT_SLOT, slot + 1);
+        }
+        g_cc_roots_len = last;
+    }
+    wr_i64(obj, OFF_GC_ROOT_SLOT, 0);
+    wr_i64(obj, OFF_FLAGS, rd_i64(obj, OFF_FLAGS) & ~(int64_t)(FLAG_GC_BUFFERED | FLAG_GC_PURPLE));
+}
+
+int64_t eris_gc_step(int64_t budget) {
+    if (budget <= 0) return 0;
+    rt_ensure_init();
+    if (g_cc_in_step) return 0;
+    g_cc_in_step = 1;
+    int64_t reclaimed = 0;
+    eris_rt_mutex_lock(g_cc_mu);
+    if (g_cc_abort) {
+        cc_reset_work_locked();
+    }
+    int64_t rem = budget;
+    while (rem > 0) {
+        if (g_cc_abort) {
+            cc_reset_work_locked();
+            break;
+        }
+        if (g_cc_phase == CC_IDLE) {
+            if (g_cc_roots_len <= 0) break;
+            void *root = g_cc_roots[--g_cc_roots_len];
+            rem--;
+            if (!root) continue;
+            int64_t rf = rd_i64(root, OFF_FLAGS);
+            wr_i64(root, OFF_GC_ROOT_SLOT, 0);
+            wr_i64(root, OFF_FLAGS, rf & ~(int64_t)(FLAG_GC_BUFFERED | FLAG_GC_PURPLE));
+            int64_t rrc = rd_i64(root, OFF_RC);
+            if (rrc <= 0 || (rf & (int64_t)FLAG_GC_PURPLE) == 0 || !rt_obj_is_cycle_candidate(root)) {
+                continue;
+            }
+            if ((rf & (int64_t)FLAG_GC_IN_WORK) != 0) continue;
+            if (!cc_vec_push(&g_cc_visited, &g_cc_visited_len, &g_cc_visited_cap, root)) break;
+            if (!cc_vec_push(&g_cc_gray_q, &g_cc_gray_len, &g_cc_gray_cap, root)) {
+                g_cc_visited_len--;
+                break;
+            }
+            wr_i64(root, OFF_GC_WORK_SLOT, 1);
+            wr_i64(root, OFF_GC_TRIAL_RC, rrc);
+            wr_i64(root, OFF_FLAGS, (rd_i64(root, OFF_FLAGS) & ~(int64_t)FLAG_GC_WHITE) | (int64_t)(FLAG_GC_GRAY | FLAG_GC_IN_WORK));
+            g_cc_phase = CC_MARK_GRAY;
+        } else if (g_cc_phase == CC_MARK_GRAY) {
+            if (g_cc_gray_head >= g_cc_gray_len) {
+                g_cc_gray_head = 0;
+                g_cc_gray_len = 0;
+                g_cc_scan_idx = 0;
+                g_cc_phase = CC_SCAN;
+                continue;
+            }
+            void *obj = g_cc_gray_q[g_cc_gray_head++];
+            rem--;
+            if (obj) rt_visit_children(obj, cc_mark_gray_child, NULL);
+        } else if (g_cc_phase == CC_SCAN) {
+            if (g_cc_scan_idx >= g_cc_visited_len) {
+                g_cc_black_head = 0;
+                g_cc_phase = CC_SCAN_BLACK;
+                continue;
+            }
+            void *obj = g_cc_visited[g_cc_scan_idx++];
+            rem--;
+            if (!obj) continue;
+            int64_t f = rd_i64(obj, OFF_FLAGS);
+            if ((f & (int64_t)FLAG_GC_GRAY) != 0) {
+                if (rd_i64(obj, OFF_GC_TRIAL_RC) > 0) {
+                    wr_i64(obj, OFF_FLAGS, f & ~(int64_t)(FLAG_GC_GRAY | FLAG_GC_WHITE));
+                    cc_vec_push(&g_cc_black_q, &g_cc_black_len, &g_cc_black_cap, obj);
+                } else {
+                    wr_i64(obj, OFF_FLAGS, (f & ~(int64_t)FLAG_GC_GRAY) | (int64_t)FLAG_GC_WHITE);
+                }
+            }
+        } else if (g_cc_phase == CC_SCAN_BLACK) {
+            if (g_cc_black_head >= g_cc_black_len) {
+                g_cc_black_head = 0;
+                g_cc_black_len = 0;
+                g_cc_collect_idx = 0;
+                g_cc_phase = CC_CLEAR;
+                continue;
+            }
+            void *obj = g_cc_black_q[g_cc_black_head++];
+            rem--;
+            if (obj) rt_visit_children(obj, cc_scan_black_child, NULL);
+        } else if (g_cc_phase == CC_CLEAR) {
+            if (g_cc_collect_idx >= g_cc_visited_len) {
+                g_cc_collect_idx = 0;
+                g_cc_phase = CC_FREE;
+                continue;
+            }
+            void *obj = g_cc_visited[g_cc_collect_idx++];
+            rem--;
+            if (!obj) continue;
+            if ((rd_i64(obj, OFF_FLAGS) & (int64_t)FLAG_GC_WHITE) != 0) {
+                rt_clear_white_children_and_release_external(obj);
+            }
+        } else if (g_cc_phase == CC_FREE) {
+            if (g_cc_collect_idx >= g_cc_visited_len) {
+                g_cc_visited_len = 0;
+                g_cc_collect_idx = 0;
+                g_cc_phase = CC_IDLE;
+                continue;
+            }
+            void *obj = g_cc_visited[g_cc_collect_idx++];
+            rem--;
+            if (!obj) continue;
+            int64_t f = rd_i64(obj, OFF_FLAGS);
+            if ((f & (int64_t)FLAG_GC_WHITE) != 0) {
+                if ((f & (int64_t)FLAG_GC_BUFFERED) != 0) {
+                    cc_unlink_root_locked(obj);
+                }
+                int64_t tag = rd_i64(obj, OFF_TAG);
+                if (tag == TAG_ARRAY) {
+                    free(rd_ptr(obj, ARR_DATA));
+                } else if (tag == TAG_MAP || tag == TAG_SET) {
+                    free(rd_ptr(obj, CC_MAP_ENTRIES));
+                }
+                free(obj);
+                reclaimed++;
+            } else {
+                wr_i64(obj, OFF_FLAGS, f & ~(int64_t)(FLAG_GC_GRAY | FLAG_GC_WHITE | FLAG_GC_IN_WORK));
+                wr_i64(obj, OFF_GC_WORK_SLOT, 0);
+            }
+        } else {
+            cc_reset_work_locked();
+            break;
+        }
+    }
+    eris_rt_mutex_unlock(g_cc_mu);
+    g_cc_in_step = 0;
+    return reclaimed;
+}
+
+int64_t eris_gc_collect(void) {
+    rt_ensure_init();
+    int64_t total = 0;
+    for (int64_t iter = 0; iter < 100000; iter++) {
+        if (g_cc_phase == CC_IDLE && g_cc_roots_len <= 0) break;
+        total += eris_gc_step(256);
+    }
+    return total;
+}
+
+static void cc_buffer_root(void *obj) {
+    if (g_cc_in_step) return;
+    if (!rt_obj_is_cycle_candidate(obj)) return;
+    rt_ensure_init();
+    int64_t should_step = 0;
+    eris_rt_mutex_lock(g_cc_mu);
+    int64_t flags = rd_i64(obj, OFF_FLAGS);
+    if ((flags & (int64_t)FLAG_GC_BUFFERED) == 0) {
+        int64_t slot = g_cc_roots_len;
+        if (cc_vec_push(&g_cc_roots, &g_cc_roots_len, &g_cc_roots_cap, obj)) {
+            wr_i64(obj, OFF_GC_ROOT_SLOT, slot + 1);
+            wr_i64(obj, OFF_FLAGS, flags | (int64_t)(FLAG_GC_BUFFERED | FLAG_GC_PURPLE));
+        }
+    } else if ((flags & (int64_t)FLAG_GC_PURPLE) == 0) {
+        wr_i64(obj, OFF_FLAGS, flags | (int64_t)FLAG_GC_PURPLE);
+    }
+    if (g_cc_roots_len >= 256 || g_cc_phase != CC_IDLE) {
+        should_step = 1;
+    }
+    eris_rt_mutex_unlock(g_cc_mu);
+    if (should_step) {
+        eris_gc_step(64);
+    }
+}
+
 void eris_release(void *obj) {
     if (!obj) return;
     int64_t rc = eris_rt_rc_dec(obj);
-    if (rc != 0) return;
-    if ((rd_i64(obj, OFF_FLAGS) & (int64_t)FLAG_SLAB_CHILD) != 0) {
+    if (rc != 0) {
+        if (rc > 0 && !g_cc_in_step) {
+            int64_t rf = rd_i64(obj, OFF_FLAGS);
+            if ((rf & (int64_t)(FLAG_SLAB_CHILD | FLAG_SSO_SLOT)) == 0 && rt_obj_is_cycle_candidate(obj)) {
+                cc_buffer_root(obj);
+            }
+        }
+        return;
+    }
+    int64_t flags = rd_i64(obj, OFF_FLAGS);
+    if ((flags & (int64_t)FLAG_SLAB_CHILD) != 0) {
         void *owner = rd_ptr(obj, OFF_SLAB_OWNER);
         eris_release(owner);
         return;
     }
     int64_t tag = rd_i64(obj, OFF_TAG);
+    if (tag == TAG_STRING && (flags & (int64_t)FLAG_SSO_SLOT) != 0) {
+        if (g_sso_free_count < SSO_POOL_MAX) {
+            wr_ptr(obj, 0, g_sso_free_head);
+            g_sso_free_head = obj;
+            g_sso_free_count++;
+            return;
+        }
+        free(obj);
+        return;
+    }
+    if ((flags & (int64_t)(FLAG_GC_BUFFERED | FLAG_GC_IN_WORK)) != 0) {
+        if (!g_cc_in_step) {
+            rt_ensure_init();
+            eris_rt_mutex_lock(g_cc_mu);
+        }
+        int64_t f2 = rd_i64(obj, OFF_FLAGS);
+        if ((f2 & (int64_t)FLAG_GC_BUFFERED) != 0) {
+            cc_unlink_root_locked(obj);
+        }
+        if ((f2 & (int64_t)FLAG_GC_IN_WORK) != 0) {
+            int64_t wp1 = rd_i64(obj, OFF_GC_WORK_SLOT);
+            if (wp1 > 0 && wp1 <= g_cc_visited_len && g_cc_visited[wp1 - 1] == obj) {
+                g_cc_visited[wp1 - 1] = NULL;
+            }
+            wr_i64(obj, OFF_GC_WORK_SLOT, 0);
+            wr_i64(obj, OFF_FLAGS, rd_i64(obj, OFF_FLAGS) & ~(int64_t)FLAG_GC_IN_WORK);
+            if (!g_cc_in_step) {
+                g_cc_abort = 1;
+            }
+        }
+        if (!g_cc_in_step) {
+            eris_rt_mutex_unlock(g_cc_mu);
+        }
+    }
     if (tag == TAG_STRUCT) {
         void *desc = rd_ptr(obj, STRUCT_DESC);
         if (desc) {
@@ -419,7 +1072,7 @@ void eris_release(void *obj) {
         }
     } else if (tag == TAG_ARRAY) {
         void *data = rd_ptr(obj, ARR_DATA);
-        if ((rd_i64(obj, OFF_FLAGS) & (int64_t)FLAG_LAZY_SPLIT) != 0) {
+        if ((flags & (int64_t)FLAG_LAZY_SPLIT) != 0) {
             ErisSplitView *v = (ErisSplitView *)data;
             if (v) {
                 free(v->buf);
@@ -464,7 +1117,7 @@ void eris_release(void *obj) {
     } else if (tag == TAG_ERROR) {
         eris_release(rd_ptr(obj, ERR_MSG));
         eris_release(rd_ptr(obj, ERR_STACK));
-    } else if (tag == 5 /* TAG_MAP */ || tag == 6 /* TAG_SET */) {
+    } else if (tag == TAG_MAP || tag == TAG_SET) {
         rt_release_map_or_set(obj);
     } else if (tag == TAG_IFACE) {
         eris_release(rd_ptr(obj, 48));
@@ -472,11 +1125,11 @@ void eris_release(void *obj) {
         eris_release(rd_ptr(obj, 56));
     } else if (tag == TAG_CELL) {
         eris_release(rd_ptr(obj, 48));
-    } else if (tag == 10 /* TAG_JSON */) {
+    } else if (tag == TAG_JSON) {
         rt_release_json(obj);
-    } else if (tag == 11 /* TAG_PROMISE */) {
+    } else if (tag == TAG_PROMISE) {
         rt_release_promise(obj);
-    } else if (tag == 12 /* TAG_CHANNEL */) {
+    } else if (tag == TAG_CHANNEL) {
         rt_release_channel(obj);
     }
     free(obj);
@@ -497,9 +1150,32 @@ int64_t eris_struct_class_id(void *obj) {
     return desc ? rd_i64(desc, 8) : 0;
 }
 
-/* ---- Strings ---- */
+/* ---- Strings (with SSO) ---- */
 static void *rt_alloc_str(int64_t cap) {
     if (cap < 0) cap = 0;
+    if (cap <= SSO_MAX_CAP) {
+        void *p = NULL;
+        if (g_sso_free_head) {
+            p = g_sso_free_head;
+            g_sso_free_head = rd_ptr(p, 0);
+            g_sso_free_count--;
+        } else {
+            p = malloc(SSO_ALLOC_SIZE);
+            if (!p) {
+                fputs("panic: out of memory\n", stderr);
+                fflush(stderr);
+                exit(1);
+            }
+        }
+        wr_i64(p, OFF_RC, 1);
+        wr_i64(p, OFF_TAG, TAG_STRING);
+        wr_i64(p, 16, 0);
+        wr_i64(p, 24, 0);
+        wr_i64(p, 32, 0);
+        wr_i64(p, OFF_FLAGS, (int64_t)FLAG_SSO_SLOT);
+        wr_i64(p, STR_CAP, SSO_MAX_CAP);
+        return p;
+    }
     void *p = malloc(STR_BYTES + (size_t)cap + 1);
     if (!p) {
         fputs("panic: out of memory\n", stderr);
@@ -517,7 +1193,14 @@ static void *rt_alloc_str(int64_t cap) {
 }
 
 void *eris_str_new(const uint8_t *ptr, int64_t len) {
-    if (len < 0) len = 0;
+    if (len <= 0) {
+        rt_ensure_init();
+        return g_empty_str;
+    }
+    if (ptr && len == 1 && ptr[0] < 128) {
+        rt_ensure_init();
+        return g_ascii1_str[ptr[0]];
+    }
     void *obj = rt_alloc_str(len);
     wr_i64(obj, STR_LEN, len);
     uint8_t *dst = (uint8_t *)obj + STR_BYTES;
@@ -530,6 +1213,19 @@ void *eris_str_concat(const uint8_t *a, int64_t alen, const uint8_t *b, int64_t 
     if (alen < 0) alen = 0;
     if (blen < 0) blen = 0;
     int64_t total = alen + blen;
+    if (total <= 0) {
+        rt_ensure_init();
+        return g_empty_str;
+    }
+    if (total == 1) {
+        uint8_t ch = 255;
+        if (alen == 1 && a) ch = a[0];
+        else if (blen == 1 && b) ch = b[0];
+        if (ch < 128) {
+            rt_ensure_init();
+            return g_ascii1_str[ch];
+        }
+    }
     void *obj = rt_alloc_str(total);
     wr_i64(obj, STR_LEN, total);
     uint8_t *dst = (uint8_t *)obj + STR_BYTES;
@@ -542,7 +1238,7 @@ void *eris_str_concat(const uint8_t *a, int64_t alen, const uint8_t *b, int64_t 
 void *eris_str_append(void *old_obj, const uint8_t *b, int64_t blen) {
     if (blen < 0) blen = 0;
     if (old_obj && rd_i64(old_obj, OFF_TAG) == TAG_STRING &&
-        rd_i64(old_obj, OFF_RC) == 1 && (rd_i64(old_obj, OFF_FLAGS) & (2ULL | FLAG_SLAB_CHILD)) == 0) {
+        rd_i64(old_obj, OFF_RC) == 1 && (rd_i64(old_obj, OFF_FLAGS) & (int64_t)(FLAG_SHARED | FLAG_SLAB_CHILD)) == 0) {
         int64_t alen = rd_i64(old_obj, STR_LEN);
         int64_t cap = rd_i64(old_obj, STR_CAP);
         uint8_t *old_bytes = (uint8_t *)old_obj + STR_BYTES;
@@ -569,6 +1265,10 @@ void *eris_str_append(void *old_obj, const uint8_t *b, int64_t blen) {
                 fputs("panic: out of memory\n", stderr);
                 fflush(stderr);
                 exit(1);
+            }
+            int64_t gf = rd_i64(grown, OFF_FLAGS);
+            if ((gf & (int64_t)FLAG_SSO_SLOT) != 0) {
+                wr_i64(grown, OFF_FLAGS, gf & ~(int64_t)FLAG_SSO_SLOT);
             }
             uint8_t *dst = (uint8_t *)grown + STR_BYTES;
             if (b) memcpy(dst + alen, b, (size_t)blen);
