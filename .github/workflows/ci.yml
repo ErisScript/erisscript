@@ -15,7 +15,7 @@ jobs:
       - name: Install LLVM-18 toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y llvm-18 llvm-18-dev libclang-18-dev clang-18 lld-18
+          sudo apt-get install -y llvm-18 llvm-18-dev libclang-18-dev clang-18 lld-18 patchelf
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
       - name: Build self-hosted C ABI runtime
@@ -40,21 +40,24 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Setup LLVM-18
-        id: llvm
-        uses: KyleMayes/install-llvm-action@v2
+      - name: Setup LLVM-18 (conda-forge llvmdev)
+        uses: conda-incubator/setup-miniconda@v3
         with:
-          version: "18.1.8"
-          cached: true
-      - name: Export LLVM_SYS_181_PREFIX
+          auto-update-conda: false
+          channels: conda-forge
+          activate-environment: eris-llvm
+          python-version: "3.11"
+      - name: Install llvmdev 18.1.8
         shell: pwsh
         run: |
-          $p = "${{ steps.llvm.outputs.path }}"
-          if (-not $p -or -not (Test-Path "$p\bin\llvm-config.exe")) {
-            $p = "C:\Program Files\LLVM"
+          conda install -y -c conda-forge llvmdev=18.1.8
+          $prefix = Join-Path $env:CONDA_PREFIX "Library"
+          if (-not (Test-Path "$prefix\bin\llvm-config.exe")) {
+            throw "llvm-config.exe not found in $prefix\bin"
           }
-          "LLVM_SYS_181_PREFIX=$p" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          Write-Host "Using LLVM_SYS_181_PREFIX=$p"
+          & "$prefix\bin\llvm-config.exe" --version
+          "LLVM_SYS_181_PREFIX=$prefix" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "$prefix\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
       - name: Build self-hosted C ABI runtime (Win32)
@@ -69,7 +72,6 @@ jobs:
           ERIS_RUNTIME: ${{ github.workspace }}\selfhost\runtime\build\eris_rt_self.lib
         run: |
           $llvmDir = $env:LLVM_SYS_181_PREFIX
-          if (-not $llvmDir) { $llvmDir = "C:\Program Files\LLVM" }
           $ucrt = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\Include\*\ucrt" -Directory |
             Sort-Object Name -Descending | Select-Object -First 1 -ExpandProperty FullName
           $env:ERIS_C_INCLUDE = "${{ github.workspace }}\selfhost;$llvmDir\include;$ucrt"
@@ -89,7 +91,6 @@ jobs:
           ERIS_RUNTIME: ${{ github.workspace }}\selfhost\runtime\build\eris_rt_self.lib
         run: |
           $llvmDir = $env:LLVM_SYS_181_PREFIX
-          if (-not $llvmDir) { $llvmDir = "C:\Program Files\LLVM" }
           $ucrt = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\Include\*\ucrt" -Directory |
             Sort-Object Name -Descending | Select-Object -First 1 -ExpandProperty FullName
           $env:ERIS_C_INCLUDE = "${{ github.workspace }}\selfhost;$llvmDir\include;$ucrt"
