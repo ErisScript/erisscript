@@ -10,6 +10,8 @@ extern void *eris_array_new(int64_t esize, int64_t ekind);
 extern void eris_array_push(void *arr, const void *elem_ptr);
 extern char *eris_string_to_cstr(const uint8_t *ptr, int64_t len);
 extern void eris_free_cstr(char *p);
+extern int32_t eris_process_argc_raw(void);
+extern const char *eris_process_argv_raw(int32_t i);
 
 #define EK_U8     6
 #define EK_I64    4
@@ -743,5 +745,69 @@ char *eris_os_path_canonicalize_c(const char *path) {
     if (!path) return NULL;
     void *p = eris_str_new((const uint8_t *)path, (int64_t)strlen(path));
     return dup_obj_cstr(eris_os_path_canonicalize(p));
+}
+static void *unpack_nul_strings(const uint8_t *buf, int64_t len) {
+    void *arr = eris_array_new(8, EK_STRING);
+    if (!buf || len <= 0) return arr;
+    int64_t start = 0;
+    for (int64_t i = 0; i < len; i++) {
+        if (buf[i] == 0) {
+            void *s = eris_str_new(buf + start, i - start);
+            eris_array_push(arr, &s);
+            start = i + 1;
+        }
+    }
+    if (start < len) {
+        void *s = eris_str_new(buf + start, len - start);
+        eris_array_push(arr, &s);
+    }
+    return arr;
+}
+
+int32_t eris_os_process_argc_c(void) {
+    return eris_process_argc_raw();
+}
+
+const char *eris_os_process_argv_c(int32_t i) {
+    return eris_process_argv_raw(i);
+}
+
+static int32_t g_last_spawn_exit = -1;
+static char *g_last_spawn_stderr = NULL;
+
+char *eris_os_process_spawn_sync_c(
+    const char *prog,
+    const uint8_t *argv_packed, int64_t argv_len,
+    const char *cwd,
+    const uint8_t *env_packed, int64_t env_len,
+    int32_t inherit_stdio
+) {
+    g_last_spawn_exit = -1;
+    if (g_last_spawn_stderr) { free(g_last_spawn_stderr); g_last_spawn_stderr = NULL; }
+    if (!prog) return NULL;
+    void *prog_obj = eris_str_new((const uint8_t *)prog, (int64_t)strlen(prog));
+    void *argv_arr = unpack_nul_strings(argv_packed, argv_len);
+    void *cwd_obj = (cwd && cwd[0]) ? eris_str_new((const uint8_t *)cwd, (int64_t)strlen(cwd)) : NULL;
+    void *env_arr = (env_packed && env_len > 0) ? unpack_nul_strings(env_packed, env_len) : NULL;
+    void *res = eris_os_process_spawn_sync(prog_obj, argv_arr, cwd_obj, env_arr, inherit_stdio ? 1 : 0);
+    if (!res) return NULL;
+    int64_t rlen = *(const int64_t *)((const uint8_t *)res + 48);
+    void **rdata = *(void ***)((const uint8_t *)res + 80);
+    if (rlen < 3 || !rdata) return NULL;
+    char *code_s = dup_obj_cstr(rdata[0]);
+    if (code_s) { g_last_spawn_exit = (int32_t)atoi(code_s); free(code_s); }
+    char *out_s = dup_obj_cstr(rdata[1]);
+    g_last_spawn_stderr = dup_obj_cstr(rdata[2]);
+    return out_s;
+}
+
+int32_t eris_os_process_last_exit_c(void) {
+    return g_last_spawn_exit;
+}
+
+char *eris_os_process_last_stderr_c(void) {
+    char *p = g_last_spawn_stderr;
+    g_last_spawn_stderr = NULL;
+    return p;
 }
 void eris_os_free_c(void *p) { free(p); }
