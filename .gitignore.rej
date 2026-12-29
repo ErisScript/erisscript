@@ -1,7 +1,0 @@
-diff a/.gitignore b/.gitignore	(rejected hunks)
-@@ -6,3 +6,5 @@ SPEC.md
- PLAN.md
- VISION.md
- EXAMPLE-DISCORD.md
-+selfhost/runtime/build/
-+internal-docs/
