@@ -1,0 +1,364 @@
+diff a/selfhost/runtime/std_glue.ers b/selfhost/runtime/std_glue.ers	(rejected hunks)
+@@ -1,119 +1,308 @@
+-// Phase 11 / Stage 10a: std glue implemented in ErisScript over libc.
+-// Keeps the exact semantics of runtime/src/lib.rs eris_std_{os,process,fs,io,time}_*
+-// while removing the Rust std::env / std::fs / std::process / std::time dependency.
++// Phase 11 / Stage 11: Portable OS glue over c:runtime/rt_os.h.
++// Zero POSIX headers (works on Linux, macOS, Windows, Android) and zero
++// `declare function` whitelist dependency in Rust stage0.
+ 
+-import { getpid, getcwd, access, unlink, rmdir, sysconf, usleep } from "c:unistd.h";
+-import { getenv, exit } from "c:stdlib.h";
+-import { rename } from "c:stdio.h";
++import {
++  eris_os_platform_c,
++  eris_os_arch_c,
++  eris_os_cpus_c,
++  eris_os_getenv_c,
++  eris_os_getcwd_c,
++  eris_os_pid_c,
++  eris_os_exit_c,
++  eris_os_fs_exists_c,
++  eris_os_fs_mkdir_c,
++  eris_os_fs_remove_c,
++  eris_os_fs_rmdir_c,
++  eris_os_fs_rename_c,
++  eris_os_fs_write_bytes_c,
++  eris_os_fs_read_bytes_c,
++  eris_os_fs_readdir_c,
++  eris_os_fs_stat_c,
++  eris_os_io_write_c,
++  eris_os_io_read_line_c,
++  eris_os_io_read_all_c,
++  eris_os_time_now_ms_c,
++  eris_os_time_sleep_c,
++  eris_os_path_canonicalize_c,
++  eris_os_process_argc_c,
++  eris_os_process_argv_c,
++  eris_os_process_spawn_sync_c,
++  eris_os_process_last_exit_c,
++  eris_os_process_last_stderr_c,
++  eris_os_free_c,
++} from "c:runtime/rt_os.h";
+ import { toCString, fromCString } from "std:c";
+-
+-const SC_NPROCESSORS_ONLN: int = 84; // Linux glibc _SC_NPROCESSORS_ONLN
++import { TextEncoder, TextDecoder } from "std:encoding";
+ 
+ export function rtOsPlatform(): string {
+-  return "linux";
++  unsafe { return fromCString(eris_os_platform_c()); }
+ }
+ 
+ export function rtOsArch(): string {
+-  return "x64";
++  unsafe { return fromCString(eris_os_arch_c()); }
+ }
+ 
+ export function rtOsHome(): string? {
+   const v = rtProcessEnv("HOME");
+-  if (v !== null) {
+-    return v;
+-  }
++  if (v !== null) return v;
+   return rtProcessEnv("USERPROFILE");
+ }
+ 
+ export function rtOsTmp(): string {
+-  return rtProcessEnv("TMPDIR") ?? "/tmp";
++  const a = rtProcessEnv("TMPDIR");
++  if (a !== null) return a;
++  const b = rtProcessEnv("TEMP");
++  if (b !== null) return b;
++  const c = rtProcessEnv("TMP");
++  if (c !== null) return c;
++  return "/tmp";
+ }
+ 
+ export function rtOsCpus(): int {
+-  let n: int = 1;
+-  unsafe {
+-    const r = sysconf(SC_NPROCESSORS_ONLN);
+-    if (r > 0) {
+-      n = r;
+-    }
+-  }
+-  return n;
++  unsafe { return eris_os_cpus_c(); }
+ }
+ 
+ export function rtProcessEnv(name: string): string? {
+   const cName = toCString(name);
+   let out: string? = null;
+   unsafe {
+-    const p = getenv(cName.ptr);
++    const p = eris_os_getenv_c(cName.ptr);
+     if (p !== null) {
+       out = fromCString(p);
++      eris_os_free_c(p);
+     }
+   }
+-  cName.free();
+   return out;
+ }
+ 
+-export function rtProcessPid(): int32 {
+-  let id: int32 = 0;
++export function rtProcessCwd(): string? {
++  let out: string? = null;
+   unsafe {
+-    id = getpid();
++    const p = eris_os_getcwd_c();
++    if (p !== null) {
++      out = fromCString(p);
++      eris_os_free_c(p);
++    }
+   }
+-  return id;
++  return out;
++}
++
++export function rtProcessPid(): int32 {
++  unsafe { return eris_os_pid_c(); }
+ }
+ 
+ export function rtProcessExit(code: int): void {
++  unsafe { eris_os_exit_c(code); }
++}
++
++export function rtFsExists(path: string): bool {
++  const cPath = toCString(path);
++  let r: int32 = 0;
++  unsafe { r = eris_os_fs_exists_c(cPath.ptr); }
++  return r !== 0;
++}
++
++export function rtFsMkdir(path: string): int32 {
++  const cPath = toCString(path);
++  unsafe { return eris_os_fs_mkdir_c(cPath.ptr); }
++}
++
++export function rtFsRemove(path: string): int32 {
++  const cPath = toCString(path);
++  unsafe { return eris_os_fs_remove_c(cPath.ptr); }
++}
++
++export function rtFsRmdir(path: string): int32 {
++  const cPath = toCString(path);
++  unsafe { return eris_os_fs_rmdir_c(cPath.ptr); }
++}
++
++export function rtFsRename(src: string, dst: string): int32 {
++  const cSrc = toCString(src);
++  const cDst = toCString(dst);
++  unsafe { return eris_os_fs_rename_c(cSrc.ptr, cDst.ptr); }
++}
++
++export function rtFsWriteBytes(path: string, data: uint8[]): int {
++  const cPath = toCString(path);
++  let written: int = -1;
+   unsafe {
+-    exit(code);
++    const p: ptr<uint8> = data.length > 0 ? &data[0] : null;
++    written = eris_os_fs_write_bytes_c(cPath.ptr, p, data.length);
+   }
++  return written;
+ }
+ 
+-export function rtFsExists(path: string): bool {
++export function rtFsReadBytes(path: string): uint8[]? {
+   const cPath = toCString(path);
++  const out: uint8[] = [];
+   let ok = false;
+   unsafe {
+-    ok = access(cPath.ptr, 0) === 0;
++    let n: int64 = 0;
++    const p = eris_os_fs_read_bytes_c(cPath.ptr, &n);
++    if (p !== null) {
++      ok = true;
++      for (let i = 0; i < n; i++) {
++        out.push(p[i]);
++      }
++      eris_os_free_c(p);
++    }
+   }
+-  cPath.free();
+-  return ok;
++  if (!ok) return null;
++  return out;
+ }
+ 
+-export function rtFsRemove(path: string): int32 {
++export function rtIoWrite(fd: int32, text: string): int {
++  const bytes = new TextEncoder().encode(text);
++  if (bytes.length === 0) return 0;
++  unsafe { return eris_os_io_write_c(fd, &bytes[0], bytes.length); }
++}
++
++export function rtTimeNowMs(): int {
++  unsafe { return eris_os_time_now_ms_c(); }
++}
++
++export function rtTimeSleep(ms: int): void {
++  unsafe { eris_os_time_sleep_c(ms); }
++}
++
++export function rtIoReadLine(): string? {
++  let out: string? = null;
++  unsafe {
++    const p = eris_os_io_read_line_c();
++    if (p !== null) {
++      out = fromCString(p);
++      eris_os_free_c(p);
++    }
++  }
++  return out;
++}
++
++export function rtIoReadAll(): string {
++  let out = "";
++  unsafe {
++    const p = eris_os_io_read_all_c();
++    if (p !== null) {
++      out = fromCString(p);
++      eris_os_free_c(p);
++    }
++  }
++  return out;
++}
++
++export function rtPathCanonicalize(path: string): string? {
+   const cPath = toCString(path);
+-  let rc: int32 = -1;
++  let out: string? = null;
+   unsafe {
+-    rc = unlink(cPath.ptr);
++    const p = eris_os_path_canonicalize_c(cPath.ptr);
++    if (p !== null) {
++      out = fromCString(p);
++      eris_os_free_c(p);
++    }
+   }
+-  cPath.free();
+-  return rc;
++  return out;
+ }
+ 
+-export function rtFsRmdir(path: string): int32 {
++export function rtFsReaddir(path: string): string[]? {
+   const cPath = toCString(path);
+-  let rc: int32 = -1;
++  let joined: string? = null;
+   unsafe {
+-    rc = rmdir(cPath.ptr);
++    const p = eris_os_fs_readdir_c(cPath.ptr);
++    if (p !== null) {
++      joined = fromCString(p);
++      eris_os_free_c(p);
++    }
++  }
++  if (joined === null) return null;
++  const out: string[] = [];
++  for (const part of joined.split("\n")) {
++    if (part.length > 0) out.push(part);
+   }
+-  cPath.free();
+-  return rc;
++  return out;
+ }
+ 
+-export function rtFsRename(src: string, dst: string): int32 {
+-  const cFrom = toCString(src);
+-  const cTo = toCString(dst);
++export function rtFsStatRaw(path: string): int[]? {
++  const cPath = toCString(path);
++  const out: int[] = [0, 0, 0, 0];
+   let rc: int32 = -1;
+   unsafe {
+-    rc = rename(cFrom.ptr, cTo.ptr);
++    rc = eris_os_fs_stat_c(cPath.ptr, &out[0]);
+   }
+-  cFrom.free();
+-  cTo.free();
+-  return rc;
++  if (rc !== 0) return null;
++  return out;
+ }
+ 
+-export function rtTimeSleep(ms: int): void {
+-  if (ms <= 0) {
+-    return;
++export function rtProcessArgs(): string[] {
++  const out: string[] = [];
++  let n: int32 = 0;
++  unsafe { n = eris_os_process_argc_c(); }
++  for (let i: int32 = 0; i < n; i++) {
++    unsafe {
++      const p = eris_os_process_argv_c(i);
++      if (p !== null) {
++        out.push(fromCString(p));
++      } else {
++        out.push("");
++      }
++    }
++  }
++  return out;
++}
++
++function packNulStrings(items: string[]): uint8[] {
++  const enc = new TextEncoder();
++  const out: uint8[] = [];
++  for (const s of items) {
++    const b = enc.encode(s);
++    for (let i = 0; i < b.length; i++) {
++      out.push(b[i]);
++    }
++    out.push(0);
+   }
++  return out;
++}
++
++export function rtProcessSpawnSync(
++  program: string,
++  argv: string[],
++  cwd: string,
++  envPairs: string[],
++  inheritStdio: bool,
++): string[]? {
++  const cProg = toCString(program);
++  const cCwd = toCString(cwd);
++  const argvPacked = packNulStrings(argv);
++  const envPacked = packNulStrings(envPairs);
++  let exitCode: int32 = -1;
++  let ok = false;
++  let outStr = "";
++  let errStr = "";
+   unsafe {
+-    usleep(ms * 1000);
++    const ap: ptr<uint8> = argvPacked.length > 0 ? &argvPacked[0] : null;
++    const ep: ptr<uint8> = envPacked.length > 0 ? &envPacked[0] : null;
++    const inherit: int32 = inheritStdio ? 1 : 0;
++    const outPtr = eris_os_process_spawn_sync_c(
++      cProg.ptr,
++      ap,
++      argvPacked.length,
++      cCwd.ptr,
++      ep,
++      envPacked.length,
++      inherit,
++    );
++    if (outPtr !== null) {
++      ok = true;
++      outStr = fromCString(outPtr);
++      eris_os_free_c(outPtr);
++      exitCode = eris_os_process_last_exit_c();
++      const errPtr = eris_os_process_last_stderr_c();
++      if (errPtr !== null) {
++        errStr = fromCString(errPtr);
++        eris_os_free_c(errPtr);
++      }
++    }
+   }
++  if (!ok) return null;
++  return [exitCode.toString(), outStr, errStr];
+ }

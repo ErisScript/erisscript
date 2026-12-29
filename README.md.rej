@@ -1,0 +1,24 @@
+diff a/README.md b/README.md	(rejected hunks)
+@@ -127,3 +127,22 @@ unsafe {
+ ## ベンチマーク
+ 
+ 他言語（Rust / C / Node.js）との実行速度・コンパイル時間の実測は [BENCH.md](BENCH.md) にあります。
++
++## セルフホスティング（Phase 11 完了）
++
++ErisScript コンパイラとランタイムコアのセルフホスティングを達成しました（Rust ランタイム・Rust コンパイラへの実行時依存なし）。
++
++- **ブートストラップ一致**: `stage1_nr == stage2_nr` ビット完全一致（`sha256: 76773dbf6b695d957a8fef62c48b7578c21fa24e4bf30b5a0a0a0987f6ad59e6`、`5.7M`）
++- **Rust シンボル混入**: `0`（`core::` / `alloc::` / `std::` / `rust_eh_personality`）
++- **回帰テスト**: `tests/cases/*.ers` **80 / 80** リンク・実行出力完全一致（`stage0` 比）
++- **標準ランタイム**: デフォルトでセルフホスト版 C ABI ランタイム（`selfhost/runtime/build/liberis_rt_self.a`）を使用（`ERIS_RUNTIME` 環境変数で切替可）
++
++```bash
++# 1. セルフホスト版ランタイムのビルド（cc -O2 -Wall、警告 0）
++./selfhost/runtime/build.sh
++
++# 2. コンパイラ本体のビルド（例: Linux / LLVM-18）
++eris build selfhost/cli_main.ers --link LLVM-18 --release -o /tmp/eris_stage1
++/tmp/eris_stage1 build selfhost/cli_main.ers --link LLVM-18 --release -o /tmp/eris_stage2
++sha256sum /tmp/eris_stage1 /tmp/eris_stage2
++```

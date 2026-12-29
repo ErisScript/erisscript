@@ -1,0 +1,85 @@
+diff a/std/process.ers b/std/process.ers	(rejected hunks)
+@@ -1,35 +1,46 @@
+ // std:process — the running program's interface to its invoker
+ // (SPEC §8.2, first tier).
++// env/cwd/exit/pid backed by selfhost/runtime/std_glue.ers over libc.
+ 
+-declare function _args(): string[];
++import {
++  rtProcessEnv, rtProcessCwd, rtProcessExit, rtProcessPid,
++  rtProcessArgs, rtProcessSpawnSync,
++} from "../selfhost/runtime/std_glue.ers";
+ 
+ // Command-line arguments after the program name: for
+ // `eris run app.ers in.json out.json`, `args` is
+ // ["in.json", "out.json"].
+-export const args: string[] = _args();
++export const args: string[] = rtProcessArgs();
+ 
+ // The value of an environment variable, or `null` when unset.
+-export declare function env(name: string): string?;
++export function env(name: string): string? {
++  return rtProcessEnv(name);
++}
++
+ // The current working directory.
+-export declare function cwd(): string;
++export function cwd(): string {
++  const dir = rtProcessCwd();
++  if (dir === null) {
++    throw new Error("failed to get the working directory");
++  }
++  return dir;
++}
++
+ // Terminate the process immediately with `code`.
+-export declare function exit(code: int): void;
++export function exit(code: int): void {
++  rtProcessExit(code);
++}
++
+ // The process id.
+-export declare function pid(): int;
++export function pid(): int {
++  return rtProcessPid() + 0;
++}
+ 
+ // `env(name)`, or `fallback` when the variable is unset.
+ export function envOr(name: string, fallback: string): string {
+   return env(name) ?? fallback;
+ }
+ 
+-declare function _spawnSync(
+-  program: string,
+-  argv: string[],
+-  cwd: string,
+-  envPairs: string[],
+-  inheritStdio: bool,
+-): string[];
+-
+ export interface SpawnResult {
+   status: int;
+   stdout: string;
+@@ -46,7 +57,10 @@ export function spawnSync(
+   cwd: string = "",
+   envPairs: string[] = [],
+ ): SpawnResult {
+-  const res = _spawnSync(program, argv, cwd, envPairs, false);
++  const res = rtProcessSpawnSync(program, argv, cwd, envPairs, false);
++  if (res === null) {
++    throw new Error("failed to spawn: " + program);
++  }
+   return {
+     status: parseInt(res[0]) ?? -1,
+     stdout: res[1],
+@@ -62,6 +76,9 @@ export function runSync(
+   cwd: string = "",
+   envPairs: string[] = [],
+ ): int {
+-  const res = _spawnSync(program, argv, cwd, envPairs, true);
++  const res = rtProcessSpawnSync(program, argv, cwd, envPairs, true);
++  if (res === null) {
++    throw new Error("failed to spawn: " + program);
++  }
+   return parseInt(res[0]) ?? -1;
+ }

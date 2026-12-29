@@ -310,8 +310,22 @@ void *eris_os_process_spawn_sync(void *prog_obj, void *argv_arr, void *cwd_obj,
 #include <time.h>
 #include <unistd.h>
 
-void *eris_os_platform(void) { return eris_str_new((const uint8_t *)"linux", 5); }
-void *eris_os_arch(void) { return eris_str_new((const uint8_t *)"x64", 3); }
+void *eris_os_platform(void) {
+#ifdef __APPLE__
+    return eris_str_new((const uint8_t *)"darwin", 6);
+#else
+    return eris_str_new((const uint8_t *)"linux", 5);
+#endif
+}
+void *eris_os_arch(void) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    return eris_str_new((const uint8_t *)"arm64", 5);
+#elif defined(__i386__) || defined(_M_IX86)
+    return eris_str_new((const uint8_t *)"x86", 3);
+#else
+    return eris_str_new((const uint8_t *)"x64", 3);
+#endif
+}
 
 int64_t eris_os_cpus(void) {
     long r = sysconf(_SC_NPROCESSORS_ONLN);
@@ -407,7 +421,11 @@ void *eris_os_fs_stat(void *path_obj) {
     int64_t is_dir = S_ISDIR(st.st_mode) ? 1 : 0;
     int64_t is_file = S_ISREG(st.st_mode) ? 1 : 0;
     int64_t size = (int64_t)st.st_size;
+#ifdef __APPLE__
+    int64_t mtime_ms = (int64_t)st.st_mtimespec.tv_sec * 1000LL + (int64_t)(st.st_mtimespec.tv_nsec / 1000000LL);
+#else
     int64_t mtime_ms = (int64_t)st.st_mtim.tv_sec * 1000LL + (int64_t)(st.st_mtim.tv_nsec / 1000000LL);
+#endif
     eris_array_push(arr, &is_dir);
     eris_array_push(arr, &is_file);
     eris_array_push(arr, &size);
@@ -606,11 +624,21 @@ static char *dup_obj_cstr(void *s) {
 const char *eris_os_platform_c(void) {
 #ifdef _WIN32
     return "win32";
+#elif defined(__APPLE__)
+    return "darwin";
 #else
     return "linux";
 #endif
 }
-const char *eris_os_arch_c(void) { return "x64"; }
+const char *eris_os_arch_c(void) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    return "arm64";
+#elif defined(__i386__) || defined(_M_IX86)
+    return "x86";
+#else
+    return "x64";
+#endif
+}
 int64_t eris_os_cpus_c(void) { return eris_os_cpus(); }
 char *eris_os_getenv_c(const char *name) {
     if (!name) return NULL;

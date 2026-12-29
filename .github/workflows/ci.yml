@@ -1,0 +1,97 @@
+name: CI (Multi-OS Build & Self-Host Check)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  linux-x64:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install LLVM-18 toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y llvm-18 llvm-18-dev libclang-18-dev clang-18 lld-18
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Build self-hosted C ABI runtime
+        run: bash ./selfhost/runtime/build.sh "selfhost/runtime/build/liberis_rt_self.a"
+      - name: Build stage0 (Rust bootstrap)
+        env:
+          LLVM_SYS_180_PREFIX: /usr/lib/llvm-18
+        run: cargo build --release --manifest-path compiler/Cargo.toml
+      - name: Build stage1 & stage2 (zero-Rust runtime)
+        env:
+          ERIS_RUNTIME: ${{ github.workspace }}/selfhost/runtime/build/liberis_rt_self.a
+          ERIS_C_INCLUDE: ${{ github.workspace }}/selfhost:/usr/lib/llvm-18/include
+        run: |
+          ./compiler/target/release/eris build selfhost/cli_main.ers -L /usr/lib/llvm-18/lib --link LLVM-18 --release -o ./eris_stage1
+          ./eris_stage1 --version
+          ./eris_stage1 build selfhost/cli_main.ers -L /usr/lib/llvm-18/lib --link LLVM-18 --release -o ./eris_stage2
+          ./eris_stage2 --version
+          sha256sum ./eris_stage1 ./eris_stage2
+
+  windows-x64:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup LLVM-18
+        uses: KyleMayes/install-llvm-action@v2
+        with:
+          version: "18.1.8"
+          cached: true
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Build self-hosted C ABI runtime (Win32)
+        shell: pwsh
+        run: ./selfhost/runtime/build_win.ps1
+      - name: Build stage0 (Rust bootstrap)
+        shell: pwsh
+        run: cargo build --release --manifest-path compiler\Cargo.toml
+      - name: Build stage1 & verify Windows smoke tests
+        shell: pwsh
+        env:
+          ERIS_RUNTIME: ${{ github.workspace }}\selfhost\runtime\build\eris_rt_self.lib
+        run: |
+          $llvmDir = $env:LLVM_SYS_180_PREFIX
+          if (-not $llvmDir) { $llvmDir = "C:\Program Files\LLVM" }
+          $ucrt = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\Include\*\ucrt" -Directory |
+            Sort-Object Name -Descending | Select-Object -First 1 -ExpandProperty FullName
+          $env:ERIS_C_INCLUDE = "${{ github.workspace }}\selfhost;$llvmDir\include;$ucrt"
+          .\compiler\target\release\eris.exe build selfhost/cli_main.ers -L "$llvmDir\lib" --link LLVM-C -o .\eris_stage1.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\eris_stage1.exe --version
+          .\eris_stage1.exe check tests/cases/arithmetic.ers
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\eris_stage1.exe build tests/cases/arithmetic.ers -o .\tmp_arith.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\tmp_arith.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Attempt stage1 check selfhost/cli_main.ers (non-fatal during Win32 bringup)
+        shell: pwsh
+        continue-on-error: true
+        env:
+          ERIS_RUNTIME: ${{ github.workspace }}\selfhost\runtime\build\eris_rt_self.lib
+        run: |
+          $llvmDir = $env:LLVM_SYS_180_PREFIX
+          if (-not $llvmDir) { $llvmDir = "C:\Program Files\LLVM" }
+          $ucrt = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\Include\*\ucrt" -Directory |
+            Sort-Object Name -Descending | Select-Object -First 1 -ExpandProperty FullName
+          $env:ERIS_C_INCLUDE = "${{ github.workspace }}\selfhost;$llvmDir\include;$ucrt"
+          .\eris_stage1.exe check selfhost/cli_main.ers
+          "CHECK_SELFHOST_EXIT=$LASTEXITCODE"
+
+  macos-runtime:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build self-hosted C ABI runtime (macOS)
+        run: CC=clang CFLAGS="-O2 -Wall" bash ./selfhost/runtime/build.sh "dist/lib/liberis_rt_self.a"

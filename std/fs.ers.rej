@@ -1,0 +1,159 @@
+diff a/std/fs.ers b/std/fs.ers	(rejected hunks)
+@@ -1,34 +1,23 @@
+ // std:fs — synchronous file system access (SPEC §8.2, first tier).
+ //
+-// Text-first API: files are read and written as UTF-8 strings.
+-// Every failure (missing file, permission error, a directory where
+-// a file was expected, non-UTF-8 content on read) throws a
+-// catchable `Error` whose message names the path and the OS error.
+-//
+-// The `declare function` entries are the standard library's
+-// internal native bindings (see std/README.md); they are not a
+-// user-facing feature.
+-
+-export declare function readFileSync(path: string): string;
+-export declare function writeFileSync(path: string, text: string): void;
+-export declare function readFileBytes(path: string): uint8[];
+-export declare function writeFileBytes(path: string, data: uint8[]): void;
+-export declare function appendFileSync(path: string, text: string): void;
+-export declare function existsSync(path: string): bool;
+-// Creates the directory and any missing parents (like `mkdir -p`);
+-// succeeds when the directory already exists.
+-export declare function mkdirSync(path: string): void;
+-// Entry names (not full paths), sorted.
+-export declare function readdirSync(path: string): string[];
+-// Removes a file (or a symlink); throws for directories —
+-// use removeDirSync for those.
+-export declare function removeSync(path: string): void;
+-// Removes an empty directory.
+-export declare function removeDirSync(path: string): void;
+-export declare function copyFileSync(from: string, to: string): void;
+-export declare function renameSync(from: string, to: string): void;
++// Backed by selfhost/runtime/std_glue.ers over libc for exists, mkdir,
++// remove, rmdir, rename, readFileBytes/writeFileBytes, readFileSync,
++// writeFileSync, appendFileSync, and copyFileSync.
++
++import {
++  rtFsExists, rtFsMkdir, rtFsRemove, rtFsRmdir, rtFsRename,
++  rtFsReadBytes, rtFsWriteBytes, rtFsReaddir, rtFsStatRaw,
++} from "../selfhost/runtime/std_glue.ers";
++import { TextEncoder, TextDecoder } from "std:encoding";
+ 
+-declare function _statRaw(path: string): int[];
++// Entry names (not full paths), sorted.
++export function readdirSync(path: string): string[] {
++  const entries = rtFsReaddir(path);
++  if (entries === null) {
++    throw new Error("failed to read directory: " + path);
++  }
++  return entries;
++}
+ 
+ export interface FileStat {
+   size: int;
+@@ -38,9 +27,104 @@ export interface FileStat {
+   isDirectory: bool;
+ }
+ 
++export function readFileBytes(path: string): uint8[] {
++  const data = rtFsReadBytes(path);
++  if (data === null) {
++    throw new Error("failed to read file: " + path);
++  }
++  return data;
++}
++
++export function writeFileBytes(path: string, data: uint8[]): void {
++  const n = rtFsWriteBytes(path, data);
++  if (n < 0) {
++    throw new Error("failed to write file: " + path);
++  }
++}
++
++export function readFileSync(path: string): string {
++  return new TextDecoder().decode(readFileBytes(path));
++}
++
++export function writeFileSync(path: string, text: string): void {
++  writeFileBytes(path, new TextEncoder().encode(text));
++}
++
++export function appendFileSync(path: string, text: string): void {
++  const add = new TextEncoder().encode(text);
++  const existing = rtFsReadBytes(path);
++  if (existing === null) {
++    writeFileBytes(path, add);
++    return;
++  }
++  for (let i = 0; i < add.length; i++) {
++    existing.push(add[i]);
++  }
++  writeFileBytes(path, existing);
++}
++
++export function existsSync(path: string): bool {
++  return rtFsExists(path);
++}
++
++// Creates the directory and any missing parents (like `mkdir -p`);
++// succeeds when the directory already exists.
++export function mkdirSync(path: string): void {
++  if (path.length === 0 || rtFsExists(path)) {
++    return;
++  }
++  const parts = path.split("/");
++  let cur = path.startsWith("/") ? "/" : "";
++  for (let i = 0; i < parts.length; i++) {
++    const seg = parts[i];
++    if (seg.length === 0) {
++      continue;
++    }
++    if (cur.length === 0 || cur === "/") {
++      cur = cur + seg;
++    } else {
++      cur = cur + "/" + seg;
++    }
++    if (!rtFsExists(cur)) {
++      const rc = rtFsMkdir(cur);
++      if (rc !== 0 && !rtFsExists(cur)) {
++        throw new Error("failed to create directory: " + cur);
++      }
++    }
++  }
++}
++
++// Removes a file (or a symlink); throws for directories —
++// use removeDirSync for those.
++export function removeSync(path: string): void {
++  if (rtFsRemove(path) !== 0) {
++    throw new Error("failed to remove file: " + path);
++  }
++}
++
++// Removes an empty directory.
++export function removeDirSync(path: string): void {
++  if (rtFsRmdir(path) !== 0) {
++    throw new Error("failed to remove directory: " + path);
++  }
++}
++
++export function copyFileSync(src: string, dst: string): void {
++  writeFileBytes(dst, readFileBytes(src));
++}
++
++export function renameSync(src: string, dst: string): void {
++  if (rtFsRename(src, dst) !== 0) {
++    throw new Error("failed to rename: " + src + " -> " + dst);
++  }
++}
++
+ // Throws when `path` does not exist.
+ export function statSync(path: string): FileStat {
+-  const raw = _statRaw(path);
++  const raw = rtFsStatRaw(path);
++  if (raw === null) {
++    throw new Error("failed to stat: " + path);
++  }
+   return {
+     size: raw[0],
+     mtimeMs: raw[1],

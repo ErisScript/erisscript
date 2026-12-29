@@ -34,7 +34,7 @@ jobs:
             rt_cc: clang
             rt_cflags: "-O2 -Wall"
           - name: macos-x64
-            os: macos-13
+            os: macos-15-intel
             target: x86_64-apple-darwin
             rust_flags: ""
             rt_cc: clang
@@ -60,7 +60,7 @@ jobs:
       - name: Build self-hosted C ABI runtime
         run: |
           CC="${{ matrix.rt_cc }}" CFLAGS="${{ matrix.rt_cflags }}" \
-            ./selfhost/runtime/build.sh "dist/lib/liberis_rt_self.a"
+            bash ./selfhost/runtime/build.sh "dist/lib/liberis_rt_self.a"
 
       - name: Package bundle and installer
         run: |
