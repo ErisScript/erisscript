@@ -785,6 +785,7 @@ class Renamer {
 class ModuleLoader {
   mods: LoadedMod[] = [];
   byPath: Map<string, int> = new Map<string, int>();
+  cWanted: Map<string, string[]> = new Map<string, string[]>();
   order: int[] = [];
   errors: string[] = [];
 
@@ -847,7 +848,51 @@ class ModuleLoader {
   loadC(header: string, wanted: string[]): int {
     const key = `c:${header}`;
     const existing = this.byPath.get(key);
-    if (existing !== null) { return existing; }
+    if (existing !== null) {
+      const eIdx: int = existing;
+      const mod = this.mods[eIdx];
+      let needReload = false;
+      for (let wi = 0; wi < wanted.length; wi++) {
+        if (!hasName(mod.topNames, wanted[wi])) {
+          needReload = true;
+          break;
+        }
+      }
+      if (!needReload) {
+        return eIdx;
+      }
+      const prev = this.cWanted.get(key);
+      const merged: string[] = [];
+      if (prev !== null) {
+        const pArr: string[] = prev;
+        for (let pi = 0; pi < pArr.length; pi++) {
+          if (!hasName(merged, pArr[pi])) {
+            merged.push(pArr[pi]);
+          }
+        }
+      }
+      for (let wi = 0; wi < wanted.length; wi++) {
+        if (!hasName(merged, wanted[wi])) {
+          merged.push(wanted[wi]);
+        }
+      }
+      const [src2, err2] = generateCHeaderSource(header, merged);
+      if (err2 !== null || src2 === null) {
+        this.errors.push(err2 !== null ? err2 : `failed to reload C header '${header}'`);
+        return -1;
+      }
+      const [prog2, perrs2] = parse(src2);
+      if (perrs2.length > 0 || prog2 === null) {
+        for (const e of perrs2) {
+          this.errors.push(`c:${header}:${e.span.line}:${e.span.col}: ${e.code}: ${e.message}`);
+        }
+        return -1;
+      }
+      mod.program = prog2;
+      mod.topNames = collectTopNames(prog2);
+      this.cWanted.set(key, merged);
+      return eIdx;
+    }
     const [src, err] = generateCHeaderSource(header, wanted);
     if (err !== null || src === null) {
       this.errors.push(err !== null ? err : `failed to load C header '${header}'`);
@@ -865,6 +910,13 @@ class ModuleLoader {
     mod.topNames = collectTopNames(prog);
     this.mods.push(mod);
     this.byPath.set(key, idx);
+    const saved: string[] = [];
+    for (let wi = 0; wi < wanted.length; wi++) {
+      if (!hasName(saved, wanted[wi])) {
+        saved.push(wanted[wi]);
+      }
+    }
+    this.cWanted.set(key, saved);
     this.order.push(idx);
     return idx;
   }

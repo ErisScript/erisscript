@@ -371,6 +371,7 @@ class Codegen {
   mir: MirProgram;
   sourceName: string;
   checked: bool;
+  isWasmTarget: bool;
   encoder: TextEncoder = new TextEncoder();
 
   globals: Map<string, VarSlot> = new Map<string, VarSlot>();
@@ -419,6 +420,7 @@ class Codegen {
     this.mir = mir;
     this.sourceName = sourceName;
     this.checked = opts.checked;
+    this.isWasmTarget = opts.targetTriple.startsWith("wasm");
     for (const b of mir.bodies) {
       if (b.isAsync) { this.hasAsync = true; break; }
     }
@@ -2336,7 +2338,7 @@ class Codegen {
     let fn = this.ll.getNamedFunction(sym);
     if (fn === null) {
       fn = this.ll.addFunction(sym, fty);
-      if (!decl.isNative && !name.startsWith("c$")) {
+      if (!decl.isNative && !name.startsWith("c$") && !(this.isWasmTarget && !decl.isMethod && !name.includes("$"))) {
         this.ll.setLinkage(fn, LINK_INTERNAL);
       }
     }

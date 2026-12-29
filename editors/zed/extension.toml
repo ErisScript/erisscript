@@ -1,0 +1,11 @@
+id = "erisscript"
+name = "ErisScript"
+version = "0.1.0"
+schema_version = 1
+authors = ["ErisScript Contributors"]
+description = "ErisScript language support and LSP integration (extension written in ErisScript Wasm)"
+languages = ["languages/erisscript"]
+
+[language_servers.eris-lsp]
+name = "ErisScript LSP"
+language = "ErisScript"

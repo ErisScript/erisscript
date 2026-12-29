@@ -59,6 +59,8 @@ eris check hello.ers                   # 型チェックのみ実行
 eris build hello.ers --release -o hello
 ./hello
 eris run hello.ers --release arg1 arg2 # ビルドしてそのまま実行
+eris fmt --write src/main.ers          # コード整形
+eris lsp                               # LSP サーバー（stdio）
 eris build app.ers --target wasm32 --release -o app.wasm
 ```
 
@@ -69,6 +71,8 @@ eris build app.ers --target wasm32 --release -o app.wasm
 | `eris check <file.ers>` | モジュール解決と静的型チェックのみ実行 |
 | `eris build [<file.ers>] [-o <out>]` | ネイティブバイナリ／Wasm へコンパイル（ファイル省略時はカレントディレクトリの `eris.toml` を参照） |
 | `eris run <file.ers> [args...]` | 一時バイナリへビルドして実行し、終了後に自動削除 |
+| `eris fmt [--write\|-w] [--check] <files...>` | コードフォーマッタ（コメント・文字列・テンプレート・JSX 対応） |
+| `eris lsp` | LSP 3.17 言語サーバー（stdio: 診断・ホバー・定義ジャンプ・補完・整形） |
 | `eris pkg resolve [<dir>]` | `eris.toml` の依存関係を解決して共有ストアへ取得し `eris.lock` を生成 |
 | `eris cache <status\|prune\|clear>` | 共有ストア・ビルドキャッシュの確認／整理／削除 |
 | `eris --version` (`-V`) | バージョンを表示 |
@@ -111,7 +115,7 @@ eris build app.ers --target wasm32 --release -o app.wasm
 | 並列 | `async` / `await` を複数コアで実行 |
 | C 互換 | C ヘッダを直接 `import`。生ポインタ操作と C 呼び出しは `unsafe {}` 内のみ |
 
-標準ライブラリ: `std:fs` `std:path` `std:io` `std:os` `std:process` `std:time` `std:json` `std:test` `std:c` `std:encoding` `std:regex` `std:dom` `std:wasm`（詳細は [std/README_ja.md](std/README_ja.md)）。
+標準ライブラリ: `std:fs` `std:path` `std:io` `std:os` `std:process` `std:time` `std:json` `std:test` `std:c` `std:encoding` `std:regex` `std:channel` `std:bytes` `std:crypto` `std:sync` `std:ui` `std:dom` `std:wasm` `std:net` `std:http` `std:sqlite`（詳細は [std/README_ja.md](std/README_ja.md)）。
 
 ## 値型 (`struct`) の使い方
 
@@ -354,3 +358,8 @@ greeter = { version = "0.1.0", path = "../greeter" }
 - **仮想 DOM なし JSX 構文**: `<Column padding={16}><Text value="Hello" /></Column>` をパーサー段階で `Column().padding(16).child(Text().value("Hello"))` へ直接展開（手書きの `wgpu-native` / Rust 風チェーン構文と完全に同一の AST）
 - **Rust 風 `.wasm` モジュールインポート**: 静的 `import { add, fib } from "./math.wasm"` と動的 `std:wasm`（`WasmInstance`）の両方に対応し、ゼロ依存の純 C11 Wasm MVP インタプリタ（`wasm_host.c`）をランタイムへ内蔵
 - **macOS ワークフロー分離 & `@rpath/libLLVM.dylib` 修正**: macOS ビルドを独立ワークフロー（`.github/workflows/release-macos.yml`）に分離し、`-Wl,-rpath,@executable_path/../lib`・`install_name_tool`・ad-hoc 署名で All-in-One バンドルを完結
+
+## エディタサポート（VS Code / Zed）
+
+- **VS Code (`editors/vscode/`)**: シンタックスハイライト（TextMate）と `eris lsp` クライアント拡張を同梱しています。`cd editors/vscode && npm install` 後、`F5` で起動できます。
+- **Zed (`editors/zed/`)**: 拡張ロジック本体（`src/lib.ers`）を **ErisScript で記述して `--target wasm32 --release` で `.wasm` へコンパイル**する Zed 拡張です。`cd editors/zed && ./build.sh` で `extension.wasm` を生成し、Zed の「Install Dev Extension」から読み込みます。

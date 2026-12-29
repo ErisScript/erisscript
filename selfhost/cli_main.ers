@@ -21,12 +21,16 @@ import { markShared, transformProgram } from "./mir_async_lower.ers";
 import { optimizeProgram } from "./mir_rc_opt.ers";
 import { CompileOptions, compileToIr, compileToObject } from "./codegen.ers";
 import { ERIS_VERSION, erisHome, projectEntry, projectOutput, cmdPkg, cmdCache } from "./pkg.ers";
+import { cmdFmt } from "./fmt.ers";
+import { cmdLsp } from "./lsp.ers";
 
 function usage(): void {
   writeStderr("usage:\n");
   writeStderr("  eris check <file.ers>\n");
   writeStderr("  eris build [<file.ers>] [-o <out>] [--release] [--target <triple>] [--emit-ir] [--dump-mir] [--link <lib>] [-L <dir>]\n");
   writeStderr("  eris run <file.ers> [--release] [--link <lib>] [-L <dir>] [args...]\n");
+  writeStderr("  eris fmt [--write|-w] [--check] <file.ers ...>\n");
+  writeStderr("  eris lsp\n");
   writeStderr("  eris pkg resolve [<dir>]\n");
   writeStderr("  eris cache <status|prune|clear>\n");
   writeStderr("  eris --version\n");
@@ -610,6 +614,18 @@ function main(): void {
       sub.push(rest[i]);
     }
     exit(cmdCache(sub));
+    return;
+  }
+  if (cmd === "fmt") {
+    const sub: string[] = [];
+    for (let i = 1; i < rest.length; i++) {
+      sub.push(rest[i]);
+    }
+    exit(cmdFmt(sub));
+    return;
+  }
+  if (cmd === "lsp") {
+    exit(cmdLsp());
     return;
   }
 

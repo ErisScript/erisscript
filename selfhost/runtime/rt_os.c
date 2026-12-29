@@ -423,6 +423,17 @@ void *eris_os_io_read_line(void) {
     return s;
 }
 
+int64_t eris_os_io_read_exact_c(uint8_t *buf, int64_t len) {
+    if (!buf || len <= 0) return 0;
+    int64_t got = 0;
+    while (got < len) {
+        size_t n = fread(buf + got, 1, (size_t)(len - got), stdin);
+        if (n == 0) break;
+        got += (int64_t)n;
+    }
+    return got;
+}
+
 void *eris_os_io_read_all(void) {
     size_t cap = 4096, n = 0;
     uint8_t *buf = (uint8_t *)malloc(cap);
@@ -763,6 +774,21 @@ void *eris_os_io_read_line(void) {
     void *s = eris_str_new((const uint8_t *)buf, (int64_t)n);
     free(buf);
     return s;
+}
+
+int64_t eris_os_io_read_exact_c(uint8_t *buf, int64_t len) {
+    if (!buf || len <= 0) return 0;
+    int64_t got = 0;
+    while (got < len) {
+        ssize_t r = read(0, buf + got, (size_t)(len - got));
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (r == 0) break;
+        got += (int64_t)r;
+    }
+    return got;
 }
 
 void *eris_os_io_read_all(void) {

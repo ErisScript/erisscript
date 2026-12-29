@@ -1,0 +1,62 @@
+{
+  "name": "erisscript",
+  "displayName": "ErisScript",
+  "description": "Language support and LSP client for ErisScript (.ers)",
+  "version": "0.1.0",
+  "publisher": "erisscript",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "activationEvents": [
+    "onLanguage:erisscript"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "erisscript",
+        "aliases": [
+          "ErisScript",
+          "erisscript"
+        ],
+        "extensions": [
+          ".ers"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "erisscript",
+        "scopeName": "source.erisscript",
+        "path": "./syntaxes/erisscript.tmLanguage.json"
+      }
+    ],
+    "configuration": {
+      "title": "ErisScript",
+      "properties": {
+        "eris.serverPath": {
+          "type": "string",
+          "default": "eris",
+          "description": "Path to the ErisScript compiler binary (`eris`)."
+        },
+        "eris.serverArgs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "lsp"
+          ],
+          "description": "Arguments passed to the ErisScript language server."
+        }
+      }
+    }
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  }
+}

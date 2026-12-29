@@ -1,0 +1,397 @@
+// selfhost/fmt.ers — Canonical formatter for ErisScript (`eris fmt`).
+import { existsSync, readFileSync, writeFileSync } from "std:fs";
+import { writeStdout, writeStderr } from "std:io";
+
+function repeatSpaces(n: int): string {
+  if (n <= 0) {
+    return "";
+  }
+  let out = "";
+  for (let i = 0; i < n; i++) {
+    out += " ";
+  }
+  return out;
+}
+
+function isIdentChar(ch: int): bool {
+  return (
+    (ch >= 65 && ch <= 90) ||
+    (ch >= 97 && ch <= 122) ||
+    (ch >= 48 && ch <= 57) ||
+    ch === 95 ||
+    ch === 36
+  );
+}
+
+function isIdentStart(ch: int): bool {
+  return (
+    (ch >= 65 && ch <= 90) ||
+    (ch >= 97 && ch <= 122) ||
+    ch === 95 ||
+    ch === 36
+  );
+}
+
+function trimRight(s: string): string {
+  let end = s.length;
+  while (end > 0) {
+    const c = s.charAt(end - 1);
+    if (c === " " || c === "\t") {
+      end--;
+    } else {
+      break;
+    }
+  }
+  return s.slice(0, end);
+}
+
+function trimLeft(s: string): string {
+  let start = 0;
+  while (start < s.length) {
+    const c = s.charAt(start);
+    if (c === " " || c === "\t") {
+      start++;
+    } else {
+      break;
+    }
+  }
+  return s.slice(start, s.length);
+}
+
+function startsWithKeywordWord(s: string, kw: string): bool {
+  if (!s.startsWith(kw)) {
+    return false;
+  }
+  if (s.length === kw.length) {
+    return true;
+  }
+  const cp = s.codePointAt(kw.length);
+  if (cp === null) {
+    return true;
+  }
+  return !isIdentChar(cp);
+}
+
+function isJsxCloseStart(trimmed: string): bool {
+  if (!trimmed.startsWith("</")) {
+    return false;
+  }
+  if (trimmed.length === 2) {
+    return false;
+  }
+  const cp = trimmed.codePointAt(2);
+  if (cp === null) {
+    return false;
+  }
+  // </Tag> or </> fragment close
+  return cp === 62 || isIdentStart(cp);
+}
+
+function isJsxOpenNoClose(trimmed: string): bool {
+  if (!trimmed.startsWith("<")) {
+    return false;
+  }
+  if (trimmed.startsWith("</") || trimmed.startsWith("<!--")) {
+    return false;
+  }
+  // Fragment open <>
+  if (trimmed === "<>") {
+    return true;
+  }
+  if (trimmed.length < 2) {
+    return false;
+  }
+  const cp1 = trimmed.codePointAt(1);
+  if (cp1 === null || !isIdentStart(cp1)) {
+    return false;
+  }
+  // Scan tag name
+  let i = 1;
+  while (i < trimmed.length) {
+    const c = trimmed.codePointAt(i);
+    if (c !== null && (isIdentChar(c) || c === 46)) {
+      i++;
+    } else {
+      break;
+    }
+  }
+  const tagName = trimmed.slice(1, i);
+  // Avoid matching generic calls/types or comparison expressions like `< T`
+  if (i < trimmed.length) {
+    const nextCh = trimmed.charAt(i);
+    if (nextCh !== ">" && nextCh !== " " && nextCh !== "\t" && nextCh !== "/") {
+      return false;
+    }
+  }
+  // Must end with '>' and not '/>' and not contain '</tagName>' on same line
+  if (!trimmed.endsWith(">") || trimmed.endsWith("/>")) {
+    return false;
+  }
+  if (trimmed.includes(`</${tagName}>`)) {
+    return false;
+  }
+  return true;
+}
+
+class LineDelta {
+  inBlockComment: bool;
+  inTemplate: bool;
+  openCount: int;
+  closeCount: int;
+  leadingClose: int;
+
+  constructor(inBlockComment: bool, inTemplate: bool, openCount: int, closeCount: int, leadingClose: int) {
+    this.inBlockComment = inBlockComment;
+    this.inTemplate = inTemplate;
+    this.openCount = openCount;
+    this.closeCount = closeCount;
+    this.leadingClose = leadingClose;
+  }
+}
+
+function scanLine(line: string, startBlockComment: bool, startTemplate: bool): LineDelta {
+  let inBlock = startBlockComment;
+  let inTpl = startTemplate;
+  let inSingle = false;
+  let inDouble = false;
+  let openCount = 0;
+  let closeCount = 0;
+  let leadingClose = 0;
+  let seenNonClose = false;
+  const n = line.length;
+  let i = 0;
+  while (i < n) {
+    const ch = line.charAt(i);
+    const next = i + 1 < n ? line.charAt(i + 1) : "";
+    if (inBlock) {
+      if (ch === "*" && next === "/") {
+        inBlock = false;
+        i += 2;
+        continue;
+      }
+      i++;
+      continue;
+    }
+    if (inTpl) {
+      if (ch === "\\") {
+        i += 2;
+        continue;
+      }
+      if (ch === "`") {
+        inTpl = false;
+        i++;
+        continue;
+      }
+      i++;
+      continue;
+    }
+    if (inSingle) {
+      if (ch === "\\") {
+        i += 2;
+        continue;
+      }
+      if (ch === "'") {
+        inSingle = false;
+      }
+      i++;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === "\\") {
+        i += 2;
+        continue;
+      }
+      if (ch === "\"") {
+        inDouble = false;
+      }
+      i++;
+      continue;
+    }
+    if (ch === "/" && next === "/") {
+      break;
+    }
+    if (ch === "/" && next === "*") {
+      inBlock = true;
+      i += 2;
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      seenNonClose = true;
+      i++;
+      continue;
+    }
+    if (ch === "\"") {
+      inDouble = true;
+      seenNonClose = true;
+      i++;
+      continue;
+    }
+    if (ch === "`") {
+      inTpl = true;
+      seenNonClose = true;
+      i++;
+      continue;
+    }
+    if (ch === "{" || ch === "(" || ch === "[") {
+      openCount++;
+      seenNonClose = true;
+      i++;
+      continue;
+    }
+    if (ch === "}" || ch === ")" || ch === "]") {
+      if (openCount > closeCount) {
+        // Matched within the same line
+        closeCount++;
+      } else {
+        closeCount++;
+        if (!seenNonClose) {
+          leadingClose++;
+        }
+      }
+      i++;
+      continue;
+    }
+    if (ch !== " " && ch !== "\t") {
+      seenNonClose = true;
+    }
+    i++;
+  }
+  return new LineDelta(inBlock, inTpl, openCount, closeCount, leadingClose);
+}
+
+export function formatSource(source: string): string {
+  const normalized = source.replaceAll("\r\n", "\n").replaceAll("\r", "\n");
+  const rawLines = normalized.split("\n");
+  const outLines: string[] = [];
+  let indent = 0;
+  let inBlockComment = false;
+  let inTemplate = false;
+  let prevBlank = true;
+
+  for (let li = 0; li < rawLines.length; li++) {
+    const raw = rawLines[li];
+    if (inTemplate) {
+      const d = scanLine(raw, false, true);
+      outLines.push(raw);
+      inTemplate = d.inTemplate;
+      prevBlank = false;
+      continue;
+    }
+    const rtrimmed = trimRight(raw);
+    const trimmed = trimLeft(rtrimmed);
+    if (trimmed.length === 0) {
+      if (!prevBlank) {
+        outLines.push("");
+        prevBlank = true;
+      }
+      continue;
+    }
+    prevBlank = false;
+
+    if (inBlockComment) {
+      const d = scanLine(trimmed, true, false);
+      if (trimmed.startsWith("*")) {
+        outLines.push(`${repeatSpaces(indent * 2)} ${trimmed}`);
+      } else {
+        outLines.push(`${repeatSpaces(indent * 2)}${trimmed}`);
+      }
+      inBlockComment = d.inBlockComment;
+      continue;
+    }
+
+    const jsxClose = isJsxCloseStart(trimmed);
+    const jsxOpen = isJsxOpenNoClose(trimmed);
+    const isCaseLine = startsWithKeywordWord(trimmed, "case") || startsWithKeywordWord(trimmed, "default");
+
+    const d = scanLine(trimmed, false, false);
+    let dedentBefore = d.leadingClose;
+    if (jsxClose && dedentBefore === 0) {
+      dedentBefore = 1;
+    }
+    if (isCaseLine && dedentBefore === 0 && indent > 0) {
+      dedentBefore = 1;
+    }
+
+    let lineIndent = indent - dedentBefore;
+    if (lineIndent < 0) {
+      lineIndent = 0;
+    }
+    outLines.push(`${repeatSpaces(lineIndent * 2)}${trimmed}`);
+
+    let netDelta = d.openCount - d.closeCount;
+    if (jsxClose) {
+      netDelta -= 1;
+    } else if (jsxOpen) {
+      netDelta += 1;
+    }
+    indent += netDelta;
+    if (indent < 0) {
+      indent = 0;
+    }
+    inBlockComment = d.inBlockComment;
+    inTemplate = d.inTemplate;
+  }
+
+  while (outLines.length > 0 && outLines[outLines.length - 1].length === 0) {
+    outLines.pop();
+  }
+  if (outLines.length === 0) {
+    return "";
+  }
+  return `${outLines.join("\n")}\n`;
+}
+
+export function cmdFmt(subArgs: string[]): int {
+  let writeMode = false;
+  let checkMode = false;
+  const files: string[] = [];
+  for (let i = 0; i < subArgs.length; i++) {
+    const a = subArgs[i];
+    if (a === "--write" || a === "-w") {
+      writeMode = true;
+    } else if (a === "--check") {
+      checkMode = true;
+    } else if (a === "--help" || a === "-h") {
+      writeStderr("usage: eris fmt [--write|-w] [--check] <file.ers ...>\n");
+      return 0;
+    } else {
+      files.push(a);
+    }
+  }
+  if (files.length === 0) {
+    writeStderr("usage: eris fmt [--write|-w] [--check] <file.ers ...>\n");
+    return 1;
+  }
+  let unformatted = 0;
+  let errors = 0;
+  for (let i = 0; i < files.length; i++) {
+    const path = files[i];
+    if (!existsSync(path)) {
+      writeStderr(`eris fmt: file not found: ${path}\n`);
+      errors++;
+      continue;
+    }
+    const orig = readFileSync(path);
+    const formatted = formatSource(orig);
+    if (checkMode) {
+      if (formatted !== orig) {
+        writeStderr(`would reformat: ${path}\n`);
+        unformatted++;
+      }
+    } else if (writeMode) {
+      if (formatted !== orig) {
+        writeFileSync(path, formatted);
+      }
+    } else {
+      writeStdout(formatted);
+    }
+  }
+  if (errors > 0) {
+    return 1;
+  }
+  if (checkMode && unformatted > 0) {
+    return 1;
+  }
+  return 0;
+}

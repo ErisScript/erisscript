@@ -59,6 +59,8 @@ eris check hello.ers                   # type-check only
 eris build hello.ers --release -o hello
 ./hello
 eris run hello.ers --release arg1 arg2 # build and run immediately
+eris fmt --write src/main.ers          # format source code
+eris lsp                               # start LSP server (stdio)
 eris build app.ers --target wasm32 --release -o app.wasm
 ```
 
@@ -69,6 +71,8 @@ eris build app.ers --target wasm32 --release -o app.wasm
 | `eris check <file.ers>` | Resolve modules and run static type checking only |
 | `eris build [<file.ers>] [-o <out>]` | Compile to a native binary or Wasm (uses `eris.toml` in the current directory if omitted) |
 | `eris run <file.ers> [args...]` | Build to a temporary binary, execute it, and delete it afterwards |
+| `eris fmt [--write\|-w] [--check] <files...>` | Canonical formatter (preserves comments, strings, templates, and JSX) |
+| `eris lsp` | LSP 3.17 language server over stdio (diagnostics, hover, definition, completion, formatting) |
 | `eris pkg resolve [<dir>]` | Resolve `eris.toml` dependencies into the shared store and write `eris.lock` |
 | `eris cache <status\|prune\|clear>` | Inspect, prune, or clear the shared cache |
 | `eris --version` (`-V`) | Print the compiler version |
@@ -111,7 +115,7 @@ eris build app.ers --target wasm32 --release -o app.wasm
 | Parallelism | `async` / `await` executed across CPU cores |
 | C interop | Direct C header `import`; raw pointer access and C calls inside `unsafe {}` only |
 
-Standard library: `std:fs`, `std:path`, `std:io`, `std:os`, `std:process`, `std:time`, `std:json`, `std:test`, `std:c`, `std:encoding`, `std:regex`, `std:dom`, `std:wasm` (see [std/README.md](std/README.md)).
+Standard library: `std:fs`, `std:path`, `std:io`, `std:os`, `std:process`, `std:time`, `std:json`, `std:test`, `std:c`, `std:encoding`, `std:regex`, `std:channel`, `std:bytes`, `std:crypto`, `std:sync`, `std:ui`, `std:dom`, `std:wasm`, `std:net`, `std:http`, `std:sqlite` (see [std/README.md](std/README.md)).
 
 ## Value Types (`struct`)
 
@@ -354,3 +358,8 @@ A runnable demo lives in `examples/pkg-demo/`.
 - **Zero-VDOM JSX Syntax**: Desugars `<Column padding={16}><Text value="Hello" /></Column>` straight into `Column().padding(16).child(Text().value("Hello"))` at parse time (identical AST to hand-written `wgpu-native` / Rust-style fluent chains)
 - **Rust-Style `.wasm` Module Imports**: Supports both static `import { add, fib } from "./math.wasm"` and dynamic `std:wasm` (`WasmInstance`), backed by a zero-dependency pure-C11 Wasm MVP interpreter (`wasm_host.c`)
 - **Independent macOS Workflow & `@rpath/libLLVM.dylib` Fix**: Moves macOS builds into `.github/workflows/release-macos.yml` and bundles `libLLVM.dylib` + transitive Homebrew dylibs with `-Wl,-rpath,@executable_path/../lib`, `install_name_tool`, and ad-hoc code signing for self-contained All-in-One packages
+
+## Editor Support (VS Code & Zed)
+
+- **VS Code (`editors/vscode/`)**: TextMate syntax highlighting and an `eris lsp` language client extension. Run `cd editors/vscode && npm install`, then press `F5` to launch an Extension Development Host.
+- **Zed (`editors/zed/`)**: Zed extension whose Wasm module (`src/lib.ers`) is **written in ErisScript and compiled with `--target wasm32 --release`**. Run `cd editors/zed && ./build.sh` to build `extension.wasm`, then load `editors/zed` via **Install Dev Extension**.

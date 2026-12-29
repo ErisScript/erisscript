@@ -22,6 +22,7 @@ import {
   eris_os_io_write_c,
   eris_os_io_read_line_c,
   eris_os_io_read_all_c,
+  eris_os_io_read_exact_c,
   eris_os_time_now_ms_c,
   eris_os_time_sleep_c,
   eris_os_path_canonicalize_c,
@@ -189,6 +190,16 @@ export function rtIoReadAll(): string {
     }
   }
   return out;
+}
+
+export function rtIoReadExact(buf: uint8[], len: int): int {
+  if (len <= 0 || buf.length === 0) {
+    return 0;
+  }
+  const n = len <= buf.length ? len : buf.length;
+  unsafe {
+    return eris_os_io_read_exact_c(&buf[0], n);
+  }
 }
 
 export function rtPathCanonicalize(path: string): string? {

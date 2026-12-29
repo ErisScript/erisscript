@@ -1,0 +1,33 @@
+// editors/zed/src/lib.ers — Zed extension logic written in ErisScript and compiled to Wasm.
+// Exports Wasm functions describing the ErisScript LSP command and supported file extensions.
+
+export function eris_zed_extension_version(): int {
+  // 0.1.0 encoded as major*10000 + minor*100 + patch
+  return 100;
+}
+
+export function eris_zed_lsp_command_len(): int {
+  // "eris"
+  return 4;
+}
+
+export function eris_zed_lsp_command_byte(idx: int): int {
+  if (idx === 0) { return 101; } // 'e'
+  if (idx === 1) { return 114; } // 'r'
+  if (idx === 2) { return 105; } // 'i'
+  if (idx === 3) { return 115; } // 's'
+  return 0;
+}
+
+export function eris_zed_lsp_arg_count(): int {
+  // ["lsp"]
+  return 1;
+}
+
+export function eris_zed_lsp_supports_ext(c0: int, c1: int, c2: int): int {
+  // Returns 1 for "ers"
+  if (c0 === 101 && c1 === 114 && c2 === 115) {
+    return 1;
+  }
+  return 0;
+}

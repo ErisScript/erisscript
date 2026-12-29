@@ -1,0 +1,979 @@
+// selfhost/lsp.ers — ErisScript Language Server Protocol (LSP 3.17) server over stdio (`eris lsp`).
+import { existsSync, readFileSync, removeSync, writeFileSync } from "std:fs";
+import { readLineSync, writeStdout } from "std:io";
+import { dirname, join } from "std:path";
+import { pid } from "std:process";
+import { TextEncoder, TextDecoder } from "std:encoding";
+import { rtIoReadExact } from "./runtime/std_glue.ers";
+import { Program, SK, parse } from "./parser.ers";
+import { linkModules } from "./module_link.ers";
+import { checkWithOutput } from "./checker.ers";
+import { formatSource } from "./fmt.ers";
+
+// ---- JSON helpers ----
+
+function hexDigit(v: int): string {
+  const digits = "0123456789abcdef";
+  const n = v & 15;
+  return digits.charAt(n);
+}
+
+function jsonStr(s: string): string {
+  let out = "\"";
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charAt(i);
+    if (c === "\"") {
+      out += "\\\"";
+    } else if (c === "\\") {
+      out += "\\\\";
+    } else if (c === "\n") {
+      out += "\\n";
+    } else if (c === "\r") {
+      out += "\\r";
+    } else if (c === "\t") {
+      out += "\\t";
+    } else {
+      const cpRaw = s.codePointAt(i);
+      let isCtrl = false;
+      let cpVal = 0;
+      if (cpRaw !== null) {
+        cpVal = cpRaw;
+        if (cpVal < 32) {
+          isCtrl = true;
+        }
+      }
+      if (isCtrl) {
+        out = out + "\\u00" + hexDigit(cpVal >> 4) + hexDigit(cpVal);
+      } else {
+        out = out + c;
+      }
+    }
+  }
+  out += "\"";
+  return out;
+}
+
+function skipWs(s: string, pos: int): int {
+  let i = pos;
+  while (i < s.length) {
+    const c = s.charAt(i);
+    if (c === " " || c === "\t" || c === "\r" || c === "\n") {
+      i++;
+    } else {
+      break;
+    }
+  }
+  return i;
+}
+
+function parseJsonStringAt(s: string, start: int): [string, int] {
+  if (start >= s.length || s.charAt(start) !== "\"") {
+    return ["", start];
+  }
+  let out = "";
+  let i = start + 1;
+  while (i < s.length) {
+    const c = s.charAt(i);
+    if (c === "\"") {
+      return [out, i + 1];
+    }
+    if (c === "\\" && i + 1 < s.length) {
+      const nx = s.charAt(i + 1);
+      if (nx === "\"") { out += "\""; i += 2; continue; }
+      if (nx === "\\") { out += "\\"; i += 2; continue; }
+      if (nx === "/") { out += "/"; i += 2; continue; }
+      if (nx === "n") { out += "\n"; i += 2; continue; }
+      if (nx === "r") { out += "\r"; i += 2; continue; }
+      if (nx === "t") { out += "\t"; i += 2; continue; }
+      if (nx === "b") { out += "\b"; i += 2; continue; }
+      if (nx === "f") { out += "\f"; i += 2; continue; }
+      if (nx === "u" && i + 5 < s.length) {
+        const hex = s.slice(i + 2, i + 6);
+        const cp = parseInt(`0x${hex}`);
+        if (cp !== null) {
+          out += String.fromCodePoint(cp);
+        }
+        i += 6;
+        continue;
+      }
+      out += nx;
+      i += 2;
+      continue;
+    }
+    out += c;
+    i++;
+  }
+  return [out, i];
+}
+
+function skipJsonValue(s: string, start: int): int {
+  let i = skipWs(s, start);
+  if (i >= s.length) {
+    return i;
+  }
+  const c = s.charAt(i);
+  if (c === "\"") {
+    const pair = parseJsonStringAt(s, i);
+    return pair[1];
+  }
+  if (c === "{" || c === "[") {
+    const open = c;
+    const close = c === "{" ? "}" : "]";
+    let depth = 0;
+    while (i < s.length) {
+      const ch = s.charAt(i);
+      if (ch === "\"") {
+        const pair = parseJsonStringAt(s, i);
+        i = pair[1];
+        continue;
+      }
+      if (ch === open) {
+        depth++;
+      } else if (ch === close) {
+        depth--;
+        if (depth === 0) {
+          return i + 1;
+        }
+      }
+      i++;
+    }
+    return i;
+  }
+  while (i < s.length) {
+    const ch = s.charAt(i);
+    if (ch === "," || ch === "}" || ch === "]" || ch === " " || ch === "\t" || ch === "\r" || ch === "\n") {
+      break;
+    }
+    i++;
+  }
+  return i;
+}
+
+function jsonGetRaw(obj: string, key: string): string? {
+  let i = skipWs(obj, 0);
+  if (i >= obj.length || obj.charAt(i) !== "{") {
+    return null;
+  }
+  i++;
+  while (i < obj.length) {
+    i = skipWs(obj, i);
+    if (i >= obj.length || obj.charAt(i) === "}") {
+      return null;
+    }
+    if (obj.charAt(i) === ",") {
+      i++;
+      continue;
+    }
+    if (obj.charAt(i) !== "\"") {
+      return null;
+    }
+    const kp = parseJsonStringAt(obj, i);
+    const curKey = kp[0];
+    i = skipWs(obj, kp[1]);
+    if (i >= obj.length || obj.charAt(i) !== ":") {
+      return null;
+    }
+    const vStart = skipWs(obj, i + 1);
+    const vEnd = skipJsonValue(obj, vStart);
+    if (curKey === key) {
+      return obj.slice(vStart, vEnd);
+    }
+    i = vEnd;
+  }
+  return null;
+}
+
+function jsonGetString(obj: string, key: string): string? {
+  const raw = jsonGetRaw(obj, key);
+  if (raw === null) {
+    return null;
+  }
+  const r: string = raw;
+  if (r.length === 0 || r.charAt(0) !== "\"") {
+    return null;
+  }
+  const pair = parseJsonStringAt(r, 0);
+  return pair[0];
+}
+
+function jsonGetInt(obj: string, key: string): int? {
+  const raw = jsonGetRaw(obj, key);
+  if (raw === null) {
+    return null;
+  }
+  const r: string = raw;
+  return parseInt(r);
+}
+
+function jsonGetObj(obj: string, key: string): string? {
+  const raw = jsonGetRaw(obj, key);
+  if (raw === null) {
+    return null;
+  }
+  const r: string = raw;
+  if (r.length === 0 || r.charAt(0) !== "{") {
+    return null;
+  }
+  return r;
+}
+
+function jsonGetFirstArrayElem(arrRaw: string): string? {
+  let i = skipWs(arrRaw, 0);
+  if (i >= arrRaw.length || arrRaw.charAt(i) !== "[") {
+    return null;
+  }
+  i = skipWs(arrRaw, i + 1);
+  if (i >= arrRaw.length || arrRaw.charAt(i) === "]") {
+    return null;
+  }
+  const end = skipJsonValue(arrRaw, i);
+  return arrRaw.slice(i, end);
+}
+
+// ---- LSP stdio transport ----
+
+function readLspMessage(): string? {
+  let contentLen = -1;
+  while (true) {
+    const line = readLineSync();
+    if (line === null) {
+      return null;
+    }
+    const ln: string = line;
+    if (ln.length === 0) {
+      break;
+    }
+    const low = ln.toLowerCase();
+    if (low.startsWith("content-length:")) {
+      const rest = ln.slice(15, ln.length).trim();
+      const parsed = parseInt(rest);
+      if (parsed !== null) {
+        contentLen = parsed;
+      }
+    }
+  }
+  if (contentLen <= 0) {
+    return "";
+  }
+  const buf: uint8[] = [];
+  for (let i = 0; i < contentLen; i++) {
+    buf.push(0);
+  }
+  const got = rtIoReadExact(buf, contentLen);
+  if (got <= 0) {
+    return null;
+  }
+  if (got < contentLen) {
+    const shortBuf: uint8[] = [];
+    for (let i = 0; i < got; i++) {
+      shortBuf.push(buf[i]);
+    }
+    return new TextDecoder().decode(shortBuf);
+  }
+  return new TextDecoder().decode(buf);
+}
+
+function writeLspMessage(jsonBody: string): void {
+  const bytes = new TextEncoder().encode(jsonBody);
+  writeStdout(`Content-Length: ${bytes.length}\r\n\r\n${jsonBody}`);
+}
+
+function sendResponse(idRaw: string, resultJson: string): void {
+  writeLspMessage(`{"jsonrpc":"2.0","id":${idRaw},"result":${resultJson}}`);
+}
+
+function sendError(idRaw: string, code: int, message: string): void {
+  writeLspMessage(`{"jsonrpc":"2.0","id":${idRaw},"error":{"code":${code},"message":${jsonStr(message)}}}`);
+}
+
+function sendNotification(method: string, paramsJson: string): void {
+  writeLspMessage(`{"jsonrpc":"2.0","method":${jsonStr(method)},"params":${paramsJson}}`);
+}
+
+// ---- URI / Position helpers ----
+
+function uriToPath(uri: string): string {
+  let p = uri;
+  if (p.startsWith("file://")) {
+    p = p.slice(7, p.length);
+  }
+  // Decode common percent escapes (e.g. %20, %3A)
+  let out = "";
+  let i = 0;
+  while (i < p.length) {
+    if (p.charAt(i) === "%" && i + 2 < p.length) {
+      const hex = p.slice(i + 1, i + 3);
+      const cp = parseInt(`0x${hex}`);
+      if (cp !== null) {
+        out += String.fromCodePoint(cp);
+        i += 3;
+        continue;
+      }
+    }
+    out += p.charAt(i);
+    i++;
+  }
+  return out;
+}
+
+function isIdentChar(cp: int): bool {
+  return (
+    (cp >= 65 && cp <= 90) ||
+    (cp >= 97 && cp <= 122) ||
+    (cp >= 48 && cp <= 57) ||
+    cp === 95 ||
+    cp === 36
+  );
+}
+
+function wordAt(text: string, lineIdx: int, colIdx: int): string {
+  const lines = text.replaceAll("\r\n", "\n").split("\n");
+  if (lineIdx < 0 || lineIdx >= lines.length) {
+    return "";
+  }
+  const ln = lines[lineIdx];
+  if (ln.length === 0) {
+    return "";
+  }
+  let pos = colIdx;
+  if (pos >= ln.length) {
+    pos = ln.length - 1;
+  }
+  if (pos < 0) {
+    return "";
+  }
+  let cp = ln.codePointAt(pos);
+  if (cp === null || !isIdentChar(cp)) {
+    if (pos > 0) {
+      pos--;
+      cp = ln.codePointAt(pos);
+    }
+  }
+  if (cp === null || !isIdentChar(cp)) {
+    return "";
+  }
+  let start = pos;
+  while (start > 0) {
+    const c = ln.codePointAt(start - 1);
+    if (c !== null && isIdentChar(c)) {
+      start--;
+    } else {
+      break;
+    }
+  }
+  let end = pos + 1;
+  while (end < ln.length) {
+    const c = ln.codePointAt(end);
+    if (c !== null && isIdentChar(c)) {
+      end++;
+    } else {
+      break;
+    }
+  }
+  return ln.slice(start, end);
+}
+
+// ---- Symbol collection ----
+
+class LspSymbol {
+  name: string;
+  // LSP CompletionItemKind: 3=Function, 6=Variable, 7=Class, 8=Interface, 2=Method, 5=Field, 22=Struct
+  kind: int;
+  detail: string;
+  line: int;
+  col: int;
+
+  constructor(name: string, kind: int, detail: string, line: int, col: int) {
+    this.name = name;
+    this.kind = kind;
+    this.detail = detail;
+    this.line = line;
+    this.col = col;
+  }
+}
+
+function clampZero(v: int): int {
+  return v < 0 ? 0 : v;
+}
+
+function collectSymbolsFromAst(prog: Program): LspSymbol[] {
+  const syms: LspSymbol[] = [];
+  for (let i = 0; i < prog.body.length; i++) {
+    const st = prog.body[i];
+    if (st.kind === SK.FunctionDeclaration) {
+      const fn = st.func;
+      if (fn !== null) {
+        const nm = fn.name;
+        if (nm !== null) {
+          const pfx = fn.isAsync ? "async function" : "function";
+          syms.push(new LspSymbol(nm.name, 3, `${pfx} ${nm.name}(...)`, clampZero(nm.span.line - 1), clampZero(nm.span.col - 1)));
+        }
+      }
+    } else if (st.kind === SK.ClassDeclaration) {
+      const cd = st.classDecl;
+      if (cd !== null) {
+        const kindTag = cd.isValue ? "struct" : "class";
+        syms.push(new LspSymbol(cd.name.name, cd.isValue ? 22 : 7, `${kindTag} ${cd.name.name}`, clampZero(cd.name.span.line - 1), clampZero(cd.name.span.col - 1)));
+        for (let mi = 0; mi < cd.members.length; mi++) {
+          const m = cd.members[mi];
+          const mn = m.name;
+          if (mn !== null) {
+            if (m.kind === 1) {
+              syms.push(new LspSymbol(mn.name, 2, `${cd.name.name}.${mn.name}(...)`, clampZero(mn.span.line - 1), clampZero(mn.span.col - 1)));
+            } else {
+              syms.push(new LspSymbol(mn.name, 5, `${cd.name.name}.${mn.name}`, clampZero(mn.span.line - 1), clampZero(mn.span.col - 1)));
+            }
+          }
+        }
+      }
+    } else if (st.kind === SK.InterfaceDeclaration) {
+      const id = st.ifaceDecl;
+      if (id !== null) {
+        syms.push(new LspSymbol(id.name.name, 8, `interface ${id.name.name}`, clampZero(id.name.span.line - 1), clampZero(id.name.span.col - 1)));
+      }
+    } else if (st.kind === SK.TypeAliasDeclaration) {
+      const ta = st.aliasDecl;
+      if (ta !== null) {
+        syms.push(new LspSymbol(ta.name.name, 8, `type ${ta.name.name}`, clampZero(ta.name.span.line - 1), clampZero(ta.name.span.col - 1)));
+      }
+    } else if (st.kind === SK.VariableDeclaration) {
+      const vd = st.decl;
+      if (vd !== null) {
+        for (let di = 0; di < vd.declarations.length; di++) {
+          const d = vd.declarations[di];
+          const ident = d.pattern.ident;
+          if (ident !== null) {
+            syms.push(new LspSymbol(ident.name, 6, `var ${ident.name}`, clampZero(ident.span.line - 1), clampZero(ident.span.col - 1)));
+          }
+        }
+      }
+    }
+  }
+  return syms;
+}
+
+function collectSymbolsFallback(text: string): LspSymbol[] {
+  const syms: LspSymbol[] = [];
+  const lines = text.replaceAll("\r\n", "\n").split("\n");
+  for (let li = 0; li < lines.length; li++) {
+    const ln = lines[li];
+    const trimmed = ln.trim();
+    let lead = 0;
+    while (lead < ln.length && (ln.charAt(lead) === " " || ln.charAt(lead) === "\t")) {
+      lead++;
+    }
+    let body = trimmed;
+    if (body.startsWith("export ")) {
+      body = body.slice(7, body.length).trim();
+    }
+    if (body.startsWith("async ")) {
+      body = body.slice(6, body.length).trim();
+    }
+    const prefixes: string[] = ["function ", "class ", "struct ", "interface ", "type ", "const ", "let "];
+    const kinds: int[] = [3, 7, 22, 8, 8, 6, 6];
+    for (let pi = 0; pi < prefixes.length; pi++) {
+      const pfx = prefixes[pi];
+      if (body.startsWith(pfx)) {
+        const rest = body.slice(pfx.length, body.length);
+        let end = 0;
+        while (end < rest.length) {
+          const cp = rest.codePointAt(end);
+          if (cp !== null && isIdentChar(cp)) {
+            end++;
+          } else {
+            break;
+          }
+        }
+        if (end > 0) {
+          const name = rest.slice(0, end);
+          const col = ln.indexOf(name);
+          syms.push(new LspSymbol(name, kinds[pi], `${pfx}${name}`, li, col >= 0 ? col : lead));
+        }
+        break;
+      }
+    }
+  }
+  return syms;
+}
+
+function collectSymbols(text: string): LspSymbol[] {
+  const parsed = parse(text);
+  const prog = parsed[0];
+  if (prog !== null) {
+    return collectSymbolsFromAst(prog);
+  }
+  return collectSymbolsFallback(text);
+}
+
+// ---- Diagnostics ----
+
+function makeDiagJson(line: int, col: int, code: string, message: string): string {
+  const ln = clampZero(line - 1);
+  const ch = clampZero(col - 1);
+  const endCh = ch + 1;
+  return `{"range":{"start":{"line":${ln},"character":${ch}},"end":{"line":${ln},"character":${endCh}}},"severity":1,"code":${jsonStr(code)},"source":"eris","message":${jsonStr(message)}}`;
+}
+
+function publishDiagnostics(uri: string, text: string): void {
+  const diags: string[] = [];
+  const parsed = parse(text);
+  const prog = parsed[0];
+  const parseErrs = parsed[1];
+  if (parseErrs.length > 0 || prog === null) {
+    for (let i = 0; i < parseErrs.length; i++) {
+      const e = parseErrs[i];
+      diags.push(makeDiagJson(e.span.line, e.span.col, e.code, e.message));
+    }
+  } else {
+    const p: Program = prog;
+    if (p.imports.length === 0) {
+      const out = checkWithOutput(p);
+      for (let i = 0; i < out.errors.length; i++) {
+        const e = out.errors[i];
+        diags.push(makeDiagJson(e.span.line, e.span.col, e.code, e.message));
+      }
+    } else {
+      const filePath = uriToPath(uri);
+      let usedPath = filePath;
+      let tmpPath = "";
+      let onDiskMatch = false;
+      if (existsSync(filePath)) {
+        try {
+          if (readFileSync(filePath) === text) {
+            onDiskMatch = true;
+          }
+        } catch (e) {}
+      }
+      if (!onDiskMatch) {
+        const dir = dirname(filePath);
+        if (dir.length > 0 && existsSync(dir)) {
+          tmpPath = join(dir, `.eris_lsp_tmp_${pid()}.ers`);
+          try {
+            writeFileSync(tmpPath, text);
+            usedPath = tmpPath;
+          } catch (e) {
+            tmpPath = "";
+          }
+        }
+      }
+      try {
+        if (existsSync(usedPath)) {
+          const linked = linkModules(usedPath);
+          const lprog = linked[0];
+          const lerrs = linked[1];
+          if (lerrs.length > 0 || lprog === null) {
+            for (let i = 0; i < lerrs.length; i++) {
+              diags.push(makeDiagJson(1, 1, "E0001", lerrs[i]));
+            }
+          } else {
+            const out = checkWithOutput(lprog);
+            for (let i = 0; i < out.errors.length; i++) {
+              const e = out.errors[i];
+              diags.push(makeDiagJson(e.span.line, e.span.col, e.code, e.message));
+            }
+          }
+        } else {
+          const out = checkWithOutput(p);
+          for (let i = 0; i < out.errors.length; i++) {
+            const e = out.errors[i];
+            diags.push(makeDiagJson(e.span.line, e.span.col, e.code, e.message));
+          }
+        }
+      } catch (e) {
+        diags.push(makeDiagJson(1, 1, "E0001", `analysis error: ${e.message}`));
+      }
+      if (tmpPath.length > 0 && existsSync(tmpPath)) {
+        try {
+          removeSync(tmpPath);
+        } catch (e) {}
+      }
+    }
+  }
+  sendNotification("textDocument/publishDiagnostics", `{"uri":${jsonStr(uri)},"diagnostics":[${diags.join(",")}]}`);
+}
+
+// ---- Hover / Definition / Completion ----
+
+const STD_MODULES: string[] = [
+  "std:fs", "std:path", "std:io", "std:os", "std:process",
+  "std:time", "std:json", "std:test", "std:c", "std:encoding",
+  "std:regex", "std:channel", "std:bytes", "std:crypto", "std:sync",
+  "std:ui", "std:wasm", "std:net", "std:http", "std:sqlite",
+];
+
+const KEYWORDS: string[] = [
+  "const", "let", "function", "async", "await", "return", "if", "else",
+  "for", "while", "do", "switch", "case", "default", "break", "continue",
+  "try", "catch", "finally", "throw", "class", "struct", "interface", "type",
+  "extends", "implements", "new", "this", "super", "static", "import", "export",
+  "from", "unsafe", "atomic", "true", "false", "null", "void",
+];
+
+const PRIMITIVE_TYPES: string[] = [
+  "int", "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64",
+  "float", "float32", "float64", "number", "bool", "string", "char", "char32",
+  "ptr", "cstr", "void",
+];
+
+const BUILTINS: string[] = [
+  "console", "Math", "JSON", "Promise", "Map", "Set", "Channel", "Error",
+  "parseInt", "parseFloat", "String",
+];
+
+const JSX_TAGS: string[] = [
+  "Box", "Row", "Column", "Label", "Button", "Text", "Fragment",
+];
+
+const JSX_PROPS: string[] = [
+  "id", "padding", "gap", "text", "width", "height", "bg", "color", "onClick",
+];
+
+const COMMON_METHODS: string[] = [
+  "length", "push", "pop", "slice", "split", "trim", "startsWith", "endsWith",
+  "includes", "toLowerCase", "toUpperCase", "replaceAll", "indexOf", "charAt",
+  "codePointAt", "prop", "child", "padding", "gap", "text", "get", "set", "close",
+];
+
+function containsStr(arr: string[], target: string): bool {
+  for (let i = 0; i < arr.length; i++) {
+    if (arr[i] === target) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function handleHover(text: string, lineIdx: int, colIdx: int): string {
+  const word = wordAt(text, lineIdx, colIdx);
+  if (word.length === 0) {
+    return "null";
+  }
+  const syms = collectSymbols(text);
+  for (let i = 0; i < syms.length; i++) {
+    if (syms[i].name === word) {
+      const md = `\`\`\`erisscript\n${syms[i].detail}\n\`\`\``;
+      return `{"contents":{"kind":"markdown","value":${jsonStr(md)}}}`;
+    }
+  }
+  if (containsStr(PRIMITIVE_TYPES, word)) {
+    const md = `\`\`\`erisscript\ntype ${word}\n\`\`\`\nErisScript primitive/FFI type.`;
+    return `{"contents":{"kind":"markdown","value":${jsonStr(md)}}}`;
+  }
+  if (containsStr(BUILTINS, word)) {
+    const md = `\`\`\`erisscript\nbuiltin ${word}\n\`\`\`\nErisScript built-in global.`;
+    return `{"contents":{"kind":"markdown","value":${jsonStr(md)}}}`;
+  }
+  if (containsStr(KEYWORDS, word)) {
+    const md = `keyword \`${word}\``;
+    return `{"contents":{"kind":"markdown","value":${jsonStr(md)}}}`;
+  }
+  return "null";
+}
+
+function handleDefinition(uri: string, text: string, lineIdx: int, colIdx: int): string {
+  const word = wordAt(text, lineIdx, colIdx);
+  if (word.length === 0) {
+    return "null";
+  }
+  const syms = collectSymbols(text);
+  for (let i = 0; i < syms.length; i++) {
+    if (syms[i].name === word) {
+      const s = syms[i];
+      return `{"uri":${jsonStr(uri)},"range":{"start":{"line":${s.line},"character":${s.col}},"end":{"line":${s.line},"character":${s.col + s.name.length}}}}`;
+    }
+  }
+  return "null";
+}
+
+function completionItem(label: string, kind: int, detail: string): string {
+  return `{"label":${jsonStr(label)},"kind":${kind},"detail":${jsonStr(detail)}}`;
+}
+
+function lastIndexOfStr(s: string, needle: string): int {
+  if (needle.length === 0) {
+    return s.length;
+  }
+  let pos = -1;
+  let fromIdx = 0;
+  while (fromIdx + needle.length <= s.length) {
+    const sub = s.slice(fromIdx, s.length);
+    const hit = sub.indexOf(needle);
+    if (hit < 0) {
+      break;
+    }
+    pos = fromIdx + hit;
+    fromIdx = pos + 1;
+  }
+  return pos;
+}
+
+function handleCompletion(text: string, lineIdx: int, colIdx: int): string {
+  const lines = text.replaceAll("\r\n", "\n").split("\n");
+  const curLine = lineIdx >= 0 && lineIdx < lines.length ? lines[lineIdx] : "";
+  const safeCol = colIdx < 0 ? 0 : (colIdx > curLine.length ? curLine.length : colIdx);
+  const before = curLine.slice(0, safeCol);
+  const items: string[] = [];
+
+  // 1. Inside "std:..." import string
+  const stdIdx = lastIndexOfStr(before, "\"std:");
+  if (stdIdx >= 0 && !before.slice(stdIdx + 1, before.length).includes("\"")) {
+    for (let i = 0; i < STD_MODULES.length; i++) {
+      items.push(completionItem(STD_MODULES[i], 9, "ErisScript std module"));
+    }
+    return `{"isIncomplete":false,"items":[${items.join(",")}]}`;
+  }
+
+  // 2. JSX tag completion immediately after '<'
+  if (before.endsWith("<") || before.endsWith("</")) {
+    for (let i = 0; i < JSX_TAGS.length; i++) {
+      items.push(completionItem(JSX_TAGS[i], 7, "std:ui JSX component"));
+    }
+    const syms = collectSymbols(text);
+    for (let i = 0; i < syms.length; i++) {
+      if (syms[i].kind === 3 || syms[i].kind === 7) {
+        items.push(completionItem(syms[i].name, syms[i].kind, syms[i].detail));
+      }
+    }
+    return `{"isIncomplete":false,"items":[${items.join(",")}]}`;
+  }
+
+  // 3. Inside an open JSX tag: attributes
+  const lastLt = lastIndexOfStr(before, "<");
+  const lastGt = lastIndexOfStr(before, ">");
+  if (lastLt > lastGt && lastLt >= 0) {
+    const tagPart = before.slice(lastLt + 1, before.length);
+    if (tagPart.includes(" ") && !tagPart.startsWith("/")) {
+      for (let i = 0; i < JSX_PROPS.length; i++) {
+        items.push(completionItem(JSX_PROPS[i], 10, "JSX attribute"));
+      }
+      return `{"isIncomplete":false,"items":[${items.join(",")}]}`;
+    }
+  }
+
+  // 4. Member completion after '.'
+  if (before.endsWith(".")) {
+    for (let i = 0; i < COMMON_METHODS.length; i++) {
+      items.push(completionItem(COMMON_METHODS[i], 2, "method/property"));
+    }
+    const syms = collectSymbols(text);
+    for (let i = 0; i < syms.length; i++) {
+      if (syms[i].kind === 2 || syms[i].kind === 5) {
+        items.push(completionItem(syms[i].name, syms[i].kind, syms[i].detail));
+      }
+    }
+    return `{"isIncomplete":false,"items":[${items.join(",")}]}`;
+  }
+
+  // 5. General completion: document symbols + keywords + types + builtins
+  const syms = collectSymbols(text);
+  for (let i = 0; i < syms.length; i++) {
+    items.push(completionItem(syms[i].name, syms[i].kind, syms[i].detail));
+  }
+  for (let i = 0; i < KEYWORDS.length; i++) {
+    items.push(completionItem(KEYWORDS[i], 14, "keyword"));
+  }
+  for (let i = 0; i < PRIMITIVE_TYPES.length; i++) {
+    items.push(completionItem(PRIMITIVE_TYPES[i], 7, "type"));
+  }
+  for (let i = 0; i < BUILTINS.length; i++) {
+    items.push(completionItem(BUILTINS[i], 6, "builtin"));
+  }
+  return `{"isIncomplete":false,"items":[${items.join(",")}]}`;
+}
+
+function handleFormatting(text: string): string {
+  const formatted = formatSource(text);
+  const lines = text.replaceAll("\r\n", "\n").split("\n");
+  const lastLine = lines.length > 0 ? lines.length - 1 : 0;
+  const lastCol = lines.length > 0 ? lines[lastLine].length : 0;
+  return `[{"range":{"start":{"line":0,"character":0},"end":{"line":${lastLine},"character":${lastCol}}},"newText":${jsonStr(formatted)}}]`;
+}
+
+// ---- Main LSP loop ----
+
+export function cmdLsp(): int {
+  const docs = new Map<string, string>();
+  let shutdownRequested = false;
+
+  while (true) {
+    const msg = readLspMessage();
+    if (msg === null) {
+      return shutdownRequested ? 0 : 0;
+    }
+    const body: string = msg;
+    if (body.length === 0) {
+      continue;
+    }
+    const methodOpt = jsonGetString(body, "method");
+    if (methodOpt === null) {
+      continue;
+    }
+    const method: string = methodOpt;
+    const idRawOpt = jsonGetRaw(body, "id");
+    const paramsOpt = jsonGetObj(body, "params");
+    const params: string = paramsOpt !== null ? paramsOpt : "{}";
+
+    if (method === "initialize") {
+      if (idRawOpt !== null) {
+        const caps = `{"capabilities":{"textDocumentSync":1,"hoverProvider":true,"definitionProvider":true,"documentFormattingProvider":true,"completionProvider":{"triggerCharacters":[".","<","\\\"",":"," "]}},"serverInfo":{"name":"eris-lsp","version":"0.1.0"}}`;
+        sendResponse(idRawOpt, caps);
+      }
+      continue;
+    }
+    if (method === "initialized") {
+      continue;
+    }
+    if (method === "shutdown") {
+      shutdownRequested = true;
+      if (idRawOpt !== null) {
+        sendResponse(idRawOpt, "null");
+      }
+      continue;
+    }
+    if (method === "exit") {
+      return shutdownRequested ? 0 : 1;
+    }
+
+    if (method === "textDocument/didOpen") {
+      const td = jsonGetObj(params, "textDocument");
+      if (td !== null) {
+        const uri = jsonGetString(td, "uri");
+        const txt = jsonGetString(td, "text");
+        if (uri !== null && txt !== null) {
+          docs.set(uri, txt);
+          publishDiagnostics(uri, txt);
+        }
+      }
+      continue;
+    }
+    if (method === "textDocument/didChange") {
+      const td = jsonGetObj(params, "textDocument");
+      const changes = jsonGetRaw(params, "contentChanges");
+      if (td !== null && changes !== null) {
+        const uri = jsonGetString(td, "uri");
+        const first = jsonGetFirstArrayElem(changes);
+        if (uri !== null && first !== null) {
+          const txt = jsonGetString(first, "text");
+          if (txt !== null) {
+            docs.set(uri, txt);
+            publishDiagnostics(uri, txt);
+          }
+        }
+      }
+      continue;
+    }
+    if (method === "textDocument/didSave") {
+      const td = jsonGetObj(params, "textDocument");
+      if (td !== null) {
+        const uri = jsonGetString(td, "uri");
+        if (uri !== null) {
+          const savedTxt = jsonGetString(params, "text");
+          if (savedTxt !== null) {
+            docs.set(uri, savedTxt);
+            publishDiagnostics(uri, savedTxt);
+          } else {
+            const existing = docs.get(uri);
+            if (existing !== null) {
+              publishDiagnostics(uri, existing);
+            }
+          }
+        }
+      }
+      continue;
+    }
+    if (method === "textDocument/didClose") {
+      const td = jsonGetObj(params, "textDocument");
+      if (td !== null) {
+        const uri = jsonGetString(td, "uri");
+        if (uri !== null) {
+          docs.delete(uri);
+          sendNotification("textDocument/publishDiagnostics", `{"uri":${jsonStr(uri)},"diagnostics":[]}`);
+        }
+      }
+      continue;
+    }
+
+    if (method === "textDocument/hover") {
+      if (idRawOpt !== null) {
+        const td = jsonGetObj(params, "textDocument");
+        const pos = jsonGetObj(params, "position");
+        let res = "null";
+        if (td !== null && pos !== null) {
+          const uri = jsonGetString(td, "uri");
+          const ln = jsonGetInt(pos, "line");
+          const ch = jsonGetInt(pos, "character");
+          if (uri !== null && ln !== null && ch !== null) {
+            const txt = docs.get(uri);
+            if (txt !== null) {
+              res = handleHover(txt, ln, ch);
+            }
+          }
+        }
+        sendResponse(idRawOpt, res);
+      }
+      continue;
+    }
+    if (method === "textDocument/definition") {
+      if (idRawOpt !== null) {
+        const td = jsonGetObj(params, "textDocument");
+        const pos = jsonGetObj(params, "position");
+        let res = "null";
+        if (td !== null && pos !== null) {
+          const uri = jsonGetString(td, "uri");
+          const ln = jsonGetInt(pos, "line");
+          const ch = jsonGetInt(pos, "character");
+          if (uri !== null && ln !== null && ch !== null) {
+            const txt = docs.get(uri);
+            if (txt !== null) {
+              res = handleDefinition(uri, txt, ln, ch);
+            }
+          }
+        }
+        sendResponse(idRawOpt, res);
+      }
+      continue;
+    }
+    if (method === "textDocument/completion") {
+      if (idRawOpt !== null) {
+        const td = jsonGetObj(params, "textDocument");
+        const pos = jsonGetObj(params, "position");
+        let res = `{"isIncomplete":false,"items":[]}`;
+        if (td !== null && pos !== null) {
+          const uri = jsonGetString(td, "uri");
+          const ln = jsonGetInt(pos, "line");
+          const ch = jsonGetInt(pos, "character");
+          if (uri !== null && ln !== null && ch !== null) {
+            const txt = docs.get(uri);
+            if (txt !== null) {
+              res = handleCompletion(txt, ln, ch);
+            }
+          }
+        }
+        sendResponse(idRawOpt, res);
+      }
+      continue;
+    }
+    if (method === "textDocument/formatting") {
+      if (idRawOpt !== null) {
+        const td = jsonGetObj(params, "textDocument");
+        let res = "[]";
+        if (td !== null) {
+          const uri = jsonGetString(td, "uri");
+          if (uri !== null) {
+            const txt = docs.get(uri);
+            if (txt !== null) {
+              res = handleFormatting(txt);
+            }
+          }
+        }
+        sendResponse(idRawOpt, res);
+      }
+      continue;
+    }
+
+    if (idRawOpt !== null) {
+      sendError(idRawOpt, -32601, `method not found: ${method}`);
+    }
+  }
+  return 0;
+}
