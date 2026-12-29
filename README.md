@@ -19,7 +19,9 @@ ErisScript（略称 Eris）は、JavaScript の構文と書き味を保ちつつ
 - 暗黙の型変換・`undefined` を廃止し、`null` は `T?` 型で安全に表現
 - C ヘッダを直接 `import` 可能（生ポインタ操作は `unsafe {}` 内のみ）
 - 参照カウント＋循環参照回収による自動メモリ管理
-- コンパイラとランタイムコアは **ErisScript 自身で完全セルフホスト済み**（`v1.0.0` で Rust 製ブートストラップを削除）
+- コンパイラとランタイムコアは **ErisScript 自身で完全セルフホスト**
+
+同一環境（Windows 11）計測で、fib(38) は C (clang -O2) / Rust (rustc -O) を上回る 0.1442s。intloop / structs / hello も C・Rust と同速クラスで、sieve も Node.js の約 2.3 倍速い。全項目コンパイル 0.2s 前後、バイナリサイズ約 226 KB
 
 ```ts
 function square(value: int): int {

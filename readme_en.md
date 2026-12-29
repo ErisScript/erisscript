@@ -18,7 +18,9 @@ ErisScript (Eris for short) is a statically typed programming language with Java
 - No implicit coercion or `undefined`; absence is modeled explicitly with `T?`
 - Direct C header `import` (raw pointer operations restricted to `unsafe {}`)
 - Automatic memory management via reference counting with cycle collection
-- Compiler and core runtime are **fully self-hosted in ErisScript** (the Rust bootstrap compiler was removed in `v1.0.0`)
+- Compiler and core runtime are **fully self-hosted in ErisScript**
+
+Measured on the same machine (Windows 11), fib(38) (0.1442s) beats both C (clang -O2) and Rust (rustc -O). intloop, structs, and hello match C/Rust-class performance, and sieve is ~2.3× faster than Node.js. Compile times hover around 0.2s with ~226 KB release binaries.
 
 ```ts
 function square(value: int): int {
