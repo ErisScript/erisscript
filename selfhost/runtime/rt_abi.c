@@ -17,10 +17,173 @@ static FILE *cur_stream(void) {
     return g_stream ? g_stream : stdout;
 }
 
+/* ---- Phase 12: Cross-platform crash diagnostics ---- */
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+
+static void crash_write_str(const char *s) {
+    HANDLE h = GetStdHandle(STD_ERROR_HANDLE);
+    if (!h || h == INVALID_HANDLE_VALUE) return;
+    DWORD len = 0;
+    while (s[len]) len++;
+    DWORD written = 0;
+    WriteFile(h, s, len, &written, NULL);
+}
+
+static void crash_write_hex(uint64_t v) {
+    static const char hex[] = "0123456789abcdef";
+    char buf[19];
+    buf[0] = '0';
+    buf[1] = 'x';
+    for (int i = 15; i >= 0; i--) {
+        buf[2 + (15 - i)] = hex[(v >> (i * 4)) & 0xF];
+    }
+    buf[18] = '\0';
+    crash_write_str(buf);
+}
+
+static const char *win_exc_name(DWORD code) {
+    switch (code) {
+        case EXCEPTION_ACCESS_VIOLATION: return "ACCESS_VIOLATION";
+        case EXCEPTION_STACK_OVERFLOW: return "STACK_OVERFLOW";
+        case EXCEPTION_ILLEGAL_INSTRUCTION: return "ILLEGAL_INSTRUCTION";
+        case EXCEPTION_INT_DIVIDE_BY_ZERO: return "INT_DIVIDE_BY_ZERO";
+        case EXCEPTION_DATATYPE_MISALIGNMENT: return "DATATYPE_MISALIGNMENT";
+        case EXCEPTION_ARRAY_BOUNDS_EXCEEDED: return "ARRAY_BOUNDS_EXCEEDED";
+        default: return "FATAL_EXCEPTION";
+    }
+}
+
+static LONG WINAPI eris_win_crash_handler(EXCEPTION_POINTERS *ep) {
+    if (!ep || !ep->ExceptionRecord) return EXCEPTION_CONTINUE_SEARCH;
+    DWORD code = ep->ExceptionRecord->ExceptionCode;
+    if (code != EXCEPTION_ACCESS_VIOLATION &&
+        code != EXCEPTION_STACK_OVERFLOW &&
+        code != EXCEPTION_ILLEGAL_INSTRUCTION &&
+        code != EXCEPTION_INT_DIVIDE_BY_ZERO &&
+        code != EXCEPTION_DATATYPE_MISALIGNMENT &&
+        code != EXCEPTION_ARRAY_BOUNDS_EXCEEDED) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    crash_write_str("\n[eris crash] ");
+    crash_write_str(win_exc_name(code));
+    crash_write_str(" (");
+    crash_write_hex((uint64_t)code);
+    crash_write_str(") at ip=");
+    crash_write_hex((uint64_t)(uintptr_t)ep->ExceptionRecord->ExceptionAddress);
+    if (code == EXCEPTION_ACCESS_VIOLATION && ep->ExceptionRecord->NumberParameters >= 2) {
+        ULONG_PTR op = ep->ExceptionRecord->ExceptionInformation[0];
+        ULONG_PTR addr = ep->ExceptionRecord->ExceptionInformation[1];
+        crash_write_str(op == 0 ? " [read " : (op == 1 ? " [write " : " [exec "));
+        crash_write_hex((uint64_t)addr);
+        crash_write_str("]");
+    }
+    crash_write_str("\n");
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+static int g_crash_installed = 0;
+void eris_install_crash_handler(void) {
+    if (g_crash_installed) return;
+    const char *off = getenv("ERIS_NO_CRASH_HANDLER");
+    if (off && off[0] == '1') return;
+    g_crash_installed = 1;
+    SetUnhandledExceptionFilter(eris_win_crash_handler);
+}
+#else
+#include <signal.h>
+#include <unistd.h>
+#if defined(__GLIBC__) || defined(__APPLE__)
+#include <execinfo.h>
+#define ERIS_HAVE_BACKTRACE 1
+#endif
+
+static void crash_write_str(const char *s) {
+    size_t len = 0;
+    while (s[len]) len++;
+    if (len > 0) {
+        ssize_t r = write(STDERR_FILENO, s, len);
+        (void)r;
+    }
+}
+
+static void crash_write_hex(uint64_t v) {
+    static const char hex[] = "0123456789abcdef";
+    char buf[19];
+    buf[0] = '0';
+    buf[1] = 'x';
+    for (int i = 15; i >= 0; i--) {
+        buf[2 + (15 - i)] = hex[(v >> (i * 4)) & 0xF];
+    }
+    buf[18] = '\0';
+    crash_write_str(buf);
+}
+
+static const char *unix_sig_name(int sig) {
+    switch (sig) {
+        case SIGSEGV: return "SIGSEGV (segmentation fault)";
+        case SIGBUS:  return "SIGBUS (bus error / misalignment)";
+        case SIGILL:  return "SIGILL (illegal instruction)";
+        case SIGFPE:  return "SIGFPE (arithmetic fault)";
+        case SIGABRT: return "SIGABRT (abort)";
+        default:      return "FATAL SIGNAL";
+    }
+}
+
+static void eris_unix_crash_handler(int sig, siginfo_t *si, void *ucontext) {
+    (void)ucontext;
+    crash_write_str("\n[eris crash] ");
+    crash_write_str(unix_sig_name(sig));
+    if (si) {
+        crash_write_str(" addr=");
+        crash_write_hex((uint64_t)(uintptr_t)si->si_addr);
+        if (sig == SIGSEGV) {
+            if (si->si_code == SEGV_MAPERR) crash_write_str(" [unmapped address]");
+            else if (si->si_code == SEGV_ACCERR) crash_write_str(" [invalid permissions]");
+        } else if (sig == SIGBUS) {
+            if (si->si_code == BUS_ADRALN) crash_write_str(" [alignment fault]");
+        }
+    }
+    crash_write_str("\n");
+#ifdef ERIS_HAVE_BACKTRACE
+    void *frames[32];
+    int n = backtrace(frames, 32);
+    if (n > 0) {
+        crash_write_str("[eris crash] backtrace:\n");
+        backtrace_symbols_fd(frames, n, STDERR_FILENO);
+    }
+#endif
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+static int g_crash_installed = 0;
+void eris_install_crash_handler(void) {
+    if (g_crash_installed) return;
+    const char *off = getenv("ERIS_NO_CRASH_HANDLER");
+    if (off && off[0] == '1') return;
+    g_crash_installed = 1;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = eris_unix_crash_handler;
+    sa.sa_flags = SA_SIGINFO | SA_RESETHAND;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGSEGV, &sa, NULL);
+    sigaction(SIGBUS,  &sa, NULL);
+    sigaction(SIGILL,  &sa, NULL);
+    sigaction(SIGFPE,  &sa, NULL);
+    sigaction(SIGABRT, &sa, NULL);
+}
+#endif
+
 void eris_process_init_args(int32_t argc, char **argv) {
     g_argc = argc;
     g_argv = argv;
     if (!g_stream) g_stream = stdout;
+    eris_install_crash_handler();
 }
 
 void *eris_str_new(const uint8_t *ptr, int64_t len);
@@ -394,6 +557,26 @@ static int64_t utf8_decode_one(const uint8_t *s, int64_t len, int64_t pos, int64
 
 void eris_str_slice(const uint8_t *ptr, int64_t len, int64_t start, uint8_t has_start,
                     int64_t end, uint8_t has_end, const uint8_t **out_p, int64_t *out_l) {
+    /* Fast path: non-negative explicit bounds — single forward scan stopping at `end`. */
+    if (has_start && has_end && start >= 0 && end >= start) {
+        int64_t bs = 0, be = len, c = 0;
+        int64_t i = 0;
+        for (; i < len && c < start; i++) {
+            if ((ptr[i] & 0xC0) != 0x80) c++;
+        }
+        /* Rewind to start of the char boundary we landed on */
+        while (i < len && (ptr[i] & 0xC0) == 0x80) i++;
+        bs = i;
+        if (c < start) { *out_p = ptr + len; *out_l = 0; return; }
+        for (; i < len && c < end; i++) {
+            if ((ptr[i] & 0xC0) != 0x80) c++;
+        }
+        while (i < len && (ptr[i] & 0xC0) == 0x80) i++;
+        be = i;
+        *out_p = ptr + bs;
+        *out_l = be - bs;
+        return;
+    }
     int64_t clen = utf8_char_count(ptr, len);
     int64_t s = has_start ? start : 0;
     int64_t e = has_end ? end : clen;
@@ -404,7 +587,7 @@ void eris_str_slice(const uint8_t *ptr, int64_t len, int64_t start, uint8_t has_
     if (e < s) e = s;
     if (e > clen) e = clen;
     int64_t bs = utf8_char_to_byte(ptr, len, s);
-    int64_t be = utf8_char_to_byte(ptr, len, e);
+    int64_t be = bs + utf8_char_to_byte(ptr + bs, len - bs, e - s);
     *out_p = ptr + bs;
     *out_l = be - bs;
 }
@@ -546,7 +729,7 @@ void eris_array_push(void *arr, const void *elem_ptr) {
     if (len >= cap) {
         int64_t ncap = cap == 0 ? 8 : cap * 2;
         uint8_t *ndata = (uint8_t *)realloc(data, (size_t)ncap * (size_t)esize);
-        if (!ndata) { fputs("panic: out of memory\n", stderr); exit(1); }
+        if (!ndata) { fprintf(stderr, "panic: out of memory (eris_array_push: ncap=%lld esize=%lld bytes=%zu)\n", (long long)ncap, (long long)esize, (size_t)ncap * (size_t)esize); fflush(stderr); exit(1); }
         data = ndata;
         wr_ptr(arr, ARR_DATA, data);
         wr_i64(arr, ARR_CAP, ncap);
@@ -649,6 +832,19 @@ void *eris_error_new(const uint8_t *msg, int64_t len) {
 }
 
 void eris_exc_push(void *buf, void **slot) {
+    if (!buf) {
+        fputs("panic: eris_exc_push received null jmp_buf\n", stderr);
+        fflush(stderr);
+        exit(1);
+    }
+#if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
+    if (((uintptr_t)buf & 15u) != 0) {
+        fprintf(stderr, "panic: unaligned jmp_buf (addr=%p, mod16=%zu) -- Win64 _setjmp requires 16-byte alignment\n",
+                buf, (size_t)((uintptr_t)buf & 15u));
+        fflush(stderr);
+        exit(1);
+    }
+#endif
     ExcNode *n = (ExcNode *)malloc(sizeof(ExcNode));
     n->buf = (jmp_buf *)buf;
     n->slot = slot;

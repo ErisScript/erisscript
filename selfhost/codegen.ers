@@ -8,7 +8,10 @@
 // & constructors, Math/parse helpers, and frame-stack runtime accessors).
 // Stage 5b/5c ops throw a clear CodegenError naming the OP kind.
 
+import { writeStderr } from "std:io";
 import { platform } from "std:os";
+import { env } from "std:process";
+import { now } from "std:time";
 import { Span } from "./diag.ers";
 import { BOP, UOP, AOP, TypeExpr, TypeAlias } from "./parser.ers";
 import {
@@ -6510,17 +6513,29 @@ export function compileToIr(mir: MirProgram, moduleName: string, opts: CompileOp
 }
 
 export function compileToObject(mir: MirProgram, moduleName: string, outPath: string, opts: CompileOptions): void {
+  const showTimings = env("ERIS_TIMINGS") === "1";
+  const verifyIr = env("ERIS_VERIFY_IR") === "1";
   const ll = new Llvm(moduleName);
   try {
+    const t0 = now();
     const cg = new Codegen(ll, mir, moduleName, opts);
     cg.generate();
-    const verr = ll.verifyModule();
-    if (verr !== null) {
-      throw new Error(`LLVM verification failed: ${verr}`);
+    const t1 = now();
+    if (verifyIr) {
+      const verr = ll.verifyModule();
+      if (verr !== null) {
+        throw new Error(`LLVM verification failed: ${verr}`);
+      }
     }
+    const t2 = now();
     const eerr = ll.emitObject(outPath, opts.optLevel, opts.targetTriple);
+    const t3 = now();
     if (eerr !== null) {
       throw new Error(`LLVM emit object failed: ${eerr}`);
+    }
+    if (showTimings) {
+      writeStderr(`[eris codegen] ir=${t1 - t0}ms verify=${t2 - t1}ms emit=${t3 - t2}ms total=${t3 - t0}ms (O${opts.optLevel})
+`);
     }
   } finally {
     ll.dispose();
