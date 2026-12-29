@@ -1,0 +1,254 @@
+// selfhost/wasm_import.ers — Static `.wasm` import wrapper generator.
+// Parses WebAssembly binary Type/Import/Function/Export sections and emits
+// a statically typed ErisScript module backed by `std:wasm`:
+//
+//   import { add, fib } from "./math.wasm";
+// ->
+//   import { WasmInstance } from "std:wasm";
+//   const _wasmInst: WasmInstance = WasmInstance.loadFile("./math.wasm");
+//   export function add(a0: int, a1: int): int { return _wasmInst.call("add", [a0, a1]); }
+
+import { existsSync, readFileBytes } from "std:fs";
+import { TextDecoder } from "std:encoding";
+
+class WasmSig {
+  params: int[] = [];
+  results: int[] = [];
+  constructor() {}
+}
+
+class WasmExp {
+  name: string;
+  funcIdx: int;
+  constructor(name: string, funcIdx: int) {
+    this.name = name;
+    this.funcIdx = funcIdx;
+  }
+}
+
+class BinCursor {
+  bytes: uint8[];
+  pos: int = 0;
+  constructor(bytes: uint8[]) {
+    this.bytes = bytes;
+  }
+  readU8(): int {
+    if (this.pos >= this.bytes.length) {
+      return -1;
+    }
+    const b = this.bytes[this.pos];
+    this.pos = this.pos + 1;
+    return b + 0;
+  }
+  readU32Leb(): int {
+    let result = 0;
+    let shift = 0;
+    for (let i = 0; i < 5; i++) {
+      const b = this.readU8();
+      if (b < 0) {
+        return -1;
+      }
+      result = result | ((b & 127) << shift);
+      if ((b & 128) === 0) {
+        return result;
+      }
+      shift = shift + 7;
+    }
+    return -1;
+  }
+  readName(): string {
+    const n = this.readU32Leb();
+    if (n < 0 || this.pos + n > this.bytes.length) {
+      return "";
+    }
+    const out: uint8[] = [];
+    for (let i = 0; i < n; i++) {
+      out.push(this.bytes[this.pos + i]);
+    }
+    this.pos = this.pos + n;
+    return new TextDecoder().decode(out);
+  }
+}
+
+function escapeErisStr(s: string): string {
+  return s.replaceAll("\\", "\\\\").replaceAll("\"", "\\\"");
+}
+
+function isFloatValType(vt: int): bool {
+  return vt === 0x7D || vt === 0x7C; // f32 / f64
+}
+
+export function generateWasmImportSource(wasmPath: string, wantedNames: string[]): [string?, string?] {
+  if (!existsSync(wasmPath)) {
+    return [null, `wasm module not found: '${wasmPath}'`];
+  }
+  const bytes = readFileBytes(wasmPath);
+  if (bytes.length < 8) {
+    return [null, `invalid wasm module '${wasmPath}': file too short`];
+  }
+  if (
+    bytes[0] !== 0x00 || bytes[1] !== 0x61 || bytes[2] !== 0x73 || bytes[3] !== 0x6D ||
+    bytes[4] !== 0x01 || bytes[5] !== 0x00 || bytes[6] !== 0x00 || bytes[7] !== 0x00
+  ) {
+    return [null, `invalid wasm module '${wasmPath}': bad magic or version`];
+  }
+
+  const c = new BinCursor(bytes);
+  c.pos = 8;
+
+  const types: WasmSig[] = [];
+  const funcTypeIdxs: int[] = [];
+  let importedFuncs = 0;
+  const exports: WasmExp[] = [];
+
+  while (c.pos < bytes.length) {
+    const secId = c.readU8();
+    const secSize = c.readU32Leb();
+    if (secId < 0 || secSize < 0 || c.pos + secSize > bytes.length) {
+      return [null, `invalid wasm module '${wasmPath}': truncated section`];
+    }
+    const secEnd = c.pos + secSize;
+
+    if (secId === 1) {
+      // Type section
+      const cnt = c.readU32Leb();
+      if (cnt < 0) { return [null, `invalid wasm type section in '${wasmPath}'`]; }
+      for (let i = 0; i < cnt; i++) {
+        const form = c.readU8();
+        if (form !== 0x60) {
+          return [null, `invalid wasm func type form in '${wasmPath}'`];
+        }
+        const sig = new WasmSig();
+        const np = c.readU32Leb();
+        if (np < 0) { return [null, `invalid wasm param count in '${wasmPath}'`]; }
+        for (let j = 0; j < np; j++) {
+          sig.params.push(c.readU8());
+        }
+        const nr = c.readU32Leb();
+        if (nr < 0) { return [null, `invalid wasm result count in '${wasmPath}'`]; }
+        for (let j = 0; j < nr; j++) {
+          sig.results.push(c.readU8());
+        }
+        types.push(sig);
+      }
+    } else if (secId === 2) {
+      // Import section (count imported functions to keep export func indices accurate)
+      const cnt = c.readU32Leb();
+      if (cnt < 0) { return [null, `invalid wasm import section in '${wasmPath}'`]; }
+      for (let i = 0; i < cnt; i++) {
+        c.readName();
+        c.readName();
+        const kind = c.readU8();
+        if (kind === 0) {
+          c.readU32Leb();
+          importedFuncs = importedFuncs + 1;
+        } else {
+          // Skip rest of section if non-function imports appear; host interpreter rejects imports anyway.
+          c.pos = secEnd;
+          break;
+        }
+      }
+    } else if (secId === 3) {
+      // Function section
+      const cnt = c.readU32Leb();
+      if (cnt < 0) { return [null, `invalid wasm function section in '${wasmPath}'`]; }
+      for (let i = 0; i < cnt; i++) {
+        funcTypeIdxs.push(c.readU32Leb());
+      }
+    } else if (secId === 7) {
+      // Export section
+      const cnt = c.readU32Leb();
+      if (cnt < 0) { return [null, `invalid wasm export section in '${wasmPath}'`]; }
+      for (let i = 0; i < cnt; i++) {
+        const ename = c.readName();
+        const ekind = c.readU8();
+        const eidx = c.readU32Leb();
+        if (ekind === 0) {
+          exports.push(new WasmExp(ename, eidx));
+        }
+      }
+    }
+
+    c.pos = secEnd;
+  }
+
+  const expMap = new Map<string, int>();
+  for (const e of exports) {
+    expMap.set(e.name, e.funcIdx);
+  }
+
+  const lines: string[] = [];
+  lines.push(`import { WasmInstance } from "std:wasm";`);
+  lines.push(`const _erisWasmInst: WasmInstance = WasmInstance.loadFile("${escapeErisStr(wasmPath)}");`);
+
+  const targetNames: string[] = wantedNames.length > 0 ? wantedNames : [];
+  if (targetNames.length === 0) {
+    for (const e of exports) {
+      targetNames.push(e.name);
+    }
+  }
+
+  for (const name of targetNames) {
+    let fidxVal = -1;
+    for (const e of exports) {
+      if (e.name === name) {
+        fidxVal = e.funcIdx;
+        break;
+      }
+    }
+    if (fidxVal < 0) {
+      return [null, `wasm export '${name}' not found in '${wasmPath}'`];
+    }
+    const localIdx: int = fidxVal - importedFuncs;
+    if (localIdx < 0 || localIdx >= funcTypeIdxs.length) {
+      return [null, `wasm export '${name}' refers to imported or invalid function in '${wasmPath}'`];
+    }
+    const tIdx = funcTypeIdxs[localIdx];
+    if (tIdx < 0 || tIdx >= types.length) {
+      return [null, `wasm export '${name}' has invalid type index in '${wasmPath}'`];
+    }
+    const sig = types[tIdx];
+
+    let useFloat = false;
+    for (const pt of sig.params) {
+      if (isFloatValType(pt)) { useFloat = true; }
+    }
+    if (sig.results.length > 0 && isFloatValType(sig.results[0])) {
+      useFloat = true;
+    }
+
+    const pDecls: string[] = [];
+    const pArgs: string[] = [];
+    for (let i = 0; i < sig.params.length; i++) {
+      const pty = useFloat ? "float" : "int";
+      pDecls.push(`a${i}: ${pty}`);
+      pArgs.push(`a${i}`);
+    }
+    const retTy = sig.results.length === 0 ? "void" : (useFloat ? "float" : "int");
+    const callMethod = useFloat ? "callF64" : "call";
+    const escName = escapeErisStr(name);
+
+    let declStr = "";
+    for (let i = 0; i < pDecls.length; i++) {
+      if (i > 0) { declStr = declStr + ", "; }
+      declStr = declStr + pDecls[i];
+    }
+    let argStr = "";
+    for (let i = 0; i < pArgs.length; i++) {
+      if (i > 0) { argStr = argStr + ", "; }
+      argStr = argStr + pArgs[i];
+    }
+
+    if (retTy === "void") {
+      lines.push(`export function ${name}(${declStr}): void { _erisWasmInst.${callMethod}("${escName}", [${argStr}]); }`);
+    } else {
+      lines.push(`export function ${name}(${declStr}): ${retTy} { return _erisWasmInst.${callMethod}("${escName}", [${argStr}]); }`);
+    }
+  }
+
+  let out = "";
+  for (let i = 0; i < lines.length; i++) {
+    out = out + lines[i] + "\n";
+  }
+  return [out, null];
+}

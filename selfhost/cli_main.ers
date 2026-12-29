@@ -1,7 +1,7 @@
 // selfhost/cli_main.ers — Phase 11 Stage 7: self-hosted ErisScript CLI.
 // Usage:
 //   eris check <file.ers>
-//   eris build [<file.ers>] [-o <out>] [--release] [--emit-ir] [--dump-mir] [--link <lib>] [-L <dir>]
+//   eris build [<file.ers>] [-o <out>] [--release] [--target <triple>] [--emit-ir] [--dump-mir] [--link <lib>] [-L <dir>]
 //   eris run <file.ers> [--release] [--link <lib>] [-L <dir>] [args...]
 //   eris pkg resolve [<dir>]
 //   eris cache <status|prune|clear>
@@ -25,7 +25,7 @@ import { ERIS_VERSION, erisHome, projectEntry, projectOutput, cmdPkg, cmdCache }
 function usage(): void {
   writeStderr("usage:\n");
   writeStderr("  eris check <file.ers>\n");
-  writeStderr("  eris build [<file.ers>] [-o <out>] [--release] [--emit-ir] [--dump-mir] [--link <lib>] [-L <dir>]\n");
+  writeStderr("  eris build [<file.ers>] [-o <out>] [--release] [--target <triple>] [--emit-ir] [--dump-mir] [--link <lib>] [-L <dir>]\n");
   writeStderr("  eris run <file.ers> [--release] [--link <lib>] [-L <dir>] [args...]\n");
   writeStderr("  eris pkg resolve [<dir>]\n");
   writeStderr("  eris cache <status|prune|clear>\n");
@@ -65,12 +65,44 @@ function withExeExt(p: string): string {
   return `${p}.exe`;
 }
 
-function buildCacheKey(inputPath: string, release: bool, optLevel: int): string {
+function normalizeTarget(raw: string): string {
+  if (raw === "wasm32" || raw === "wasm") {
+    return "wasm32-unknown-unknown";
+  }
+  if (raw === "wasm64") {
+    return "wasm64-unknown-unknown";
+  }
+  return raw;
+}
+
+function isWasmTarget(triple: string): bool {
+  return triple.startsWith("wasm");
+}
+
+function isHostTarget(triple: string): bool {
+  if (triple.length === 0) {
+    return true;
+  }
+  const p = platform();
+  if (p === "win32" && triple.includes("windows")) {
+    return true;
+  }
+  if (p === "darwin" && triple.includes("apple-darwin")) {
+    return true;
+  }
+  if (p === "linux" && triple.includes("linux")) {
+    return true;
+  }
+  return false;
+}
+
+function buildCacheKey(inputPath: string, release: bool, optLevel: int, targetTriple: string): string {
   const incRaw = env("ERIS_C_INCLUDE");
   const inc = incRaw !== null ? incRaw : "";
   const canon = canonicalize(inputPath);
   const normInput = canon !== null ? canon : normalize(inputPath);
-  const raw = `${ERIS_VERSION}|${platform()}|${release ? "rel" : "dbg"}|O${optLevel}|${inc}|${normInput}`;
+  const tgt = targetTriple.length > 0 ? targetTriple : "host";
+  const raw = `${ERIS_VERSION}|${platform()}|${tgt}|${release ? "rel" : "dbg"}|O${optLevel}|${inc}|${normInput}`;
   return hashStrPair(raw);
 }
 
@@ -165,6 +197,86 @@ function findRuntimeLib(release: bool, isWin: bool): string {
   const fallbackProf = release ? "release" : "debug";
   const fallbackName = isWin ? "eris_runtime.lib" : "liberis_runtime.a";
   return `runtime/target/${fallbackProf}/${fallbackName}`;
+}
+
+function findWasmRuntimeLib(): string {
+  const envWasmRt = env("ERIS_WASM_RUNTIME");
+  if (envWasmRt !== null && envWasmRt.length > 0 && existsSync(envWasmRt)) {
+    return envWasmRt;
+  }
+  const repoRt = "selfhost/runtime/wasm/build/liberis_rt_wasm.a";
+  if (existsSync(repoRt)) {
+    return repoRt;
+  }
+  const homeRt = join(erisHome(), "lib", "liberis_rt_wasm.a");
+  if (existsSync(homeRt)) {
+    return homeRt;
+  }
+  return repoRt;
+}
+
+function linkWasmBinary(objPath: string, wasmRtLib: string, outWasm: string, release: bool): bool {
+  const isWin = platform() === "win32";
+  const lldArgs: string[] = [
+    "-flavor",
+    "wasm",
+    "--no-entry",
+    "--export-dynamic",
+    "--export=main",
+    "--allow-undefined",
+  ];
+  if (release) {
+    lldArgs.push("-O2");
+  }
+  lldArgs.push("-o");
+  lldArgs.push(outWasm);
+  lldArgs.push(objPath);
+  if (wasmRtLib.length > 0 && existsSync(wasmRtLib)) {
+    lldArgs.push(wasmRtLib);
+  } else {
+    writeStderr(`wasm runtime library not found: ${wasmRtLib}\n`);
+    writeStderr("build it with: bash selfhost/runtime/wasm/build_wasm.sh\n");
+    return false;
+  }
+
+  // Prefer bundled lld in ERIS_HOME/bin, then wasm-ld / lld on PATH.
+  const lldName = isWin ? "lld.exe" : "lld";
+  const bundledLld = join(erisHome(), "bin", lldName);
+  if (existsSync(bundledLld)) {
+    const res = spawnSync(bundledLld, lldArgs);
+    if (res.status !== 0) {
+      writeStderr(`wasm link failed:\n${res.stdout}${res.stderr}\n`);
+      return false;
+    }
+    return true;
+  }
+  const wasmLdArgs: string[] = [];
+  for (let i = 2; i < lldArgs.length; i++) {
+    wasmLdArgs.push(lldArgs[i]);
+  }
+  try {
+    const resWasmLd = spawnSync(isWin ? "wasm-ld.exe" : "wasm-ld", wasmLdArgs);
+    if (resWasmLd.status === 0) {
+      return true;
+    }
+  } catch (e) {}
+  try {
+    const resLld = spawnSync(lldName, lldArgs);
+    if (resLld.status === 0) {
+      return true;
+    }
+  } catch (e) {}
+  try {
+    const resLld18 = spawnSync(isWin ? "lld-18.exe" : "lld-18", lldArgs);
+    if (resLld18.status === 0) {
+      return true;
+    }
+    writeStderr(`wasm link failed:\n${resLld18.stdout}${resLld18.stderr}\n`);
+    return false;
+  } catch (e) {
+    writeStderr("wasm link failed: could not find lld / wasm-ld / lld-18\n");
+    return false;
+  }
 }
 
 function findBundledWinRoot(rtLib: string): string {
@@ -296,6 +408,7 @@ function runBuild(
   outPath: string,
   release: bool,
   optLevel: int,
+  targetTriple: string,
   emitIr: bool,
   doDumpMir: bool,
   linkLibs: string[],
@@ -303,15 +416,25 @@ function runBuild(
 ): bool {
   const showTimings = env("ERIS_TIMINGS") === "1";
   const useCache = !emitIr && !doDumpMir && env("ERIS_NO_CACHE") !== "1";
+  const isWasm = isWasmTarget(targetTriple);
+  const isForeignObj = targetTriple.length > 0 && !isWasm && !isHostTarget(targetTriple);
   const tStart = now();
   const cDir = buildCacheDir();
-  const cKey = buildCacheKey(inputPath, release, optLevel);
+  const cKey = buildCacheKey(inputPath, release, optLevel, targetTriple);
   const cManifest = join(cDir, `${cKey}.manifest`);
   const cObj = join(cDir, `${cKey}.obj`);
   if (useCache && checkBuildCache(cManifest, cObj)) {
     const tCache = now();
-    const rtLibCached = findRuntimeLib(release, platform() === "win32");
-    const okCached = linkBinary(cObj, rtLibCached, outPath, release, linkLibs, linkDirs);
+    let okCached = false;
+    if (isWasm) {
+      okCached = linkWasmBinary(cObj, findWasmRuntimeLib(), outPath, release);
+    } else if (isForeignObj) {
+      copyFileSync(cObj, outPath);
+      okCached = true;
+    } else {
+      const rtLibCached = findRuntimeLib(release, platform() === "win32");
+      okCached = linkBinary(cObj, rtLibCached, outPath, release, linkLibs, linkDirs);
+    }
     const tDoneCached = now();
     if (showTimings) {
       writeStderr(`[eris build] load=0ms check=0ms mir=0ms codegen=0ms cache_check=${tCache - tStart}ms link=${tDoneCached - tCache}ms total=${tDoneCached - tStart}ms (O${optLevel}, cached)\n`);
@@ -351,7 +474,7 @@ function runBuild(
     return true;
   }
 
-  const opts = new CompileOptions(!release, optLevel, "");
+  const opts = new CompileOptions(!release, optLevel, targetTriple);
   if (emitIr) {
     try {
       writeStdout(compileToIr(mir, inputPath, opts));
@@ -370,8 +493,16 @@ function runBuild(
     return false;
   }
   const tCodegen = now();
-  const rtLib = findRuntimeLib(release, platform() === "win32");
-  const ok = linkBinary(objPath, rtLib, outPath, release, linkLibs, linkDirs);
+  let ok = false;
+  if (isWasm) {
+    ok = linkWasmBinary(objPath, findWasmRuntimeLib(), outPath, release);
+  } else if (isForeignObj) {
+    copyFileSync(objPath, outPath);
+    ok = true;
+  } else {
+    const rtLib = findRuntimeLib(release, platform() === "win32");
+    ok = linkBinary(objPath, rtLib, outPath, release, linkLibs, linkDirs);
+  }
   const tLink = now();
   if (ok && useCache) {
     saveBuildCache(cDir, cManifest, cObj, objPath, depFiles);
@@ -390,6 +521,7 @@ function runBuild(
 function main(): void {
   let release = false;
   let optOverride = -1;
+  let targetTriple = "";
   let emitIr = false;
   let doDumpMir = false;
   let versionFlag = false;
@@ -411,6 +543,11 @@ function main(): void {
       optOverride = 2;
     } else if (a === "-O3") {
       optOverride = 3;
+    } else if (a === "--target" && i + 1 < args.length) {
+      i++;
+      targetTriple = normalizeTarget(args[i]);
+    } else if (a.startsWith("--target=")) {
+      targetTriple = normalizeTarget(a.slice(9));
     } else if (a === "--emit-ir" || a === "--ir") {
       emitIr = true;
     } else if (a === "--dump-mir") {
@@ -477,12 +614,13 @@ function main(): void {
   if (cmd === "build") {
     let file = "";
     let outPath = "";
+    const isWasm = isWasmTarget(targetTriple);
     if (rest.length >= 2) {
       file = rest[1];
       if (rest.length >= 4 && rest[2] === "-o") {
         outPath = rest[3];
       } else if (rest.length === 2) {
-        outPath = withExeExt(stripErsExt(file));
+        outPath = isWasm ? `${stripErsExt(file)}.wasm` : withExeExt(stripErsExt(file));
       } else {
         usage();
         exit(1);
@@ -497,10 +635,14 @@ function main(): void {
       }
       file = entry;
       const pout = projectOutput(".");
-      outPath = pout !== null ? pout : withExeExt(stripErsExt(file));
+      if (pout !== null) {
+        outPath = pout;
+      } else {
+        outPath = isWasm ? `${stripErsExt(file)}.wasm` : withExeExt(stripErsExt(file));
+      }
     }
     const optLevel = optOverride >= 0 ? optOverride : (release ? 3 : 0);
-    exit(runBuild(file, outPath, release, optLevel, emitIr, doDumpMir, linkLibs, linkDirs) ? 0 : 1);
+    exit(runBuild(file, outPath, release, optLevel, targetTriple, emitIr, doDumpMir, linkLibs, linkDirs) ? 0 : 1);
     return;
   }
 
@@ -517,7 +659,7 @@ function main(): void {
     }
     const binPath = withExeExt(join(tmpDir(), `eris-run-${pid()}`));
     const optLevel = optOverride >= 0 ? optOverride : (release ? 3 : 0);
-    if (!runBuild(file, binPath, release, optLevel, false, false, linkLibs, linkDirs)) {
+    if (!runBuild(file, binPath, release, optLevel, "", false, false, linkLibs, linkDirs)) {
       exit(1);
       return;
     }

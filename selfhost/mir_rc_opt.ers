@@ -44,8 +44,9 @@ import { env } from "std:process";
 import {
   MirProgram, MirBody, MirStmt, MirOp, MirStmtKind, MirTermKind,
   MirCallArg, MirPlaceRoot, MirPlaceStep, OP, MSK, MTK, CAK, AEK,
-  PRoot, PStep, LOK, opRawLoad, opRawLoadGlobal,
+  PRoot, PStep, PRK, LOK, opRawLoad, opRawLoadGlobal,
 } from "./mir.ers";
+import { TY } from "./checker.ers";
 import { isHeapOwning } from "./mir_types.ers";
 
 // UseKind codes (mirrors the Rust enum's classification).
@@ -540,6 +541,7 @@ function opCanCall(op: MirOp): bool {
     kind === OP.InstanceOf ||
     kind === OP.LoadTupleField ||
     kind === OP.LoadElement ||
+    kind === OP.StoreElement ||
     kind === OP.BoundsCheck ||
     kind === OP.ArrayLength ||
     kind === OP.MapLength ||
@@ -730,7 +732,18 @@ function optimizeBodyWith(
             if (wk.kind === MSK.Assign || wk.kind === MSK.Op) {
               const wop = wk.op;
               if (wop !== null && opCanCall(wop)) {
-                windowOk = false;
+                let safeArrayPush = false;
+                if (wop.kind === OP.CallMember) {
+                  const wp = wop.prop;
+                  if (wp !== null && wp.kind === PRK.Named && wp.name === "push") {
+                    if (wop.a >= 0 && wop.a < body.locals.length && body.locals[wop.a].ty.kind === TY.Array) {
+                      safeArrayPush = true;
+                    }
+                  }
+                }
+                if (!safeArrayPush) {
+                  windowOk = false;
+                }
               }
             } else if (wk.kind === MSK.StoreGlobal) {
               if (wk.name === srcGlobal) {

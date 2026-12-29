@@ -1,0 +1,122 @@
+// Real wgpu-native C header import + JSX & chained-method GUI builder sample.
+// Run with:
+//   ERIS_C_INCLUDE=/tmp/wgpu-native/include eris check examples/wgpu_gui_jsx.ers
+//   ERIS_C_INCLUDE=/tmp/wgpu-native/include eris build examples/wgpu_gui_jsx.ers --release -L /tmp/wgpu-native/lib --link wgpu_native -o /tmp/wgpu_gui_jsx
+//   LD_LIBRARY_PATH=/tmp/wgpu-native/lib /tmp/wgpu_gui_jsx
+
+import { wgpuCreateInstance, wgpuInstanceRelease } from "c:webgpu/webgpu.h";
+import { wgpuGetVersion } from "c:webgpu/wgpu.h";
+
+class UiNode {
+  tag: string;
+  titleVal: string = "";
+  widthVal: int = 0;
+  heightVal: int = 0;
+  gapVal: int = 0;
+  paddingVal: int = 0;
+  disabledVal: bool = false;
+  textVal: string = "";
+  children: UiNode[] = [];
+
+  constructor(tag: string) {
+    this.tag = tag;
+  }
+
+  title(v: string): UiNode { this.titleVal = v; return this; }
+  width(v: int): UiNode { this.widthVal = v; return this; }
+  height(v: int): UiNode { this.heightVal = v; return this; }
+  gap(v: int): UiNode { this.gapVal = v; return this; }
+  padding(v: int): UiNode { this.paddingVal = v; return this; }
+  text(v: string): UiNode { this.textVal = v; return this; }
+  disabled(v: bool): UiNode { this.disabledVal = v; return this; }
+  child(node: UiNode): UiNode { this.children.push(node); return this; }
+
+  nodeCount(): int {
+    let total = 1;
+    for (const c of this.children) {
+      total = total + c.nodeCount();
+    }
+    return total;
+  }
+
+  matches(other: UiNode): bool {
+    if (
+      this.tag !== other.tag ||
+      this.titleVal !== other.titleVal ||
+      this.widthVal !== other.widthVal ||
+      this.heightVal !== other.heightVal ||
+      this.gapVal !== other.gapVal ||
+      this.paddingVal !== other.paddingVal ||
+      this.disabledVal !== other.disabledVal ||
+      this.textVal !== other.textVal ||
+      this.children.length !== other.children.length
+    ) {
+      return false;
+    }
+    for (let i = 0; i < this.children.length; i++) {
+      if (!this.children[i].matches(other.children[i])) {
+        return false;
+      }
+    }
+    return true;
+  }
+}
+
+function Window(): UiNode { return new UiNode("Window"); }
+function Column(): UiNode { return new UiNode("Column"); }
+function Row(): UiNode { return new UiNode("Row"); }
+function Label(): UiNode { return new UiNode("Label"); }
+function Button(): UiNode { return new UiNode("Button"); }
+function fragment(): UiNode { return new UiNode("Fragment"); }
+
+// 1. Hand-written Rust / wgpu-native fluent chained-method UI tree
+function buildChainedGui(): UiNode {
+  return Window()
+    .title("ErisScript + wgpu-native")
+    .width(1280)
+    .height(720)
+    .child(
+      Column()
+        .gap(12)
+        .padding(16)
+        .child(Label().text("WebGPU Ready"))
+        .child(
+          Row()
+            .gap(8)
+            .child(Button().text("Render"))
+            .child(Button().text("Reset").disabled(true))
+        )
+    );
+}
+
+// 2. JSX UI tree (desugars directly to the EXACT SAME chained-method AST)
+function buildJsxGui(): UiNode {
+  return (
+    <Window title="ErisScript + wgpu-native" width={1280} height={720}>
+      <Column gap={12} padding={16}>
+        <Label text="WebGPU Ready" />
+        <Row gap={8}>
+          <Button text="Render" />
+          <Button text="Reset" disabled />
+        </Row>
+      </Column>
+    </Window>
+  );
+}
+
+const chainedTree = buildChainedGui();
+const jsxTree = buildJsxGui();
+console.log("trees_match:", chainedTree.matches(jsxTree));
+console.log("node_count:", jsxTree.nodeCount());
+console.log("window_title:", jsxTree.titleVal);
+
+unsafe {
+  const ver = wgpuGetVersion();
+  console.log("wgpu_version_nonzero:", ver !== 0);
+  const inst = wgpuCreateInstance(null);
+  console.log("wgpu_instance_ok:", inst !== null);
+  if (inst !== null) {
+    wgpuInstanceRelease(inst);
+    console.log("wgpu_instance_released:", true);
+  }
+}

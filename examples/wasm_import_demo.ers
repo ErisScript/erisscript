@@ -1,0 +1,13 @@
+// Rust-style `.wasm` module import & execution example.
+// 1. Static import (compile-time typed wrapper via selfhost/wasm_import.ers):
+import { add, fib } from "./math.wasm";
+// 2. Dynamic import via std:wasm:
+import { WasmInstance } from "std:wasm";
+
+console.log("static add:", add(17, 25));
+console.log("static fib:", fib(10));
+
+const inst = WasmInstance.loadFile("./math.wasm");
+console.log("dynamic sum_loop:", inst.call("sum_loop", [100]));
+console.log("wasm memory bytes:", inst.memorySize());
+inst.close();

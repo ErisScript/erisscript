@@ -383,10 +383,30 @@ static void rt_release_promise(void *obj);
 static void rt_release_channel(void *obj);
 static int rt_is_heap_ek(uint64_t k);
 
+#define TAG_SLAB        13
+#define OFF_SLAB_OWNER  32
+#define FLAG_SLAB_CHILD 4ULL
+#define FLAG_LAZY_SPLIT 8ULL
+
+typedef struct ErisSplitView {
+    uint8_t *buf;
+    uint32_t *offs;
+    int64_t buf_len;
+    uint8_t sep;
+} ErisSplitView;
+
+void eris_array_materialize(void *arr);
+void eris_array_push_repeat_byte(void *arr, int64_t count, uint8_t val);
+
 void eris_release(void *obj) {
     if (!obj) return;
     int64_t rc = eris_rt_rc_dec(obj);
     if (rc != 0) return;
+    if ((rd_i64(obj, OFF_FLAGS) & (int64_t)FLAG_SLAB_CHILD) != 0) {
+        void *owner = rd_ptr(obj, OFF_SLAB_OWNER);
+        eris_release(owner);
+        return;
+    }
     int64_t tag = rd_i64(obj, OFF_TAG);
     if (tag == TAG_STRUCT) {
         void *desc = rd_ptr(obj, STRUCT_DESC);
@@ -399,6 +419,16 @@ void eris_release(void *obj) {
         }
     } else if (tag == TAG_ARRAY) {
         void *data = rd_ptr(obj, ARR_DATA);
+        if ((rd_i64(obj, OFF_FLAGS) & (int64_t)FLAG_LAZY_SPLIT) != 0) {
+            ErisSplitView *v = (ErisSplitView *)data;
+            if (v) {
+                free(v->buf);
+                free(v->offs);
+                free(v);
+            }
+            free(obj);
+            return;
+        }
         int64_t len = rd_i64(obj, ARR_LEN);
         uint64_t ek = (uint64_t)rd_i64(obj, ARR_EKIND);
         int64_t esize = rd_i64(obj, ARR_ESIZE);
@@ -509,7 +539,7 @@ void *eris_str_concat(const uint8_t *a, int64_t alen, const uint8_t *b, int64_t 
 void *eris_str_append(void *old_obj, const uint8_t *b, int64_t blen) {
     if (blen < 0) blen = 0;
     if (old_obj && rd_i64(old_obj, OFF_TAG) == TAG_STRING &&
-        rd_i64(old_obj, OFF_RC) == 1 && (rd_i64(old_obj, OFF_FLAGS) & 2ULL) == 0) {
+        rd_i64(old_obj, OFF_RC) == 1 && (rd_i64(old_obj, OFF_FLAGS) & (2ULL | FLAG_SLAB_CHILD)) == 0) {
         int64_t alen = rd_i64(old_obj, STR_LEN);
         int64_t cap = rd_i64(old_obj, STR_CAP);
         uint8_t *old_bytes = (uint8_t *)old_obj + STR_BYTES;
@@ -817,14 +847,83 @@ void *eris_array_new(int64_t esize, int64_t ekind) {
     return rt_array_new_cap(0, esize, ekind);
 }
 
+void eris_array_materialize(void *arr) {
+    if (!arr || (rd_i64(arr, OFF_FLAGS) & (int64_t)FLAG_LAZY_SPLIT) == 0) return;
+    ErisSplitView *v = (ErisSplitView *)rd_ptr(arr, ARR_DATA);
+    int64_t nparts = rd_i64(arr, ARR_LEN);
+    if (!v || nparts <= 0) {
+        if (v) { free(v->buf); free(v->offs); free(v); }
+        wr_ptr(arr, ARR_DATA, NULL);
+        wr_i64(arr, ARR_CAP, 0);
+        wr_i64(arr, OFF_FLAGS, rd_i64(arr, OFF_FLAGS) & ~(int64_t)FLAG_LAZY_SPLIT);
+        return;
+    }
+    void **slots = (void **)malloc((size_t)nparts * sizeof(void *));
+    if (!slots) { fputs("panic: out of memory\n", stderr); fflush(stderr); exit(1); }
+    size_t slab_hdr = 48U;
+    size_t slab_bytes = slab_hdr;
+    for (int64_t i = 0; i < nparts; i++) {
+        size_t seglen = (size_t)((v->offs[i + 1] - 1U) - v->offs[i]);
+        slab_bytes += (STR_BYTES + seglen + 1U + 7U) & ~(size_t)7U;
+    }
+    uint8_t *slab = (uint8_t *)malloc(slab_bytes);
+    if (!slab) { free(slots); fputs("panic: out of memory\n", stderr); fflush(stderr); exit(1); }
+    memset(slab, 0, slab_hdr);
+    wr_i64(slab, OFF_RC, nparts);
+    wr_i64(slab, OFF_TAG, TAG_SLAB);
+    wr_i64(slab, OFF_FLAGS, 0);
+    uint8_t *cur = slab + slab_hdr;
+    for (int64_t i = 0; i < nparts; i++) {
+        uint32_t st = v->offs[i];
+        size_t seglen = (size_t)((v->offs[i + 1] - 1U) - st);
+        wr_i64(cur, OFF_RC, 1);
+        wr_i64(cur, OFF_TAG, TAG_STRING);
+        wr_ptr(cur, OFF_SLAB_OWNER, slab);
+        wr_i64(cur, OFF_FLAGS, (int64_t)FLAG_SLAB_CHILD);
+        wr_i64(cur, STR_LEN, (int64_t)seglen);
+        wr_i64(cur, STR_CAP, (int64_t)seglen);
+        if (seglen > 0) memcpy(cur + STR_BYTES, v->buf + st, seglen);
+        cur[STR_BYTES + seglen] = 0;
+        slots[i] = cur;
+        cur += (STR_BYTES + seglen + 1U + 7U) & ~(size_t)7U;
+    }
+    free(v->buf);
+    free(v->offs);
+    free(v);
+    wr_ptr(arr, ARR_DATA, slots);
+    wr_i64(arr, ARR_CAP, nparts);
+    wr_i64(arr, OFF_FLAGS, rd_i64(arr, OFF_FLAGS) & ~(int64_t)FLAG_LAZY_SPLIT);
+}
+
+void eris_array_push_repeat_byte(void *arr, int64_t count, uint8_t val) {
+    if (!arr || count <= 0) return;
+    if ((rd_i64(arr, OFF_FLAGS) & (int64_t)FLAG_LAZY_SPLIT) != 0) eris_array_materialize(arr);
+    int64_t len = rd_i64(arr, ARR_LEN);
+    int64_t cap = rd_i64(arr, ARR_CAP);
+    int64_t need = len + count;
+    uint8_t *data = (uint8_t *)rd_ptr(arr, ARR_DATA);
+    if (need > cap) {
+        int64_t ncap = need >= 65536 ? need : (cap == 0 ? 8 : (cap >= 4096 ? cap * 4 : cap * 2));
+        if (ncap < need) ncap = need;
+        uint8_t *ndata = (uint8_t *)realloc(data, (size_t)ncap);
+        if (!ndata) { fprintf(stderr, "panic: out of memory (eris_array_push_repeat_byte: ncap=%lld)\n", (long long)ncap); fflush(stderr); exit(1); }
+        data = ndata;
+        wr_ptr(arr, ARR_DATA, data);
+        wr_i64(arr, ARR_CAP, ncap);
+    }
+    memset(data + len, val, (size_t)count);
+    wr_i64(arr, ARR_LEN, need);
+}
+
 void eris_array_push(void *arr, const void *elem_ptr) {
     if (!arr) return;
+    if ((rd_i64(arr, OFF_FLAGS) & (int64_t)FLAG_LAZY_SPLIT) != 0) eris_array_materialize(arr);
     int64_t len = rd_i64(arr, ARR_LEN);
     int64_t cap = rd_i64(arr, ARR_CAP);
     int64_t esize = rd_i64(arr, ARR_ESIZE);
     uint8_t *data = (uint8_t *)rd_ptr(arr, ARR_DATA);
     if (len >= cap) {
-        int64_t ncap = cap == 0 ? 8 : cap * 2;
+        int64_t ncap = cap == 0 ? 8 : (cap >= 4096 ? cap * 4 : cap * 2);
         uint8_t *ndata = (uint8_t *)realloc(data, (size_t)ncap * (size_t)esize);
         if (!ndata) { fprintf(stderr, "panic: out of memory (eris_array_push: ncap=%lld esize=%lld bytes=%zu)\n", (long long)ncap, (long long)esize, (size_t)ncap * (size_t)esize); fflush(stderr); exit(1); }
         data = ndata;
@@ -837,6 +936,7 @@ void eris_array_push(void *arr, const void *elem_ptr) {
 
 uint8_t eris_array_pop(void *arr, void *out) {
     if (!arr) return 0;
+    if ((rd_i64(arr, OFF_FLAGS) & (int64_t)FLAG_LAZY_SPLIT) != 0) eris_array_materialize(arr);
     int64_t len = rd_i64(arr, ARR_LEN);
     if (len <= 0) return 0;
     len--;
@@ -999,8 +1099,23 @@ void eris_throw_error(const uint8_t *msg, int64_t len) {
 }
 
 int64_t eris_str_len_chars(const uint8_t *s, int64_t len) {
+    if (!s || len <= 0) return 0;
     int64_t count = 0;
-    for (int64_t i = 0; i < len; i++) {
+    int64_t i = 0;
+    while (i + 8 <= len) {
+        uint64_t w;
+        memcpy(&w, s + i, 8);
+        if ((w & 0x8080808080808080ULL) == 0) {
+            count += 8;
+            i += 8;
+            continue;
+        }
+        for (int k = 0; k < 8; k++) {
+            if ((s[i + k] & 0xC0) != 0x80) count++;
+        }
+        i += 8;
+    }
+    for (; i < len; i++) {
         if ((s[i] & 0xC0) != 0x80) count++;
     }
     return count;
@@ -1030,9 +1145,9 @@ uint8_t eris_str_char_iter(const uint8_t *s, int64_t len, int64_t pos,
     return 1;
 }
 
-void *eris_str_split(const uint8_t *s, int64_t slen, const uint8_t *sep, int64_t seplen) {
-    void *arr = rt_array_new_cap(4, 8, EK_HEAP_PTR);
+static void *rt_str_split_impl(const uint8_t *s, int64_t slen, const uint8_t *sep, int64_t seplen, int allow_lazy) {
     if (seplen == 0) {
+        void *arr = rt_array_new_cap(s && slen > 0 ? slen : 0, 8, EK_HEAP_PTR);
         if (!s || slen <= 0) return arr;
         int64_t pos = 0;
         int64_t next = 0;
@@ -1044,37 +1159,82 @@ void *eris_str_split(const uint8_t *s, int64_t slen, const uint8_t *sep, int64_t
         return arr;
     }
     if (seplen < 0 || !s || slen < seplen) {
+        void *arr = rt_array_new_cap(1, 8, EK_HEAP_PTR);
         void *item = eris_str_new(s, slen);
         eris_array_push(arr, &item);
         return arr;
     }
+    if (seplen == 1) {
+        const uint8_t first = sep[0];
+        int64_t hits = 0;
+        const uint8_t *p = s;
+        const uint8_t *end = s + slen;
+        while (p < end) {
+            const uint8_t *h = (const uint8_t *)memchr(p, first, (size_t)(end - p));
+            if (!h) break;
+            hits++;
+            p = h + 1;
+        }
+        int64_t nparts = hits + 1;
+        if (allow_lazy && hits >= 16 && slen <= 0x7FFFFFFE) {
+            void *arr = rt_array_new_cap(0, 8, EK_HEAP_PTR);
+            ErisSplitView *v = (ErisSplitView *)malloc(sizeof(ErisSplitView));
+            uint8_t *buf = (uint8_t *)malloc((size_t)slen);
+            uint32_t *offs = (uint32_t *)malloc((size_t)(nparts + 1) * sizeof(uint32_t));
+            if (!v || !buf || !offs) {
+                free(v); free(buf); free(offs); free(arr);
+                fputs("panic: out of memory\n", stderr); fflush(stderr); exit(1);
+            }
+            memcpy(buf, s, (size_t)slen);
+            offs[0] = 0U;
+            int64_t k = 1;
+            const uint8_t *seg = s;
+            while (seg < end) {
+                const uint8_t *h = (const uint8_t *)memchr(seg, first, (size_t)(end - seg));
+                if (!h) break;
+                offs[k++] = (uint32_t)((h - s) + 1);
+                seg = h + 1;
+            }
+            offs[nparts] = (uint32_t)(slen + 1);
+            v->buf = buf;
+            v->offs = offs;
+            v->buf_len = slen;
+            v->sep = first;
+            wr_ptr(arr, ARR_DATA, v);
+            wr_i64(arr, ARR_LEN, nparts);
+            wr_i64(arr, ARR_CAP, 0);
+            wr_i64(arr, OFF_FLAGS, rd_i64(arr, OFF_FLAGS) | (int64_t)FLAG_LAZY_SPLIT);
+            return arr;
+        }
+        void *arr = rt_array_new_cap(nparts, 8, EK_HEAP_PTR);
+        void **slots = (void **)rd_ptr(arr, ARR_DATA);
+        int64_t out_i = 0;
+        const uint8_t *seg = s;
+        while (seg < end) {
+            const uint8_t *h = (const uint8_t *)memchr(seg, first, (size_t)(end - seg));
+            if (!h) break;
+            slots[out_i++] = eris_str_new(seg, (int64_t)(h - seg));
+            seg = h + 1;
+        }
+        slots[out_i++] = eris_str_new(seg, (int64_t)(end - seg));
+        wr_i64(arr, ARR_LEN, out_i);
+        return arr;
+    }
+    void *arr = rt_array_new_cap(4, 8, EK_HEAP_PTR);
     int64_t start = 0;
     const uint8_t first = sep[0];
-    if (seplen == 1) {
-        while (start <= slen) {
-            const uint8_t *hit = (start < slen)
-                ? (const uint8_t *)memchr(s + start, first, (size_t)(slen - start))
-                : NULL;
-            if (!hit) break;
-            int64_t idx = (int64_t)(hit - s);
+    int64_t i = 0;
+    while (i <= slen - seplen) {
+        const uint8_t *hit = (const uint8_t *)memchr(s + i, first, (size_t)(slen - seplen - i + 1));
+        if (!hit) break;
+        int64_t idx = (int64_t)(hit - s);
+        if (memcmp(hit + 1, sep + 1, (size_t)(seplen - 1)) == 0) {
             void *item = eris_str_new(s + start, idx - start);
             eris_array_push(arr, &item);
-            start = idx + 1;
-        }
-    } else {
-        int64_t i = 0;
-        while (i <= slen - seplen) {
-            const uint8_t *hit = (const uint8_t *)memchr(s + i, first, (size_t)(slen - seplen - i + 1));
-            if (!hit) break;
-            int64_t idx = (int64_t)(hit - s);
-            if (memcmp(hit + 1, sep + 1, (size_t)(seplen - 1)) == 0) {
-                void *item = eris_str_new(s + start, idx - start);
-                eris_array_push(arr, &item);
-                i = idx + seplen;
-                start = i;
-            } else {
-                i = idx + 1;
-            }
+            i = idx + seplen;
+            start = i;
+        } else {
+            i = idx + 1;
         }
     }
     void *tail = eris_str_new(s + start, slen - start);
@@ -1082,14 +1242,89 @@ void *eris_str_split(const uint8_t *s, int64_t slen, const uint8_t *sep, int64_t
     return arr;
 }
 
+void *eris_str_split(const uint8_t *s, int64_t slen, const uint8_t *sep, int64_t seplen) {
+    return rt_str_split_impl(s, slen, sep, seplen, 0);
+}
+
+void *eris_str_split_lazy(const uint8_t *s, int64_t slen, const uint8_t *sep, int64_t seplen) {
+    return rt_str_split_impl(s, slen, sep, seplen, 1);
+}
+
 void *eris_array_join(void *arr, const uint8_t *sep, int64_t seplen) {
     if (!arr) return eris_str_new(NULL, 0);
     int64_t len = rd_i64(arr, ARR_LEN);
     if (len <= 0) return eris_str_new(NULL, 0);
+    if ((rd_i64(arr, OFF_FLAGS) & (int64_t)FLAG_LAZY_SPLIT) != 0) {
+        ErisSplitView *v = (ErisSplitView *)rd_ptr(arr, ARR_DATA);
+        if (!v) return eris_str_new(NULL, 0);
+        if (seplen == 1 && sep && sep[0] == v->sep) {
+            return eris_str_new(v->buf, v->buf_len);
+        }
+        int64_t s_len = seplen > 0 ? seplen : 0;
+        size_t total = (size_t)(v->buf_len - (len - 1)) + (size_t)(len - 1) * (size_t)s_len;
+        void *out = eris_str_new(NULL, (int64_t)total);
+        uint8_t *dst = (uint8_t *)out + STR_BYTES;
+        size_t pos = 0;
+        for (int64_t i = 0; i < len; i++) {
+            if (i > 0 && s_len > 0) {
+                if (s_len == 1) dst[pos++] = sep[0];
+                else { memcpy(dst + pos, sep, (size_t)s_len); pos += (size_t)s_len; }
+            }
+            uint32_t st = v->offs[i];
+            size_t sl = (size_t)((v->offs[i + 1] - 1U) - st);
+            if (sl > 0) {
+                memcpy(dst + pos, v->buf + st, sl);
+                pos += sl;
+            }
+        }
+        dst[pos] = 0;
+        return out;
+    }
     int64_t esize = rd_i64(arr, ARR_ESIZE);
     uint64_t ekind = (uint64_t)rd_i64(arr, ARR_EKIND);
     int nullable = (ekind & 256ULL) != 0;
     const uint8_t *data = (const uint8_t *)rd_ptr(arr, ARR_DATA);
+    if (!nullable && esize == 8) {
+        void *const *slots = (void *const *)data;
+        size_t total = seplen > 0 ? (size_t)(len - 1) * (size_t)seplen : 0;
+        for (int64_t i = 0; i < len; i++) {
+            void *s = slots[i];
+            if (s) total += (size_t)rd_i64(s, STR_LEN);
+        }
+        void *out = eris_str_new(NULL, (int64_t)total);
+        uint8_t *dst = (uint8_t *)out + STR_BYTES;
+        size_t pos = 0;
+        if (seplen == 1) {
+            const uint8_t sc = sep[0];
+            for (int64_t i = 0; i < len; i++) {
+                if (i > 0) dst[pos++] = sc;
+                void *s = slots[i];
+                if (s) {
+                    int64_t sl = rd_i64(s, STR_LEN);
+                    if (sl > 0) {
+                        memcpy(dst + pos, (const uint8_t *)s + STR_BYTES, (size_t)sl);
+                        pos += (size_t)sl;
+                    }
+                }
+            }
+        } else {
+            for (int64_t i = 0; i < len; i++) {
+                if (i > 0 && seplen > 0) {
+                    memcpy(dst + pos, sep, (size_t)seplen);
+                    pos += (size_t)seplen;
+                }
+                void *s = slots[i];
+                if (s) {
+                    int64_t sl = rd_i64(s, STR_LEN);
+                    if (sl > 0) {
+                        memcpy(dst + pos, (const uint8_t *)s + STR_BYTES, (size_t)sl);
+                        pos += (size_t)sl;
+                    }
+                }
+            }
+        }
+        return out;
+    }
     size_t total = 0;
     for (int64_t i = 0; i < len; i++) {
         if (i > 0 && seplen > 0) total += (size_t)seplen;
@@ -1131,6 +1366,7 @@ void *eris_array_join(void *arr, const uint8_t *sep, int64_t seplen) {
 
 void *eris_array_slice(void *arr, int64_t start, uint8_t has_start, int64_t end, uint8_t has_end) {
     if (!arr) return eris_array_new(8, 0);
+    if ((rd_i64(arr, OFF_FLAGS) & (int64_t)FLAG_LAZY_SPLIT) != 0) eris_array_materialize(arr);
     int64_t len = rd_i64(arr, ARR_LEN);
     int64_t esize = rd_i64(arr, ARR_ESIZE);
     int64_t ekind = rd_i64(arr, ARR_EKIND);

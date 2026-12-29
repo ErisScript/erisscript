@@ -2858,8 +2858,130 @@ class Lowerer {
     b.switchTo(endBb);
   }
 
+  tryGenArrayPushFillLoop(b: BodyB, init: ForInit?, condition: Expr?, update: Expr?, body: Stmt, span: Span): bool {
+    if (init === null || init.kind !== 0 || condition === null || update === null) { return false; }
+    const decl = init.decl;
+    if (decl === null || decl.declarations.length !== 1) { return false; }
+    const d0 = decl.declarations[0];
+    if (d0.pattern.kind !== PK.Identifier) { return false; }
+    const dIdent = d0.pattern.ident;
+    const initExpr = d0.init;
+    if (dIdent === null || initExpr === null) { return false; }
+    const loopName = dIdent.name;
+
+    if (condition.kind !== EK.Binary) { return false; }
+    const isIncl = condition.op === BOP.LessThanOrEqual;
+    if (condition.op !== BOP.LessThan && !isIncl) { return false; }
+    const cLeft = condition.left;
+    const cRight = condition.right;
+    if (cLeft === null || cRight === null || cLeft.kind !== EK.Identifier) { return false; }
+    const cLeftId = cLeft.ident;
+    if (cLeftId === null || cLeftId.name !== loopName) { return false; }
+    let endExprOk = false;
+    if (cRight.kind === EK.Literal) {
+      const rLit = cRight.literal;
+      if (rLit !== null && rLit.kind === LK.Int) { endExprOk = true; }
+    } else if (cRight.kind === EK.Identifier) {
+      const rId = cRight.ident;
+      if (rId !== null && rId.name !== loopName) {
+        const rLocal = b.lookupVar(rId.name);
+        if (rLocal !== -1) {
+          if (b.localTy(rLocal).kind === TY.Int64) { endExprOk = true; }
+        } else {
+          const rGlob = this.findGlobal(rId.name);
+          if (rGlob !== null && rGlob.ty.kind === TY.Int64) { endExprOk = true; }
+        }
+      }
+    }
+    if (!endExprOk) { return false; }
+
+    let initExprOk = false;
+    if (initExpr.kind === EK.Literal) {
+      const iLit = initExpr.literal;
+      if (iLit !== null && iLit.kind === LK.Int) { initExprOk = true; }
+    } else if (initExpr.kind === EK.Identifier) {
+      const iId = initExpr.ident;
+      if (iId !== null) {
+        const iLocal = b.lookupVar(iId.name);
+        if (iLocal !== -1) {
+          if (b.localTy(iLocal).kind === TY.Int64) { initExprOk = true; }
+        } else {
+          const iGlob = this.findGlobal(iId.name);
+          if (iGlob !== null && iGlob.ty.kind === TY.Int64) { initExprOk = true; }
+        }
+      }
+    }
+    if (!initExprOk) { return false; }
+
+    if (update.kind !== EK.Update || update.op !== UPD.Increment) { return false; }
+    const uArg = update.argument;
+    if (uArg === null || uArg.kind !== EK.Identifier) { return false; }
+    const uId = uArg.ident;
+    if (uId === null || uId.name !== loopName) { return false; }
+
+    let callStmt: Stmt? = null;
+    if (body.kind === SK.Expression) {
+      callStmt = body;
+    } else if (body.kind === SK.Block && body.body.length === 1 && body.body[0].kind === SK.Expression) {
+      callStmt = body.body[0];
+    }
+    if (callStmt === null) { return false; }
+    const ce = callStmt.expr;
+    if (ce === null || ce.kind !== EK.Call || ce.args.length !== 1 || ce.optional) { return false; }
+    if (ce.args[0].kind !== 0) { return false; }
+    const callee = ce.callee;
+    if (callee === null || callee.kind !== EK.Member || callee.optional || callee.propKind !== 0) { return false; }
+    const pIdent = callee.propIdent;
+    const objExpr = callee.object;
+    if (pIdent === null || pIdent.name !== "push" || objExpr === null || objExpr.kind !== EK.Identifier) { return false; }
+    const arrIdent = objExpr.ident;
+    if (arrIdent === null || arrIdent.name === loopName) { return false; }
+    let arrTy: Ty? = null;
+    const arrVar = b.lookupVar(arrIdent.name);
+    if (arrVar !== -1) {
+      arrTy = b.localTy(arrVar);
+    } else {
+      const arrGlob = this.findGlobal(arrIdent.name);
+      if (arrGlob !== null) {
+        arrTy = arrGlob.ty;
+      }
+    }
+    if (arrTy === null || arrTy.kind !== TY.Array) { return false; }
+    const elemTy = arrTy.inner;
+    if (elemTy === null || (elemTy.kind !== TY.Bool && elemTy.kind !== TY.UInt8 && elemTy.kind !== TY.Int8)) { return false; }
+
+    const valExpr = ce.args[0].expr;
+    if (valExpr.kind !== EK.Literal) { return false; }
+    const vLit = valExpr.literal;
+    if (vLit === null || (vLit.kind !== LK.Bool && vLit.kind !== LK.Int)) { return false; }
+
+    const mark = b.tempMarks.length === 0 ? 0 : b.tempMarks[b.tempMarks.length - 1];
+    const [startLocal] = this.expr(b, initExpr);
+    if (b.localTy(startLocal).kind !== TY.Int64) {
+      b.releaseTempsFrom(mark, span);
+      return false;
+    }
+    const [endLocal] = this.expr(b, cRight);
+    const [arrLocal] = this.expr(b, objExpr);
+    const inclLocal = b.produceReg(tySimple(TY.Bool), opConstBool(isIncl), span, false);
+    const [valLocal] = this.expr(b, valExpr);
+    const callArgs: MirCallArg[] = [
+      callArgValue(startLocal, span),
+      callArgValue(endLocal, span),
+      callArgValue(inclLocal, span),
+      callArgValue(valLocal, span),
+    ];
+    b.emit(stmtOp(opCallMember(arrLocal, propNamed("__eris_push_repeat"), callArgs, false)), span);
+    b.releaseTempsFrom(mark, span);
+    return true;
+  }
+
   genFor(b: BodyB, init: ForInit?, condition: Expr?, update: Expr?, body: Stmt, span: Span): void {
     b.pushScope();
+    if (this.tryGenArrayPushFillLoop(b, init, condition, update, body, span)) {
+      b.popScope();
+      return;
+    }
     if (init !== null) {
       if (init.kind === 0) {
         const decl = init.decl;

@@ -19,31 +19,18 @@ jobs:
             target: x86_64-unknown-linux-gnu
             build_compiler: true
             rt_cc: cc
-            rt_cflags: "-O2 -Wall"
+            rt_cflags: "-O3 -Wall"
           - name: linux-x86
             os: ubuntu-latest
             target: i686-unknown-linux-gnu
             build_compiler: false
             rt_cc: cc
-            rt_cflags: "-m32 -O2 -Wall"
-          - name: macos-arm64
-            os: macos-latest
-            target: aarch64-apple-darwin
-            build_compiler: true
-            rt_cc: clang
-            rt_cflags: "-O2 -Wall"
-          - name: macos-x64
-            os: macos-15-intel
-            target: x86_64-apple-darwin
-            build_compiler: true
-            rt_cc: clang
-            rt_cflags: "-O2 -Wall"
+            rt_cflags: "-m32 -O3 -Wall"
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
       - name: Install Linux LLVM-18 toolchain
-        if: startsWith(matrix.os, 'ubuntu')
         run: |
           sudo apt-get update
           if ! apt-cache policy llvm-18 | grep -qE 'Candidate:\s+[^(\s]'; then
@@ -57,15 +44,13 @@ jobs:
             sudo apt-get install -y gcc-multilib g++-multilib libc6-dev-i386
           fi
 
-      - name: Install macOS LLVM-18 toolchain
-        if: startsWith(matrix.os, 'macos')
-        run: |
-          brew install llvm@18
-
-      - name: Build self-hosted C ABI runtime
+      - name: Build self-hosted C ABI runtime & Wasm32 runtime
         run: |
           CC="${{ matrix.rt_cc }}" CFLAGS="${{ matrix.rt_cflags }}" \
             bash ./selfhost/runtime/build.sh "dist/lib/liberis_rt_self.a"
+          if [ "${{ matrix.build_compiler }}" = "true" ]; then
+            CLANG=clang-18 AR=llvm-ar-18 bash ./selfhost/runtime/wasm/build_wasm.sh "dist/lib/liberis_rt_wasm.a"
+          fi
 
       - name: Download ErisScript bootstrap (v1.0.0)
         if: matrix.build_compiler
@@ -73,34 +58,27 @@ jobs:
           mkdir -p .bootstrap dist/bin
           curl -fSL "https://github.com/${{ github.repository }}/releases/download/v1.0.0/erisscript-${{ matrix.name }}.tar.gz" -o .bootstrap/eris.tar.gz
           tar -xzf .bootstrap/eris.tar.gz -C .bootstrap
+          # Remove bundled libedit/libtinfo from older build if present so runner GLIBC matches.
+          rm -f ".bootstrap/erisscript-${{ matrix.name }}/lib/libedit.so.2" ".bootstrap/erisscript-${{ matrix.name }}/lib/libtinfo.so.6" || true
           chmod +x ".bootstrap/erisscript-${{ matrix.name }}/bin/eris"
 
       - name: Build ErisScript compiler (Linux, zero-Rust self-host)
-        if: matrix.build_compiler && startsWith(matrix.os, 'ubuntu')
+        if: matrix.build_compiler
         env:
           ERIS_RUNTIME: ${{ github.workspace }}/dist/lib/liberis_rt_self.a
           ERIS_C_INCLUDE: ${{ github.workspace }}/selfhost:/usr/lib/llvm-18/include
         run: |
           "./.bootstrap/erisscript-${{ matrix.name }}/bin/eris" build selfhost/cli_main.ers --release -L /usr/lib/llvm-18/lib --link LLVM-18 -o dist/bin/eris
 
-      - name: Build ErisScript compiler (macOS, zero-Rust self-host)
-        if: matrix.build_compiler && startsWith(matrix.os, 'macos')
-        env:
-          ERIS_RUNTIME: ${{ github.workspace }}/dist/lib/liberis_rt_self.a
-        run: |
-          LLVM_PREFIX="$(brew --prefix llvm@18)"
-          mkdir -p .bootstrap/shim
-          printf '#!/bin/bash\nargs=()\nfor a in "$@"; do\n  case "$a" in\n    -Wl,--gc-sections) args+=("-Wl,-dead_strip") ;;\n    -Wl,-s|-s) ;;\n    *) args+=("$a") ;;\n  esac\ndone\nexec /usr/bin/clang "${args[@]}"\n' > .bootstrap/shim/cc
-          chmod +x .bootstrap/shim/cc
-          export PATH="$PWD/.bootstrap/shim:$PATH"
-          export ERIS_C_INCLUDE="${{ github.workspace }}/selfhost:$LLVM_PREFIX/include:$(xcrun --show-sdk-path)/usr/include"
-          "./.bootstrap/erisscript-${{ matrix.name }}/bin/eris" build selfhost/cli_main.ers --release -L "$LLVM_PREFIX/lib" --link LLVM-18 -o dist/bin/eris
-
-      - name: Package self-contained bundle and installer
+      - name: Package All-in-One bundle
         run: |
           PKG="erisscript-${{ matrix.name }}"
           mkdir -p "$PKG/bin" "$PKG/lib" "$PKG/include/runtime"
           cp dist/lib/liberis_rt_self.a "$PKG/lib/"
+          if [ -f "dist/lib/liberis_rt_wasm.a" ]; then
+            cp dist/lib/liberis_rt_wasm.a "$PKG/lib/"
+            cp selfhost/runtime/wasm/eris_wasm.js "$PKG/lib/"
+          fi
           cp -r std "$PKG/"
           cp selfhost/runtime/*.h "$PKG/include/runtime/" 2>/dev/null || true
           cp scripts/install.sh "$PKG/install.sh"
@@ -110,49 +88,31 @@ jobs:
             cp dist/bin/eris "$PKG/bin/eris"
             chmod +x "$PKG/bin/eris"
 
-            if [[ "${{ matrix.os }}" == ubuntu* ]]; then
-              for lld_bin in /usr/lib/llvm-18/bin/ld.lld /usr/lib/llvm-18/bin/lld; do
-                if [ -e "$lld_bin" ]; then
-                  cp -L "$lld_bin" "$PKG/bin/$(basename "$lld_bin")"
-                  chmod +x "$PKG/bin/$(basename "$lld_bin")"
-                fi
-              done
-              for so in /usr/lib/llvm-18/lib/libLLVM-18.so* /usr/lib/x86_64-linux-gnu/libLLVM-18.so*; do
-                if [ -e "$so" ]; then
-                  cp -L "$so" "$PKG/lib/"
-                fi
-              done
-              for dep in libxml2.so.* libzstd.so.* libffi.so.* libedit.so.* libtinfo.so.*; do
-                for f in /usr/lib/x86_64-linux-gnu/$dep; do
-                  if [ -e "$f" ]; then
-                    cp -L "$f" "$PKG/lib/"
-                  fi
-                done
-              done
-              patchelf --set-rpath '$ORIGIN/../lib' "$PKG/bin/eris"
-              if [ -f "$PKG/bin/ld.lld" ]; then
-                patchelf --set-rpath '$ORIGIN/../lib' "$PKG/bin/ld.lld" || true
+            for lld_bin in /usr/lib/llvm-18/bin/ld.lld /usr/lib/llvm-18/bin/lld; do
+              if [ -e "$lld_bin" ]; then
+                cp -L "$lld_bin" "$PKG/bin/$(basename "$lld_bin")"
+                chmod +x "$PKG/bin/$(basename "$lld_bin")"
               fi
-              ldd "$PKG/bin/eris" || true
-            elif [[ "${{ matrix.os }}" == macos* ]]; then
-              LLVM_PREFIX="$(brew --prefix llvm@18)"
-              for lld_bin in "$LLVM_PREFIX/bin/ld.lld" "$LLVM_PREFIX/bin/lld"; do
-                if [ -e "$lld_bin" ]; then
-                  cp -L "$lld_bin" "$PKG/bin/$(basename "$lld_bin")"
-                  chmod +x "$PKG/bin/$(basename "$lld_bin")"
+            done
+            for so in /usr/lib/llvm-18/lib/libLLVM-18.so* /usr/lib/x86_64-linux-gnu/libLLVM-18.so*; do
+              if [ -e "$so" ]; then
+                cp -L "$so" "$PKG/lib/"
+              fi
+            done
+            # Bundle LLVM runtime deps (avoid libedit/libtinfo to prevent GLIBC version lock-in across distros).
+            for dep in libxml2.so.* libzstd.so.* libffi.so.*; do
+              for f in /usr/lib/x86_64-linux-gnu/$dep; do
+                if [ -e "$f" ]; then
+                  cp -L "$f" "$PKG/lib/"
                 fi
               done
-              install_name_tool -add_rpath "@executable_path/../lib" "$PKG/bin/eris" || true
-              for dep in $(otool -L "$PKG/bin/eris" | awk '/\/(usr\/local\/opt|opt\/homebrew)\//{print $1}'); do
-                base="$(basename "$dep")"
-                if [ -e "$dep" ]; then
-                  cp -L "$dep" "$PKG/lib/$base"
-                  install_name_tool -change "$dep" "@rpath/$base" "$PKG/bin/eris"
-                fi
-              done
-              codesign --force --sign - "$PKG/bin/eris" || true
-              otool -L "$PKG/bin/eris" || true
+            done
+            patchelf --set-rpath '$ORIGIN/../lib' "$PKG/bin/eris"
+            if [ -f "$PKG/bin/ld.lld" ]; then
+              patchelf --set-rpath '$ORIGIN/../lib' "$PKG/bin/ld.lld" || true
             fi
+            ldd "$PKG/bin/eris" || true
+            "$PKG/bin/eris" --version
           fi
 
           tar -czf "${PKG}.tar.gz" "$PKG"
@@ -216,22 +176,23 @@ jobs:
               Select-Object -First 1 |
               ForEach-Object { Copy-Item $_.FullName "$prefix\lib\xml2.lib" -Force }
           }
-          if (-not (Test-Path "$prefix\lib\xml2.lib")) {
-            Write-Host "Available xml libs:"
-            Get-ChildItem "$prefix\lib" -Filter "*xml*" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name
-          }
           "LLVM_SYS_181_PREFIX=$prefix" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "$prefix\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
-      - name: Build self-hosted C ABI runtime (Win32)
+      - name: Build self-hosted C ABI runtime & Wasm32 runtime (Win32)
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path "dist\lib","dist\bin" | Out-Null
-          clang --target=${{ matrix.clang_target }} -O2 -Wall -D_CRT_SECURE_NO_WARNINGS -c selfhost\runtime\sync_shim.c -o sync_shim.obj
-          clang --target=${{ matrix.clang_target }} -O2 -Wall -D_CRT_SECURE_NO_WARNINGS -c selfhost\runtime\rt_abi.c -o rt_abi.obj
-          clang --target=${{ matrix.clang_target }} -O2 -Wall -D_CRT_SECURE_NO_WARNINGS -c selfhost\runtime\rt_os.c -o rt_os.obj
-          llvm-lib /out:dist\lib\eris_rt_self.lib sync_shim.obj rt_abi.obj rt_os.obj
+          clang --target=${{ matrix.clang_target }} -O3 -Wall -D_CRT_SECURE_NO_WARNINGS -c selfhost\runtime\sync_shim.c -o sync_shim.obj
+          clang --target=${{ matrix.clang_target }} -O3 -Wall -D_CRT_SECURE_NO_WARNINGS -c selfhost\runtime\rt_abi.c -o rt_abi.obj
+          clang --target=${{ matrix.clang_target }} -O3 -Wall -D_CRT_SECURE_NO_WARNINGS -c selfhost\runtime\rt_os.c -o rt_os.obj
+          clang --target=${{ matrix.clang_target }} -O3 -Wall -D_CRT_SECURE_NO_WARNINGS -c selfhost\runtime\wasm_host.c -o wasm_host.obj
+          llvm-lib /out:dist\lib\eris_rt_self.lib sync_shim.obj rt_abi.obj rt_os.obj wasm_host.obj
           clang --target=${{ matrix.clang_target }} -O2 -fno-stack-protector -mno-stack-arg-probe -c selfhost\runtime\eris_win_entry.c -o dist\lib\eris_win_entry.obj
+          if ("${{ matrix.build_compiler }}" -eq "true") {
+            clang --target=wasm32-unknown-unknown -nostdlib -O2 -Wall -fno-builtin -c selfhost\runtime\wasm\rt_wasm.c -o rt_wasm.o
+            llvm-ar rcs dist\lib\liberis_rt_wasm.a rt_wasm.o
+          }
 
       - name: Download ErisScript bootstrap (v1.0.0)
         if: matrix.build_compiler
@@ -256,12 +217,16 @@ jobs:
           & ".bootstrap\erisscript-windows-x64\bin\eris.exe" build selfhost/cli_main.ers --release -L "$llvmDir\lib" --link LLVM-C -o dist\bin\eris.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Package self-contained bundle and installer
+      - name: Package All-in-One bundle and installer
         shell: pwsh
         run: |
           $pkg = "erisscript-${{ matrix.name }}"
           New-Item -ItemType Directory -Force -Path "$pkg\bin","$pkg\lib","$pkg\include\runtime" | Out-Null
           Copy-Item dist\lib\eris_rt_self.lib "$pkg\lib\"
+          if (Test-Path "dist\lib\liberis_rt_wasm.a") {
+            Copy-Item "dist\lib\liberis_rt_wasm.a" "$pkg\lib\" -Force
+            Copy-Item "selfhost\runtime\wasm\eris_wasm.js" "$pkg\lib\" -Force
+          }
           Copy-Item -Recurse std "$pkg\std"
           Copy-Item "selfhost\runtime\*.h" "$pkg\include\runtime\" -Force
           Copy-Item scripts\install.ps1 "$pkg\install.ps1"
@@ -307,6 +272,8 @@ jobs:
               }
               Copy-Item $srcA "$winlibsOut\" -Force
             }
+            & "$pkg\bin\eris.exe" --version
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 
           Compress-Archive -Path "$pkg" -DestinationPath "$pkg.zip" -Force
@@ -328,7 +295,7 @@ jobs:
               $env:Path = "${env:ProgramFiles(x86)}\Inno Setup 6;$env:Path"
             }
           }
-          $ver = if ($env:GITHUB_REF_NAME -match '^v(.+)$') { $matches[1] } else { "0.1.0" }
+          $ver = if ($env:GITHUB_REF_NAME -match '^v(.+)$') { $matches[1] } else { "1.1.0" }
           iscc "/DMyAppVersion=$ver" "/DSourceDir=$PWD\erisscript-windows-x64" "/DOutputDir=$PWD" scripts\eris_installer.iss
           if (-not (Test-Path "erisscript-windows-x64-setup.exe")) {
             throw "Installer exe was not generated"
@@ -370,16 +337,18 @@ jobs:
         run: |
           TC="${{ steps.setup-ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin"
           mkdir -p dist/lib
-          "$TC/${{ matrix.ndk_triple }}-clang" -O2 -Wall -c selfhost/runtime/sync_shim.c -o sync_shim.o
-          "$TC/${{ matrix.ndk_triple }}-clang" -O2 -Wall -c selfhost/runtime/rt_abi.c -o rt_abi.o
-          "$TC/${{ matrix.ndk_triple }}-clang" -O2 -Wall -c selfhost/runtime/rt_os.c -o rt_os.o
-          "$TC/llvm-ar" rcs dist/lib/liberis_rt_self.a sync_shim.o rt_abi.o rt_os.o
+          "$TC/${{ matrix.ndk_triple }}-clang" -O3 -Wall -c selfhost/runtime/sync_shim.c -o sync_shim.o
+          "$TC/${{ matrix.ndk_triple }}-clang" -O3 -Wall -c selfhost/runtime/rt_abi.c -o rt_abi.o
+          "$TC/${{ matrix.ndk_triple }}-clang" -O3 -Wall -c selfhost/runtime/rt_os.c -o rt_os.o
+          "$TC/${{ matrix.ndk_triple }}-clang" -O3 -Wall -c selfhost/runtime/wasm_host.c -o wasm_host.o
+          "$TC/llvm-ar" rcs dist/lib/liberis_rt_self.a sync_shim.o rt_abi.o rt_os.o wasm_host.o
 
       - name: Package bundle and installer
         run: |
           PKG="erisscript-${{ matrix.name }}"
-          mkdir -p "$PKG/bin" "$PKG/lib"
+          mkdir -p "$PKG/bin" "$PKG/lib" "$PKG/include/runtime"
           cp dist/lib/liberis_rt_self.a "$PKG/lib/"
+          cp selfhost/runtime/*.h "$PKG/include/runtime/" 2>/dev/null || true
           cp -r std "$PKG/"
           cp scripts/install.sh "$PKG/install.sh"
           chmod +x "$PKG/install.sh"

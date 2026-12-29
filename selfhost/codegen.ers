@@ -410,6 +410,7 @@ class Codegen {
   resumeTrampoline: ptr<void>? = null;
   genFnInfos: Map<string, FnInfo> = new Map<string, FnInfo>();
   hasAsync: bool = false;
+  mainOnlyGlobals: Set<string> = new Set<string>();
   wBodiesDone: Set<int> = new Set<int>();
   wClassesDone: Set<string> = new Set<string>();
 
@@ -787,16 +788,17 @@ class Codegen {
     const i64t = this.ll.i64Ty();
     const pt = this.ll.ptrTy();
     const nonNull = this.ll.buildICmp(ICMP_NE, obj, this.ll.constNull(pt), "rc.nn");
+    const chkBB = this.ll.appendBB(this.currentFn, `rt.c${this.bbCounter++}`);
     const fastBB = this.ll.appendBB(this.currentFn, `rt.f${this.bbCounter++}`);
     const doneBB = this.ll.appendBB(this.currentFn, `rt.d${this.bbCounter++}`);
-    this.ll.buildCondBr(nonNull, fastBB, doneBB);
-    this.ll.positionAtEnd(fastBB);
+    this.ll.buildCondBr(nonNull, chkBB, doneBB);
+    this.ll.positionAtEnd(chkBB);
     const rc = this.ll.buildLoad(i64t, obj, "rt.rc");
     this.ll.setTbaaArrHdr(rc);
     const isPos = this.ll.buildICmp(ICMP_SGT, rc, this.ll.constInt(i64t, 0, false), "rt.pos");
-    const inc = this.ll.buildAdd(rc, this.ll.constInt(i64t, 1, false), "rt.inc");
-    const nextRc = this.ll.buildSelect(isPos, inc, rc, "rt.n");
-    const st = this.ll.buildStore(nextRc, obj);
+    this.ll.buildCondBr(isPos, fastBB, doneBB);
+    this.ll.positionAtEnd(fastBB);
+    const st = this.ll.buildStore(this.ll.buildAdd(rc, this.ll.constInt(i64t, 1, false), "rt.inc"), obj);
     this.ll.setTbaaArrHdr(st);
     this.ll.buildBr(doneBB);
     this.ll.positionAtEnd(doneBB);
@@ -810,6 +812,7 @@ class Codegen {
     const pt = this.ll.ptrTy();
     const nonNull = this.ll.buildICmp(ICMP_NE, obj, this.ll.constNull(pt), "rl.nn");
     const chkBB = this.ll.appendBB(this.currentFn, `rl.c${this.bbCounter++}`);
+    const chk1BB = this.ll.appendBB(this.currentFn, `rl.z${this.bbCounter++}`);
     const fastBB = this.ll.appendBB(this.currentFn, `rl.f${this.bbCounter++}`);
     const slowBB = this.ll.appendBB(this.currentFn, `rl.s${this.bbCounter++}`);
     const doneBB = this.ll.appendBB(this.currentFn, `rl.d${this.bbCounter++}`);
@@ -818,7 +821,10 @@ class Codegen {
     const rc = this.ll.buildLoad(i64t, obj, "rl.rc");
     this.ll.setTbaaArrHdr(rc);
     const canFast = this.ll.buildICmp(ICMP_SGT, rc, this.ll.constInt(i64t, 1, false), "rl.gt1");
-    this.ll.buildCondBr(canFast, fastBB, slowBB);
+    this.ll.buildCondBr(canFast, fastBB, chk1BB);
+    this.ll.positionAtEnd(chk1BB);
+    const isOne = this.ll.buildICmp(ICMP_EQ, rc, this.ll.constInt(i64t, 1, false), "rl.eq1");
+    this.ll.buildCondBr(isOne, slowBB, doneBB);
     this.ll.positionAtEnd(fastBB);
     const st = this.ll.buildStore(this.ll.buildSub(rc, this.ll.constInt(i64t, 1, false), "rl.dec"), obj);
     this.ll.setTbaaArrHdr(st);
@@ -2218,6 +2224,9 @@ class Codegen {
     let fn = this.ll.getNamedFunction(sym);
     if (fn === null) {
       fn = this.ll.addFunction(sym, fty);
+      if (!decl.isNative && !name.startsWith("c$")) {
+        this.ll.setLinkage(fn, LINK_INTERNAL);
+      }
     }
     const info = new FnInfo(fn, fty, traceName, paramTys, paramNames, paramDefaults, retTy, decl.isNative);
     if (decl.params.length > 0 && decl.params[decl.params.length - 1].rest) {
@@ -2258,9 +2267,44 @@ class Codegen {
       }
     }
 
+    const nonMainGlobals = new Set<string>();
+    const mainBody = this.mir.bodies[this.mir.main];
+    if (!mainBody.isAsync) {
+      for (let bi = 0; bi < this.mir.bodies.length; bi++) {
+        if (bi === this.mir.main) { continue; }
+        const b = this.mir.bodies[bi];
+        for (const blk of b.blocks) {
+          for (const st of blk.stmts) {
+            const sk = st.kind;
+            if (sk.kind === MSK.StoreGlobal || sk.kind === MSK.GuardGlobal) {
+              nonMainGlobals.add(sk.name);
+            } else if (sk.kind === MSK.Assign || sk.kind === MSK.Op) {
+              const op = sk.op;
+              if (op !== null) {
+                if (op.kind === OP.LoadGlobal || op.kind === OP.RawLoadGlobal || op.kind === OP.StrAppendGlobal) {
+                  nonMainGlobals.add(op.s1);
+                }
+                const pl = op.root;
+                if (pl !== null && pl.kind === PRoot.Global) {
+                  nonMainGlobals.add(pl.name);
+                }
+              }
+            }
+          }
+        }
+      }
+      for (const g of this.mir.globals) {
+        if (!nonMainGlobals.has(g.name)) {
+          this.mainOnlyGlobals.add(g.name);
+        }
+      }
+    }
+
     for (const g of this.mir.globals) {
-      const slot = this.makeVarSlots(g.ty, g.name, `eris_global_${g.name}`);
-      this.globals.set(g.name, slot);
+      if (!this.mainOnlyGlobals.has(g.name)) {
+        const slot = this.makeVarSlots(g.ty, g.name, `eris_global_${g.name}`);
+        this.globals.set(g.name, slot);
+      }
     }
 
     const i32t = this.ll.i32Ty();
@@ -3197,6 +3241,16 @@ class Codegen {
       const argc = this.ll.getParam(info.llvmFn, 0);
       const argv = this.ll.getParam(info.llvmFn, 1);
       this.callRuntime("eris_process_init_args", null, [this.ll.i32Ty(), this.ll.ptrTy()], [argc, argv]);
+      for (const g of this.mir.globals) {
+        if (this.mainOnlyGlobals.has(g.name)) {
+          const slot = this.makeVarSlots(g.ty, `mg_${g.name}`, null);
+          const lts = this.leafTypes(g.ty);
+          for (let li = 0; li < lts.length; li++) {
+            this.ll.buildStore(this.ll.constNull(lts[li]), slot.slots[li]);
+          }
+          this.globals.set(g.name, slot);
+        }
+      }
     }
 
     for (let i = 0; i < body.locals.length; i++) {
@@ -3902,6 +3956,21 @@ class Codegen {
 
   arrayElemPtr(arrPtr: ptr<void>, idx: ptr<void>, elemTy: Ty): ptr<void> {
     const i64t = this.ll.i64Ty();
+    if (elemTy.kind === TY.String) {
+      const pt = this.ll.ptrTy();
+      const flPtr = this.gepBytes(arrPtr, 40, "arr.flp");
+      const fl = this.ll.buildLoad(i64t, flPtr, "arr.fl");
+      this.ll.setTbaaArrHdr(fl);
+      const masked = this.ll.buildAnd(fl, this.ll.constInt(i64t, 8, false), "arr.ls");
+      const isLazy = this.ll.buildICmp(ICMP_NE, masked, this.ll.constInt(i64t, 0, false), "arr.lsc");
+      const matBB = this.ll.appendBB(this.currentFn, `am.s${this.bbCounter++}`);
+      const contBB = this.ll.appendBB(this.currentFn, `am.c${this.bbCounter++}`);
+      this.ll.buildCondBr(isLazy, matBB, contBB);
+      this.ll.positionAtEnd(matBB);
+      this.callRuntime("eris_array_materialize", null, [pt], [arrPtr]);
+      this.ll.buildBr(contBB);
+      this.ll.positionAtEnd(contBB);
+    }
     const dataPtr = this.loadPtrAt(arrPtr, ARR_DATA_OFF);
     this.ll.setTbaaArrHdr(dataPtr);
     const es = this.ll.constInt(i64t, this.elemSize(elemTy), false);
@@ -3910,6 +3979,7 @@ class Codegen {
   }
 
   arrayBoundsCheck(arrPtr: ptr<void>, idx: ptr<void>, span: Span): void {
+    if (!this.checked) { return; }
     const len = this.loadU64At(arrPtr, ARR_LEN_OFF);
     this.ll.setTbaaArrHdr(len);
     const ok = this.ll.buildICmp(ICMP_ULT, idx, len, "idx.ok");
@@ -4085,6 +4155,21 @@ class Codegen {
           this.arrayPushValue(obj.v0, et, av, span);
         }
         return tvScalar(tySimple(TY.Int64), this.loadU64At(obj.v0, ARR_LEN_OFF));
+      }
+      if (name === "__eris_push_repeat") {
+        const startV = this.loadRawSlot(this.wLocals[args[0].local]);
+        const endV = this.loadRawSlot(this.wLocals[args[1].local]);
+        const inclV = this.loadRawSlot(this.wLocals[args[2].local]);
+        const valV = this.loadRawSlot(this.wLocals[args[3].local]);
+        const diff = this.ll.buildSub(endV.v0, startV.v0, "pr.d");
+        const incl = this.ll.buildICmp(ICMP_NE, inclV.v0, this.ll.constInt(i8t, 0, false), "pr.ic");
+        const cnt = this.ll.buildSelect(incl, this.ll.buildAdd(diff, this.ll.constInt(i64t, 1, false), "pr.d1"), diff, "pr.n");
+        let bval = valV.v0;
+        if (valV.ty.kind !== TY.Bool && valV.ty.kind !== TY.UInt8 && valV.ty.kind !== TY.Int8) {
+          bval = this.ll.buildTrunc(bval, i8t, "pr.b");
+        }
+        this.callRuntime("eris_array_push_repeat_byte", null, [pt, i64t, i8t], [obj.v0, cnt, bval]);
+        return tvVoid(tySimple(TY.Void));
       }
       if (name === "pop") {
         const es = this.elemSize(et);
@@ -4533,7 +4618,7 @@ class Codegen {
         const sv = this.convert(this.loadRawSlot(this.wLocals[args[0].local]), tySimple(TY.String), span);
         const [sp, sl] = this.strBytes(sv, span);
         const outTy = dstTy.kind === TY.Array ? dstTy : tyInner(TY.Array, tySimple(TY.String));
-        return tvHeap(outTy, this.callRuntime("eris_str_split", pt, [pt, i64t, pt, i64t], [sptr, slen, sp, sl]));
+        return tvHeap(outTy, this.callRuntime("eris_str_split_lazy", pt, [pt, i64t, pt, i64t], [sptr, slen, sp, sl]));
       }
       if (name === "replace" || name === "replaceAll") {
         const sv = this.convert(this.loadRawSlot(this.wLocals[args[0].local]), tySimple(TY.String), span);

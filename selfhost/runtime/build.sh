@@ -11,14 +11,16 @@ mkdir -p "$OUT_DIR"
 TMP_SYNC="$(mktemp /tmp/eris_sync_shim.XXXXXX.o)"
 TMP_ABI="$(mktemp /tmp/eris_rt_abi.XXXXXX.o)"
 TMP_OS="$(mktemp /tmp/eris_rt_os.XXXXXX.o)"
-trap 'rm -f "$TMP_SYNC" "$TMP_ABI" "$TMP_OS"' EXIT
+TMP_WASM="$(mktemp /tmp/eris_wasm_host.XXXXXX.o)"
+trap 'rm -f "$TMP_SYNC" "$TMP_ABI" "$TMP_OS" "$TMP_WASM"' EXIT
 
 CC="${CC:-cc}"
-CFLAGS="${CFLAGS:--O2 -Wall}"
+CFLAGS="${CFLAGS:--O3 -Wall}"
 
 "$CC" $CFLAGS -c "$SCRIPT_DIR/sync_shim.c" -o "$TMP_SYNC"
 "$CC" $CFLAGS -c "$SCRIPT_DIR/rt_abi.c" -o "$TMP_ABI"
 "$CC" $CFLAGS -c "$SCRIPT_DIR/rt_os.c" -o "$TMP_OS"
+"$CC" $CFLAGS -c "$SCRIPT_DIR/wasm_host.c" -o "$TMP_WASM"
 rm -f "$OUT_ARCHIVE"
-ar rcs "$OUT_ARCHIVE" "$TMP_SYNC" "$TMP_ABI" "$TMP_OS"
+ar rcs "$OUT_ARCHIVE" "$TMP_SYNC" "$TMP_ABI" "$TMP_OS" "$TMP_WASM"
 echo "Built $OUT_ARCHIVE"

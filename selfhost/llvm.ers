@@ -167,6 +167,14 @@ import {
   LLVMInitializeX86Target,
   LLVMInitializeX86TargetMC,
   LLVMInitializeX86AsmPrinter,
+  LLVMInitializeWebAssemblyTargetInfo,
+  LLVMInitializeWebAssemblyTarget,
+  LLVMInitializeWebAssemblyTargetMC,
+  LLVMInitializeWebAssemblyAsmPrinter,
+  LLVMInitializeAArch64TargetInfo,
+  LLVMInitializeAArch64Target,
+  LLVMInitializeAArch64TargetMC,
+  LLVMInitializeAArch64AsmPrinter,
   malloc,
   free,
 } from "c:llvm_target_init.h";
@@ -623,6 +631,14 @@ export class Llvm {
       LLVMInitializeX86Target();
       LLVMInitializeX86TargetMC();
       LLVMInitializeX86AsmPrinter();
+      LLVMInitializeWebAssemblyTargetInfo();
+      LLVMInitializeWebAssemblyTarget();
+      LLVMInitializeWebAssemblyTargetMC();
+      LLVMInitializeWebAssemblyAsmPrinter();
+      LLVMInitializeAArch64TargetInfo();
+      LLVMInitializeAArch64Target();
+      LLVMInitializeAArch64TargetMC();
+      LLVMInitializeAArch64AsmPrinter();
 
       let tripleStr = targetTriple;
       let ownedTriple: cstr = null;
@@ -650,7 +666,7 @@ export class Llvm {
       if (errBuf[0] !== null) { LLVMDisposeMessage(errBuf[0]); }
 
       const level = optLevel <= 0 ? LLVMCodeGenLevelNone : (optLevel <= 2 ? LLVMCodeGenLevelDefault : LLVMCodeGenLevelAggressive);
-      const reloc = (tripleStr.includes("windows") || tripleStr.includes("darwin"))
+      const reloc = (tripleStr.includes("windows") || tripleStr.includes("darwin") || tripleStr.startsWith("wasm"))
         ? LLVMRelocDefault
         : LLVMRelocPIC;
       const tm = LLVMCreateTargetMachine(

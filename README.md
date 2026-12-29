@@ -4,7 +4,7 @@
 
 **JavaScript の構文のまま、ネイティブへ。**
 
-静的型付け・AOT コンパイル・完全セルフホスト（v1.0.0 リリース / ソースコード版 v1.0.2 / 脱 Rust）
+静的型付け・AOT コンパイル・完全セルフホスト（v1.1.0 リリース / All-in-One パッケージ / 脱 Rust）
 
 [English](readme_en.md) | 日本語
 
@@ -17,10 +17,12 @@ ErisScript（略称 Eris）は、JavaScript の構文と書き味を保ちつつ
 - `any` / `unknown` は存在せず、すべての型がコンパイル時に確定
 - 暗黙の型変換・`undefined` を廃止し、`null` は `T?` 型で安全に表現
 - C ヘッダを直接 `import` 可能（生ポインタ操作と C 関数呼び出しは `unsafe {}` 内のみ）
+- **WebAssembly 出力（`--target wasm32`）・Rust 風 `.wasm` モジュールインポート（`std:wasm`）に対応**
+- **仮想 DOM なしの JSX 構文**（`wgpu-native` / ブラウザ UI 向けのチェーンメソッドへ直接展開）
 - 参照カウント＋循環参照回収による自動メモリ管理
 - コンパイラとランタイムコアは **ErisScript 自身で完全セルフホスト**
 
-同一環境（Windows 11）計測で、`fib(38)` は C (`clang -O2`) / Rust (`rustc -O`) を上回る `0.1442s`。`intloop` / `structs` / `hello` も C・Rust と同速クラスで、`sieve` も Node.js の約 2.3 倍速い結果です。全項目コンパイル 0.2s 前後、バイナリサイズ約 226 KB です（詳細は [BENCH_ja.md](BENCH_ja.md)）。
+Linux x64（Ubuntu 24.04）計測で、`intloop` / `hello` は C (`clang-18 -O2`) / Rust (`rustc -O`) を上回り、`sieve`（`0.0920s` / 低ジッタ時 `0.0597s`）・`strings`（`0.0062s`）・`structs`（`0.0089s`）も Rust の 1.02〜1.05× の同速クラスに到達しています（`v1.0.2` 比で `sieve` 最大 **3.25×**、`strings` **2.1×** 高速化）。Windows 11 計測でも `fib(38)` は `0.1442s` で C / Rust を上回ります（詳細は [BENCH_ja.md](BENCH_ja.md)）。
 
 ```ts
 function square(value: int): int {
@@ -43,10 +45,10 @@ console.log(square(12)); // 144
 
 ## インストール
 
-[GitHub Releases](https://github.com/sofia-gros/erisscript/releases/tag/v1.0.0) から各 OS 向けパッケージを取得できます。
+[GitHub Releases](https://github.com/sofia-gros/erisscript/releases/tag/v1.1.0) から各 OS 向け All-in-One パッケージを取得できます。
 
 - **Windows (x64)**: `erisscript-windows-x64-setup.exe` を実行（管理者権限不要、`%LOCALAPPDATA%\ErisScript` にインストールしユーザー `PATH` を自動設定）
-- **Linux (x64)** / **macOS (arm64, x64)**: 配布アーカイブを展開し、`./install.sh` を実行
+- **Linux (x64)** / **macOS (arm64, x64)**: 配布アーカイブを展開し、`./install.sh` を実行（macOS ビルドはランナー混雑の影響を分離するため独立ワークフローで公開）
 - **Android (Termux)**: `arm64` / `x64` / `x86` 向けランタイム＋`std` バンドルを配布
 
 ## クイックスタートと CLI
@@ -57,6 +59,7 @@ eris check hello.ers                   # 型チェックのみ実行
 eris build hello.ers --release -o hello
 ./hello
 eris run hello.ers --release arg1 arg2 # ビルドしてそのまま実行
+eris build app.ers --target wasm32 --release -o app.wasm
 ```
 
 ### 主なサブコマンド
@@ -64,7 +67,7 @@ eris run hello.ers --release arg1 arg2 # ビルドしてそのまま実行
 | コマンド | 説明 |
 | --- | --- |
 | `eris check <file.ers>` | モジュール解決と静的型チェックのみ実行 |
-| `eris build [<file.ers>] [-o <out>]` | ネイティブバイナリへコンパイル（ファイル省略時はカレントディレクトリの `eris.toml` を参照） |
+| `eris build [<file.ers>] [-o <out>]` | ネイティブバイナリ／Wasm へコンパイル（ファイル省略時はカレントディレクトリの `eris.toml` を参照） |
 | `eris run <file.ers> [args...]` | 一時バイナリへビルドして実行し、終了後に自動削除 |
 | `eris pkg resolve [<dir>]` | `eris.toml` の依存関係を解決して共有ストアへ取得し `eris.lock` を生成 |
 | `eris cache <status\|prune\|clear>` | 共有ストア・ビルドキャッシュの確認／整理／削除 |
@@ -76,6 +79,7 @@ eris run hello.ers --release arg1 arg2 # ビルドしてそのまま実行
 | --- | --- |
 | `--debug` / `--release` | ビルドモード切替（debug は整数オーバーフローを検出・`-O0`、release はラップ・`-O3`） |
 | `-O0` / `-O1` / `-O2` / `-O3` | 最適化レベルのみを上書き（オーバーフロー挙動は変更しない） |
+| `--target <triple>` | クロスコンパイル／WebAssembly 出力先（例: `wasm32` / `wasm32-unknown-unknown`） |
 | `--link <lib>` / `-L <dir>` | 外部 C ライブラリとライブラリ検索パスを指定 |
 | `--emit-ir`（または `--ir`）/ `--dump-mir` | LLVM IR / MIR を標準出力へダンプ |
 | `ERIS_C_INCLUDE` | `c:` ヘッダインポート時の追加インクルードディレクトリを指定 |
@@ -93,7 +97,7 @@ eris run hello.ers --release arg1 arg2 # ビルドしてそのまま実行
 
 | 項目 | ErisScript |
 | --- | --- |
-| 構文 | JavaScript そのまま（型注記は `: 型`）。セミコロン省略可（ASI 準拠） |
+| 構文 | JavaScript そのまま（型注記は `: 型`）。セミコロン省略可（ASI 準拠）。**JSX 対応**（チェーンメソッドへ直接展開） |
 | 型 | 静的型付け。`any` / `unknown` なし。`number` = `float64`、`int` = `int64` |
 | 数値 | `int8`〜`int128` / `uint8`〜`uint128`、`float32` / `float64`、`char32`。オーバーフローは debug で検出・release でラップ |
 | null | `null` のみ（`undefined` なし）。`T?` 型と `?.` / `??` / `??=` に対応 |
@@ -101,13 +105,13 @@ eris run hello.ers --release arg1 arg2 # ビルドしてそのまま実行
 | struct | C レイアウト互換の値型（インライン格納・コピー意味論・参照カウントなし） |
 | ジェネリクス | 関数・クラスの単相化 |
 | 関数 | クロージャ、型付き高階配列メソッド（`map` / `filter` / `reduce` 他） |
-| モジュール | `import` / `export`。標準ライブラリは `std:fs` のように `std:` 指定 |
+| モジュール | `import` / `export`。標準ライブラリは `std:fs` のように `std:` 指定。**`.wasm` 直接 `import` 対応** |
 | エラー | `throw` / `try-catch` と `T?`。ソース行＋`^` 下線＋修正ヒントを表示 |
 | メモリ管理 | 参照カウント（即時解放）＋循環参照回収 |
 | 並列 | `async` / `await` を複数コアで実行 |
 | C 互換 | C ヘッダを直接 `import`。生ポインタ操作と C 呼び出しは `unsafe {}` 内のみ |
 
-標準ライブラリ: `std:fs` `std:path` `std:io` `std:os` `std:process` `std:time` `std:json` `std:test` `std:c` `std:encoding` `std:regex`（詳細は [std/README_ja.md](std/README_ja.md)）。
+標準ライブラリ: `std:fs` `std:path` `std:io` `std:os` `std:process` `std:time` `std:json` `std:test` `std:c` `std:encoding` `std:regex` `std:dom` `std:wasm`（詳細は [std/README_ja.md](std/README_ja.md)）。
 
 ## 値型 (`struct`) の使い方
 
@@ -342,9 +346,11 @@ greeter = { version = "0.1.0", path = "../greeter" }
 | [BENCH_ja.md](BENCH_ja.md) / [BENCH.md](BENCH.md) | 他言語（C / Rust / Node.js / Python）とのベンチマーク比較と計測条件 |
 | [std/README_ja.md](std/README_ja.md) / [std/README.md](std/README.md) | 標準ライブラリ（`std:*`）・組み込みグローバル・内部ネイティブバインディング仕様 |
 | [docs/build-and-packages_ja.md](docs/build-and-packages_ja.md) / [docs/build-and-packages.md](docs/build-and-packages.md) | ビルドモード・リンカ・クロスコンパイル・パッケージ管理・キャッシュ |
-| `examples/` | `libc_demo.ers` / `sdl_window.ers` / `export/` / `pkg-demo/` などの実行例 |
+| `examples/` | `libc_demo.ers` / `sdl_window.ers` / `jsx_wgpu_style.ers` / `wgpu_gui_jsx.ers` / `wasm_browser/` / `wasm_import_demo.ers` / `export/` / `pkg-demo/` |
 
-## ロードマップ
+## v1.1.0 の主な新機能
 
-- **Phase 1: WebAssembly 対応** — ブラウザ向け wasm 出力とブラウザ API ベースのランタイム（WASI 対象外）
-- **Phase 2: JSX 構文対応** — 仮想 DOM なしのチェーン式ビルダー展開（手書きチェーン構文と同一の AST に変換し、ブラウザ UI / `wgpu-native` GUI の両方で利用）
+- **ブラウザ向け WebAssembly 出力（`--target wasm32`）**: WASI 非依存のフリースタンディング C ランタイム（`selfhost/runtime/wasm/rt_wasm.c`）、ブラウザ／Node.js 両対応 ES モジュールローダー（`eris_wasm.js`）、`std:dom` を同梱
+- **仮想 DOM なし JSX 構文**: `<Column padding={16}><Text value="Hello" /></Column>` をパーサー段階で `Column().padding(16).child(Text().value("Hello"))` へ直接展開（手書きの `wgpu-native` / Rust 風チェーン構文と完全に同一の AST）
+- **Rust 風 `.wasm` モジュールインポート**: 静的 `import { add, fib } from "./math.wasm"` と動的 `std:wasm`（`WasmInstance`）の両方に対応し、ゼロ依存の純 C11 Wasm MVP インタプリタ（`wasm_host.c`）をランタイムへ内蔵
+- **macOS ワークフロー分離 & `@rpath/libLLVM.dylib` 修正**: macOS ビルドを独立ワークフロー（`.github/workflows/release-macos.yml`）に分離し、`-Wl,-rpath,@executable_path/../lib`・`install_name_tool`・ad-hoc 署名で All-in-One バンドルを完結

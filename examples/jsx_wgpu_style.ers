@@ -1,0 +1,76 @@
+// JSX <-> wgpu-native / Rust-style fluent method chain equivalence example.
+// Both functions produce the EXACT SAME AST after parsing (zero VDOM).
+
+class Widget {
+  kind: string;
+  gapVal: int = 0;
+  paddingVal: int = 0;
+  labelVal: string = "";
+  enabledVal: bool = false;
+  items: Widget[] = [];
+
+  constructor(kind: string) {
+    this.kind = kind;
+  }
+
+  gap(n: int): Widget {
+    this.gapVal = n;
+    return this;
+  }
+
+  padding(n: int): Widget {
+    this.paddingVal = n;
+    return this;
+  }
+
+  fontSize(n: int): Widget {
+    this.paddingVal = this.paddingVal + n;
+    return this;
+  }
+
+  text(s: string): Widget {
+    this.labelVal = s;
+    return this;
+  }
+
+  disabled(flag: bool): Widget {
+    this.enabledVal = !flag;
+    return this;
+  }
+
+  child(node: Widget): Widget {
+    this.items.push(node);
+    return this;
+  }
+}
+
+function Column(): Widget { return new Widget("Column"); }
+function Row(): Widget { return new Widget("Row"); }
+function Label(): Widget { return new Widget("Label"); }
+function Button(): Widget { return new Widget("Button"); }
+function fragment(): Widget { return new Widget("Fragment"); }
+
+// 1. Hand-written Rust / wgpu-native chained builder style:
+function buildChained(): Widget {
+  return Column()
+    .gap(12)
+    .padding(16)
+    .child(Row().gap(8).child(Label().text("ErisScript UI")))
+    .child(Button().text("Run").disabled(false));
+}
+
+// 2. JSX style (desugars directly to the identical method-chain AST above):
+function buildJsx(): Widget {
+  return (
+    <Column gap={12} padding={16}>
+      <Row gap={8}>
+        <Label text="ErisScript UI" />
+      </Row>
+      <Button text="Run" />
+    </Column>
+  );
+}
+
+const a = buildChained();
+const b = buildJsx();
+console.log(a.kind, b.kind, a.items.length, b.items.length);

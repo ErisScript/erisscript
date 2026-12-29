@@ -1,0 +1,132 @@
+name: Build and Release ErisScript (macOS)
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to attach macOS assets to (e.g. v1.1.0)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macos-arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+          - name: macos-x64
+            os: macos-15-intel
+            target: x86_64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install macOS LLVM-18 toolchain
+        run: |
+          brew install llvm@18
+
+      - name: Build self-hosted C ABI runtime & Wasm32 runtime
+        run: |
+          LLVM_PREFIX="$(brew --prefix llvm@18)"
+          CC=clang CFLAGS="-O3 -Wall" \
+            bash ./selfhost/runtime/build.sh "dist/lib/liberis_rt_self.a"
+          CLANG="$LLVM_PREFIX/bin/clang" AR="$LLVM_PREFIX/bin/llvm-ar" \
+            bash ./selfhost/runtime/wasm/build_wasm.sh "dist/lib/liberis_rt_wasm.a"
+
+      - name: Download ErisScript bootstrap (v1.0.0)
+        run: |
+          mkdir -p .bootstrap dist/bin
+          curl -fSL "https://github.com/${{ github.repository }}/releases/download/v1.0.0/erisscript-${{ matrix.name }}.tar.gz" -o .bootstrap/eris.tar.gz
+          tar -xzf .bootstrap/eris.tar.gz -C .bootstrap
+          chmod +x ".bootstrap/erisscript-${{ matrix.name }}/bin/eris"
+
+      - name: Build ErisScript compiler (macOS, zero-Rust self-host)
+        env:
+          ERIS_RUNTIME: ${{ github.workspace }}/dist/lib/liberis_rt_self.a
+        run: |
+          LLVM_PREFIX="$(brew --prefix llvm@18)"
+          mkdir -p .bootstrap/shim
+          printf '#!/bin/bash\nargs=()\nfor a in "$@"; do\n  case "$a" in\n    -Wl,--gc-sections) args+=("-Wl,-dead_strip") ;;\n    -Wl,-s|-s) ;;\n    *) args+=("$a") ;;\n  esac\ndone\nargs+=("-Wl,-rpath,@executable_path/../lib")\nexec /usr/bin/clang "${args[@]}"\n' > .bootstrap/shim/cc
+          chmod +x .bootstrap/shim/cc
+          export PATH="$PWD/.bootstrap/shim:$PATH"
+          export DYLD_LIBRARY_PATH="$LLVM_PREFIX/lib"
+          export ERIS_C_INCLUDE="${{ github.workspace }}/selfhost:$LLVM_PREFIX/include:$(xcrun --show-sdk-path)/usr/include"
+          "./.bootstrap/erisscript-${{ matrix.name }}/bin/eris" build selfhost/cli_main.ers --release -L "$LLVM_PREFIX/lib" --link LLVM-18 -o dist/bin/eris
+
+      - name: Package All-in-One macOS bundle (self-contained rpath + codesign)
+        run: |
+          LLVM_PREFIX="$(brew --prefix llvm@18)"
+          PKG="erisscript-${{ matrix.name }}"
+          mkdir -p "$PKG/bin" "$PKG/lib" "$PKG/include/runtime"
+          cp dist/lib/liberis_rt_self.a "$PKG/lib/"
+          cp dist/lib/liberis_rt_wasm.a "$PKG/lib/"
+          cp selfhost/runtime/wasm/eris_wasm.js "$PKG/lib/"
+          cp -r std "$PKG/"
+          cp selfhost/runtime/*.h "$PKG/include/runtime/" 2>/dev/null || true
+          cp scripts/install.sh "$PKG/install.sh"
+          chmod +x "$PKG/install.sh"
+
+          cp dist/bin/eris "$PKG/bin/eris"
+          chmod +x "$PKG/bin/eris"
+          for lld_bin in "$LLVM_PREFIX/bin/ld.lld" "$LLVM_PREFIX/bin/lld"; do
+            if [ -e "$lld_bin" ]; then
+              cp -L "$lld_bin" "$PKG/bin/$(basename "$lld_bin")"
+              chmod +x "$PKG/bin/$(basename "$lld_bin")"
+            fi
+          done
+
+          # Copy libLLVM and any transitive Homebrew/rpath dylibs into $PKG/lib.
+          if [ -f "$LLVM_PREFIX/lib/libLLVM.dylib" ]; then
+            cp -L "$LLVM_PREFIX/lib/libLLVM.dylib" "$PKG/lib/libLLVM.dylib"
+          fi
+          install_name_tool -add_rpath "@executable_path/../lib" "$PKG/bin/eris" || true
+          for target in "$PKG/bin/eris" "$PKG/bin/lld" "$PKG/bin/ld.lld"; do
+            [ -f "$target" ] || continue
+            for dep in $(otool -L "$target" | awk '/\/(usr\/local\/opt|opt\/homebrew)\//{print $1}'); do
+              base="$(basename "$dep")"
+              if [ -e "$dep" ] && [ ! -e "$PKG/lib/$base" ]; then
+                cp -L "$dep" "$PKG/lib/$base"
+              fi
+              if [ -e "$PKG/lib/$base" ]; then
+                install_name_tool -change "$dep" "@rpath/$base" "$target" || true
+              fi
+            done
+          done
+
+          # Rewrite transitive deps inside copied dylibs and ad-hoc sign everything.
+          for dlib in "$PKG/lib/"*.dylib; do
+            [ -f "$dlib" ] || continue
+            for dep in $(otool -L "$dlib" | awk '/\/(usr\/local\/opt|opt\/homebrew)\//{print $1}'); do
+              base="$(basename "$dep")"
+              if [ -e "$dep" ] && [ ! -e "$PKG/lib/$base" ]; then
+                cp -L "$dep" "$PKG/lib/$base"
+              fi
+              if [ -e "$PKG/lib/$base" ]; then
+                install_name_tool -change "$dep" "@rpath/$base" "$dlib" || true
+              fi
+            done
+            codesign --force --sign - "$dlib" || true
+          done
+          for bin in "$PKG/bin/eris" "$PKG/bin/lld" "$PKG/bin/ld.lld"; do
+            [ -f "$bin" ] && codesign --force --sign - "$bin" || true
+          done
+
+          # Verify standalone execution with empty DYLD_LIBRARY_PATH.
+          otool -L "$PKG/bin/eris" || true
+          DYLD_LIBRARY_PATH="" "$PKG/bin/eris" --version
+          tar -czf "${PKG}.tar.gz" "$PKG"
+
+      - name: Attach macOS asset to GitHub Release
+        if: github.event_name == 'push' || inputs.tag != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          files: erisscript-${{ matrix.name }}.tar.gz

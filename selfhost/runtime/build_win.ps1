@@ -11,17 +11,19 @@ if (-not (Test-Path $OutDir)) {
 $SyncObj = Join-Path $OutDir "sync_shim.obj"
 $AbiObj  = Join-Path $OutDir "rt_abi.obj"
 $OsObj   = Join-Path $OutDir "rt_os.obj"
+$WasmObj = Join-Path $OutDir "wasm_host.obj"
 
 clang -O2 -Wall -D_CRT_SECURE_NO_WARNINGS -c "$PSScriptRoot\sync_shim.c" -o $SyncObj
 clang -O2 -Wall -D_CRT_SECURE_NO_WARNINGS -c "$PSScriptRoot\rt_abi.c" -o $AbiObj
 clang -O2 -Wall -D_CRT_SECURE_NO_WARNINGS -c "$PSScriptRoot\rt_os.c" -o $OsObj
+clang -O2 -Wall -D_CRT_SECURE_NO_WARNINGS -c "$PSScriptRoot\wasm_host.c" -o $WasmObj
 
 if (Test-Path $OutLib) { Remove-Item $OutLib -Force }
 if (Get-Command llvm-lib -ErrorAction SilentlyContinue) {
-    llvm-lib "/out:$OutLib" $SyncObj $AbiObj $OsObj
+    llvm-lib "/out:$OutLib" $SyncObj $AbiObj $OsObj $WasmObj
 } else {
-    lib "/out:$OutLib" $SyncObj $AbiObj $OsObj
+    lib "/out:$OutLib" $SyncObj $AbiObj $OsObj $WasmObj
 }
 
-Remove-Item $SyncObj, $AbiObj, $OsObj -Force -ErrorAction SilentlyContinue
+Remove-Item $SyncObj, $AbiObj, $OsObj, $WasmObj -Force -ErrorAction SilentlyContinue
 Write-Host "Built $OutLib"

@@ -1,0 +1,159 @@
+// std:wasm — Native WebAssembly module loader & executor (Rust-like `.wasm` imports).
+// Backed by the zero-dependency C11 interpreter in selfhost/runtime/wasm_host.c.
+//
+// Usage (dynamic):
+//   import { WasmInstance } from "std:wasm";
+//   const mod = WasmInstance.loadFile("./math.wasm");
+//   console.log(mod.call("add", [17, 25]));
+//   mod.close();
+//
+// Usage (static import, desugared by selfhost/wasm_import.ers):
+//   import { add, fib } from "./math.wasm";
+//   console.log(add(17, 25), fib(10));
+
+import {
+  eris_wasm_load_file_c,
+  eris_wasm_load_bytes_c,
+  eris_wasm_free_instance_c,
+  eris_wasm_call_i64_c,
+  eris_wasm_call_f64_c,
+  eris_wasm_mem_size_c,
+  eris_wasm_mem_read_c,
+  eris_wasm_mem_write_c,
+  eris_wasm_last_error_c,
+} from "c:runtime/wasm_host.h";
+import { toCString, fromCString } from "std:c";
+
+function wasmLastError(): string {
+  unsafe {
+    const p = eris_wasm_last_error_c();
+    if (p !== null) {
+      return fromCString(p);
+    }
+  }
+  return "unknown wasm error";
+}
+
+export class WasmInstance {
+  handle: ptr<void>;
+
+  constructor(handle: ptr<void>) {
+    this.handle = handle;
+  }
+
+  static loadFile(path: string): WasmInstance {
+    const cPath = toCString(path);
+    let h: ptr<void> = null;
+    unsafe {
+      h = eris_wasm_load_file_c(cPath.ptr);
+    }
+    cPath.free();
+    if (h === null) {
+      throw new Error(`failed to load wasm '${path}': ${wasmLastError()}`);
+    }
+    return new WasmInstance(h);
+  }
+
+  static loadBytes(bytes: uint8[]): WasmInstance {
+    let h: ptr<void> = null;
+    unsafe {
+      const p: ptr<uint8> = bytes.length > 0 ? &bytes[0] : null;
+      h = eris_wasm_load_bytes_c(p, bytes.length);
+    }
+    if (h === null) {
+      throw new Error(`failed to load wasm bytes: ${wasmLastError()}`);
+    }
+    return new WasmInstance(h);
+  }
+
+  call(name: string, args: int[]): int {
+    if (this.handle === null) {
+      throw new Error("wasm instance is closed");
+    }
+    const cName = toCString(name);
+    let ok: int32 = 0;
+    let res: int = 0;
+    unsafe {
+      const ap: ptr<int64> = args.length > 0 ? &args[0] : null;
+      res = eris_wasm_call_i64_c(this.handle, cName.ptr, ap, args.length, &ok);
+    }
+    cName.free();
+    if (ok === 0) {
+      throw new Error(`wasm call '${name}' failed: ${wasmLastError()}`);
+    }
+    return res;
+  }
+
+  callF64(name: string, args: float[]): float {
+    if (this.handle === null) {
+      throw new Error("wasm instance is closed");
+    }
+    const cName = toCString(name);
+    let ok: int32 = 0;
+    let res: float = 0.0;
+    unsafe {
+      const ap: ptr<float64> = args.length > 0 ? &args[0] : null;
+      res = eris_wasm_call_f64_c(this.handle, cName.ptr, ap, args.length, &ok);
+    }
+    cName.free();
+    if (ok === 0) {
+      throw new Error(`wasm call '${name}' failed: ${wasmLastError()}`);
+    }
+    return res;
+  }
+
+  memorySize(): int {
+    if (this.handle === null) {
+      return 0;
+    }
+    unsafe {
+      return eris_wasm_mem_size_c(this.handle);
+    }
+  }
+
+  memoryRead(offset: int, len: int): uint8[] {
+    if (this.handle === null) {
+      throw new Error("wasm instance is closed");
+    }
+    if (len <= 0) {
+      return [];
+    }
+    const out: uint8[] = [];
+    for (let i = 0; i < len; i++) {
+      out.push(0);
+    }
+    let rc: int32 = -1;
+    unsafe {
+      rc = eris_wasm_mem_read_c(this.handle, offset, &out[0], len);
+    }
+    if (rc !== 0) {
+      throw new Error(`wasm memoryRead out of bounds (offset=${offset}, len=${len})`);
+    }
+    return out;
+  }
+
+  memoryWrite(offset: int, data: uint8[]): void {
+    if (this.handle === null) {
+      throw new Error("wasm instance is closed");
+    }
+    if (data.length === 0) {
+      return;
+    }
+    let rc: int32 = -1;
+    unsafe {
+      rc = eris_wasm_mem_write_c(this.handle, offset, &data[0], data.length);
+    }
+    if (rc !== 0) {
+      throw new Error(`wasm memoryWrite out of bounds (offset=${offset}, len=${data.length})`);
+    }
+  }
+
+  close(): void {
+    if (this.handle !== null) {
+      unsafe {
+        eris_wasm_free_instance_c(this.handle);
+      }
+      this.handle = null;
+    }
+  }
+}

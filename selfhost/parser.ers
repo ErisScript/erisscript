@@ -38,6 +38,7 @@
 
 import { Span, DiagArg, messageFor } from "./diag.ers";
 import { Token, LexError, K, KIND_NAMES, tokenize } from "./lexer.ers";
+import { TextEncoder, TextDecoder } from "std:encoding";
 
 // ------------------------------------------------------------------
 // Kind and operator constants (Rust declaration order throughout).
@@ -897,8 +898,54 @@ class Checkpoint {
   }
 }
 
+function jsxNormalizeText(raw: string): string {
+  if (!raw.includes("\n")) {
+    return raw;
+  }
+  const lines = raw.split("\n");
+  const kept: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const tr = lines[i].trim();
+    if (tr.length > 0) {
+      kept.push(tr);
+    }
+  }
+  if (kept.length === 0) {
+    return "";
+  }
+  let out = kept[0];
+  for (let i = 1; i < kept.length; i++) {
+    out = out + " " + kept[i];
+  }
+  return out;
+}
+
+function jsxAttrCamelCase(name: string): string {
+  if (!name.includes("-")) {
+    return name;
+  }
+  const parts = name.split("-");
+  let out = "";
+  let first = true;
+  for (const part of parts) {
+    if (part.length === 0) {
+      continue;
+    }
+    if (first) {
+      out = part;
+      first = false;
+    } else {
+      out = out + part.charAt(0).toUpperCase() + part.slice(1);
+    }
+  }
+  return out.length > 0 ? out : name;
+}
+
 export class Parser {
   tokens: Token[];
+  source: string;
+  sourceBytes: uint8[] = [];
+  sourceBytesReady: bool = false;
   pos: int = 0;
   imports: Import[] = [];
   exports: Pair[] = [];
@@ -908,8 +955,9 @@ export class Parser {
   sentinel: Error;
   pending: LexError? = null;
 
-  constructor(tokens: Token[]) {
+  constructor(tokens: Token[], source: string) {
     this.tokens = tokens;
+    this.source = source;
     this.sentinel = new Error("eris parse failure");
   }
 
@@ -2631,6 +2679,9 @@ export class Parser {
         start, "E2000", [], null, null,
       ));
     }
+    if (kind === K.Lt) {
+      return this.parseJsxElement();
+    }
     if (kind === K.Super) {
       this.bump();
       return new Expr(EK.Super, start);
@@ -3322,6 +3373,226 @@ export class Parser {
   peekIsFunction(): bool {
     return this.peekKindIs(1, K.Function);
   }
+
+  // ----- JSX chained-method desugaring (zero-VDOM / wgpu-native style) -----
+
+  ensureSourceBytes(): uint8[] {
+    if (!this.sourceBytesReady) {
+      const enc = new TextEncoder();
+      this.sourceBytes = enc.encode(this.source);
+      this.sourceBytesReady = true;
+    }
+    return this.sourceBytes;
+  }
+
+  sliceSourceText(startByte: int, endByte: int): string {
+    const bytes = this.ensureSourceBytes();
+    const s = startByte < 0 ? 0 : startByte;
+    const e = endByte > bytes.length ? bytes.length : endByte;
+    if (e <= s) {
+      return "";
+    }
+    const out: uint8[] = [];
+    for (let i = s; i < e; i++) {
+      out.push(bytes[i]);
+    }
+    const dec = new TextDecoder();
+    return dec.decode(out);
+  }
+
+  makeIdentExpr(name: string, span: Span): Expr {
+    const expr = new Expr(EK.Identifier, span);
+    expr.ident = new Ident(name, span);
+    return expr;
+  }
+
+  makeBoolLit(val: bool, span: Span): Expr {
+    const expr = new Expr(EK.Literal, span);
+    expr.literal = new Literal(LK.Bool, "", val);
+    return expr;
+  }
+
+  makeStringLit(val: string, span: Span): Expr {
+    const expr = new Expr(EK.Literal, span);
+    expr.literal = new Literal(LK.String, val, false);
+    return expr;
+  }
+
+  makeCallExpr(callee: Expr, args: CallArgument[], span: Span): Expr {
+    const call = new Expr(EK.Call, span);
+    call.callee = callee;
+    call.args = args;
+    return call;
+  }
+
+  makeMemberCall(obj: Expr, methodName: string, args: CallArgument[], span: Span): Expr {
+    const mem = new Expr(EK.Member, span);
+    mem.object = obj;
+    mem.propKind = 0;
+    mem.propIdent = new Ident(methodName, span);
+    return this.makeCallExpr(mem, args, span);
+  }
+
+  parseJsxTagName(): [Expr, string] {
+    const firstTok = this.current();
+    const firstName = tokenPropertyName(firstTok);
+    if (firstName === null) {
+      this.fail(this.errorHere("expected JSX tag name"));
+    }
+    this.bump();
+    const seg0 = firstName ?? "";
+    let fullName = seg0;
+    let expr = this.makeIdentExpr(seg0, firstTok.span);
+    while (this.eat(K.Dot)) {
+      const partTok = this.current();
+      const partName = tokenPropertyName(partTok);
+      if (partName === null) {
+        this.fail(this.errorHere("expected identifier after `.` in JSX tag name"));
+      }
+      this.bump();
+      const seg = partName ?? "";
+      fullName = `${fullName}.${seg}`;
+      const mem = new Expr(EK.Member, new Span(firstTok.span.start, partTok.span.end, firstTok.span.line, firstTok.span.col));
+      mem.object = expr;
+      mem.propKind = 0;
+      mem.propIdent = new Ident(seg, partTok.span);
+      expr = mem;
+    }
+    return [expr, fullName];
+  }
+
+  parseJsxElement(): Expr {
+    const lt = this.expect(K.Lt, "`<` to start JSX element");
+    const start = lt.span;
+    let tagName = "";
+    let cur: Expr = this.makeCallExpr(this.makeIdentExpr("fragment", start), [], start);
+    let lastEndByte = start.end;
+
+    if (this.eat(K.Gt)) {
+      // Fragment shorthand: `<>...</>` -> `fragment().child(...)`
+      const prev = this.previousSpan();
+      if (prev !== null) {
+        lastEndByte = prev.end;
+      }
+    } else {
+      const [targetExpr, parsedName] = this.parseJsxTagName();
+      tagName = parsedName;
+      cur = this.makeCallExpr(targetExpr, [], start);
+
+      // Parse attributes as chained setter calls: `attr={val}` -> `.attr(val)`
+      while (!this.at(K.Gt) && !this.at(K.Slash) && !this.at(K.Eof)) {
+        const attrTok = this.current();
+        const attrFirst = tokenPropertyName(attrTok);
+        if (attrFirst === null) {
+          this.fail(this.errorHere("expected JSX attribute name"));
+        }
+        this.bump();
+        let rawAttr = attrFirst ?? "";
+        while (this.eat(K.Minus)) {
+          const segTok = this.current();
+          const segName = tokenPropertyName(segTok);
+          if (segName === null) {
+            this.fail(this.errorHere("expected identifier segment after `-` in JSX attribute name"));
+          }
+          this.bump();
+          rawAttr = `${rawAttr}-${segName ?? ""}`;
+        }
+        const methodName = jsxAttrCamelCase(rawAttr);
+        let valExpr: Expr = this.makeBoolLit(true, attrTok.span);
+        if (this.eat(K.Assign)) {
+          if (this.at(K.StringLit)) {
+            const st = this.bump();
+            valExpr = this.makeStringLit(st.text, st.span);
+          } else if (this.eat(K.LBrace)) {
+            valExpr = this.parseExpression();
+            this.expect(K.RBrace, "`}` after JSX attribute expression");
+          } else if (this.at(K.Lt)) {
+            valExpr = this.parseJsxElement();
+          } else {
+            this.fail(this.errorHere("expected string literal, `{expr}`, or JSX element for JSX attribute value"));
+          }
+        }
+        const chainSpan = new Span(start.start, valExpr.span.end, start.line, start.col);
+        cur = this.makeMemberCall(cur, methodName, [new CallArgument(0, valExpr)], chainSpan);
+      }
+
+      if (this.eat(K.Slash)) {
+        const gtSelf = this.expect(K.Gt, "`>` to close self-closing JSX tag");
+        cur.span = new Span(start.start, gtSelf.span.end, start.line, start.col);
+        return cur;
+      }
+
+      const gtOpen = this.expect(K.Gt, "`>` to finish JSX opening tag");
+      lastEndByte = gtOpen.span.end;
+    }
+
+    // Parse children until matching `</Tag>` or `</>`
+    while (!this.at(K.Eof)) {
+      if (!this.at(K.Lt) && !this.at(K.LBrace)) {
+        while (!this.at(K.Lt) && !this.at(K.LBrace) && !this.at(K.Eof)) {
+          this.bump();
+        }
+        const nextSpecial = this.current();
+        if (nextSpecial.span.start > lastEndByte) {
+          const rawTxt = this.sliceSourceText(lastEndByte, nextSpecial.span.start);
+          const normTxt = jsxNormalizeText(rawTxt);
+          if (normTxt.length > 0) {
+            const txtSpan = new Span(lastEndByte, nextSpecial.span.start, start.line, start.col);
+            const chainSpan = new Span(start.start, nextSpecial.span.start, start.line, start.col);
+            cur = this.makeMemberCall(cur, "child", [new CallArgument(0, this.makeStringLit(normTxt, txtSpan))], chainSpan);
+          }
+        }
+        lastEndByte = nextSpecial.span.start;
+      }
+
+      if (this.at(K.Eof)) {
+        const desc = tagName.length === 0 ? "fragment `<>`" : `element <${tagName}>`;
+        this.fail(this.errorHere(`unterminated JSX ${desc}`));
+        return cur;
+      }
+
+      if (this.eat(K.LBrace)) {
+        if (this.eat(K.RBrace)) {
+          const prev = this.previousSpan();
+          if (prev !== null) {
+            lastEndByte = prev.end;
+          }
+        } else {
+          const expr = this.parseExpression();
+          const rb = this.expect(K.RBrace, "`}` to close JSX expression");
+          const chainSpan = new Span(start.start, rb.span.end, start.line, start.col);
+          cur = this.makeMemberCall(cur, "child", [new CallArgument(0, expr)], chainSpan);
+          lastEndByte = rb.span.end;
+        }
+      } else if (this.at(K.Lt)) {
+        if (this.peekKind(1) === K.Slash) {
+          this.bump();
+          this.bump();
+          let closeName = "";
+          if (!this.at(K.Gt)) {
+            const [, parsedClose] = this.parseJsxTagName();
+            closeName = parsedClose;
+          }
+          if (closeName !== tagName) {
+            const expDesc = tagName.length === 0 ? "</>" : `</${tagName}>`;
+            const gotDesc = closeName.length === 0 ? "</>" : `</${closeName}>`;
+            this.fail(this.errorHere(`mismatched JSX closing tag: expected ${expDesc}, found ${gotDesc}`));
+          }
+          const gtClose = this.expect(K.Gt, "`>` to close JSX closing tag");
+          cur.span = new Span(start.start, gtClose.span.end, start.line, start.col);
+          return cur;
+        }
+        const child = this.parseJsxElement();
+        const chainSpan = new Span(start.start, child.span.end, start.line, start.col);
+        cur = this.makeMemberCall(cur, "child", [new CallArgument(0, child)], chainSpan);
+        lastEndByte = child.span.end;
+      }
+    }
+
+    const desc = tagName.length === 0 ? "fragment `<>`" : `element <${tagName}>`;
+    this.fail(this.errorHere(`unterminated JSX ${desc}`));
+    return cur;
+  }
 }
 
 
@@ -3336,7 +3607,7 @@ export function parse(source: string): [Program?, LexError[]] {
   if (lexErrors.length > 0) {
     return [null, lexErrors];
   }
-  const parser = new Parser(tokens);
+  const parser = new Parser(tokens, source);
   try {
     const program = parser.parseProgram();
     return [program, []];

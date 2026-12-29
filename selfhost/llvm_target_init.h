@@ -13,6 +13,14 @@ void LLVMInitializeX86TargetInfo(void);
 void LLVMInitializeX86Target(void);
 void LLVMInitializeX86TargetMC(void);
 void LLVMInitializeX86AsmPrinter(void);
+void LLVMInitializeWebAssemblyTargetInfo(void);
+void LLVMInitializeWebAssemblyTarget(void);
+void LLVMInitializeWebAssemblyTargetMC(void);
+void LLVMInitializeWebAssemblyAsmPrinter(void);
+void LLVMInitializeAArch64TargetInfo(void);
+void LLVMInitializeAArch64Target(void);
+void LLVMInitializeAArch64TargetMC(void);
+void LLVMInitializeAArch64AsmPrinter(void);
 #include <stddef.h>
 void *malloc(size_t size);
 void free(void *ptr);

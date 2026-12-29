@@ -4,7 +4,7 @@
 
 **JavaScript syntax, compiled to native code.**
 
-Statically typed · AOT compiled · Fully self-hosted (v1.0.0 release / v1.0.2 source / zero Rust)
+Statically typed · AOT compiled · Fully self-hosted (v1.1.0 release / All-in-One package / zero Rust)
 
 English | [日本語](README.md)
 
@@ -16,11 +16,13 @@ ErisScript (Eris for short) is a statically typed programming language with Java
 
 - No `any` or `unknown`; every type is resolved at compile time
 - No implicit coercion or `undefined`; absence is modeled explicitly with `T?`
-- Direct C header `import` (raw pointer operations and C calls restricted to `unsafe {}`)
+- Direct C header `import` (raw pointer access and C calls restricted to `unsafe {}`)
+- **Browser WebAssembly target (`--target wasm32`) & Rust-style `.wasm` module imports (`std:wasm`)**
+- **Zero-VDOM JSX syntax** desugared directly to chained builder methods (for `wgpu-native` and browser UIs)
 - Automatic memory management via reference counting with cycle collection
 - Compiler and core runtime are **fully self-hosted in ErisScript**
 
-Measured on the same machine (Windows 11), `fib(38)` (`0.1442s`) beats both C (`clang -O2`) and Rust (`rustc -O`). `intloop`, `structs`, and `hello` match C/Rust-class performance, and `sieve` is ~2.3× faster than Node.js. Compile times hover around `0.2s` with ~226 KB release binaries (see [BENCH.md](BENCH.md)).
+On Linux x64 (Ubuntu 24.04), `intloop` and `hello` beat both C (`clang-18 -O2`) and Rust (`rustc -O`), while `sieve` (`0.0920s`, `0.0597s` on lower-jitter runs), `strings` (`0.0062s`), and `structs` (`0.0089s`) run within **1.02–1.05× of Rust** (up to **3.25× faster** on `sieve` and **2.1× faster** on `strings` vs `v1.0.2`). On Windows 11, `fib(38)` (`0.1442s`) beats both C and Rust (see [BENCH.md](BENCH.md)).
 
 ```ts
 function square(value: int): int {
@@ -43,10 +45,10 @@ console.log(square(12)); // 144
 
 ## Install
 
-Download packages for your platform from [GitHub Releases](https://github.com/sofia-gros/erisscript/releases/tag/v1.0.0).
+Download All-in-One packages for your platform from [GitHub Releases](https://github.com/sofia-gros/erisscript/releases/tag/v1.1.0).
 
 - **Windows (x64)**: Run `erisscript-windows-x64-setup.exe` (no admin rights required; installs to `%LOCALAPPDATA%\ErisScript` and updates your user `PATH`)
-- **Linux (x64)** / **macOS (arm64, x64)**: Extract the archive and run `./install.sh`
+- **Linux (x64)** / **macOS (arm64, x64)**: Extract the archive and run `./install.sh` (macOS releases are built by an independent workflow so runner queue delays do not block Linux/Windows/Android)
 - **Android (Termux)**: Runtime + `std` bundles for `arm64` / `x64` / `x86`
 
 ## Quick Start & CLI
@@ -57,6 +59,7 @@ eris check hello.ers                   # type-check only
 eris build hello.ers --release -o hello
 ./hello
 eris run hello.ers --release arg1 arg2 # build and run immediately
+eris build app.ers --target wasm32 --release -o app.wasm
 ```
 
 ### Subcommands
@@ -64,7 +67,7 @@ eris run hello.ers --release arg1 arg2 # build and run immediately
 | Command | Description |
 | --- | --- |
 | `eris check <file.ers>` | Resolve modules and run static type checking only |
-| `eris build [<file.ers>] [-o <out>]` | Compile to a native binary (uses `eris.toml` in the current directory if omitted) |
+| `eris build [<file.ers>] [-o <out>]` | Compile to a native binary or Wasm (uses `eris.toml` in the current directory if omitted) |
 | `eris run <file.ers> [args...]` | Build to a temporary binary, execute it, and delete it afterwards |
 | `eris pkg resolve [<dir>]` | Resolve `eris.toml` dependencies into the shared store and write `eris.lock` |
 | `eris cache <status\|prune\|clear>` | Inspect, prune, or clear the shared cache |
@@ -76,6 +79,7 @@ eris run hello.ers --release arg1 arg2 # build and run immediately
 | --- | --- |
 | `--debug` / `--release` | Select build mode (debug checks integer overflow with `-O0`; release wraps with `-O3`) |
 | `-O0` / `-O1` / `-O2` / `-O3` | Override optimization level only (does not change overflow semantics) |
+| `--target <triple>` | Cross-compile or target browser WebAssembly (e.g. `wasm32` / `wasm32-unknown-unknown`) |
 | `--link <lib>` / `-L <dir>` | Link an external C library and add a library search path |
 | `--emit-ir` (or `--ir`) / `--dump-mir` | Print LLVM IR / MIR to stdout |
 | `ERIS_C_INCLUDE` | Extra include directory for `c:` header imports |
@@ -93,7 +97,7 @@ eris run hello.ers --release arg1 arg2 # build and run immediately
 
 | Area | ErisScript |
 | --- | --- |
-| Syntax | JavaScript as-is (TS-style `: type` annotations). Optional semicolons (ASI) |
+| Syntax | JavaScript as-is (TS-style `: type` annotations). Optional semicolons (ASI). **JSX** desugared directly to chained methods |
 | Types | Static typing. No `any` / `unknown`. `number` = `float64`, `int` = `int64` |
 | Numbers | `int8`–`int128` / `uint8`–`uint128`, `float32` / `float64`, `char32`. Checked overflow in debug, wrapping in release |
 | Null | `null` only (no `undefined`). `T?` with `?.` / `??` / `??=` |
@@ -101,13 +105,13 @@ eris run hello.ers --release arg1 arg2 # build and run immediately
 | Structs | C-layout value types (inline storage, copy semantics, no refcounting) |
 | Generics | Monomorphized functions and classes |
 | Functions | Closures and typed higher-order array methods (`map` / `filter` / `reduce`, etc.) |
-| Modules | `import` / `export`. Standard library via `std:` specifiers (e.g., `std:fs`) |
+| Modules | `import` / `export`. Standard library via `std:` specifiers. **Direct `.wasm` imports** |
 | Errors | `throw` / `try-catch` and `T?`. Diagnostics include source line, `^` caret, and fix hints |
 | Memory | Reference counting (immediate free) + cycle collection |
 | Parallelism | `async` / `await` executed across CPU cores |
 | C interop | Direct C header `import`; raw pointer access and C calls inside `unsafe {}` only |
 
-Standard library: `std:fs`, `std:path`, `std:io`, `std:os`, `std:process`, `std:time`, `std:json`, `std:test`, `std:c`, `std:encoding`, `std:regex` (see [std/README.md](std/README.md)).
+Standard library: `std:fs`, `std:path`, `std:io`, `std:os`, `std:process`, `std:time`, `std:json`, `std:test`, `std:c`, `std:encoding`, `std:regex`, `std:dom`, `std:wasm` (see [std/README.md](std/README.md)).
 
 ## Value Types (`struct`)
 
@@ -342,9 +346,11 @@ A runnable demo lives in `examples/pkg-demo/`.
 | [BENCH.md](BENCH.md) / [BENCH_ja.md](BENCH_ja.md) | Benchmark comparisons against C, Rust, Node.js, and Python |
 | [std/README.md](std/README.md) / [std/README_ja.md](std/README_ja.md) | Standard library (`std:*`), built-in globals, and internal native bindings |
 | [docs/build-and-packages.md](docs/build-and-packages.md) / [docs/build-and-packages_ja.md](docs/build-and-packages_ja.md) | Build modes, linking, cross-compiling, packages, and caching |
-| `examples/` | Runnable samples (`libc_demo.ers`, `sdl_window.ers`, `export/`, `pkg-demo/`) |
+| `examples/` | `libc_demo.ers`, `sdl_window.ers`, `jsx_wgpu_style.ers`, `wgpu_gui_jsx.ers`, `wasm_browser/`, `wasm_import_demo.ers`, `export/`, `pkg-demo/` |
 
-## Roadmap
+## What's New in v1.1.0
 
-- **Phase 1: WebAssembly** — browser-targeted wasm compilation and browser-API runtime (no WASI)
-- **Phase 2: JSX syntax** — zero-VDOM chained builder desugaring (produces the exact same AST as hand-written method chains for both browser UI and `wgpu-native` GUIs)
+- **Browser WebAssembly Target (`--target wasm32`)**: Freestanding C runtime with no WASI dependency (`selfhost/runtime/wasm/rt_wasm.c`), ES module loader for browsers & Node.js (`eris_wasm.js`), and `std:dom`
+- **Zero-VDOM JSX Syntax**: Desugars `<Column padding={16}><Text value="Hello" /></Column>` straight into `Column().padding(16).child(Text().value("Hello"))` at parse time (identical AST to hand-written `wgpu-native` / Rust-style fluent chains)
+- **Rust-Style `.wasm` Module Imports**: Supports both static `import { add, fib } from "./math.wasm"` and dynamic `std:wasm` (`WasmInstance`), backed by a zero-dependency pure-C11 Wasm MVP interpreter (`wasm_host.c`)
+- **Independent macOS Workflow & `@rpath/libLLVM.dylib` Fix**: Moves macOS builds into `.github/workflows/release-macos.yml` and bundles `libLLVM.dylib` + transitive Homebrew dylibs with `-Wl,-rpath,@executable_path/../lib`, `install_name_tool`, and ad-hoc code signing for self-contained All-in-One packages

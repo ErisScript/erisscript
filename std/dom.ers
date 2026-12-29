@@ -1,0 +1,75 @@
+// std:dom — Zero-VDOM fluent/chained UI builder for browser WebAssembly and JSX.
+// JSX expressions desugar directly to the exact same chained-method calls:
+//   <div id="app" className="box"><h1>Hello</h1></div>
+// ->
+//   div().id("app").className("box").child(h1().child("Hello"))
+
+export class Element {
+  tag: string;
+  attrs: Map<string, string> = new Map<string, string>();
+  children: Element[] = [];
+  textContent: string = "";
+  isText: bool = false;
+
+  constructor(tag: string) {
+    this.tag = tag;
+  }
+
+  id(value: string): Element {
+    this.attrs.set("id", value);
+    return this;
+  }
+
+  className(value: string): Element {
+    this.attrs.set("class", value);
+    return this;
+  }
+
+  style(value: string): Element {
+    this.attrs.set("style", value);
+    return this;
+  }
+
+  attr(name: string, value: string): Element {
+    this.attrs.set(name, value);
+    return this;
+  }
+
+  child(node: Element): Element {
+    this.children.push(node);
+    return this;
+  }
+
+  text(value: string): Element {
+    const t = new Element("#text");
+    t.isText = true;
+    t.textContent = value;
+    this.children.push(t);
+    return this;
+  }
+}
+
+export function text(value: string): Element {
+  const el = new Element("#text");
+  el.isText = true;
+  el.textContent = value;
+  return el;
+}
+
+export function fragment(): Element {
+  return new Element("#fragment");
+}
+
+export function div(): Element { return new Element("div"); }
+export function span(): Element { return new Element("span"); }
+export function p(): Element { return new Element("p"); }
+export function h1(): Element { return new Element("h1"); }
+export function h2(): Element { return new Element("h2"); }
+export function h3(): Element { return new Element("h3"); }
+export function button(): Element { return new Element("button"); }
+export function section(): Element { return new Element("section"); }
+export function header(): Element { return new Element("header"); }
+export function footer(): Element { return new Element("footer"); }
+export function main(): Element { return new Element("main"); }
+export function ul(): Element { return new Element("ul"); }
+export function li(): Element { return new Element("li"); }
