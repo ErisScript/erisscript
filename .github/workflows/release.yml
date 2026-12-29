@@ -18,25 +18,25 @@ jobs:
           - name: linux-x64
             os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-            rust_flags: ""
+            build_compiler: true
             rt_cc: cc
             rt_cflags: "-O2 -Wall"
           - name: linux-x86
             os: ubuntu-latest
             target: i686-unknown-linux-gnu
-            rust_flags: ""
+            build_compiler: false
             rt_cc: cc
             rt_cflags: "-m32 -O2 -Wall"
           - name: macos-arm64
             os: macos-latest
             target: aarch64-apple-darwin
-            rust_flags: ""
+            build_compiler: true
             rt_cc: clang
             rt_cflags: "-O2 -Wall"
           - name: macos-x64
             os: macos-15-intel
             target: x86_64-apple-darwin
-            rust_flags: ""
+            build_compiler: true
             rt_cc: clang
             rt_cflags: "-O2 -Wall"
     runs-on: ${{ matrix.os }}
@@ -47,7 +47,7 @@ jobs:
         if: startsWith(matrix.os, 'ubuntu')
         run: |
           sudo apt-get update
-          sudo apt-get install -y llvm-18 llvm-18-dev libclang-18-dev clang-18 lld-18
+          sudo apt-get install -y llvm-18 llvm-18-dev libclang-18-dev clang-18 lld-18 patchelf
           if [ "${{ matrix.name }}" = "linux-x86" ]; then
             sudo apt-get install -y gcc-multilib g++-multilib libc6-dev-i386
           fi
@@ -57,12 +57,28 @@ jobs:
         run: |
           brew install llvm@18
 
+      - name: Setup Rust toolchain
+        if: matrix.build_compiler
+        uses: dtolnay/rust-toolchain@stable
+
       - name: Build self-hosted C ABI runtime
         run: |
           CC="${{ matrix.rt_cc }}" CFLAGS="${{ matrix.rt_cflags }}" \
             bash ./selfhost/runtime/build.sh "dist/lib/liberis_rt_self.a"
 
-      - name: Package bundle and installer
+      - name: Build ErisScript compiler (Linux)
+        if: matrix.build_compiler && startsWith(matrix.os, 'ubuntu')
+        env:
+          LLVM_SYS_181_PREFIX: /usr/lib/llvm-18
+        run: cargo build --release --manifest-path compiler/Cargo.toml
+
+      - name: Build ErisScript compiler (macOS)
+        if: matrix.build_compiler && startsWith(matrix.os, 'macos')
+        run: |
+          LLVM_PREFIX="$(brew --prefix llvm@18)"
+          LLVM_SYS_181_PREFIX="$LLVM_PREFIX" cargo build --release --manifest-path compiler/Cargo.toml
+
+      - name: Package self-contained bundle and installer
         run: |
           PKG="erisscript-${{ matrix.name }}"
           mkdir -p "$PKG/bin" "$PKG/lib"
@@ -70,9 +86,33 @@ jobs:
           cp -r std "$PKG/"
           cp scripts/install.sh "$PKG/install.sh"
           chmod +x "$PKG/install.sh"
-          if [ -f "compiler/target/release/eris" ]; then
+
+          if [ "${{ matrix.build_compiler }}" = "true" ] && [ -f "compiler/target/release/eris" ]; then
             cp compiler/target/release/eris "$PKG/bin/eris"
+            chmod +x "$PKG/bin/eris"
+
+            if [[ "${{ matrix.os }}" == ubuntu* ]]; then
+              for so in /usr/lib/llvm-18/lib/libLLVM-18.so* /usr/lib/x86_64-linux-gnu/libLLVM-18.so*; do
+                if [ -e "$so" ]; then
+                  cp -L "$so" "$PKG/lib/"
+                fi
+              done
+              patchelf --set-rpath '$ORIGIN/../lib' "$PKG/bin/eris"
+              ldd "$PKG/bin/eris" || true
+            elif [[ "${{ matrix.os }}" == macos* ]]; then
+              LLVM_PREFIX="$(brew --prefix llvm@18)"
+              if [ -e "$LLVM_PREFIX/lib/libLLVM.dylib" ]; then
+                cp -L "$LLVM_PREFIX/lib/libLLVM.dylib" "$PKG/lib/libLLVM.dylib"
+              fi
+              install_name_tool -add_rpath "@executable_path/../lib" "$PKG/bin/eris" || true
+              OLD_LLVM="$(otool -L "$PKG/bin/eris" | awk '/libLLVM.*\.dylib/{print $1; exit}')"
+              if [ -n "$OLD_LLVM" ]; then
+                install_name_tool -change "$OLD_LLVM" "@rpath/libLLVM.dylib" "$PKG/bin/eris"
+              fi
+              otool -L "$PKG/bin/eris" || true
+            fi
           fi
+
           tar -czf "${PKG}.tar.gz" "$PKG"
 
       - uses: actions/upload-artifact@v4
@@ -87,13 +127,40 @@ jobs:
         include:
           - name: windows-x64
             arch: x64
+            build_compiler: true
             clang_target: x86_64-pc-windows-msvc
           - name: windows-x86
             arch: x86
+            build_compiler: false
             clang_target: i686-pc-windows-msvc
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Setup LLVM-18 (conda-forge llvmdev)
+        if: matrix.build_compiler
+        uses: conda-incubator/setup-miniconda@v3
+        with:
+          auto-update-conda: false
+          channels: conda-forge
+          activate-environment: eris-llvm
+          python-version: "3.11"
+
+      - name: Install llvmdev 18.1.8
+        if: matrix.build_compiler
+        shell: pwsh
+        run: |
+          conda install -y -c conda-forge llvmdev=18.1.8
+          $prefix = Join-Path $env:CONDA_PREFIX "Library"
+          if (-not (Test-Path "$prefix\bin\llvm-config.exe")) {
+            throw "llvm-config.exe not found in $prefix\bin"
+          }
+          "LLVM_SYS_181_PREFIX=$prefix" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "$prefix\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Setup Rust toolchain
+        if: matrix.build_compiler
+        uses: dtolnay/rust-toolchain@stable
 
       - name: Build self-hosted C ABI runtime (Win32)
         shell: pwsh
@@ -104,7 +171,12 @@ jobs:
           clang --target=${{ matrix.clang_target }} -O2 -Wall -D_CRT_SECURE_NO_WARNINGS -c selfhost\runtime\rt_os.c -o rt_os.obj
           llvm-lib /out:dist\lib\eris_rt_self.lib sync_shim.obj rt_abi.obj rt_os.obj
 
-      - name: Package bundle and installer
+      - name: Build ErisScript compiler (Windows)
+        if: matrix.build_compiler
+        shell: pwsh
+        run: cargo build --release --manifest-path compiler\Cargo.toml
+
+      - name: Package self-contained bundle and installer
         shell: pwsh
         run: |
           $pkg = "erisscript-${{ matrix.name }}"
@@ -112,6 +184,20 @@ jobs:
           Copy-Item dist\lib\eris_rt_self.lib "$pkg\lib\"
           Copy-Item -Recurse std "$pkg\std"
           Copy-Item scripts\install.ps1 "$pkg\install.ps1"
+
+          if ("${{ matrix.build_compiler }}" -eq "true" -and (Test-Path "compiler\target\release\eris.exe")) {
+            Copy-Item "compiler\target\release\eris.exe" "$pkg\bin\eris.exe"
+            $llvmPrefix = $env:LLVM_SYS_181_PREFIX
+            if (Test-Path "$llvmPrefix\bin") {
+              Get-ChildItem "$llvmPrefix\bin" -Filter "*.dll" |
+                Where-Object { $_.Name -match '^(LLVM|libLLVM|libxml2|zstd|zlib|libz|iconv|charset|ffi)' } |
+                ForEach-Object { Copy-Item $_.FullName "$pkg\bin\" -Force }
+            }
+            if (Test-Path "$llvmPrefix\lib\LLVM-C.lib") {
+              Copy-Item "$llvmPrefix\lib\LLVM-C.lib" "$pkg\lib\LLVM-C.lib" -Force
+            }
+          }
+
           Compress-Archive -Path "$pkg" -DestinationPath "$pkg.zip" -Force
 
       - uses: actions/upload-artifact@v4
