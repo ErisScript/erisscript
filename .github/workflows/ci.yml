@@ -50,7 +50,7 @@ jobs:
       - name: Install llvmdev 18.1.8
         shell: pwsh
         run: |
-          conda install -y -c conda-forge llvmdev=18.1.8 zlib zstd libxml2
+          conda install -y -c conda-forge llvmdev=18.1.8 zlib zstd libxml2 libxml2-devel
           $prefix = Join-Path $env:CONDA_PREFIX "Library"
           if (-not (Test-Path "$prefix\bin\llvm-config.exe")) {
             throw "llvm-config.exe not found in $prefix\bin"
@@ -68,6 +68,15 @@ jobs:
           }
           if (-not (Test-Path "$prefix\lib\xml2.lib") -and (Test-Path "$prefix\lib\libxml2.lib")) {
             Copy-Item "$prefix\lib\libxml2.lib" "$prefix\lib\xml2.lib" -Force
+          }
+          if (-not (Test-Path "$prefix\lib\xml2.lib")) {
+            Get-ChildItem "$prefix\lib" -Filter "*xml2*.lib" -ErrorAction SilentlyContinue |
+              Select-Object -First 1 |
+              ForEach-Object { Copy-Item $_.FullName "$prefix\lib\xml2.lib" -Force }
+          }
+          if (-not (Test-Path "$prefix\lib\xml2.lib")) {
+            Write-Host "Available xml libs:"
+            Get-ChildItem "$prefix\lib" -Filter "*xml*" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name
           }
           & "$prefix\bin\llvm-config.exe" --version
           "LLVM_SYS_181_PREFIX=$prefix" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
