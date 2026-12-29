@@ -36,6 +36,14 @@ void *eris_process_args(void) {
     return arr;
 }
 
+int32_t eris_process_argc_raw(void) {
+    return (int32_t)g_argc;
+}
+
+const char *eris_process_argv_raw(int32_t i) {
+    return (i >= 0 && i < g_argc && g_argv && g_argv[i]) ? g_argv[i] : "";
+}
+
 void eris_print_set_stream(uint8_t stream) {
     g_stream = (stream == 1) ? stderr : stdout;
 }
