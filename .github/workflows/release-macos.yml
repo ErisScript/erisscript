@@ -59,7 +59,10 @@ jobs:
           export PATH="$PWD/.bootstrap/shim:$PATH"
           export DYLD_LIBRARY_PATH="$LLVM_PREFIX/lib"
           export ERIS_C_INCLUDE="${{ github.workspace }}/selfhost:$LLVM_PREFIX/include:$(xcrun --show-sdk-path)/usr/include"
-          "./.bootstrap/erisscript-${{ matrix.name }}/bin/eris" build selfhost/cli_main.ers --release -L "$LLVM_PREFIX/lib" --link LLVM-18 -o dist/bin/eris
+          "./.bootstrap/erisscript-${{ matrix.name }}/bin/eris" build selfhost/cli_main.ers --release --emit-ir > dist/cli_main.ll
+          "$LLVM_PREFIX/bin/clang" -O3 -Wno-override-module -c dist/cli_main.ll -o dist/cli_main.o
+          /usr/bin/clang dist/cli_main.o dist/lib/liberis_rt_self.a -L "$LLVM_PREFIX/lib" -lLLVM-18 -lm -lpthread -Wl,-dead_strip -Wl,-rpath,@executable_path/../lib -o dist/bin/eris
+          rm -f dist/cli_main.ll dist/cli_main.o
 
       - name: Package All-in-One macOS bundle (self-contained rpath + codesign)
         run: |
@@ -122,6 +125,10 @@ jobs:
           # Verify standalone execution with empty DYLD_LIBRARY_PATH.
           otool -L "$PKG/bin/eris" || true
           DYLD_LIBRARY_PATH="" "$PKG/bin/eris" --version
+          printf 'console.log("macos_ok");\n' > /tmp/smoke.ers
+          DYLD_LIBRARY_PATH="" ERIS_HOME="$PWD/$PKG" "$PKG/bin/eris" build /tmp/smoke.ers --release -o /tmp/smoke_bin
+          /tmp/smoke_bin
+          rm -f /tmp/smoke.ers /tmp/smoke_bin
           tar -czf "${PKG}.tar.gz" "$PKG"
 
       - name: Attach macOS asset to GitHub Release
