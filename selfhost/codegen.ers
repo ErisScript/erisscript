@@ -771,10 +771,66 @@ class Codegen {
 
   // ---- Ownership ----
   callRetain(obj: ptr<void>): void {
-    this.callRuntime("eris_retain", null, [this.ll.ptrTy()], [obj]);
+    if (this.checked) {
+      this.callRuntime("eris_retain", null, [this.ll.ptrTy()], [obj]);
+      return;
+    }
+    const i64t = this.ll.i64Ty();
+    const pt = this.ll.ptrTy();
+    const nonNull = this.ll.buildICmp(ICMP_NE, obj, this.ll.constNull(pt), "rc.nn");
+    const chkBB = this.ll.appendBB(this.currentFn, `rt.c${this.bbCounter++}`);
+    const fastBB = this.ll.appendBB(this.currentFn, `rt.f${this.bbCounter++}`);
+    const slowBB = this.ll.appendBB(this.currentFn, `rt.s${this.bbCounter++}`);
+    const doneBB = this.ll.appendBB(this.currentFn, `rt.d${this.bbCounter++}`);
+    this.ll.buildCondBr(nonNull, chkBB, doneBB);
+    this.ll.positionAtEnd(chkBB);
+    const flags = this.ll.buildLoad(i64t, this.gepBytes(obj, 40, "rt.fp"), "rt.fl");
+    this.ll.setTbaaArrHdr(flags);
+    const isLocal = this.ll.buildICmp(ICMP_EQ, this.ll.buildAnd(flags, this.ll.constInt(i64t, 2, false), "rt.sh"), this.ll.constInt(i64t, 0, false), "rt.loc");
+    this.ll.buildCondBr(isLocal, fastBB, slowBB);
+    this.ll.positionAtEnd(fastBB);
+    const rc = this.ll.buildLoad(i64t, obj, "rt.rc");
+    this.ll.setTbaaArrHdr(rc);
+    const isPos = this.ll.buildICmp(ICMP_SGT, rc, this.ll.constInt(i64t, 0, false), "rt.pos");
+    const inc = this.ll.buildAdd(rc, this.ll.constInt(i64t, 1, false), "rt.inc");
+    const nextRc = this.ll.buildSelect(isPos, inc, rc, "rt.n");
+    const st = this.ll.buildStore(nextRc, obj);
+    this.ll.setTbaaArrHdr(st);
+    this.ll.buildBr(doneBB);
+    this.ll.positionAtEnd(slowBB);
+    this.callRuntime("eris_retain", null, [pt], [obj]);
+    this.ll.buildBr(doneBB);
+    this.ll.positionAtEnd(doneBB);
   }
   callRelease(obj: ptr<void>): void {
-    this.callRuntime("eris_release", null, [this.ll.ptrTy()], [obj]);
+    if (this.checked) {
+      this.callRuntime("eris_release", null, [this.ll.ptrTy()], [obj]);
+      return;
+    }
+    const i64t = this.ll.i64Ty();
+    const pt = this.ll.ptrTy();
+    const nonNull = this.ll.buildICmp(ICMP_NE, obj, this.ll.constNull(pt), "rl.nn");
+    const chkBB = this.ll.appendBB(this.currentFn, `rl.c${this.bbCounter++}`);
+    const fastBB = this.ll.appendBB(this.currentFn, `rl.f${this.bbCounter++}`);
+    const slowBB = this.ll.appendBB(this.currentFn, `rl.s${this.bbCounter++}`);
+    const doneBB = this.ll.appendBB(this.currentFn, `rl.d${this.bbCounter++}`);
+    this.ll.buildCondBr(nonNull, chkBB, doneBB);
+    this.ll.positionAtEnd(chkBB);
+    const flags = this.ll.buildLoad(i64t, this.gepBytes(obj, 40, "rl.fp"), "rl.fl");
+    this.ll.setTbaaArrHdr(flags);
+    const isLocal = this.ll.buildICmp(ICMP_EQ, this.ll.buildAnd(flags, this.ll.constInt(i64t, 2, false), "rl.sh"), this.ll.constInt(i64t, 0, false), "rl.loc");
+    const rc = this.ll.buildLoad(i64t, obj, "rl.rc");
+    this.ll.setTbaaArrHdr(rc);
+    const canFast = this.ll.buildAnd(isLocal, this.ll.buildICmp(ICMP_SGT, rc, this.ll.constInt(i64t, 1, false), "rl.gt1"), "rl.fast");
+    this.ll.buildCondBr(canFast, fastBB, slowBB);
+    this.ll.positionAtEnd(fastBB);
+    const st = this.ll.buildStore(this.ll.buildSub(rc, this.ll.constInt(i64t, 1, false), "rl.dec"), obj);
+    this.ll.setTbaaArrHdr(st);
+    this.ll.buildBr(doneBB);
+    this.ll.positionAtEnd(slowBB);
+    this.callRuntime("eris_release", null, [pt], [obj]);
+    this.ll.buildBr(doneBB);
+    this.ll.positionAtEnd(doneBB);
   }
   retainVal(v: TVal): void {
     if (v.kind === VK.Heap && (isHeapOwning(v.ty) || (v.ty.kind === TY.Nullable && isHeapOwning(innerOf(v.ty))))) {
@@ -3851,6 +3907,7 @@ class Codegen {
   arrayElemPtr(arrPtr: ptr<void>, idx: ptr<void>, elemTy: Ty): ptr<void> {
     const i64t = this.ll.i64Ty();
     const dataPtr = this.loadPtrAt(arrPtr, ARR_DATA_OFF);
+    this.ll.setTbaaArrHdr(dataPtr);
     const es = this.ll.constInt(i64t, this.elemSize(elemTy), false);
     const off = this.ll.buildMul(idx, es, "a.off");
     return this.gepDyn(dataPtr, off);
@@ -3858,6 +3915,7 @@ class Codegen {
 
   arrayBoundsCheck(arrPtr: ptr<void>, idx: ptr<void>, span: Span): void {
     const len = this.loadU64At(arrPtr, ARR_LEN_OFF);
+    this.ll.setTbaaArrHdr(len);
     const ok = this.ll.buildICmp(ICMP_ULT, idx, len, "idx.ok");
     this.panicUnless(ok, () => {
       const [mp, ml] = this.stringLiteralBytes("index out of bounds");
@@ -3868,7 +3926,7 @@ class Codegen {
 
   storeElementAt(elemTy: Ty, elemPtr: ptr<void>, val: TVal, releaseOld: bool, span: Span): void {
     const conv = this.convert(val, elemTy, span);
-    if (releaseOld) {
+    if (releaseOld && (isHeapOwning(elemTy) || (elemTy.kind === TY.Nullable && isHeapOwning(innerOf(elemTy))))) {
       const old = this.loadElementAt(elemTy, elemPtr, false, span);
       this.releaseVal(old);
     }
@@ -3895,7 +3953,8 @@ class Codegen {
     const leaves = valLeaves(conv);
     if (leaves.length === 1) {
       this.retainVal(conv);
-      this.ll.buildStore(leaves[0], elemPtr);
+      const stInst = this.ll.buildStore(leaves[0], elemPtr);
+      this.ll.setTbaaArrElem(stInst);
     }
   }
 
@@ -3920,6 +3979,7 @@ class Codegen {
     }
     const lts = this.leafTypes(elemTy);
     const v = this.ll.buildLoad(lts[0], elemPtr, "elem");
+    this.ll.setTbaaArrElem(v);
     const res = isHeapOrNullableHeap(elemTy) ? tvHeap(elemTy, v) : tvScalar(elemTy, v);
     if (retain) { this.retainVal(res); }
     return res;
@@ -3929,7 +3989,9 @@ class Codegen {
     const i64t = this.ll.i64Ty();
     const pt = this.ll.ptrTy();
     const len = this.loadU64At(arrPtr, ARR_LEN_OFF);
+    this.ll.setTbaaArrHdr(len);
     const cap = this.loadU64At(arrPtr, ARR_CAP_OFF);
+    this.ll.setTbaaArrHdr(cap);
     const hasSpace = this.ll.buildICmp(ICMP_ULT, len, cap, "ap.fit");
     const fastBB = this.ll.appendBB(this.currentFn, `ap.f${this.bbCounter++}`);
     const slowBB = this.ll.appendBB(this.currentFn, `ap.s${this.bbCounter++}`);
@@ -3938,7 +4000,8 @@ class Codegen {
     this.ll.positionAtEnd(fastBB);
     const ep = this.arrayElemPtr(arrPtr, len, elemTy);
     this.storeElementAt(elemTy, ep, val, false, span);
-    this.ll.buildStore(this.ll.buildAdd(len, this.ll.constInt(i64t, 1, false), "ap.l1"), this.gepBytes(arrPtr, ARR_LEN_OFF, "ap.lp"));
+    const lenSt = this.ll.buildStore(this.ll.buildAdd(len, this.ll.constInt(i64t, 1, false), "ap.l1"), this.gepBytes(arrPtr, ARR_LEN_OFF, "ap.lp"));
+    this.ll.setTbaaArrHdr(lenSt);
     this.ll.buildBr(doneBB);
     this.ll.positionAtEnd(slowBB);
     const es = this.elemSize(elemTy);

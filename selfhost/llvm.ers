@@ -69,6 +69,12 @@ import {
   LLVMBuildLoad2,
   LLVMBuildStore,
   LLVMSetVolatile,
+  LLVMGetMDKindIDInContext,
+  LLVMMDStringInContext2,
+  LLVMMDNodeInContext2,
+  LLVMMetadataAsValue,
+  LLVMValueAsMetadata,
+  LLVMSetMetadata,
   LLVMBuildGEP2,
   LLVMBuildInBoundsGEP2,
   LLVMBuildAdd,
@@ -220,6 +226,10 @@ export class Llvm {
   mod: ptr<void>;
   builder: ptr<void>;
   volatileMem: bool = false;
+  tbaaReady: bool = false;
+  tbaaKind: uint32 = 0;
+  tbaaArrHdr: ptr<void>? = null;
+  tbaaArrElem: ptr<void>? = null;
   encoder: TextEncoder = new TextEncoder();
 
   constructor(moduleName: string) {
@@ -477,6 +487,51 @@ export class Llvm {
         LLVMSetVolatile(inst, 1);
       }
       return inst;
+    }
+  }
+  ensureTbaa(): void {
+    if (this.tbaaReady) { return; }
+    this.tbaaReady = true;
+    unsafe {
+      this.tbaaKind = LLVMGetMDKindIDInContext(this.ctx, "tbaa", 4);
+      const rootStr = LLVMMDStringInContext2(this.ctx, "eris_tbaa", 9);
+      const rootArr = allocPtrArr([rootStr]);
+      const rootMd = LLVMMDNodeInContext2(this.ctx, rootArr, 1);
+      freePtrArr(rootArr);
+
+      const zeroMd = LLVMValueAsMetadata(LLVMConstInt(this.i64Ty(), 0, 0));
+
+      const hdrStr = LLVMMDStringInContext2(this.ctx, "eris_arr_hdr", 12);
+      const hdrTypeArr = allocPtrArr([hdrStr, rootMd, zeroMd]);
+      const hdrTypeMd = LLVMMDNodeInContext2(this.ctx, hdrTypeArr, 3);
+      freePtrArr(hdrTypeArr);
+      const hdrTagArr = allocPtrArr([hdrTypeMd, hdrTypeMd, zeroMd]);
+      const hdrTagMd = LLVMMDNodeInContext2(this.ctx, hdrTagArr, 3);
+      freePtrArr(hdrTagArr);
+      this.tbaaArrHdr = LLVMMetadataAsValue(this.ctx, hdrTagMd);
+
+      const elemStr = LLVMMDStringInContext2(this.ctx, "eris_arr_elem", 13);
+      const elemTypeArr = allocPtrArr([elemStr, rootMd, zeroMd]);
+      const elemTypeMd = LLVMMDNodeInContext2(this.ctx, elemTypeArr, 3);
+      freePtrArr(elemTypeArr);
+      const elemTagArr = allocPtrArr([elemTypeMd, elemTypeMd, zeroMd]);
+      const elemTagMd = LLVMMDNodeInContext2(this.ctx, elemTagArr, 3);
+      freePtrArr(elemTagArr);
+      this.tbaaArrElem = LLVMMetadataAsValue(this.ctx, elemTagMd);
+    }
+  }
+  setTbaaArrHdr(inst: ptr<void>): void {
+    this.ensureTbaa();
+    const md = this.tbaaArrHdr;
+    if (md !== null) {
+      unsafe { LLVMSetMetadata(inst, this.tbaaKind, md); }
+    }
+  }
+  setTbaaArrElem(inst: ptr<void>): void {
+    this.ensureTbaa();
+    const md = this.tbaaArrElem;
+    if (md !== null) {
+      unsafe { LLVMSetMetadata(inst, this.tbaaKind, md); }
     }
   }
   buildGEP(ty: ptr<void>, p: ptr<void>, indices: ptr<void>[], name: string): ptr<void> {
