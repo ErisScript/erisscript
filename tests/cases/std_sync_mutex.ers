@@ -1,0 +1,24 @@
+import { Mutex, RwLock, CancelSource } from "std:sync";
+
+const mi = new Mutex<int>(10);
+mi.update((v: int): int => v + 32);
+console.log(mi.get());
+mi.close();
+
+const ms = new Mutex<string>("sync");
+ms.set(ms.get() + ":ok");
+console.log(ms.get());
+ms.close();
+
+const rw = new RwLock<int>(3);
+rw.write((v: int): int => v * 7);
+const rv = rw.read((v: int): int => v);
+console.log(rv);
+rw.close();
+
+const cs = new CancelSource();
+const tok = cs.token();
+console.log(tok.isCancelled());
+cs.cancel();
+console.log(tok.isCancelled());
+cs.close();

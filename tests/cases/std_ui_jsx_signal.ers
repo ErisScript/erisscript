@@ -1,0 +1,29 @@
+import { signal, onSignal, Column, Label, Button, UiNode } from "std:ui";
+
+const count = signal<int>(0);
+let observed = -1;
+onSignal<int>(count, (v: int): void => {
+  observed = v;
+});
+console.log(observed);
+count.set(5);
+console.log(observed);
+count.update((v: int): int => v + 2);
+console.log(observed);
+
+const jsxTree: UiNode = (
+  <Column padding={8} gap={4}>
+    <Label text="Hello" />
+    <Button text="Click" />
+  </Column>
+);
+
+const chainTree: UiNode = Column()
+  .padding(8)
+  .gap(4)
+  .child(Label().text("Hello"))
+  .child(Button().text("Click"));
+
+console.log(jsxTree.nodeCount());
+console.log(jsxTree.toDebugString());
+console.log(jsxTree.toDebugString() === chainTree.toDebugString());

@@ -19,12 +19,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: macos-arm64
-            os: macos-15
-            target: aarch64-apple-darwin
           - name: macos-x64
             os: macos-15-intel
             target: x86_64-apple-darwin
+            cross: false
+          - name: macos-arm64
+            os: macos-15-intel
+            target: aarch64-apple-darwin
+            cross: true
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -36,24 +38,84 @@ jobs:
       - name: Build self-hosted C ABI runtime & Wasm32 runtime
         run: |
           LLVM_PREFIX="$(brew --prefix llvm@18)"
-          CC=clang CFLAGS="-O3 -Wall" \
-            bash ./selfhost/runtime/build.sh "dist/lib/liberis_rt_self.a"
+          if [ "${{ matrix.cross }}" = "true" ]; then
+            CC=clang CFLAGS="-arch arm64 -O3 -Wall" \
+              bash ./selfhost/runtime/build.sh "dist/lib/liberis_rt_self.a"
+          else
+            CC=clang CFLAGS="-O3 -Wall" \
+              bash ./selfhost/runtime/build.sh "dist/lib/liberis_rt_self.a"
+          fi
           CLANG="$LLVM_PREFIX/bin/clang" AR="$LLVM_PREFIX/bin/llvm-ar" \
             bash ./selfhost/runtime/wasm/build_wasm.sh "dist/lib/liberis_rt_wasm.a"
 
-      - name: Download ErisScript bootstrap (v1.1.0 with v1.0.0 fallback)
+      - name: Fetch arm64_sequoia Homebrew bottles (for cross-compile)
+        if: matrix.cross == true
+        run: |
+          set -euo pipefail
+          rm -rf .arm64-bottles .arm64-lib
+          mkdir -p .arm64-bottles .arm64-lib
+          for pkg in llvm@18 zstd; do
+            brew fetch --force --bottle-tag=arm64_sequoia "$pkg"
+            tarball="$(brew --cache --bottle-tag=arm64_sequoia "$pkg")"
+            echo "Extracting $pkg from $tarball"
+            tar -xzf "$tarball" -C .arm64-bottles
+          done
+
+          ARM64_LLVM_DIR="$(find .arm64-bottles/llvm@18 -maxdepth 2 -type d -name lib -exec dirname {} \; | head -n 1)"
+          if [ -z "$ARM64_LLVM_DIR" ] || [ ! -e "$ARM64_LLVM_DIR/lib/libLLVM.dylib" ]; then
+            echo "error: failed to locate arm64 libLLVM.dylib in .arm64-bottles" >&2
+            find .arm64-bottles -maxdepth 4 >&2
+            exit 1
+          fi
+          echo "ARM64_LLVM_DIR=$PWD/$ARM64_LLVM_DIR" >> "$GITHUB_ENV"
+
+          # Copy real dylibs first, then preserve aliases for linker/loader resolution.
+          for pkg_dir in .arm64-bottles/llvm@18/* .arm64-bottles/zstd/*; do
+            [ -d "$pkg_dir/lib" ] || continue
+            for f in "$pkg_dir/lib/"*.dylib; do
+              [ -e "$f" ] || [ -L "$f" ] || continue
+              base="$(basename "$f")"
+              if [ -L "$f" ]; then
+                tgt="$(basename "$(readlink "$f")")"
+                if [ ! -e ".arm64-lib/$base" ]; then
+                  ln -s "$tgt" ".arm64-lib/$base"
+                fi
+              elif [ -f "$f" ]; then
+                cp "$f" ".arm64-lib/$base"
+                chmod +w ".arm64-lib/$base"
+              fi
+            done
+          done
+
+          # Rewrite Homebrew bottle placeholders in dylib IDs and load commands before linking.
+          for dlib in .arm64-lib/*.dylib; do
+            [ -f "$dlib" ] && [ ! -L "$dlib" ] || continue
+            base="$(basename "$dlib")"
+            install_name_tool -id "@rpath/$base" "$dlib"
+            for dep in $(otool -L "$dlib" | awk 'NR>1 && ($1 ~ /@@HOMEBREW_/ || $1 ~ /^\/(opt\/homebrew|usr\/local\/opt)\//) {print $1}'); do
+              dep_base="$(basename "$dep")"
+              install_name_tool -change "$dep" "@rpath/$dep_base" "$dlib"
+            done
+          done
+
+          ls -lh .arm64-lib/
+          otool -L .arm64-lib/libLLVM.dylib
+
+      - name: Download ErisScript bootstrap (macos-x64 host)
         run: |
           mkdir -p .bootstrap dist/bin
-          curl -fSL "https://github.com/${{ github.repository }}/releases/download/v1.1.0/erisscript-${{ matrix.name }}.tar.gz" -o .bootstrap/eris.tar.gz \
-            || curl -fSL "https://github.com/${{ github.repository }}/releases/download/v1.0.0/erisscript-${{ matrix.name }}.tar.gz" -o .bootstrap/eris.tar.gz
+          curl -fSL "https://github.com/${{ github.repository }}/releases/download/v1.2.0/erisscript-macos-x64.tar.gz" -o .bootstrap/eris.tar.gz \
+            || curl -fSL "https://github.com/${{ github.repository }}/releases/download/v1.1.0/erisscript-macos-x64.tar.gz" -o .bootstrap/eris.tar.gz \
+            || curl -fSL "https://github.com/${{ github.repository }}/releases/download/v1.0.0/erisscript-macos-x64.tar.gz" -o .bootstrap/eris.tar.gz
           tar -xzf .bootstrap/eris.tar.gz -C .bootstrap
-          chmod +x ".bootstrap/erisscript-${{ matrix.name }}/bin/eris"
+          chmod +x ".bootstrap/erisscript-macos-x64/bin/eris"
 
       - name: Build ErisScript compiler (macOS, zero-Rust self-host)
         env:
           ERIS_RUNTIME: ${{ github.workspace }}/dist/lib/liberis_rt_self.a
           ERIS_STD_DIR: ${{ github.workspace }}/std
         run: |
+          set -euo pipefail
           LLVM_PREFIX="$(brew --prefix llvm@18)"
           mkdir -p .bootstrap/shim
           printf '#!/bin/bash\nargs=()\nfor a in "$@"; do\n  case "$a" in\n    -Wl,--gc-sections) args+=("-Wl,-dead_strip") ;;\n    -Wl,-s|-s) ;;\n    *) args+=("$a") ;;\n  esac\ndone\nargs+=("-Wl,-rpath,@executable_path/../lib")\nexec /usr/bin/clang "${args[@]}"\n' > .bootstrap/shim/cc
@@ -62,13 +124,27 @@ jobs:
           export DYLD_LIBRARY_PATH="$LLVM_PREFIX/lib"
           export ERIS_STD_DIR="${{ github.workspace }}/std"
           export ERIS_C_INCLUDE="${{ github.workspace }}/selfhost:$LLVM_PREFIX/include:$(xcrun --show-sdk-path)/usr/include"
-          "./.bootstrap/erisscript-${{ matrix.name }}/bin/eris" build selfhost/cli_main.ers --release --emit-ir > dist/cli_main.ll
-          "$LLVM_PREFIX/bin/clang" -O3 -Wno-override-module -c dist/cli_main.ll -o dist/cli_main.o
-          /usr/bin/clang dist/cli_main.o dist/lib/liberis_rt_self.a -L "$LLVM_PREFIX/lib" -lLLVM-18 -lm -lpthread -Wl,-dead_strip -Wl,-rpath,@executable_path/../lib -o dist/bin/eris
-          rm -f dist/cli_main.ll dist/cli_main.o
+
+          "./.bootstrap/erisscript-macos-x64/bin/eris" build selfhost/cli_main.ers --release --emit-ir > dist/cli_main.ll
+
+          if [ "${{ matrix.cross }}" = "true" ]; then
+            sed -E '/^target (triple|datalayout) =/d' dist/cli_main.ll > dist/cli_main_arm64.ll
+            "$LLVM_PREFIX/bin/clang" --target=arm64-apple-darwin -O3 -Wno-override-module -c dist/cli_main_arm64.ll -o dist/cli_main.o
+            /usr/bin/clang -arch arm64 dist/cli_main.o dist/lib/liberis_rt_self.a \
+              -L "$PWD/.arm64-lib" -lLLVM -lm -lpthread \
+              -Wl,-dead_strip -Wl,-rpath,@executable_path/../lib -o dist/bin/eris
+            rm -f dist/cli_main.ll dist/cli_main_arm64.ll dist/cli_main.o
+          else
+            "$LLVM_PREFIX/bin/clang" -O3 -Wno-override-module -c dist/cli_main.ll -o dist/cli_main.o
+            /usr/bin/clang dist/cli_main.o dist/lib/liberis_rt_self.a \
+              -L "$LLVM_PREFIX/lib" -lLLVM-18 -lm -lpthread \
+              -Wl,-dead_strip -Wl,-rpath,@executable_path/../lib -o dist/bin/eris
+            rm -f dist/cli_main.ll dist/cli_main.o
+          fi
 
       - name: Package All-in-One macOS bundle (self-contained rpath + codesign)
         run: |
+          set -euo pipefail
           LLVM_PREFIX="$(brew --prefix llvm@18)"
           PKG="erisscript-${{ matrix.name }}"
           mkdir -p "$PKG/bin" "$PKG/lib" "$PKG/include/runtime"
@@ -82,56 +158,95 @@ jobs:
 
           cp dist/bin/eris "$PKG/bin/eris"
           chmod +x "$PKG/bin/eris"
-          for lld_bin in "$LLVM_PREFIX/bin/ld.lld" "$LLVM_PREFIX/bin/lld"; do
-            if [ -e "$lld_bin" ]; then
-              cp -L "$lld_bin" "$PKG/bin/$(basename "$lld_bin")"
-              chmod +x "$PKG/bin/$(basename "$lld_bin")"
-            fi
-          done
 
-          # Copy libLLVM and any transitive Homebrew/rpath dylibs into $PKG/lib.
-          if [ -f "$LLVM_PREFIX/lib/libLLVM.dylib" ]; then
-            cp -L "$LLVM_PREFIX/lib/libLLVM.dylib" "$PKG/lib/libLLVM.dylib"
+          if [ "${{ matrix.cross }}" = "true" ]; then
+            for lld_bin in "$ARM64_LLVM_DIR/bin/ld.lld" "$ARM64_LLVM_DIR/bin/lld"; do
+              if [ -e "$lld_bin" ]; then
+                cp -L "$lld_bin" "$PKG/bin/$(basename "$lld_bin")"
+                chmod +x "$PKG/bin/$(basename "$lld_bin")"
+              fi
+            done
+            # Copy arm64 dylibs (preserving aliases without duplicating large files).
+            for f in .arm64-lib/*.dylib; do
+              [ -e "$f" ] || [ -L "$f" ] || continue
+              base="$(basename "$f")"
+              if [ -L "$f" ]; then
+                ln -s "$(readlink "$f")" "$PKG/lib/$base"
+              else
+                cp "$f" "$PKG/lib/$base"
+                chmod +w "$PKG/lib/$base"
+              fi
+            done
+          else
+            for lld_bin in "$LLVM_PREFIX/bin/ld.lld" "$LLVM_PREFIX/bin/lld"; do
+              if [ -e "$lld_bin" ]; then
+                cp -L "$lld_bin" "$PKG/bin/$(basename "$lld_bin")"
+                chmod +x "$PKG/bin/$(basename "$lld_bin")"
+              fi
+            done
+            if [ -f "$LLVM_PREFIX/lib/libLLVM.dylib" ]; then
+              cp -L "$LLVM_PREFIX/lib/libLLVM.dylib" "$PKG/lib/libLLVM.dylib"
+            fi
           fi
-          otool -l "$PKG/bin/eris" | grep -q "@executable_path/../lib" || install_name_tool -add_rpath "@executable_path/../lib" "$PKG/bin/eris" || true
+
+          # Ensure rpath and rewrite Homebrew/placeholder load paths to @rpath/*.
           for target in "$PKG/bin/eris" "$PKG/bin/lld" "$PKG/bin/ld.lld"; do
             [ -f "$target" ] || continue
-            for dep in $(otool -L "$target" | awk '/\/(usr\/local\/opt|opt\/homebrew)\//{print $1}'); do
+            chmod +w "$target"
+            otool -l "$target" | grep -q "@executable_path/../lib" || install_name_tool -add_rpath "@executable_path/../lib" "$target" || true
+            for dep in $(otool -L "$target" | awk 'NR>1 && ($1 ~ /@@HOMEBREW_/ || $1 ~ /^\/(opt\/homebrew|usr\/local\/opt)\//) {print $1}'); do
               base="$(basename "$dep")"
-              if [ -e "$dep" ] && [ ! -e "$PKG/lib/$base" ]; then
+              if [ "${{ matrix.cross }}" = "false" ] && [ -e "$dep" ] && [ ! -e "$PKG/lib/$base" ]; then
                 cp -L "$dep" "$PKG/lib/$base"
               fi
               if [ -e "$PKG/lib/$base" ]; then
-                install_name_tool -change "$dep" "@rpath/$base" "$target" || true
+                install_name_tool -change "$dep" "@rpath/$base" "$target"
               fi
             done
           done
 
-          # Rewrite transitive deps inside copied dylibs and ad-hoc sign everything.
           for dlib in "$PKG/lib/"*.dylib; do
-            [ -f "$dlib" ] || continue
-            for dep in $(otool -L "$dlib" | awk '/\/(usr\/local\/opt|opt\/homebrew)\//{print $1}'); do
+            [ -f "$dlib" ] && [ ! -L "$dlib" ] || continue
+            chmod +w "$dlib"
+            for dep in $(otool -L "$dlib" | awk 'NR>1 && ($1 ~ /@@HOMEBREW_/ || $1 ~ /^\/(opt\/homebrew|usr\/local\/opt)\//) {print $1}'); do
               base="$(basename "$dep")"
-              if [ -e "$dep" ] && [ ! -e "$PKG/lib/$base" ]; then
+              if [ "${{ matrix.cross }}" = "false" ] && [ -e "$dep" ] && [ ! -e "$PKG/lib/$base" ]; then
                 cp -L "$dep" "$PKG/lib/$base"
               fi
               if [ -e "$PKG/lib/$base" ]; then
-                install_name_tool -change "$dep" "@rpath/$base" "$dlib" || true
+                install_name_tool -change "$dep" "@rpath/$base" "$dlib"
               fi
             done
-            codesign --force --sign - "$dlib" || true
+            codesign --force --sign - "$dlib"
           done
           for bin in "$PKG/bin/eris" "$PKG/bin/lld" "$PKG/bin/ld.lld"; do
-            [ -f "$bin" ] && codesign --force --sign - "$bin" || true
+            [ -f "$bin" ] && codesign --force --sign - "$bin"
           done
 
-          # Verify standalone execution with empty DYLD_LIBRARY_PATH.
-          otool -L "$PKG/bin/eris" || true
-          DYLD_LIBRARY_PATH="" "$PKG/bin/eris" --version
-          printf 'console.log("macos_ok");\n' > /tmp/smoke.ers
-          DYLD_LIBRARY_PATH="" ERIS_HOME="$PWD/$PKG" ERIS_RUNTIME="$PWD/$PKG/lib/liberis_rt_self.a" "$PKG/bin/eris" build /tmp/smoke.ers --release -o /tmp/smoke_bin
-          /tmp/smoke_bin
-          rm -f /tmp/smoke.ers /tmp/smoke_bin
+          otool -L "$PKG/bin/eris"
+          if [ "${{ matrix.cross }}" = "true" ]; then
+            echo "=== Verifying cross-compiled arm64 bundle ==="
+            file "$PKG/bin/eris"
+            file "$PKG/lib/libLLVM.dylib"
+            lipo -info "$PKG/lib/liberis_rt_self.a"
+            file "$PKG/bin/eris" | grep -q "arm64"
+            file "$PKG/lib/libLLVM.dylib" | grep -q "arm64"
+            lipo -info "$PKG/lib/liberis_rt_self.a" | grep -q "arm64"
+            for item in "$PKG/bin/eris" "$PKG/bin/lld" "$PKG/bin/ld.lld" "$PKG/lib/"*.dylib; do
+              [ -f "$item" ] && [ ! -L "$item" ] || continue
+              if otool -L "$item" | grep -E '@@HOMEBREW|/opt/homebrew|/usr/local/opt'; then
+                echo "error: unrewritten Homebrew dependency found in $item" >&2
+                exit 1
+              fi
+            done
+            echo "arm64 cross-compile checks passed"
+          else
+            DYLD_LIBRARY_PATH="" "$PKG/bin/eris" --version
+            printf 'console.log("macos_ok");\n' > /tmp/smoke.ers
+            DYLD_LIBRARY_PATH="" ERIS_HOME="$PWD/$PKG" ERIS_RUNTIME="$PWD/$PKG/lib/liberis_rt_self.a" "$PKG/bin/eris" build /tmp/smoke.ers --release -o /tmp/smoke_bin
+            /tmp/smoke_bin
+            rm -f /tmp/smoke.ers /tmp/smoke_bin
+          fi
           tar -czf "${PKG}.tar.gz" "$PKG"
 
       - name: Attach macOS asset to GitHub Release

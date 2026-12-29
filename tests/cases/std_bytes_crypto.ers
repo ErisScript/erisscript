@@ -1,0 +1,28 @@
+import { ByteBuffer, ByteSlice, toHex, fromHex, toBase64, fromBase64 } from "std:bytes";
+import { sha256Hex, hmacSha256Hex, crc32, constantTimeEqual, randomBytes } from "std:crypto";
+
+const buf = ByteBuffer.create();
+buf.writeUtf8("eris").writeU16BE(0x1200).writeU32LE(0x01020304);
+const sl: ByteSlice = buf.asSlice();
+console.log(sl.length());
+console.log(sl.slice(0, 4).toUtf8());
+console.log(sl.readU16BE(4) === 0x1200);
+console.log(sl.readU32LE(6) === 0x01020304);
+
+const raw = fromHex("deadbeef");
+console.log(toHex(raw));
+const b64 = toBase64(fromHex("666f6f626172"));
+console.log(b64);
+console.log(toHex(fromBase64(b64)));
+
+console.log(sha256Hex(""));
+console.log(sha256Hex("abc"));
+console.log(hmacSha256Hex("key", "The quick brown fox jumps over the lazy dog"));
+const h1 = fromHex("01020304");
+const h2 = fromHex("01020304");
+const h3 = fromHex("01020305");
+console.log(constantTimeEqual(h1, h2));
+console.log(constantTimeEqual(h1, h3));
+console.log(crc32(fromHex("313233343536373839")) === 0xcbf43926);
+const rnd = randomBytes(16);
+console.log(rnd.length);

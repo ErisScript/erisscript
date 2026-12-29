@@ -1,0 +1,24 @@
+const empty = "";
+const a = "a";
+const b = "b";
+console.log(empty.length);
+console.log(a + b);
+
+// Cross the 31-byte SSO slot boundary repeatedly.
+let s = "";
+for (let i = 0; i < 40; i++) {
+  s = s + "x";
+}
+console.log(s.length);
+console.log(s.slice(0, 5));
+console.log(s.slice(30, 35));
+
+// Verify repeated short strings remain intact and independent.
+const parts: string[] = [];
+for (let i = 0; i < 64; i++) {
+  parts.push(`k${i}`);
+}
+console.log(parts[0]);
+console.log(parts[31]);
+console.log(parts[63]);
+console.log(parts.length);

@@ -16,6 +16,7 @@ export function readdirSync(path: string): string[] {
   if (entries === null) {
     throw new Error("failed to read directory: " + path);
   }
+  entries.sort();
   return entries;
 }
 
@@ -126,9 +127,9 @@ export function statSync(path: string): FileStat {
     throw new Error("failed to stat: " + path);
   }
   return {
-    size: raw[0],
-    mtimeMs: raw[1],
-    isFile: raw[2] === 1,
-    isDirectory: raw[2] === 2,
+    size: raw[2],
+    mtimeMs: raw[3],
+    isFile: raw[1] !== 0,
+    isDirectory: raw[0] !== 0,
   };
 }

@@ -1,0 +1,23 @@
+class Box<T> {
+  value: T;
+  constructor(v: T) {
+    this.value = v;
+  }
+  get(): T {
+    return this.value;
+  }
+  set(next: T): void {
+    this.value = next;
+  }
+}
+
+const bi = new Box<int>(41);
+bi.set(bi.get() + 1);
+const bb = new Box<bool>(false);
+bb.set(true);
+const bs = new Box<string>("hello");
+bs.set(bs.get() + " world");
+
+console.log(bi.get());
+console.log(bb.get());
+console.log(bs.get());
