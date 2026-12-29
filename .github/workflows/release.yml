@@ -61,11 +61,11 @@ jobs:
           CC="${{ matrix.rt_cc }}" CFLAGS="${{ matrix.rt_cflags }}" \
             bash ./selfhost/runtime/build.sh "dist/lib/liberis_rt_self.a"
 
-      - name: Download ErisScript bootstrap (v0.1.1)
+      - name: Download ErisScript bootstrap (v1.0.0)
         if: matrix.build_compiler
         run: |
           mkdir -p .bootstrap dist/bin
-          curl -fSL "https://github.com/${{ github.repository }}/releases/download/v0.1.1/erisscript-${{ matrix.name }}.tar.gz" -o .bootstrap/eris.tar.gz
+          curl -fSL "https://github.com/${{ github.repository }}/releases/download/v1.0.0/erisscript-${{ matrix.name }}.tar.gz" -o .bootstrap/eris.tar.gz
           tar -xzf .bootstrap/eris.tar.gz -C .bootstrap
           chmod +x ".bootstrap/erisscript-${{ matrix.name }}/bin/eris"
 
@@ -226,12 +226,12 @@ jobs:
           clang --target=${{ matrix.clang_target }} -O2 -Wall -D_CRT_SECURE_NO_WARNINGS -c selfhost\runtime\rt_os.c -o rt_os.obj
           llvm-lib /out:dist\lib\eris_rt_self.lib sync_shim.obj rt_abi.obj rt_os.obj
 
-      - name: Download ErisScript bootstrap (v0.1.1)
+      - name: Download ErisScript bootstrap (v1.0.0)
         if: matrix.build_compiler
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path ".bootstrap" | Out-Null
-          $url = "https://github.com/${{ github.repository }}/releases/download/v0.1.1/erisscript-windows-x64.zip"
+          $url = "https://github.com/${{ github.repository }}/releases/download/v1.0.0/erisscript-windows-x64.zip"
           Invoke-WebRequest -Uri $url -OutFile ".bootstrap\eris.zip"
           Expand-Archive -Path ".bootstrap\eris.zip" -DestinationPath ".bootstrap" -Force
 

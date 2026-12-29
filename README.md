@@ -132,7 +132,7 @@ unsafe {
 
 ErisScript コンパイラとランタイムコアは **完全にセルフホスト化済み** です（`v1.0.0` で Rust 製ブートストラップ `compiler/` を削除し、CI・リリースとも純 ErisScript でビルドします）。
 
-- **ブートストラップ種**: GitHub Releases の `v0.1.1` バイナリ（以降の全リリースは ErisScript 自身でコンパイル）
+- **ブートストラップ種**: GitHub Releases の `v1.0.0` バイナリ（以降の全リリースは ErisScript 自身でコンパイル）
 - **Windows 対応**: `stage1` → `stage2` → `stage3` セルフホスト通過済み。Inno Setup インストーラ `erisscript-windows-x64-setup.exe` を配布（管理者権限不要、`%LOCALAPPDATA%\ErisScript`）
 - **Linux 検証**: `stage1_nr == stage2_nr` ビット完全一致（`sha256: 76773dbf6b695d957a8fef62c48b7578c21fa24e4bf30b5a0a0a0987f6ad59e6`、`5.7M`）、Rust シンボル混入 `0`、回帰テスト `tests/cases/*.ers` **80 / 80** 完全一致
 - **最適化・キャッシュ**: `-O0`〜`-O3`（`--debug` / `--release`）、`-O0` の `LLVMCodeGenLevelNone` 高速化、内容ハッシュ式ビルド `.obj` キャッシュ（`ERIS_NO_CACHE=1` で無効化、`ERIS_BUILD_CACHE` で保存先変更）

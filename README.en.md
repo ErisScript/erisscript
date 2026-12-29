@@ -132,7 +132,7 @@ Measured execution and compile times against Rust, C, and Node.js are in [BENCH.
 
 The ErisScript compiler and core runtime are **fully self-hosted**. As of `v1.0.0`, the Rust bootstrap compiler (`compiler/`) has been removed; both CI and releases build purely with ErisScript.
 
-- **Bootstrap seed**: prebuilt `v0.1.1` binaries on GitHub Releases (all subsequent releases compile with ErisScript itself)
+- **Bootstrap seed**: prebuilt `v1.0.0` binaries on GitHub Releases (all subsequent releases compile with ErisScript itself)
 - **Windows support**: `stage1` → `stage2` → `stage3` self-host verified. Distributed with an Inno Setup installer (`erisscript-windows-x64-setup.exe`, no admin rights required, installs to `%LOCALAPPDATA%\ErisScript`)
 - **Linux verification**: `stage1_nr == stage2_nr` bit-for-bit identical (`sha256: 76773dbf6b695d957a8fef62c48b7578c21fa24e4bf30b5a0a0a0987f6ad59e6`, `5.7M`), `0` Rust symbols, `tests/cases/*.ers` **80 / 80** exact match
 - **Optimization & caching**: `-O0`–`-O3` (`--debug` / `--release`), `LLVMCodeGenLevelNone` fast codegen at `-O0`, and a content-addressed `.obj` build cache (`ERIS_NO_CACHE=1` to disable, `ERIS_BUILD_CACHE` to override path)

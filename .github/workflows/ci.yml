@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
 
 env:
-  ERIS_BOOTSTRAP_TAG: v0.1.1
+  ERIS_BOOTSTRAP_TAG: v1.0.0
 
 jobs:
   linux-x64:
