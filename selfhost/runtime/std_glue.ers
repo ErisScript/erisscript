@@ -25,6 +25,11 @@ import {
   eris_os_time_now_ms_c,
   eris_os_time_sleep_c,
   eris_os_path_canonicalize_c,
+  eris_os_process_argc_c,
+  eris_os_process_argv_c,
+  eris_os_process_spawn_sync_c,
+  eris_os_process_last_exit_c,
+  eris_os_process_last_stderr_c,
   eris_os_free_c,
 } from "c:runtime/rt_os.h";
 import { toCString, fromCString } from "std:c";
@@ -229,7 +234,33 @@ export function rtFsStatRaw(path: string): int[]? {
 }
 
 export function rtProcessArgs(): string[] {
-  return [];
+  const out: string[] = [];
+  let n: int32 = 0;
+  unsafe { n = eris_os_process_argc_c(); }
+  for (let i: int32 = 1; i < n; i++) {
+    unsafe {
+      const p = eris_os_process_argv_c(i);
+      if (p !== null) {
+        out.push(fromCString(p));
+      } else {
+        out.push("");
+      }
+    }
+  }
+  return out;
+}
+
+function packNulStrings(items: string[]): uint8[] {
+  const enc = new TextEncoder();
+  const out: uint8[] = [];
+  for (const s of items) {
+    const b = enc.encode(s);
+    for (let i = 0; i < b.length; i++) {
+      out.push(b[i]);
+    }
+    out.push(0);
+  }
+  return out;
 }
 
 export function rtProcessSpawnSync(
@@ -239,5 +270,39 @@ export function rtProcessSpawnSync(
   envPairs: string[],
   inheritStdio: bool,
 ): string[]? {
-  return null;
+  const cProg = toCString(program);
+  const cCwd = toCString(cwd);
+  const argvPacked = packNulStrings(argv);
+  const envPacked = packNulStrings(envPairs);
+  let exitCode: int32 = -1;
+  let ok = false;
+  let outStr = "";
+  let errStr = "";
+  unsafe {
+    const ap: ptr<uint8> = argvPacked.length > 0 ? &argvPacked[0] : null;
+    const ep: ptr<uint8> = envPacked.length > 0 ? &envPacked[0] : null;
+    const inherit: int32 = inheritStdio ? 1 : 0;
+    const outPtr = eris_os_process_spawn_sync_c(
+      cProg.ptr,
+      ap,
+      argvPacked.length,
+      cCwd.ptr,
+      ep,
+      envPacked.length,
+      inherit,
+    );
+    if (outPtr !== null) {
+      ok = true;
+      outStr = fromCString(outPtr);
+      eris_os_free_c(outPtr);
+      exitCode = eris_os_process_last_exit_c();
+      const errPtr = eris_os_process_last_stderr_c();
+      if (errPtr !== null) {
+        errStr = fromCString(errPtr);
+        eris_os_free_c(errPtr);
+      }
+    }
+  }
+  if (!ok) return null;
+  return [exitCode.toString(), outStr, errStr];
 }
