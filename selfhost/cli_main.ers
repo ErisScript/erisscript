@@ -7,20 +7,20 @@
 //   eris cache <status|prune|clear>
 //   eris --version
 
-import { existsSync, removeSync } from "std:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, removeSync, writeFileSync } from "std:fs";
 import { writeStdout, writeStderr } from "std:io";
 import { platform, tmpDir } from "std:os";
 import { join } from "std:path";
 import { args, env, exit, pid, spawnSync, runSync } from "std:process";
 import { now } from "std:time";
-import { linkModules } from "./module_link.ers";
+import { linkModules, linkModulesWithDeps } from "./module_link.ers";
 import { checkWithOutput } from "./checker.ers";
 import { dumpProgram } from "./mir.ers";
 import { lowerProgramRaw } from "./mir_lower.ers";
 import { markShared, transformProgram } from "./mir_async_lower.ers";
 import { optimizeProgram } from "./mir_rc_opt.ers";
 import { CompileOptions, compileToIr, compileToObject } from "./codegen.ers";
-import { ERIS_VERSION, projectEntry, projectOutput, cmdPkg, cmdCache } from "./pkg.ers";
+import { ERIS_VERSION, erisHome, projectEntry, projectOutput, cmdPkg, cmdCache } from "./pkg.ers";
 
 function usage(): void {
   writeStderr("usage:\n");
@@ -30,6 +30,93 @@ function usage(): void {
   writeStderr("  eris pkg resolve [<dir>]\n");
   writeStderr("  eris cache <status|prune|clear>\n");
   writeStderr("  eris --version\n");
+}
+
+
+function hashStrPair(s: string): string {
+  let h1 = 2166136261;
+  let h2 = 5381;
+  for (const ch of s) {
+    const cp = ch.codePoint();
+    h1 = ((h1 ^ cp) * 16777619) % 4294967296;
+    if (h1 < 0) { h1 += 4294967296; }
+    h2 = ((h2 * 33) + cp) % 4294967296;
+    if (h2 < 0) { h2 += 4294967296; }
+  }
+  return `${s.length}-${h1}-${h2}`;
+}
+
+function buildCacheDir(): string {
+  const custom = env("ERIS_BUILD_CACHE");
+  if (custom !== null && custom.length > 0) {
+    return custom;
+  }
+  return join(erisHome(), "build-cache");
+}
+
+function buildCacheKey(inputPath: string, release: bool, optLevel: int): string {
+  const incRaw = env("ERIS_C_INCLUDE");
+  const inc = incRaw !== null ? incRaw : "";
+  const raw = `${ERIS_VERSION}|${platform()}|${release ? "rel" : "dbg"}|O${optLevel}|${inc}|${inputPath}`;
+  return hashStrPair(raw);
+}
+
+function checkBuildCache(manifestPath: string, cacheObjPath: string): bool {
+  if (!existsSync(manifestPath) || !existsSync(cacheObjPath)) {
+    return false;
+  }
+  try {
+    const text = readFileSync(manifestPath);
+    const lines = text.split("\n");
+    if (lines.length < 2 || lines[0] !== "v1") {
+      return false;
+    }
+    let checked = 0;
+    for (let i = 1; i < lines.length; i++) {
+      const ln = lines[i];
+      if (ln.length === 0) {
+        continue;
+      }
+      const tab = ln.indexOf("\t");
+      if (tab <= 0) {
+        return false;
+      }
+      const wantHash = ln.slice(0, tab);
+      const depPath = ln.slice(tab + 1);
+      if (!existsSync(depPath)) {
+        return false;
+      }
+      const curHash = hashStrPair(readFileSync(depPath));
+      if (curHash !== wantHash) {
+        return false;
+      }
+      checked++;
+    }
+    return checked > 0;
+  } catch (e) {
+    return false;
+  }
+}
+
+function saveBuildCache(cacheDir: string, manifestPath: string, cacheObjPath: string, objPath: string, deps: string[]): void {
+  if (deps.length === 0) {
+    return;
+  }
+  try {
+    if (!existsSync(cacheDir)) {
+      mkdirSync(cacheDir);
+    }
+    let body = "v1\n";
+    for (const depPath of deps) {
+      if (!existsSync(depPath)) {
+        return;
+      }
+      const h = hashStrPair(readFileSync(depPath));
+      body += `${h}\t${depPath}\n`;
+    }
+    copyFileSync(objPath, cacheObjPath);
+    writeFileSync(manifestPath, body);
+  } catch (e) {}
 }
 
 function stripErsExt(path: string): string {
@@ -143,8 +230,23 @@ function runBuild(
   linkDirs: string[],
 ): bool {
   const showTimings = env("ERIS_TIMINGS") === "1";
+  const useCache = !emitIr && !doDumpMir && env("ERIS_NO_CACHE") !== "1";
   const tStart = now();
-  const [program, linkErrs] = linkModules(inputPath);
+  const cDir = buildCacheDir();
+  const cKey = buildCacheKey(inputPath, release, optLevel);
+  const cManifest = join(cDir, `${cKey}.manifest`);
+  const cObj = join(cDir, `${cKey}.obj`);
+  if (useCache && checkBuildCache(cManifest, cObj)) {
+    const tCache = now();
+    const rtLibCached = findRuntimeLib(release, platform() === "win32");
+    const okCached = linkBinary(cObj, rtLibCached, outPath, release, linkLibs, linkDirs);
+    const tDoneCached = now();
+    if (showTimings) {
+      writeStderr(`[eris build] load=0ms check=0ms mir=0ms codegen=0ms cache_check=${tCache - tStart}ms link=${tDoneCached - tCache}ms total=${tDoneCached - tStart}ms (O${optLevel}, cached)\n`);
+    }
+    return okCached;
+  }
+  const [program, linkErrs, depFiles] = linkModulesWithDeps(inputPath);
   const tLinkMods = now();
   if (linkErrs.length > 0 || program === null) {
     for (const e of linkErrs) {
@@ -199,6 +301,9 @@ function runBuild(
   const rtLib = findRuntimeLib(release, platform() === "win32");
   const ok = linkBinary(objPath, rtLib, outPath, release, linkLibs, linkDirs);
   const tLink = now();
+  if (ok && useCache) {
+    saveBuildCache(cDir, cManifest, cObj, objPath, depFiles);
+  }
   try {
     if (existsSync(objPath)) {
       removeSync(objPath);

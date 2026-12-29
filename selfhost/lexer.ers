@@ -351,6 +351,44 @@ function keywordKind(word: string): int {
   return -1;
 }
 
+// Shared punctuator table (lazily initialized once per process).
+let gOpsReady = false;
+let gOpsText: string[] = [];
+let gOpsBytes: uint8[][] = [];
+let gOpsKind: int[] = [];
+
+function ensureOpsTable(): void {
+  if (gOpsReady) {
+    return;
+  }
+  const enc = new TextEncoder();
+  gOpsText = [
+    "...", "===", "!==", ">>>", "**=", "??=",
+    "<<", ">>", "**", "??", "?.", "=>", "==", "!=", "<=", ">=",
+    "++", "--", "+=", "-=", "*=", "/=", "%=", "&&", "||",
+    "&=", "|=", "^=",
+    "(", ")", "{", "}", "[", "]", ";", ",", ".", "?", ":", "=",
+    "<", ">", "+", "-", "*", "/", "%", "!", "~", "&", "|", "^",
+  ];
+  for (const op of gOpsText) {
+    gOpsBytes.push(enc.encode(op));
+  }
+  gOpsKind = [
+    K.Spread, K.StrictEq, K.StrictNotEq, K.UShiftRight,
+    K.StarStarAssign, K.NullishAssign,
+    K.ShiftLeft, K.ShiftRight, K.StarStar, K.Nullish,
+    K.OptionalChain, K.Arrow, K.EqEq, K.NotEq, K.LtEq, K.GtEq,
+    K.PlusPlus, K.MinusMinus, K.PlusAssign, K.MinusAssign,
+    K.StarAssign, K.SlashAssign, K.PercentAssign, K.AndAnd,
+    K.OrOr, K.AmpAssign, K.PipeAssign, K.CaretAssign,
+    K.LParen, K.RParen, K.LBrace, K.RBrace, K.LBracket, K.RBracket,
+    K.Semicolon, K.Comma, K.Dot, K.Question, K.Colon, K.Assign,
+    K.Lt, K.Gt, K.Plus, K.Minus, K.Star, K.Slash, K.Percent,
+    K.Bang, K.Tilde, K.Amp, K.Pipe, K.Caret,
+  ];
+  gOpsReady = true;
+}
+
 class Lexer {
   src: uint8[];
   text: string;
@@ -370,10 +408,6 @@ class Lexer {
   // substitution.
   templateStack: int[] = [];
   braceDepth: int = 0;
-  // Punctuator table, in the Rust original's longest-match order.
-  opsText: string[] = [];
-  opsBytes: uint8[][] = [];
-  opsKind: int[] = [];
 
   constructor(source: string) {
     this.text = source;
@@ -395,30 +429,7 @@ class Lexer {
     this.pos = 0;
     this.line = 1;
     this.col = 1;
-    this.opsText = [
-      "...", "===", "!==", ">>>", "**=", "??=",
-      "<<", ">>", "**", "??", "?.", "=>", "==", "!=", "<=", ">=",
-      "++", "--", "+=", "-=", "*=", "/=", "%=", "&&", "||",
-      "&=", "|=", "^=",
-      "(", ")", "{", "}", "[", "]", ";", ",", ".", "?", ":", "=",
-      "<", ">", "+", "-", "*", "/", "%", "!", "~", "&", "|", "^",
-    ];
-    for (const op of this.opsText) {
-      this.opsBytes.push(enc.encode(op));
-    }
-    this.opsKind = [
-      K.Spread, K.StrictEq, K.StrictNotEq, K.UShiftRight,
-      K.StarStarAssign, K.NullishAssign,
-      K.ShiftLeft, K.ShiftRight, K.StarStar, K.Nullish,
-      K.OptionalChain, K.Arrow, K.EqEq, K.NotEq, K.LtEq, K.GtEq,
-      K.PlusPlus, K.MinusMinus, K.PlusAssign, K.MinusAssign,
-      K.StarAssign, K.SlashAssign, K.PercentAssign, K.AndAnd,
-      K.OrOr, K.AmpAssign, K.PipeAssign, K.CaretAssign,
-      K.LParen, K.RParen, K.LBrace, K.RBrace, K.LBracket, K.RBracket,
-      K.Semicolon, K.Comma, K.Dot, K.Question, K.Colon, K.Assign,
-      K.Lt, K.Gt, K.Plus, K.Minus, K.Star, K.Slash, K.Percent,
-      K.Bang, K.Tilde, K.Amp, K.Pipe, K.Caret,
-    ];
+    ensureOpsTable();
   }
 
   spanFrom(start: int, line: int, col: int): Span {
@@ -824,27 +835,28 @@ class Lexer {
       this.lexTemplate(s, l, c, false, false);
       return;
     }
-    for (let i = 0; i < this.opsBytes.length; i++) {
-      const ob = this.opsBytes[i];
-      if (this.pos + ob.length > this.src.length) {
+    const b0 = this.peek();
+    for (let i = 0; i < gOpsBytes.length; i++) {
+      const ob = gOpsBytes[i];
+      if ((ob[0] + 0) !== b0 || this.pos + ob.length > this.src.length) {
         continue;
       }
       let matched = true;
-      for (let k = 0; k < ob.length; k++) {
+      for (let k = 1; k < ob.length; k++) {
         if (this.src[this.pos + k] !== ob[k]) {
           matched = false;
           break;
         }
       }
       if (matched) {
-        const text = this.opsText[i];
+        const text = gOpsText[i];
         if (text === "{") {
           this.braceDepth++;
         } else if (text === "}") {
           this.braceDepth = this.braceDepth > 0 ? this.braceDepth - 1 : 0;
         }
         this.bumpStr(text);
-        this.emit(this.opsKind[i], "", start, line, col, nb);
+        this.emit(gOpsKind[i], "", start, line, col, nb);
         return;
       }
     }

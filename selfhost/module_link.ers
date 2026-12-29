@@ -864,14 +864,25 @@ class ModuleLoader {
 }
 
 export function linkModules(entryPath: string): [Program?, string[]] {
+  const [prog, errs, _deps] = linkModulesWithDeps(entryPath);
+  return [prog, errs];
+}
+
+export function linkModulesWithDeps(entryPath: string): [Program?, string[], string[]] {
   const loader = new ModuleLoader();
   const entryIdx = loader.load(entryPath, "");
+  const deps: string[] = [];
+  for (const m of loader.mods) {
+    if (m.cName.length === 0 && m.path.length > 0) {
+      deps.push(m.path);
+    }
+  }
   if (entryIdx < 0 || loader.errors.length > 0) {
-    return [null, loader.errors];
+    return [null, loader.errors, deps];
   }
   // If single file with no imports, return directly with no span rebasing
   if (loader.mods.length === 1) {
-    return [loader.mods[0].program, []];
+    return [loader.mods[0].program, [], deps];
   }
 
   let counter = 0;
@@ -938,8 +949,8 @@ export function linkModules(entryPath: string): [Program?, string[]] {
   }
 
   if (loader.errors.length > 0) {
-    return [null, loader.errors];
+    return [null, loader.errors, deps];
   }
   const merged = new Program(mergedBody, loader.mods[entryIdx].program.span, [], []);
-  return [merged, []];
+  return [merged, [], deps];
 }

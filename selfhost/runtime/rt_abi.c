@@ -595,8 +595,16 @@ void eris_str_slice(const uint8_t *ptr, int64_t len, int64_t start, uint8_t has_
 int64_t eris_str_index_of(const uint8_t *s, int64_t slen, const uint8_t *n, int64_t nlen) {
     if (nlen <= 0) return 0;
     if (nlen > slen) return -1;
-    for (int64_t i = 0; i <= slen - nlen; i++) {
-        if (memcmp(s + i, n, (size_t)nlen) == 0) return utf8_byte_to_char(s, i);
+    const uint8_t *p = s;
+    const uint8_t *end = s + (slen - nlen) + 1;
+    uint8_t first = n[0];
+    while (p < end) {
+        const uint8_t *hit = (const uint8_t *)memchr(p, first, (size_t)(end - p));
+        if (!hit) return -1;
+        if (nlen == 1 || memcmp(hit + 1, n + 1, (size_t)(nlen - 1)) == 0) {
+            return utf8_byte_to_char(s, (int64_t)(hit - s));
+        }
+        p = hit + 1;
     }
     return -1;
 }
@@ -764,6 +772,12 @@ void *eris_std_encoding_encode(void *str_obj) {
 
 static int64_t utf8_first_invalid(const uint8_t *s, int64_t len) {
     int64_t i = 0;
+    while (i + 8 <= len) {
+        uint64_t w;
+        memcpy(&w, s + i, 8);
+        if ((w & 0x8080808080808080ULL) != 0) break;
+        i += 8;
+    }
     while (i < len) {
         uint8_t b0 = s[i];
         if (b0 < 0x80) { i++; continue; }

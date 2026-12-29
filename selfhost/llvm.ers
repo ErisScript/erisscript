@@ -143,6 +143,7 @@ import {
   LLVMCreateTargetMachine,
   LLVMDisposeTargetMachine,
   LLVMTargetMachineEmitToFile,
+  LLVMCodeGenLevelNone,
   LLVMCodeGenLevelDefault,
   LLVMCodeGenLevelAggressive,
   LLVMRelocDefault,
@@ -592,7 +593,7 @@ export class Llvm {
       }
       if (errBuf[0] !== null) { LLVMDisposeMessage(errBuf[0]); }
 
-      const level = optLevel <= 2 ? LLVMCodeGenLevelDefault : LLVMCodeGenLevelAggressive;
+      const level = optLevel <= 0 ? LLVMCodeGenLevelNone : (optLevel <= 2 ? LLVMCodeGenLevelDefault : LLVMCodeGenLevelAggressive);
       const reloc = (tripleStr.includes("windows") || tripleStr.includes("darwin"))
         ? LLVMRelocDefault
         : LLVMRelocPIC;
