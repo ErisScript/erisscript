@@ -4,7 +4,7 @@
 
 **JavaScript syntax, compiled to native code.**
 
-Statically typed · AOT compiled · Fully self-hosted (v1.0.0 / zero Rust)
+Statically typed · AOT compiled · Fully self-hosted (v1.0.0 release / v1.0.1 source / zero Rust)
 
 English | [日本語](README.md)
 
@@ -16,11 +16,11 @@ ErisScript (Eris for short) is a statically typed programming language with Java
 
 - No `any` or `unknown`; every type is resolved at compile time
 - No implicit coercion or `undefined`; absence is modeled explicitly with `T?`
-- Direct C header `import` (raw pointer operations restricted to `unsafe {}`)
+- Direct C header `import` (raw pointer operations and C calls restricted to `unsafe {}`)
 - Automatic memory management via reference counting with cycle collection
 - Compiler and core runtime are **fully self-hosted in ErisScript**
 
-Measured on the same machine (Windows 11), fib(38) (0.1442s) beats both C (clang -O2) and Rust (rustc -O). intloop, structs, and hello match C/Rust-class performance, and sieve is ~2.3× faster than Node.js. Compile times hover around 0.2s with ~226 KB release binaries.
+Measured on the same machine (Windows 11), `fib(38)` (`0.1442s`) beats both C (`clang -O2`) and Rust (`rustc -O`). `intloop`, `structs`, and `hello` match C/Rust-class performance, and `sieve` is ~2.3× faster than Node.js. Compile times hover around `0.2s` with ~226 KB release binaries (see [BENCH.md](BENCH.md)).
 
 ```ts
 function square(value: int): int {
@@ -29,27 +29,65 @@ function square(value: int): int {
 console.log(square(12)); // 144
 ```
 
-## Install (v1.0.0)
+## Contents
 
-Download packages for your platform from [GitHub Releases](https://www.google.com/search?q=https%3A%2F%2Fgithub.com%2Fsofia-gros%2Ferisscript%2Freleases%2Ftag%2Fv1.0.0).
+- [Install](#install)
+- [Quick Start & CLI](#quick-start--cli)
+- [Language Specification](#language-specification)
+- [Value Types (`struct`)](#value-types-struct)
+- [Calling C Libraries (C Interop)](#calling-c-libraries-c-interop)
+- [Generics & Parallelism (`async` / `await`)](#generics--parallelism-async--await)
+- [Projects & Packages](#projects--packages)
+- [Documentation Index](#documentation-index)
+- [Roadmap](#roadmap)
+
+## Install
+
+Download packages for your platform from [GitHub Releases](https://github.com/sofia-gros/erisscript/releases/tag/v1.0.0).
 
 - **Windows (x64)**: Run `erisscript-windows-x64-setup.exe` (no admin rights required; installs to `%LOCALAPPDATA%\ErisScript` and updates your user `PATH`)
 - **Linux (x64)** / **macOS (arm64, x64)**: Extract the archive and run `./install.sh`
 - **Android (Termux)**: Runtime + `std` bundles for `arm64` / `x64` / `x86`
 
-### Quick Start
+## Quick Start & CLI
 
 ```bash
 eris --version
+eris check hello.ers                   # type-check only
 eris build hello.ers --release -o hello
 ./hello
+eris run hello.ers --release arg1 arg2 # build and run immediately
 ```
 
-Useful flags & environment variables:
-- `--debug` / `--release` / `-O0`–`-O3` (optimization level)
-- `ERIS_NO_CACHE=1` (disable build `.obj` cache) / `ERIS_BUILD_CACHE` (override cache directory)
-- `ERIS_TIMINGS=1` (print per-phase build timings) / `ERIS_VERIFY_IR=1` (enable LLVM IR verification)
-- `--lang ja` (localize compiler diagnostics to Japanese)
+### Subcommands
+
+| Command | Description |
+| --- | --- |
+| `eris check <file.ers>` | Resolve modules and run static type checking only |
+| `eris build [<file.ers>] [-o <out>]` | Compile to a native binary (uses `eris.toml` in the current directory if omitted) |
+| `eris run <file.ers> [args...]` | Build to a temporary binary, execute it, and delete it afterwards |
+| `eris pkg resolve [<dir>]` | Resolve `eris.toml` dependencies into the shared store and write `eris.lock` |
+| `eris cache <status\|prune\|clear>` | Inspect, prune, or clear the shared cache |
+| `eris --version` (`-V`) | Print the compiler version |
+
+### Common Flags & Environment Variables
+
+| Flag / Env Var | Description |
+| --- | --- |
+| `--debug` / `--release` | Select build mode (debug checks integer overflow with `-O0`; release wraps with `-O3`) |
+| `-O0` / `-O1` / `-O2` / `-O3` | Override optimization level only (does not change overflow semantics) |
+| `--link <lib>` / `-L <dir>` | Link an external C library and add a library search path |
+| `--emit-ir` (or `--ir`) / `--dump-mir` | Print LLVM IR / MIR to stdout |
+| `ERIS_C_INCLUDE` | Extra include directory for `c:` header imports |
+| `ERIS_NO_CACHE=1` | Disable build cache |
+| `ERIS_BUILD_CACHE` | Override build cache directory |
+| `ERIS_HOME` | Override ErisScript home directory (default `~/.eris`) |
+| `ERIS_RUNTIME` | Explicitly specify runtime library (`liberis_rt_self.a` / `eris_rt_self.lib`) |
+| `ERIS_TIMINGS=1` | Print per-phase build timings |
+| `ERIS_VERIFY_IR=1` | Enable LLVM IR verification |
+| `ERIS_LANG=ja` (or `--lang ja`) | Localize compiler diagnostics |
+
+> See [docs/build-and-packages.md](docs/build-and-packages.md) for details on build modes, linking, cross-compiling, and package management.
 
 ## Language Specification
 
@@ -57,7 +95,7 @@ Useful flags & environment variables:
 | --- | --- |
 | Syntax | JavaScript as-is (TS-style `: type` annotations). Optional semicolons (ASI) |
 | Types | Static typing. No `any` / `unknown`. `number` = `float64`, `int` = `int64` |
-| Numbers | `int8`–`int128` / `uint8`–`uint128`, `float32/64`, `char32`. Checked overflow in debug, wrapping in release |
+| Numbers | `int8`–`int128` / `uint8`–`uint128`, `float32` / `float64`, `char32`. Checked overflow in debug, wrapping in release |
 | Null | `null` only (no `undefined`). `T?` with `?.` / `??` / `??=` |
 | Classes | Fields, methods, `static`, inheritance, interfaces (structural), definite assignment |
 | Structs | C-layout value types (inline storage, copy semantics, no refcounting) |
@@ -67,14 +105,193 @@ Useful flags & environment variables:
 | Errors | `throw` / `try-catch` and `T?`. Diagnostics include source line, `^` caret, and fix hints |
 | Memory | Reference counting (immediate free) + cycle collection |
 | Parallelism | `async` / `await` executed across CPU cores |
-| C interop | Direct C header `import`; raw pointer access inside `unsafe {}` only |
+| C interop | Direct C header `import`; raw pointer access and C calls inside `unsafe {}` only |
 
-Standard library: `std:fs`, `std:path`, `std:io`, `std:os`, `std:process`, `std:time`, `std:json`, `std:test`, `std:regex`, `std:channel`, typed `JSON.parse<T>`, and `Math`.
+Standard library: `std:fs`, `std:path`, `std:io`, `std:os`, `std:process`, `std:time`, `std:json`, `std:test`, `std:c`, `std:encoding`, `std:regex` (see [std/README.md](std/README.md)).
 
-## Examples
+## Value Types (`struct`)
+
+A `struct` is a **plain-data value type with C-compatible memory layout**. Unlike classes (heap-allocated and reference-counted), structs are stored inline and copied on assignment, making them ideal for numeric code and C interop.
+
+### 1. Definition, Initialization, Methods & `static`
+
+- Constructed with object literals `{ field: value, ... }` (no `new`)
+- Fields may declare default values and be omitted at construction
+- Inside methods, `this` points to the value's storage, so mutations happen in place
+
+```ts
+struct Vec3 {
+  x: float64;
+  y: float64;
+  z: float64;
+
+  lengthSquared(): float64 {
+    return this.x * this.x + this.y * this.y + this.z * this.z;
+  }
+
+  add(o: Vec3): Vec3 {
+    return { x: this.x + o.x, y: this.y + o.y, z: this.z + o.z };
+  }
+
+  scale(f: float64): void {
+    this.x = this.x * f;
+    this.y = this.y * f;
+    this.z = this.z * f;
+  }
+
+  static zero(): Vec3 {
+    return { x: 0, y: 0, z: 0 };
+  }
+}
+
+struct Rect {
+  origin: Vec3;        // structs can be nested
+  width: int32;
+  height: int32 = 10;  // default value
+}
+
+const a: Vec3 = { x: 1, y: 2, z: 3 };
+const b: Vec3 = { x: 10, y: 20, z: 30 };
+const c = a.add(b);
+console.log(c.lengthSquared()); // 1750
+
+const r: Rect = { origin: Vec3.zero(), width: 4 };
+console.log(r.height); // 10
+```
+
+### 2. Copy Semantics
+
+Assignment copies the value. Mutating one copy leaves the other untouched:
+
+```ts
+let d: Vec3 = { x: 1, y: 1, z: 1 };
+const e = d;
+d.scale(5);
+console.log(d.x); // 5
+console.log(e.x); // 1 (unchanged)
+```
+
+### 3. Arrays (`struct[]`) & Nullable (`struct?`)
+
+- Struct arrays store elements inline using each struct's C-layout size as stride
+- `Vec3?` wraps a value type in tagged nullable form
+
+```ts
+const arr: Vec3[] = [{ x: 1, y: 0, z: 0 }, { x: 0, y: 1, z: 0 }];
+arr[0].scale(3);
+console.log(arr[0].x); // 3
+
+const none: Vec3? = null;
+console.log(none?.x);  // null
+```
+
+Inside `unsafe {}`, you can take the address of a struct with `&v` and read/write fields via `pv.x`.
+
+## Calling C Libraries (C Interop)
+
+Importing with a `c:` specifier instructs the compiler to preprocess the C header (`cc -E -P`), extract `typedef`s, value `struct`s, and `extern` function prototypes, and generate bindings on the fly.
+
+### 1. Calling `libc`
+
+All C calls and raw pointer operations must live inside an `unsafe {}` block.
+
+```ts
+import { strlen, strcmp } from "c:string.h";
+import { getpid } from "c:unistd.h";
+import { printf } from "c:stdio.h";
+
+unsafe {
+  console.log(strlen("hello, libc"));       // 11
+  console.log(strcmp("abc", "abd") < 0);    // true
+  console.log(getpid() > 0);                // true
+  // Variadic C functions work with C's default promotions
+  printf("n=%d s=%s f=%.1f\n", 42, "eris", 2.5);
+}
+```
+
+### 2. Raw Pointers, Allocation & Struct Returns
+
+`ptr<T>` supports pointer arithmetic, indexing, dereferencing (`*p`), and address-of (`&v`) on local structs. C structs returned by value (such as `div_t`) are unpacked across the ABI boundary:
+
+```ts
+import { malloc, free, div } from "c:stdlib.h";
+
+struct Vec2 { x: int32; y: int32; }
+
+unsafe {
+  const buf = malloc(16);
+  const p: ptr<int32> = buf;
+  p[0] = 111;
+  p[1] = 222;
+  const q = p + 1;
+  console.log(*q); // 222
+  *q = 5;
+  console.log(p[1]); // 5
+  free(buf);
+
+  const d = div(17, 5);
+  console.log(d.quot); // 3
+  console.log(d.rem);  // 2
+
+  const v: Vec2 = { x: 3, y: 4 };
+  const pv = &v;
+  pv.y = 40;
+  console.log(v.y); // 40
+}
+```
+
+### 3. String Lifetime Rules & `std:c`
+
+- **Scoped conversion (call duration only)**: Passing an ErisScript `string` directly to a `cstr` parameter creates a NUL-terminated copy valid only for that call; C code must not retain the pointer.
+- **Owned conversion (beyond one call)**: Use `toCString()` from `std:c` and release the buffer exactly once with `.free()`.
+
+```ts
+import { toCString, fromCString, cstrLength } from "std:c";
+
+const cs = toCString("owned c string");
+console.log(cstrLength(cs.ptr));
+unsafe {
+  console.log(fromCString(cs.ptr));
+}
+cs.free();
+console.log(cs.ptr === null); // true
+```
+
+### 4. Linking External C Libraries (e.g. SDL2)
+
+Set `ERIS_C_INCLUDE` when headers live outside standard include paths, and pass `--link <lib>` (with `-L <dir>` if needed) to link:
+
+```ts
+import { SDL_Init, SDL_CreateWindow, SDL_DestroyWindow, SDL_Quit, SDL_INIT_VIDEO } from "c:SDL.h";
+
+unsafe {
+  if (SDL_Init(SDL_INIT_VIDEO) !== 0) {
+    throw new Error("SDL_Init failed");
+  }
+  const win = SDL_CreateWindow("eris sdl demo", 100, 100, 320, 240, 0);
+  if (win === null) {
+    throw new Error("SDL_CreateWindow failed");
+  }
+  SDL_DestroyWindow(win);
+  SDL_Quit();
+}
+```
+
+```bash
+eris run examples/sdl_window.ers --link SDL2
+# On a headless machine:
+SDL_VIDEODRIVER=dummy eris run examples/sdl_window.ers --link SDL2
+```
+
+### 5. Calling ErisScript from C (Example)
+
+`examples/export/` contains `mathlib.ers` and `main.c` illustrating how `export function` symbols cross back into C: scalars pass directly, `string` parameters arrive as `const char*`, and `string` return values are `malloc`'d `char*` buffers freed by the caller with `free()`.
+
+## Generics & Parallelism (`async` / `await`)
 
 ### Classes & Generics
-```js
+
+```ts
 class Stack<T> {
   items: T[] = [];
   push(item: T): void { this.items.push(item); }
@@ -89,10 +306,9 @@ console.log(s.pop() ?? -1); // 10
 console.log(s.pop() ?? -1); // -1
 ```
 
-### Value Types (`struct`) & Parallelism (`async`)
-```js
-struct Vec3 { x: float64; y: float64; z: float64; }
+### Parallelism (`async` / `await`)
 
+```ts
 async function totalOf(n: int): int {
   let sum = 0;
   for (let i = 0; i < n; i++) { sum += i; }
@@ -103,24 +319,32 @@ const parts = await Promise.all([totalOf(100000), totalOf(200000)]);
 console.log(parts[0] + parts[1]);
 ```
 
-### C Library Interop (SDL)
-```js
-import { SDL_Init, SDL_CreateWindow, SDL_DestroyWindow, SDL_Quit, SDL_INIT_VIDEO } from "c:SDL.h";
+## Projects & Packages
 
-unsafe {
-  SDL_Init(SDL_INIT_VIDEO);
-  const win = SDL_CreateWindow("hello", 100, 100, 640, 480, 0);
-  // ...
-  SDL_DestroyWindow(win);
-  SDL_Quit();
-}
+Place an `eris.toml` manifest in your project directory. Run `eris pkg resolve` to fetch dependencies into `~/.eris/store/<name>/<version>/`, then run `eris build` with no file argument to build the entry point:
+
+```toml
+[package]
+name = "app-a"
+version = "0.1.0"
+main = "src/main.ers"
+
+[dependencies]
+greeter = { version = "0.1.0", path = "../greeter" }
 ```
 
-## Benchmarks
+A runnable demo lives in `examples/pkg-demo/`.
 
-See [BENCH.md](./BENCH.md) for execution time, compile time, and binary size comparisons against Rust, C, Node.js, and Python.
+## Documentation Index
 
-## Roadmap (Post-v1.0.0)
+| Document | Contents |
+| --- | --- |
+| [BENCH.md](BENCH.md) / [BENCH_ja.md](BENCH_ja.md) | Benchmark comparisons against C, Rust, Node.js, and Python |
+| [std/README.md](std/README.md) / [std/README_ja.md](std/README_ja.md) | Standard library (`std:*`), built-in globals, and internal native bindings |
+| [docs/build-and-packages.md](docs/build-and-packages.md) / [docs/build-and-packages_ja.md](docs/build-and-packages_ja.md) | Build modes, linking, cross-compiling, packages, and caching |
+| `examples/` | Runnable samples (`libc_demo.ers`, `sdl_window.ers`, `export/`, `pkg-demo/`) |
+
+## Roadmap
 
 - **Phase 1: WebAssembly** — browser-targeted wasm compilation and browser-API runtime (no WASI)
 - **Phase 2: JSX syntax** — zero-VDOM chained builder desugaring (produces the exact same AST as hand-written method chains for both browser UI and `wgpu-native` GUIs)

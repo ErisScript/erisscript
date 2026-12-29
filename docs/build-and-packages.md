@@ -1,45 +1,40 @@
-# Building ErisScript programs (Phase 10)
+# Building ErisScript Programs & Packages
 
-## Build modes
+English | [日本語](build-and-packages_ja.md)
 
-`eris build` compiles in **debug mode** by default and in
-**release mode** with `--release`:
+## Build Modes
 
-| | debug (default) | release (`--release`) |
-|---|---|---|
-| Integer overflow / shift overflow | **checked** — panics at runtime | **wrapping** (two's complement), per the language's Rust-style overflow rule |
-| Division by zero | panics | panics (in both modes) |
+`eris build` compiles in **debug mode** by default and in **release mode** with `--release`:
+
+| Behavior | debug (default) | release (`--release`) |
+| --- | --- | --- |
+| Integer / shift overflow | **checked** — panics at runtime | **wrapping** (two's complement) |
+| Division by zero | panics | panics (both modes) |
 | `int` MIN / -1 | panics | wraps (`/` gives MIN, `%` gives 0) |
-| Shift amounts | checked — panic if >= bit width | masked to the bit width |
-| LLVM optimization | none (`-O0` pipeline) | `default<O3>` pass pipeline |
+| Shift amounts | checked — panics if `>=` bit width | masked to bit width |
+| LLVM optimization | `-O0` pipeline | `default<O3>` pipeline |
 
-`-O0` … `-O3` (attached, as in `-O2`, or as a separate argument)
-override **only the optimization level**; they never change the
-arithmetic semantics. `--debug` selects debug mode explicitly; the
-last of `--release` / `--debug` wins. `eris run` accepts the same
-flags.
+`-O0`–`-O3` override **only the optimization level** and never change arithmetic overflow semantics. `--debug` selects debug mode explicitly (the last of `--release` / `--debug` wins). `eris run` accepts the same flags.
 
-## Linking: no C compiler required
+## Linking
 
-`eris build` links with **LLVM's `ld.lld`** (found via `ERIS_LLD`,
-the LLVM 18 installation, or `PATH`). Only `eris` + LLVM are
-needed — no `gcc`/`cc` in the loop, including for programs that
-import libc or SDL through the Phase 9 C interop. The ELF link
-passes the C runtime startup files (`Scrt1.o`/`crti.o`/`crtn.o`),
-the dynamic linker path, and the system library directories
-directly to `ld.lld`, plus `libgcc_s` (the Rust runtime's unwind
-symbols resolve from the file itself, not `-lgcc_s`, whose
-unversioned symlink only ships with gcc).
+### Self-hosted CLI (Windows)
 
-Fallbacks: if `ld.lld` cannot be found or the link fails, `eris`
-prints a note and retries with `cc`. `ERIS_LINKER=cc` (or
-`--linker cc`) forces the `cc` route; `--linker lld` makes an lld
-failure fatal instead of falling back.
+On Windows, the bundled installer ships `bin/lld-link.exe`, `lib/winlibs/eris_win_entry.obj`, and MinGW-w64 import libraries (`libucrt.a`, `libkernel32.a`, `libuser32.a`, `libadvapi32.a`, `libshell32.a`, `libws2_32.a`, `libbcrypt.a`), so no external C toolchain or MSVC installation is required for standalone builds. If the bundled linker is absent, it falls back to `clang`.
+
+### Linux / macOS
+
+On Unix-like platforms, `eris build` invokes `cc` (or `ld.lld` when available in the toolchain) with `-lm -lpthread -ldl`.
+
+External C libraries imported via `c:` headers are linked explicitly with `--link <lib>` and optional `-L <dir>` search paths:
+
+```bash
+eris build examples/sdl_window.ers --release --link SDL2 -o sdl_window
+```
 
 ## Cross-compiling
 
-`eris build --target <triple>` emits an **object file** for the
-target instead of a linked binary:
+Passing `--target <triple>` (when targeting a foreign platform) emits an **object file** instead of a linked binary because linking requires that platform's SDK and C runtime files:
 
 ```sh
 eris build --target x86_64-pc-windows-msvc app.ers -o app.obj   # COFF
@@ -47,65 +42,33 @@ eris build --target aarch64-apple-darwin   app.ers -o app.o     # Mach-O
 eris build --target aarch64-unknown-linux-gnu app.ers -o app.o  # ELF
 ```
 
-The boundary: **linking** for a foreign target needs that
-platform's SDK (Windows SDK import libraries, a macOS sysroot,
-the target's C runtime files). Eris does not bundle those, so
-foreign links stop at the object file with a note on stderr.
-`eris run` rejects `--target`.
+## Packages & Shared Store
 
-## Packages: the shared store (SPEC section 9)
-
-One machine-wide Eris home (`$ERIS_HOME`, default `~/.eris`)
-serves every project:
+One machine-wide Eris home (`$ERIS_HOME`, default `~/.eris`) serves every project:
 
 ```text
-~/.eris/store/<name>/<version>/   dependency sources — ONE copy
-                                  per (name, version), machine-wide
-~/.eris/cache/<key>/              whole-program build cache
+~/.eris/store/<name>/<version>/   dependency sources (one copy per name+version)
+~/.eris/build-cache/              compiled object cache (overridden via ERIS_BUILD_CACHE)
 ```
 
-A project is a directory with an `eris.toml`:
+A project is a directory containing an `eris.toml`:
 
 ```toml
 [package]
 name = "app-a"
 version = "0.1.0"
-eris = "0.1"                   # optional; the ErisScript version
-                               # this package was made for (see the
-                               # compatibility notice below)
-main = "src/main.ers"          # optional; lib.ers / src/lib.ers /
-                               # main.ers / src/main.ers are probed
+eris = "1.0"                   # optional; compiler compatibility notice
+main = "src/main.ers"          # optional; probes lib.ers / src/lib.ers / main.ers / src/main.ers
 
 [dependencies]
 greeter = { version = "0.1.0", path = "../greeter" }
 widget  = { version = "1.2.0", git = "https://example.com/widget.git", rev = "v1.2.0" }
 ```
 
-- `import { greet } from "greeter"` resolves to the store copy.
-  Projects never hold copies of their dependencies.
-- A package may declare the ErisScript version it was made for
-  with `eris = "0.1"` in its `[package]` table (version
-  definitions live only in `eris.toml` — there is no separate
-  version file). At resolve time, if a dependency's declared
-  version differs from the compiler's in major.minor, a notice
-  is printed — e.g. `notice: package "widget" was made for
-  ErisScript 0.2, you have 0.1 — check compatibility`. It is a
-  notice only: resolution and builds always proceed. Packages
-  that declare nothing stay silent, and patch-level differences
-  do not trigger the notice.
-- `eris pkg resolve` populates the store (a `path` source is
-  copied once and refreshed only when its contents change; a
-  `git` source is cloned once) and writes `eris.lock`.
-- A bare `eris build` inside a project builds its entry point to
-  `<project>/<package name>`, resolving dependencies first.
-- The build cache is keyed by a content hash of the compiler
-  version, the build mode, all project sources, and the store
-  copies of the dependencies — the same program is compiled once
-  and reused across projects. The cache is capped
-  (`ERIS_CACHE_MAX_BYTES`, default 512 MiB) and evicts
-  least-recently-used entries automatically after each store;
-  `eris cache status | prune | clear` inspects and manages it.
+- `import { greet } from "greeter"` resolves to the shared store copy — projects never duplicate dependency sources.
+- `eris pkg resolve` populates the store (`path` dependencies refresh when contents change; `git` dependencies clone once) and writes `eris.lock`.
+- Running bare `eris build` inside a project directory resolves dependencies and builds the entry point to `<project>/<package name>`.
+- `eris cache status | prune | clear` inspects and manages the cache (capped via `ERIS_CACHE_MAX_MB` / `ERIS_CACHE_MAX_BYTES`).
+- Set `ERIS_NO_CACHE=1` to bypass the build cache (for example, when measuring cold compile times).
 
-A runnable demonstration lives in `examples/pkg-demo/` (two apps
-sharing one `greeter` package); `scripts/verify_pkg.sh` proves
-the sharing end to end.
+A runnable demonstration lives in `examples/pkg-demo/` (two apps sharing one `greeter` package); `scripts/verify_pkg.sh` verifies sharing end to end.

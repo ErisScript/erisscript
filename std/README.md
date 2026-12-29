@@ -1,223 +1,161 @@
-# std — the ErisScript standard library
+# `std` — The ErisScript Standard Library
 
-Bundled modules, imported with `std:` specifiers:
+English | [日本語](README_ja.md)
+
+Bundled modules are imported with `std:` specifiers (bare module names, never paths):
 
 ```ts
 import { readFileSync } from "std:fs";
 ```
 
-The compiler finds this directory the same way it finds the
-runtime library: `$ERIS_STD_DIR`, then `std/` next to the `eris`
-executable, then the repository layout relative to the
-executable, then `./std`. Module names are bare identifiers
-(`std:fs`), never paths.
+The compiler locates this directory in the following order:
+1. `$ERIS_STD_DIR`
+2. `std/` next to the `eris` executable
+3. Repository layout relative to the executable
+4. `./std`
+
+## Module Index
+
+| Module | Summary |
+| --- | --- |
+| `std:fs` | Synchronous UTF-8 file system operations |
+| `std:path` | POSIX path string helpers (pure ErisScript) |
+| `std:io` | Standard input/output basics |
+| `std:os` | Platform, architecture, home/tmp dirs, CPU count |
+| `std:process` | CLI arguments, environment variables, cwd, exit, pid |
+| `std:time` | Epoch milliseconds, sleep, UTC calendar parts, ISO 8601 |
+| `std:json` | Typed JSON parsing/stringification and validation |
+| `std:test` | Minimal in-program test helper |
+| `std:c` | C string boundary helpers (`CString`, `toCString`, `fromCString`) |
+| `std:encoding` | Strict UTF-8 `TextEncoder` / `TextDecoder` |
+| `std:regex` | Regular expressions (no flags, no look-around/backreferences) |
+| `std:channel` | Channels for `async` task communication |
 
 ## Modules
 
-### std:fs — synchronous file system (text-first)
+### `std:fs` — Synchronous File System (Text-first)
 
-`readFileSync(path): string`, `writeFileSync(path, text)`,
-`appendFileSync(path, text)`, `existsSync(path): bool`,
-`mkdirSync(path)` (creates parents, succeeds if present),
-`readdirSync(path): string[]` (names only, sorted),
-`statSync(path): FileStat` (`{ size, mtimeMs, isFile,
-isDirectory }`), `removeSync(path)` (files), `removeDirSync(path)`
-(empty directories), `copyFileSync(from, to)`,
-`renameSync(from, to)`.
+- `readFileSync(path): string`
+- `writeFileSync(path, text)`
+- `appendFileSync(path, text)`
+- `existsSync(path): bool`
+- `mkdirSync(path)` (creates parents; succeeds if already present)
+- `readdirSync(path): string[]` (entry names only, sorted)
+- `statSync(path): FileStat` (`{ size, mtimeMs, isFile, isDirectory }`)
+- `removeSync(path)` (files)
+- `removeDirSync(path)` (empty directories)
+- `copyFileSync(from, to)`
+- `renameSync(from, to)`
 
-Files are UTF-8 text; reading a file that is not valid UTF-8
-throws. Every failure throws a catchable `Error` whose message
-names the path and the OS error, e.g.
-`failed to read file '/x/y.txt': No such file or directory (os error 2)`.
+Files are UTF-8 text; reading invalid UTF-8 throws. All failures throw a catchable `Error` naming the path and OS error, e.g. `failed to read file '/x/y.txt': No such file or directory (os error 2)`.
 
-### std:path — POSIX path strings (pure ErisScript)
+### `std:path` — POSIX Path Strings (Pure ErisScript)
 
-`separator` (`"/"`), `isAbsolute`, `join(...parts)`, `normalize`,
-`basename`, `dirname`, `extname`. POSIX semantics on every
-platform in this version: `/` is the separator and `.` / `..`
-resolve lexically (no symlink awareness).
+`separator` (`"/"`), `isAbsolute`, `join(...parts)`, `normalize`, `basename`, `dirname`, `extname`.
 
-### std:io — stdin/stdout basics
+Uses POSIX semantics on every platform in this version: `/` is the separator and `.` / `..` resolve lexically (no symlink awareness).
 
-`readLineSync(): string?` (next line without its terminator,
-`null` at end of input), `readStdinSync(): string`,
-`writeStdout(text)`, `writeStderr(text)` (raw text, no newline
-added).
+### `std:io` — Stdin / Stdout Basics
 
-### std:os
+- `readLineSync(): string?` (next line without terminator; `null` at EOF)
+- `readStdinSync(): string`
+- `writeStdout(text)` / `writeStderr(text)` (raw text, no trailing newline)
 
-`platform(): string` (`"linux"` / `"darwin"` / `"win32"`),
-`arch(): string` (`"x64"` / `"arm64"`), `homeDir(): string?`,
-`tmpDir(): string`, `cpuCount(): int`.
+### `std:os`
 
-### std:process
+- `platform(): string` (`"linux"` / `"darwin"` / `"win32"`)
+- `arch(): string` (`"x64"` / `"arm64"`)
+- `homeDir(): string?`
+- `tmpDir(): string`
+- `cpuCount(): int`
 
-`args: string[]` (arguments after the program name —
-`eris run app.ers a b` gives `["a", "b"]`), `env(name): string?`,
-`envOr(name, fallback)`, `cwd(): string`, `exit(code)`,
-`pid(): int`.
+### `std:process`
 
-### std:time
+- `args: string[]` (arguments after the program name — `eris run app.ers a b` gives `["a", "b"]`)
+- `env(name): string?` / `envOr(name, fallback)`
+- `cwd(): string`
+- `exit(code)`
+- `pid(): int`
 
-`now(): int` (Unix epoch milliseconds), `sleep(ms)`,
-`parts(ms): TimeParts` and `partsNow()` (UTC calendar fields:
-`year, month, day, hour, minute, second, millis, weekday` with
-weekday 0 = Sunday), `toIsoString(ms)` (ISO 8601 UTC). UTC only —
-no time zones in this version.
+### `std:time`
 
-### std:json
+- `now(): int` (Unix epoch milliseconds)
+- `sleep(ms)`
+- `parts(ms): TimeParts` / `partsNow()` (UTC calendar fields: `year`, `month`, `day`, `hour`, `minute`, `second`, `millis`, `weekday` where `0` = Sunday)
+- `toIsoString(ms)` (ISO 8601 UTC)
 
-`isValidJson(text): bool` (never throws), plus the typed wrappers
-`parse<T>(text)` / `stringify<T>(value)` — the same operations as
-the globals `JSON.parse<T>` / `JSON.stringify`.
+UTC only — no time zones in this version.
 
-### std:test
+### `std:json`
 
-A tiny test helper usable from any program. `test(name, fn)` runs
-immediately and reports failures as they happen;
-`assertEqual` (compares with `!==` — value equality for
-primitives, identity for objects/arrays), `assertTrue`,
-`assertThrows`, and `finish(): int`, which prints a summary and
-returns the failure count.
+- `isValidJson(text): bool` (never throws)
+- `parse<T>(text)` / `stringify<T>(value)` — typed wrappers matching the globals `JSON.parse<T>` and `JSON.stringify`
 
-### std:c — C boundary helpers (Phase 9)
+### `std:test`
 
-`toCString(s): CString` (an owned, NUL-terminated copy of a
-string, as a value type with a `ptr: cstr` field and a `free()`
-method), `fromCString(p: cstr): string` (copies a C string into
-an ErisScript string; never takes ownership), and
-`cstrLength(p: cstr): int`. The lifetime rules are at the top of
-`std/c.ers`: a `string` passed directly to a C call is converted
-scoped to that call, while a `CString` from `toCString` is owned
-by its holder and freed exactly once with `.free()`.
+Minimal test helper usable from any program:
+- `test(name, fn)` — runs immediately and reports failures as they happen
+- `assertEqual` — compares with `!==` (value equality for primitives, identity for objects/arrays)
+- `assertTrue` / `assertThrows`
+- `finish(): int` — prints a summary and returns the failure count
 
-### std:encoding — UTF-8 byte codec (Phase 11)
+### `std:c` — C Boundary Helpers
 
-`TextEncoder.encode(text): uint8[]` (the string's UTF-8 bytes;
-index the result to read individual bytes) and
-`TextDecoder.decode(bytes): string`. Decode always validates:
-invalid UTF-8 throws a catchable `Error` naming the first invalid
-byte index (the JS `{ fatal: true }` behavior, made
-unconditional). UTF-8 only — no labels or options in this
-version.
+- `toCString(s): CString` — returns an owned, NUL-terminated copy (`ptr: cstr` field + `.free()` method)
+- `fromCString(p: cstr): string` — copies a NUL-terminated C string into an ErisScript `string` (never takes ownership)
+- `cstrLength(p: cstr): int` — byte length of a NUL-terminated C string
 
-### std:regex
+**Lifetime rules** (also documented at the top of `std/c.ers`):
+- Passing an ErisScript `string` directly to a C call converts it **scoped to that call** — C code must not retain the pointer.
+- A `CString` from `toCString()` is owned by its holder and must be freed **exactly once** via `.free()`.
 
-`RegExp` class with `test`, `match` (first match or `null`),
-`captures` (`(string?)[]`: whole match first, then groups,
-`null` for non-participating groups, empty array for no match),
-`replace` (all matches; `$1` / `$name` expansion in the
-replacement), `split`; plus the one-shot `testRegex(pattern,
-text)`. Backed by the Rust `regex` crate: patterns use Rust regex
-syntax (no look-around, no backreferences), there are no flags,
-matching is case-sensitive and `.` does not match a newline. An
-invalid pattern throws a catchable `Error`.
+### `std:encoding` — UTF-8 Byte Codec
 
-## Core globals completed in Phase 7
+- `TextEncoder.encode(text): uint8[]` — returns UTF-8 bytes
+- `TextDecoder.decode(bytes): string` — always validates UTF-8 (unconditional `{ fatal: true }` behavior); invalid UTF-8 throws a catchable `Error` naming the first invalid byte index
 
-- `Math`: `floor, ceil, round, trunc, abs, sign, sqrt, pow, exp,
-  log, log2, log10, sin, cos, tan, asin, acos, atan, atan2, sinh,
-  cosh, tanh, cbrt, hypot, max, min, random`, and the constants
-  `PI` / `E`. Everything returns `number`, as in JS; `round`,
-  `sign`, `max` / `min` keep the JS edge semantics (half rounds
-  toward +∞, `Math.max()` arguments fold pairwise so `NaN`
-  propagates).
-- `JSON.parse<T>(text)` / `JSON.stringify(value)`: typed
-  conversion for records, interfaces, arrays, tuples, primitives
-  (including `char` as a one-character string), `Map` with string
-  keys (integer/char/bool keys are stringified on write), `Set`
-  (as a JSON array), nullable values, and discriminated unions
-  (stringify only). Class instances cannot be produced by
-  `parse` (their constructors are not run) — parse into an
-  interface with the same fields. Malformed input and shape
-  mismatches throw an `Error` carrying line/column position,
-  e.g. `JSON type mismatch at line 1, column 10: expected string,
-  found number`, `JSON object at line 1, column 1 is missing
-  required field 'qty'`.
-- `parseInt(text): int?` / `parseFloat(text): number?`: JS prefix
-  parsing (leading whitespace, sign, `0x` hex for `parseInt`,
-  `Infinity` for `parseFloat`), `null` when there is no numeric
-  prefix. `parseInt` saturates to the `int64` range on overflow
-  (JS would return a float approximation).
-- `atomic<T>(fn: () => T): T`: runs `fn` as one indivisible unit
-  (SPEC §7.2). Single operations on shared (cross-task) variables
-  are already indivisible on their own; `atomic` extends that to a
-  whole check-then-act sequence: while the callback runs, its
-  shared-variable operations cannot interleave with another
-  `atomic` region or with a single shared operation from another
-  task. The callback must be synchronous (an `async` callback is a
-  compile error — it would return before its body ran). Regions
-  nest freely (reentrant, never self-deadlocking), the callback's
-  return value is the call's value, and a throw inside the
-  callback still releases the region as the exception unwinds.
+UTF-8 only — no labels or options in this version.
 
-## String / char additions in Phase 11 (gap A-1 / A-3)
+### `std:regex`
 
-- `string.codePointAt(index): int?`: the Unicode code point at a
-  code-point index (the index units every string operation here
-  uses — not JS's UTF-16 code units); `null` when out of range.
-- `String.fromCodePoint(cp): string`: a one-character string for
-  a code point (an `int`, or a `char32`). Throws a catchable
-  `Error` for an invalid code point (negative, above U+10FFFF,
-  or a UTF-16 surrogate — a lone surrogate cannot be represented
-  in an always-valid-UTF-8 string, where JS would produce one).
-- `char32.codePoint(): int`: the character's code point value
-  (the language has no casts; this is the typed bridge, with
-  `String.fromCodePoint` as its reverse).
-- `char32.isAlphabetic(): bool` / `char32.isAlphanumeric(): bool`:
-  exactly Rust's `char::is_alphabetic` / `char::is_alphanumeric`,
-  answered from generated Unicode range tables in the runtime
-  (`runtime/src/unicode_tables.rs`, generated by
-  `runtime/gen_unicode_tables.rs`; the exhaustive differential
-  check is `scripts/verify_unicode.sh`). These are the predicates
-  identifier lexing uses.
+- `RegExp` class: `test`, `match` (first match or `null`), `captures` (`(string?)[]`: whole match first, then groups; `null` for non-participating groups, empty array for no match), `replace` (all matches; `$1` / `$name` expansion), `split`
+- `testRegex(pattern, text)` — one-shot match
 
-Known deviations in this version:
+No look-around, no backreferences, no flags; matching is case-sensitive and `.` does not match a newline. Invalid patterns throw a catchable `Error`.
 
-- JSON object key order in `stringify` output follows the
-  runtime Map's deterministic hash order, not insertion order
-  (the same order `for-of` over a `Map` yields). Programs must
-  not depend on key order; the M2 verifier compares parsed
-  values, not text.
-- 128-bit integers cross JSON as floats (exact only up to 2^53,
-  the same cliff JS has).
-- `std:time` decomposes in UTC only.
+## Core Globals
 
-## The internal native-binding mechanism
+- **`Math`**: `floor`, `ceil`, `round`, `trunc`, `abs`, `sign`, `sqrt`, `pow`, `exp`, `log`, `log2`, `log10`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `sinh`, `cosh`, `tanh`, `cbrt`, `hypot`, `max`, `min`, `random`, and constants `PI` / `E`. Returns `number` with JS edge semantics (half rounds toward `+∞`, `NaN` propagates in `max` / `min`).
+- **`JSON.parse<T>(text)` / `JSON.stringify(value)`**: typed conversion for records, interfaces, arrays, tuples, primitives (including `char` as a one-character string), `Map` with string keys (integer/char/bool keys stringified on write), `Set` (as a JSON array), nullable values, and discriminated unions (stringify only). Class instances cannot be constructed by `parse` (constructors are not run) — parse into an interface with the same fields. Malformed input and shape mismatches throw an `Error` with line/column info.
+- **`parseInt(text): int?` / `parseFloat(text): number?`**: JS prefix parsing (`0x` hex for `parseInt`, `Infinity` for `parseFloat`), returning `null` when no numeric prefix is found. `parseInt` saturates to the `int64` range on overflow.
+- **`atomic<T>(fn: () => T): T`**: executes `fn` as one indivisible unit for check-then-act sequences on shared variables across tasks. The callback must be synchronous (an `async` callback is a compile error). Regions are reentrant (never self-deadlocking), and throwing inside still releases the region on unwind.
 
-Most of std is written in ErisScript (all of std:path, most of
-std:time / std:test / std:process). Where a module needs the OS,
-its source declares bodyless functions:
+## String & `char32` Helpers
+
+- `string.codePointAt(index): int?` — Unicode code point at a **code-point index** (not UTF-16 code units); `null` when out of range
+- `String.fromCodePoint(cp): string` — one-character string from `int` or `char32`; throws on negative, `> U+10FFFF`, or UTF-16 surrogates
+- `char32.codePoint(): int` — typed bridge from `char32` to `int`
+- `char32.isAlphabetic(): bool` / `char32.isAlphanumeric(): bool` — Unicode range table predicates used by identifier lexing (`runtime/src/unicode_tables.rs`, verified by `scripts/verify_unicode.sh`)
+
+## Known Deviations
+
+- `JSON.stringify` emits object keys in deterministic hash order rather than insertion order (matching `for-of` over `Map`). Do not rely on key order.
+- 128-bit integers cross JSON as floats (exact only up to `2^53`).
+- `std:time` decomposes timestamps in UTC only.
+
+## Internal Native-Binding Mechanism
+
+Most of `std` is written in ErisScript (`std:path`, most of `std:time` / `std:test` / `std:process`). Where a module needs OS access, it declares bodyless functions:
 
 ```ts
 declare function _statRaw(path: string): int[];
 ```
 
-This is **not** a user-facing feature, and it is fenced off three
-ways:
+This is **not** a user-facing feature and is gated in three ways:
+1. The checker rejects `declare function` unless its merged name starts with `std$` (the prefix assigned by the CLI module linker to bundled `std` modules).
+2. Declarations must be fully annotated, non-generic, without rest/default parameters, and use only native-safe types.
+3. Codegen binds each declaration via an explicit `(module, declared name)` table (`native_symbol`); missing entries are compile errors.
 
-1. The parser accepts `declare function` anywhere, but the
-   checker rejects it unless the declaration's merged name starts
-   with `std$` — the prefix the CLI module linker assigns to
-   bundled std modules (`std$fs$readFileSync`). User code that
-   writes `declare function` gets an error.
-2. Declarations must be fully annotated, non-generic, without
-   rest/default parameters, and use only "native-safe" types
-   (scalars, strings, arrays/maps/sets/records of those, nullable
-   heap values) — the checker enforces this.
-3. Codegen binds each declaration to a runtime symbol through an
-   explicit table keyed by (module, declared name) in
-   `eris-codegen` (`native_symbol`). A declaration with no table
-   entry is a compile error; nothing is guessed from the name.
+On the runtime side, `eris_std_*` functions follow the standard ownership rules (borrowed heap parameters, owned `+1` return values released by the caller) and report errors via `eris_throw`.
 
-The runtime side is a set of `eris_std_*` functions in the
-runtime crate. They follow the established ownership conventions
-(parameters are borrowed heap objects; produced values are owned
-+1 references the caller releases), and every failure is raised
-as a catchable ErisScript `Error` via `eris_throw` — no Rust
-panic crosses into user code.
-
-`JSON.parse` / `JSON.stringify` do not use this mechanism: they
-are compiler builtins (like `console.log`) whose conversion code
-is generated per target type, walking a runtime DOM
-(`eris_json_*` in the runtime crate).
+`JSON.parse` / `JSON.stringify` do not use this mechanism; they are compiler builtins (like `console.log`) generated per target type over the runtime DOM (`eris_json_*`).

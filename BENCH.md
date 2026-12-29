@@ -1,12 +1,13 @@
 # Benchmarks
 
-Self-hosted ErisScript (`eris build --release`, `ERIS_NO_CACHE=1` for compile time, median of 5 runs / 10 for `hello`, Windows 11, measured 2026-12-29).
+English | [日本語](BENCH_ja.md)
 
+Measured with self-hosted ErisScript (`eris build --release`, `ERIS_NO_CACHE=1` for compile time, median of 5 runs / 10 runs for `hello`, Windows 11, 2026-12-29).
 
-## Execution time (s, lower is better)
+## Execution Time (s, lower is better)
 
 | Benchmark | ErisScript v1.0.1 | v1.0.0 | C (`clang -O2`) | Rust (`rustc -O`) | Node.js | Python |
-|---|---:|---:|---:|---:|---:|---:|
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | fib(38) | **0.1442** | 0.9328 | 0.1501 | 0.1575 | 0.9343 | 8.9130 |
 | sieve 10⁷ | **0.2175** | 0.8352 | 0.0676 | 0.0661 | 0.5048 | 3.8872 |
 | intloop 10⁸ | **0.4150** | 0.5057 | 0.4105 | 0.4112 | 1.9269 | 24.1628 |
@@ -14,10 +15,10 @@ Self-hosted ErisScript (`eris build --release`, `ERIS_NO_CACHE=1` for compile ti
 | structs | **0.0149** | 0.0264 | 0.0125 | 0.0145 | 0.4244 | 2.6578 |
 | hello | **0.0100** | 0.0251 | 0.0090 | 0.0100 | 0.3988 | 0.3805 |
 
-## v1.0.1
+## Compile Time & Binary Size — v1.0.1
 
-| Benchmark | Compile (s) | v1.0.0 Compile (s) | Size (bytes) | Output |
-|---|---:|---:|---:|---|
+| Benchmark | Compile (s) | v1.0.0 Compile (s) | Size (bytes) | Expected Output |
+| --- | ---: | ---: | ---: | --- |
 | fib(38) | 0.182 | 1.493 | 226,304 | `39088169` |
 | sieve 10⁷ | 0.211 | 0.356 | 227,328 | `664579` |
 | intloop 10⁸ | 0.201 | 0.431 | 226,304 | `681967468` |
@@ -25,10 +26,10 @@ Self-hosted ErisScript (`eris build --release`, `ERIS_NO_CACHE=1` for compile ti
 | structs | 0.194 | 0.416 | 227,840 | `8750060` |
 | hello | 0.185 | 0.360 | 226,304 | `hello` |
 
-## v1.0.0
+## Compile Time, Run Time & Binary Size — v1.0.0
 
-| Benchmark | Compile (s) | Run (s) | Size (bytes) | Output |
-|---|---:|---:|---:|---|
+| Benchmark | Compile (s) | Run (s) | Size (bytes) | Expected Output |
+| --- | ---: | ---: | ---: | --- |
 | fib(38) | 1.493 | 0.9328 | 223,744 | `39088169` |
 | sieve 10⁷ | 0.356 | 0.8352 | 223,744 | `664579` |
 | intloop 10⁸ | 0.431 | 0.5057 | 222,720 | `681967468` |
@@ -36,7 +37,16 @@ Self-hosted ErisScript (`eris build --release`, `ERIS_NO_CACHE=1` for compile ti
 | structs | 0.416 | 0.0264 | 223,744 | `8750060` |
 | hello | 0.360 | 0.0251 | 222,720 | `hello` |
 
-## Self-host compiler build (`selfhost/cli_main.ers`, `-O0`, Windows 11)
+## Self-host Compiler Build (`selfhost/cli_main.ers`, `-O0`, Windows 11)
 
 - Cold build: `180.4s` → `128.6s`
 - Cache hit: **`0.400s`**
+
+## Running the Benchmarks Locally
+
+Source files for each language live in `bench/` (`*.ers`, `*.c`, `*.rs`, `*.js`, `*.py`). To compile and run an ErisScript benchmark without cache:
+
+```bash
+ERIS_NO_CACHE=1 eris build bench/fib.ers --release -o /tmp/fib
+/tmp/fib
+```
