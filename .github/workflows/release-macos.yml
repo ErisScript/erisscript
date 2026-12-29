@@ -90,7 +90,7 @@ jobs:
           if [ -f "$LLVM_PREFIX/lib/libLLVM.dylib" ]; then
             cp -L "$LLVM_PREFIX/lib/libLLVM.dylib" "$PKG/lib/libLLVM.dylib"
           fi
-          install_name_tool -add_rpath "@executable_path/../lib" "$PKG/bin/eris" || true
+          otool -l "$PKG/bin/eris" | grep -q "@executable_path/../lib" || install_name_tool -add_rpath "@executable_path/../lib" "$PKG/bin/eris" || true
           for target in "$PKG/bin/eris" "$PKG/bin/lld" "$PKG/bin/ld.lld"; do
             [ -f "$target" ] || continue
             for dep in $(otool -L "$target" | awk '/\/(usr\/local\/opt|opt\/homebrew)\//{print $1}'); do
@@ -126,7 +126,7 @@ jobs:
           otool -L "$PKG/bin/eris" || true
           DYLD_LIBRARY_PATH="" "$PKG/bin/eris" --version
           printf 'console.log("macos_ok");\n' > /tmp/smoke.ers
-          DYLD_LIBRARY_PATH="" ERIS_HOME="$PWD/$PKG" "$PKG/bin/eris" build /tmp/smoke.ers --release -o /tmp/smoke_bin
+          DYLD_LIBRARY_PATH="" ERIS_HOME="$PWD/$PKG" ERIS_RUNTIME="$PWD/$PKG/lib/liberis_rt_self.a" "$PKG/bin/eris" build /tmp/smoke.ers --release -o /tmp/smoke_bin
           /tmp/smoke_bin
           rm -f /tmp/smoke.ers /tmp/smoke_bin
           tar -czf "${PKG}.tar.gz" "$PKG"
