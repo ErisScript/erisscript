@@ -117,7 +117,7 @@ unsafe {
 
 ## ベンチマーク
 
-他言語（Rust / C / Node.js / Python）との実行速度・コンパイル時間・バイナリサイズ比較は [BENCH.md](https://www.google.com/search?q=BENCH.md) を参照してください。
+他言語（Rust / C / Node.js / Python）との実行速度・コンパイル時間・バイナリサイズ比較は [BENCH.md](./BENCH.md) を参照してください。
 
 ## ロードマップ（v1.0.0 以降）
 

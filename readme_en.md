@@ -116,7 +116,7 @@ unsafe {
 
 ## Benchmarks
 
-See [BENCH.md](https://www.google.com/search?q=BENCH.md) for execution time, compile time, and binary size comparisons against Rust, C, Node.js, and Python.
+See [BENCH.md](./BENCH.md) for execution time, compile time, and binary size comparisons against Rust, C, Node.js, and Python.
 
 ## Roadmap (Post-v1.0.0)
 
