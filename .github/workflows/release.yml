@@ -46,7 +46,7 @@ jobs:
         if: startsWith(matrix.os, 'ubuntu')
         run: |
           sudo apt-get update
-          if ! apt-cache show llvm-18 >/dev/null 2>&1; then
+          if ! apt-cache policy llvm-18 | grep -qE 'Candidate:\s+[^(\s]'; then
             sudo apt-get install -y wget lsb-release software-properties-common gnupg
             wget -qO /tmp/llvm.sh https://apt.llvm.org/llvm.sh
             chmod +x /tmp/llvm.sh
