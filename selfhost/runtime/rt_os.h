@@ -25,6 +25,17 @@ char *eris_os_io_read_all_c(void);
 int64_t eris_os_time_now_ms_c(void);
 void eris_os_time_sleep_c(int64_t ms);
 char *eris_os_path_canonicalize_c(const char *path);
+int32_t eris_os_process_argc_c(void);
+const char *eris_os_process_argv_c(int32_t i);
+char *eris_os_process_spawn_sync_c(
+    const char *prog,
+    const uint8_t *argv_packed, int64_t argv_len,
+    const char *cwd,
+    const uint8_t *env_packed, int64_t env_len,
+    int32_t inherit_stdio
+);
+int32_t eris_os_process_last_exit_c(void);
+char *eris_os_process_last_stderr_c(void);
 void eris_os_free_c(void *p);
 
 #endif
