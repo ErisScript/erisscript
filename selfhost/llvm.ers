@@ -437,6 +437,15 @@ export class Llvm {
       }
     }
   }
+  addReturnAttr(fn: ptr<void>, attrName: string): void {
+    unsafe {
+      const kind = LLVMGetEnumAttributeKindForName(attrName, attrName.length);
+      if (kind !== 0) {
+        const attr = LLVMCreateEnumAttribute(this.ctx, kind, 0);
+        LLVMAddAttributeAtIndex(fn, 0, attr); // LLVMAttributeReturnIndex = 0
+      }
+    }
+  }
 
   // ---- Basic blocks & positioning ----
   appendBB(fn: ptr<void>, name: string): ptr<void> {

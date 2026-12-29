@@ -257,18 +257,21 @@ function linkWasmBinary(objPath: string, wasmRtLib: string, outWasm: string, rel
   try {
     const resWasmLd = spawnSync(isWin ? "wasm-ld.exe" : "wasm-ld", wasmLdArgs);
     if (resWasmLd.status === 0) {
+      tryRunWasmOpt(outWasm, release, isWin);
       return true;
     }
   } catch (e) {}
   try {
     const resLld = spawnSync(lldName, lldArgs);
     if (resLld.status === 0) {
+      tryRunWasmOpt(outWasm, release, isWin);
       return true;
     }
   } catch (e) {}
   try {
     const resLld18 = spawnSync(isWin ? "lld-18.exe" : "lld-18", lldArgs);
     if (resLld18.status === 0) {
+      tryRunWasmOpt(outWasm, release, isWin);
       return true;
     }
     writeStderr(`wasm link failed:\n${resLld18.stdout}${resLld18.stderr}\n`);
@@ -277,6 +280,15 @@ function linkWasmBinary(objPath: string, wasmRtLib: string, outWasm: string, rel
     writeStderr("wasm link failed: could not find lld / wasm-ld / lld-18\n");
     return false;
   }
+}
+
+function tryRunWasmOpt(outWasm: string, release: bool, isWin: bool): void {
+  if (!release) {
+    return;
+  }
+  try {
+    spawnSync(isWin ? "wasm-opt.exe" : "wasm-opt", ["-Oz", outWasm, "-o", outWasm]);
+  } catch (e) {}
 }
 
 function findBundledWinRoot(rtLib: string): string {

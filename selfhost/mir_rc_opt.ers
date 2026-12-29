@@ -44,8 +44,9 @@ import { env } from "std:process";
 import {
   MirProgram, MirBody, MirStmt, MirOp, MirStmtKind, MirTermKind,
   MirCallArg, MirPlaceRoot, MirPlaceStep, OP, MSK, MTK, CAK, AEK,
-  PRoot, PStep, PRK, LOK, opRawLoad, opRawLoadGlobal,
+  PRoot, PStep, PRK, LOK, MMK, BP, opNew, opRawLoad, opRawLoadGlobal, stmtRelease,
 } from "./mir.ers";
+import { TK } from "./parser.ers";
 import { TY } from "./checker.ers";
 import { isHeapOwning } from "./mir_types.ers";
 
@@ -887,17 +888,547 @@ function ruleEnabled(rule: string): bool {
   return v.includes(rule);
 }
 
+function isSafeScalarInitBody(program: MirProgram, body: MirBody, depth: int): bool {
+  if (body.isAsync || depth > 8) {
+    return false;
+  }
+  for (const blk of body.blocks) {
+    for (const st of blk.stmts) {
+      const sk = st.kind;
+      if (sk.kind === MSK.Retain || sk.kind === MSK.Release || sk.kind === MSK.StoreLocal || sk.kind === MSK.DeclareLocal || sk.kind === MSK.GuardObj || sk.kind === MSK.Unguard) {
+        continue;
+      }
+      if (sk.kind === MSK.Assign || sk.kind === MSK.Op) {
+        const op = sk.op;
+        if (op === null) { continue; }
+        if (op.kind === OP.Splice) {
+          if (op.num < 0 || op.num >= program.bodies.length || !isSafeScalarInitBody(program, program.bodies[op.num], depth + 1)) {
+            return false;
+          }
+          continue;
+        }
+        const ok =
+          op.kind === OP.ConstInt ||
+          op.kind === OP.ConstFloat ||
+          op.kind === OP.ConstBool ||
+          op.kind === OP.Zero ||
+          op.kind === OP.Copy ||
+          op.kind === OP.RawLoad ||
+          op.kind === OP.StoreNamedField ||
+          op.kind === OP.Binary ||
+          op.kind === OP.Unary ||
+          op.kind === OP.Convert;
+        if (!ok) { return false; }
+      } else {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+function optimizeStackEscapes(program: MirProgram): int {
+  const simpleClasses = new Set<string>();
+  let simpleCount = 0;
+  const scalarNames = new Set<string>([
+    "int", "int8", "int16", "int32", "int64",
+    "uint8", "uint16", "uint32", "uint64",
+    "float", "float32", "float64", "number", "bool", "char32",
+  ]);
+  for (const c of program.classes) {
+    if (c.typeParams.length !== 0 || c.isValue || c.extendsTy !== null) {
+      continue;
+    }
+    if (c.ctorInit >= 0 && !isSafeScalarInitBody(program, program.bodies[c.ctorInit], 0)) {
+      continue;
+    }
+    let ok = true;
+    for (const m of c.members) {
+      if (m.kind === MMK.Method && !m.isStatic) {
+        ok = false;
+        break;
+      } else if (m.kind === MMK.Field && !m.isStatic) {
+        const fty = m.ty;
+        if (fty === null || fty.kind !== TK.Named || !scalarNames.has(fty.name)) {
+          ok = false;
+          break;
+        }
+        if (m.init >= 0 && !isSafeScalarInitBody(program, program.bodies[m.init], 0)) {
+          ok = false;
+          break;
+        }
+      }
+    }
+    if (ok) {
+      simpleClasses.add(c.name);
+      simpleCount += 1;
+    }
+  }
+  if (simpleCount === 0) {
+    return 0;
+  }
+  let escapedRemoved = 0;
+  for (const body of program.bodies) {
+    if (body.blocks.length === 0 || body.isAsync) {
+      continue;
+    }
+    const analysis = analyze(body);
+    const removals: [int, int][] = [];
+    for (let bi = 0; bi < body.blocks.length; bi++) {
+      const blk = body.blocks[bi];
+      for (let si = 0; si < blk.stmts.length; si++) {
+        const sk = blk.stmts[si].kind;
+        if (sk.kind !== MSK.Assign) {
+          continue;
+        }
+        const op = sk.op;
+        if (op === null || op.kind !== OP.New || op.args.length !== 0 || !simpleClasses.has(op.s1)) {
+          continue;
+        }
+        const rootDst = sk.dst;
+        const rootDefs = analysis.defs.get(rootDst);
+        if (rootDefs === null || rootDefs.length !== 1) {
+          continue;
+        }
+        const tracked = new Set<int>();
+        const queue: int[] = [rootDst];
+        tracked.add(rootDst);
+        let qi = 0;
+        let safe = true;
+        const relSites: [int, int][] = [];
+        while (qi < queue.length && safe) {
+          const cur = queue[qi++];
+          const uses = usesOf(analysis, cur);
+          for (const u of uses) {
+            if (u.stmt < 0) {
+              safe = false;
+              break;
+            }
+            const ust = body.blocks[u.block].stmts[u.stmt].kind;
+            if (ust.kind === MSK.Release || ust.kind === MSK.Retain) {
+              if (ust.local === cur) {
+                relSites.push([u.block, u.stmt]);
+              }
+            } else if (ust.kind === MSK.DeclareLocal || ust.kind === MSK.GuardObj || ust.kind === MSK.Unguard) {
+              continue;
+            } else if (ust.kind === MSK.StoreLocal && ust.src === cur) {
+              const target = ust.local;
+              if (u.block !== bi || target < 0 || target >= body.locals.length || body.locals[target].kind !== LOK.Slot) {
+                safe = false;
+                break;
+              }
+              if (!tracked.has(target)) {
+                // Ensure target has no other StoreLocal or Assign definitions anywhere.
+                const tDefs = analysis.defs.get(target);
+                if (tDefs !== null && tDefs.length > 0) {
+                  safe = false;
+                  break;
+                }
+                const tUses = usesOf(analysis, target);
+                let stores = 0;
+                for (const tu of tUses) {
+                  if (tu.stmt >= 0 && body.blocks[tu.block].stmts[tu.stmt].kind.kind === MSK.StoreLocal && body.blocks[tu.block].stmts[tu.stmt].kind.local === target) {
+                    stores += 1;
+                  }
+                }
+                if (stores !== 1) {
+                  safe = false;
+                  break;
+                }
+                tracked.add(target);
+                queue.push(target);
+              }
+            } else if (ust.kind === MSK.StoreLocal && ust.local === cur) {
+              // The single StoreLocal into `cur` (already validated when added).
+              if (u.block !== bi) {
+                safe = false;
+                break;
+              }
+            } else if (ust.kind === MSK.Assign) {
+              const uop = ust.op;
+              if (uop === null) {
+                safe = false;
+                break;
+              }
+              if ((uop.kind === OP.RawLoad || uop.kind === OP.Copy) && uop.a === cur) {
+                const nextId = ust.dst;
+                const nDefs = analysis.defs.get(nextId);
+                if (u.block !== bi || nDefs === null || nDefs.length !== 1) {
+                  safe = false;
+                  break;
+                }
+                if (!tracked.has(nextId)) {
+                  tracked.add(nextId);
+                  queue.push(nextId);
+                }
+              } else {
+                const mp = uop.prop;
+                if (
+                  (uop.kind === OP.LoadNamedField && uop.a === cur) ||
+                  (uop.kind === OP.MemberGet && uop.a === cur && mp !== null && mp.kind === PRK.Named)
+                ) {
+                  continue;
+                } else {
+                  safe = false;
+                  break;
+                }
+              }
+            } else if (ust.kind === MSK.Op) {
+              const uop = ust.op;
+              if (uop !== null && uop.a === cur) {
+                const mp2 = uop.prop;
+                if (
+                  uop.kind === OP.LoadNamedField ||
+                  uop.kind === OP.StoreNamedField ||
+                  (uop.kind === OP.MemberGet && mp2 !== null && mp2.kind === PRK.Named)
+                ) {
+                  continue;
+                }
+              }
+              safe = false;
+              break;
+            } else {
+              safe = false;
+              break;
+            }
+          }
+        }
+        if (safe) {
+          const stackOp = opNew(op.s1, op.typeArgs, op.args);
+          stackOp.flag = true;
+          sk.op = stackOp;
+          for (const rs of relSites) {
+            removals.push(rs);
+          }
+          escapedRemoved += 1;
+        }
+      }
+    }
+    applyRemovals(body, removals);
+  }
+  return escapedRemoved;
+}
+
+function bodyHasSetjmp(body: MirBody): bool {
+  for (const blk of body.blocks) {
+    if (blk.term.kind.kind === MTK.Setjmp) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function optimizeBorrowedParams(program: MirProgram): int {
+  const ineligible = new Set<int>();
+  for (let fi = 0; fi < program.fnDecls.length; fi++) {
+    const d = program.fnDecls[fi];
+    if (d.isMethod || d.isAsync || d.isNative || d.typeParams.length > 0 || d.body === null) {
+      ineligible.add(fi);
+    }
+  }
+  // Mark any function whose address is taken as ineligible.
+  for (const body of program.bodies) {
+    for (const blk of body.blocks) {
+      for (const st of blk.stmts) {
+        const op = st.kind.op;
+        if (op !== null && op.kind === OP.FnValue) {
+          for (let fi = 0; fi < program.fnDecls.length; fi++) {
+            if (program.fnDecls[fi].span.start === op.num) {
+              ineligible.add(fi);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Build candidate borrowed parameter keys: "fi:pi" -> local id pi in callee body.
+  const candSet = new Set<string>();
+  let candCount = 0;
+  const candByFn = new Map<int, int[]>();
+  for (let fi = 0; fi < program.fnDecls.length; fi++) {
+    if (ineligible.has(fi)) {
+      continue;
+    }
+    const d = program.fnDecls[fi];
+    const bIdx = d.body;
+    if (bIdx === null) {
+      continue;
+    }
+    const body = program.bodies[bIdx];
+    if (body.blocks.length === 0 || body.isAsync || body.prefix !== BP.None || body.captureCount !== 0) {
+      continue;
+    }
+    const analysis = analyze(body);
+    const borrowed: int[] = [];
+    for (let pi = 0; pi < body.paramCount && pi < body.locals.length; pi++) {
+      const loc = body.locals[pi];
+      if (loc.kind !== LOK.Slot || !isHeapOwning(loc.ty)) {
+        continue;
+      }
+      const defs = analysis.defs.get(pi);
+      if (defs !== null && defs.length > 0) {
+        continue;
+      }
+      const uses = usesOf(analysis, pi);
+      let ok = true;
+      for (const u of uses) {
+        if (u.kind !== UK.Borrow && u.kind !== UK.Release) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) {
+        borrowed.push(pi);
+      }
+    }
+    if (borrowed.length > 0) {
+      candByFn.set(fi, borrowed);
+      for (const pi of borrowed) {
+        candSet.add(`${fi}:${pi}`);
+        candCount += 1;
+      }
+    }
+  }
+  if (candCount === 0) {
+    return 0;
+  }
+
+  // Verify every call site of each candidate can soundly borrow the argument.
+  const callerAnalyses = new Map<int, Analysis>();
+  for (let bi = 0; bi < program.bodies.length; bi++) {
+    const body = program.bodies[bi];
+    if (body.blocks.length === 0) {
+      continue;
+    }
+    const hasTry = bodyHasSetjmp(body);
+    let analysis: Analysis? = null;
+    for (let blki = 0; blki < body.blocks.length; blki++) {
+      const blk = body.blocks[blki];
+      for (let si = 0; si < blk.stmts.length; si++) {
+        const sk = blk.stmts[si].kind;
+        if (sk.kind !== MSK.Assign && sk.kind !== MSK.Op) {
+          continue;
+        }
+        const op = sk.op;
+        if (op === null || op.kind !== OP.CallPlain) {
+          continue;
+        }
+        const fi = op.num;
+        const plist = candByFn.get(fi);
+        if (plist === null) {
+          continue;
+        }
+        if (analysis === null) {
+          analysis = analyze(body);
+          callerAnalyses.set(bi, analysis);
+        }
+        const aObj = analysis;
+        if (aObj === null) {
+          continue;
+        }
+        const pArr: int[] = plist;
+        for (let pii = 0; pii < pArr.length; pii++) {
+          const pi = pArr[pii];
+          const key = `${fi}:${pi}`;
+          if (!candSet.has(key)) {
+            continue;
+          }
+          if (pi >= op.args.length || op.args[pi].kind !== CAK.Value) {
+            candSet.delete(key);
+            continue;
+          }
+          const t = op.args[pi].local;
+          let dupArg = false;
+          for (let ai = 0; ai < op.args.length; ai++) {
+            if (ai !== pi && op.args[ai].local === t) {
+              dupArg = true;
+              break;
+            }
+          }
+          if (dupArg) {
+            candSet.delete(key);
+            continue;
+          }
+          let copySafe = false;
+          const tDefs = aObj.defs.get(t);
+          const tUses = usesOf(aObj, t);
+          if (tDefs !== null && tDefs.length === 1 && tUses.length === 1 && tDefs[0].block === blki && tDefs[0].stmt < si) {
+            const defSt = blk.stmts[tDefs[0].stmt].kind;
+            const defOp = defSt.op;
+            if (defOp !== null && (defOp.kind === OP.RawLoad || defOp.kind === OP.RawLoadGlobal)) {
+              candSet.delete(key);
+              continue;
+            }
+            if (defOp !== null && defOp.kind === OP.Copy) {
+              const x = defOp.a;
+              if (x >= 0 && x < body.locals.length && body.locals[x].kind === LOK.Slot) {
+                let winOk = true;
+                for (let k = tDefs[0].stmt + 1; k < si; k++) {
+                  const mk = blk.stmts[k].kind;
+                  if ((mk.kind === MSK.StoreLocal && mk.local === x) || (mk.kind === MSK.Release && mk.local === x)) {
+                    winOk = false;
+                    break;
+                  }
+                  const mop = mk.op;
+                  if (mop !== null && mop.kind === OP.UpdateLocal && mop.a === x) {
+                    winOk = false;
+                    break;
+                  }
+                  if (mop !== null && mop.kind === OP.StrAppendLocal && mop.a === x) {
+                    winOk = false;
+                    break;
+                  }
+                }
+                copySafe = winOk;
+              }
+            }
+          }
+          if (!copySafe && hasTry) {
+            candSet.delete(key);
+          }
+        }
+      }
+    }
+  }
+  let eliminated = 0;
+  // 1. Remove Release statements of borrowed params inside callees.
+  for (let fi = 0; fi < program.fnDecls.length; fi++) {
+    const plist = candByFn.get(fi);
+    if (plist === null) {
+      continue;
+    }
+    const kept = new Set<int>();
+    let keptCount = 0;
+    const pArr: int[] = plist;
+    for (let pii = 0; pii < pArr.length; pii++) {
+      const pi = pArr[pii];
+      if (candSet.has(`${fi}:${pi}`)) {
+        kept.add(pi);
+        keptCount += 1;
+      }
+    }
+    if (keptCount === 0) {
+      continue;
+    }
+    const bIdx = program.fnDecls[fi].body;
+    if (bIdx === null) {
+      continue;
+    }
+    const body = program.bodies[bIdx];
+    for (let pii = 0; pii < pArr.length; pii++) {
+      const pi = pArr[pii];
+      if (kept.has(pi)) {
+        body.borrowedParams.push(pi);
+      }
+    }
+    const removals: [int, int][] = [];
+    for (let blki = 0; blki < body.blocks.length; blki++) {
+      const blk = body.blocks[blki];
+      for (let si = 0; si < blk.stmts.length; si++) {
+        const sk = blk.stmts[si].kind;
+        if (sk.kind === MSK.Release && kept.has(sk.local)) {
+          removals.push([blki, si]);
+          eliminated += 1;
+        }
+      }
+    }
+    applyRemovals(body, removals);
+  }
+
+  // 2. Transform callers: Copy -> RawLoad when safe, else insert Release after CallPlain.
+  for (let bi = 0; bi < program.bodies.length; bi++) {
+    const analysis = callerAnalyses.get(bi);
+    if (analysis === null) {
+      continue;
+    }
+    const body = program.bodies[bi];
+    for (let blki = 0; blki < body.blocks.length; blki++) {
+      const blk = body.blocks[blki];
+      const nextStmts: MirStmt[] = [];
+      for (let si = 0; si < blk.stmts.length; si++) {
+        const st = blk.stmts[si];
+        nextStmts.push(st);
+        const sk = st.kind;
+        if (sk.kind !== MSK.Assign && sk.kind !== MSK.Op) {
+          continue;
+        }
+        const op = sk.op;
+        if (op === null || op.kind !== OP.CallPlain) {
+          continue;
+        }
+        const fi = op.num;
+        const plist = candByFn.get(fi);
+        if (plist === null) {
+          continue;
+        }
+        const pArr: int[] = plist;
+        for (let pii = 0; pii < pArr.length; pii++) {
+          const pi = pArr[pii];
+          if (!candSet.has(`${fi}:${pi}`)) {
+            continue;
+          }
+          const t = op.args[pi].local;
+          let didElide = false;
+          const tDefs = analysis.defs.get(t);
+          const tUses = usesOf(analysis, t);
+          if (tDefs !== null && tDefs.length === 1 && tUses.length === 1 && tDefs[0].block === blki && tDefs[0].stmt < si) {
+            const defKind = blk.stmts[tDefs[0].stmt].kind;
+            const defOp = defKind.op;
+            if (defOp !== null && defOp.kind === OP.Copy) {
+              const x = defOp.a;
+              if (x >= 0 && x < body.locals.length && body.locals[x].kind === LOK.Slot) {
+                let winOk = true;
+                for (let k = tDefs[0].stmt + 1; k < si; k++) {
+                  const mk = blk.stmts[k].kind;
+                  if ((mk.kind === MSK.StoreLocal && mk.local === x) || (mk.kind === MSK.Release && mk.local === x)) {
+                    winOk = false;
+                    break;
+                  }
+                  const mop = mk.op;
+                  if (mop !== null && (mop.kind === OP.UpdateLocal || mop.kind === OP.StrAppendLocal) && mop.a === x) {
+                    winOk = false;
+                    break;
+                  }
+                }
+                if (winOk) {
+                  defKind.op = opRawLoad(x);
+                  didElide = true;
+                  eliminated += 1;
+                }
+              }
+            }
+          }
+          if (!didElide) {
+            nextStmts.push(new MirStmt(st.span, stmtRelease(t)));
+          }
+        }
+      }
+      blk.stmts = nextStmts;
+    }
+  }
+  return eliminated;
+}
+
 // Run the elision pass over every body in the program.
 export function optimizeProgram(program: MirProgram): void {
-  // Debug/ablation switch: ERIS_RC_OPT=off|A|B|C|AB|AC|BC
+  // Debug/ablation switch: ERIS_RC_OPT=off|A|B|C|D|E|...
   // restricts which rules run (default: all). Used to bisect
   // mis-elisions; the language suite runs with all rules on.
   const ruleA = ruleEnabled("A");
   const ruleB = ruleEnabled("B");
   const ruleC = ruleEnabled("C");
+  const ruleD = ruleEnabled("D");
+  const ruleE = ruleEnabled("E");
   for (const body of program.bodies) {
     if (body.blocks.length > 0) {
       optimizeBodyWith(body, ruleA, ruleB, ruleC);
     }
+  }
+  if (ruleD) {
+    optimizeBorrowedParams(program);
+  }
+  if (ruleE) {
+    optimizeStackEscapes(program);
   }
 }

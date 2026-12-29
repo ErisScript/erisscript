@@ -683,6 +683,19 @@ class Codegen {
       if (name === "setjmp" || name === "_setjmp") {
         this.ll.addFnEnumAttr(fn, "returns_twice", 0);
       }
+      if (
+        name === "eris_array_new" ||
+        name === "eris_str_new" ||
+        name === "eris_str_concat" ||
+        name === "eris_str_split" ||
+        name === "eris_str_split_lazy" ||
+        name === "eris_array_join" ||
+        name === "eris_struct_new" ||
+        name === "eris_map_new" ||
+        name === "eris_set_new"
+      ) {
+        this.ll.addReturnAttr(fn, "noalias");
+      }
     }
     const rt = new RtFn(fn, fty);
     this.rtFns.set(name, rt);
@@ -2043,6 +2056,7 @@ class Codegen {
         const iNames: string[] = ["this"];
         const iFty = this.llvmFnType(iTys, tySimple(TY.Void));
         const iFn = this.ll.addFunction(`eris_init_${name}`, iFty);
+        this.ll.setLinkage(iFn, LINK_INTERNAL);
         layout.initFn = new FnInfo(iFn, iFty, `init ${name}`, iTys, iNames, [], tySimple(TY.Void), false);
       }
     }
@@ -3332,7 +3346,10 @@ class Codegen {
       } else if (lts.length === 1) {
         const pv = this.ll.getParam(info.llvmFn, llvmParamIdx++);
         this.ll.buildStore(pv, slot.slots[0]);
-        if (isHeapOwning(slot.ty) || (slot.ty.kind === TY.Nullable && isHeapOwning(innerOf(slot.ty)))) {
+        if (
+          !body.borrowedParams.includes(p) &&
+          (isHeapOwning(slot.ty) || (slot.ty.kind === TY.Nullable && isHeapOwning(innerOf(slot.ty))))
+        ) {
           this.callRetain(pv);
         }
       } else if (lts.length === 2) {
@@ -5381,7 +5398,27 @@ class Codegen {
       case OP.New: {
         const cl = this.ensureClassLayout(op.s1, span);
         const pt = this.ll.ptrTy();
-        const obj = this.callRuntime("eris_struct_new", pt, [pt], [cl.descGlobal]);
+        let obj: ptr<void>;
+        if (op.flag) {
+          const i8t = this.ll.i8Ty();
+          const i64t = this.ll.i64Ty();
+          const arrTy = this.ll.arrayTy(i8t, cl.totalSize);
+          obj = this.entryAlloca(arrTy, "stk.cls");
+          this.ll.setAlignment(obj, 16);
+          let off = 0;
+          while (off + 8 <= cl.totalSize) {
+            this.ll.buildStore(this.ll.constInt(i64t, 0, false), this.gepBytes(obj, off, "stk.z"));
+            off += 8;
+          }
+          while (off < cl.totalSize) {
+            this.ll.buildStore(this.ll.constInt(i8t, 0, false), this.gepBytes(obj, off, "stk.zb"));
+            off += 1;
+          }
+          this.ll.buildStore(this.ll.constInt(i64t, 4, false), this.gepBytes(obj, 8, "stk.tag"));
+          this.storePtrAt(obj, STRUCT_DESC_OFF, cl.descGlobal);
+        } else {
+          obj = this.callRuntime("eris_struct_new", pt, [pt], [cl.descGlobal]);
+        }
         const ctor = cl.ctorFn;
         const initF = cl.initFn;
         if (initF !== null && ctor === null) {

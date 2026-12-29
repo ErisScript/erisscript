@@ -506,9 +506,12 @@ static void *rt_alloc_str(int64_t cap) {
         fflush(stderr);
         exit(1);
     }
-    memset(p, 0, 48);
     wr_i64(p, OFF_RC, 1);
     wr_i64(p, OFF_TAG, TAG_STRING);
+    wr_i64(p, 16, 0);
+    wr_i64(p, 24, 0);
+    wr_i64(p, 32, 0);
+    wr_i64(p, OFF_FLAGS, 0);
     wr_i64(p, STR_CAP, cap);
     return p;
 }

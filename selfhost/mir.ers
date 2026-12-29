@@ -293,6 +293,7 @@ export class MirBody {
   // Phase 8 (async bodies, filled by the async transform).
   frameLocals: int[] = [];
   asyncStates: int[] = [];
+  borrowedParams: int[] = [];
   constructor(span: Span, name: string, retTy: Ty) {
     this.span = span;
     this.name = name;
