@@ -2,8 +2,8 @@
 // Exports Wasm functions describing the ErisScript LSP command and supported file extensions.
 
 export function eris_zed_extension_version(): int {
-  // 0.1.0 encoded as major*10000 + minor*100 + patch
-  return 100;
+  // 1.2.1 encoded as major*10000 + minor*100 + patch
+  return 10201;
 }
 
 export function eris_zed_lsp_command_len(): int {

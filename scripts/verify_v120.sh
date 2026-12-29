@@ -308,4 +308,83 @@ assert out == "200\nhello-http-v120", f"unexpected http output: {out!r}"
 print("PASS std:net / std:http loopback test")
 PY
 
-echo "=== ALL v1.2.0 VERIFICATIONS PASSED ==="
+echo "=== 9. std:sqlite end-to-end test ==="
+if [ -f /usr/include/sqlite3.h ]; then
+    cat > "$TMP_DIR/sqlite_test.ers" <<'EOF'
+import { Database } from "std:sqlite";
+
+const db = Database.open(":memory:");
+db.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL)");
+db.exec("INSERT INTO items (id, name) VALUES (1, 'alpha')");
+db.exec("INSERT INTO items (id, name) VALUES (2, 'beta')");
+const rows = db.query("SELECT id, name FROM items ORDER BY id");
+console.log(rows.length);
+console.log(rows[0].get("name") ?? "");
+console.log(rows[1].get("id") ?? "");
+console.log(rows[0].get("missing") === null);
+let caught = false;
+try {
+  db.exec("SELECT * FROM nonexistent_table");
+} catch (e) {
+  caught = e.message.includes("nonexistent_table");
+}
+console.log(caught);
+db.close();
+EOF
+    "$ERIS_ABS" build "$TMP_DIR/sqlite_test.ers" --link sqlite3 -o "$TMP_DIR/sqlite_test"
+    sq_out="$("$TMP_DIR/sqlite_test")"
+    if [ "$sq_out" != "$(printf '2\nalpha\n2\ntrue\ntrue')" ]; then
+        echo "FAIL std:sqlite output: $sq_out" >&2
+        exit 1
+    fi
+    echo "PASS std:sqlite end-to-end test"
+else
+    echo "SKIP std:sqlite (/usr/include/sqlite3.h not found)"
+fi
+
+echo "=== 10. eris pkg git dependency test ==="
+if command -v git >/dev/null 2>&1; then
+    mkdir -p "$TMP_DIR/my-lib/src" "$TMP_DIR/my-app/src"
+    cat > "$TMP_DIR/my-lib/eris.toml" <<'EOF'
+[package]
+name = "my_lib"
+version = "0.1.0"
+entry = "src/lib.ers"
+EOF
+    cat > "$TMP_DIR/my-lib/src/lib.ers" <<'EOF'
+export function greet(who: string): string {
+  return `hello-git:${who}`;
+}
+EOF
+    git -C "$TMP_DIR/my-lib" init -q
+    git -C "$TMP_DIR/my-lib" config user.email "test@example.com"
+    git -C "$TMP_DIR/my-lib" config user.name "Test"
+    git -C "$TMP_DIR/my-lib" add .
+    git -C "$TMP_DIR/my-lib" commit -q -m "init"
+
+    cat > "$TMP_DIR/my-app/eris.toml" <<EOF
+[package]
+name = "my_app"
+version = "0.1.0"
+entry = "src/main.ers"
+
+[dependencies]
+my_lib = { git = "$TMP_DIR/my-lib" }
+EOF
+    cat > "$TMP_DIR/my-app/src/main.ers" <<'EOF'
+import { greet } from "my_lib";
+console.log(greet("eris"));
+EOF
+    ERIS_HOME="$TMP_DIR/eris-home" "$ERIS_ABS" pkg resolve "$TMP_DIR/my-app"
+    grep -q 'source = "git+' "$TMP_DIR/my-app/eris.lock"
+    git_out="$(ERIS_HOME="$TMP_DIR/eris-home" "$ERIS_ABS" run "$TMP_DIR/my-app/src/main.ers")"
+    if [ "$git_out" != "hello-git:eris" ]; then
+        echo "FAIL git dep output: $git_out" >&2
+        exit 1
+    fi
+    echo "PASS eris pkg git dependency test"
+else
+    echo "SKIP eris pkg git dependency test (git not installed)"
+fi
+
+echo "=== ALL v1.2.1 VERIFICATIONS PASSED ==="

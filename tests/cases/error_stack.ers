@@ -1,0 +1,26 @@
+function inner(): void {
+  throw new Error("boom");
+}
+
+let msg = "";
+let hasFn = false;
+let hasFile = false;
+let optMsg: string? = null;
+let hasOptStack = false;
+
+try {
+  inner();
+} catch (e) {
+  msg = e.message;
+  hasFn = e.stack.includes("inner");
+  hasFile = e.stack.includes("error_stack.ers");
+  const opt: Error? = e;
+  optMsg = opt?.message;
+  hasOptStack = opt?.stack !== null;
+}
+
+console.log(msg);
+console.log(hasFn);
+console.log(hasFile);
+console.log(optMsg ?? "");
+console.log(hasOptStack);

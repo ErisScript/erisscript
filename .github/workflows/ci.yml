@@ -16,7 +16,7 @@ jobs:
       - name: Install LLVM-18 toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y llvm-18 llvm-18-dev libclang-18-dev clang-18 lld-18 patchelf
+          sudo apt-get install -y llvm-18 llvm-18-dev libclang-18-dev clang-18 lld-18 patchelf libsqlite3-dev
       - name: Build self-hosted C ABI runtime & Wasm32 runtime
         run: |
           bash ./selfhost/runtime/build.sh "selfhost/runtime/build/liberis_rt_self.a"
@@ -123,7 +123,7 @@ jobs:
           & $bootstrap build selfhost/cli_main.ers --release -L "$llvmDir\lib" --link LLVM-C --link bcrypt --link ws2_32 -o .\eris_stage1.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           .\eris_stage1.exe --version
-          foreach ($case in @("arithmetic", "generic_class_multi", "std_bytes_crypto", "std_sync_mutex", "std_ui_jsx_signal", "runtime_sso", "std_fs")) {
+          foreach ($case in @("arithmetic", "generic_class_multi", "std_bytes_crypto", "std_sync_mutex", "std_ui_jsx_signal", "runtime_sso", "std_fs", "error_stack")) {
             $src = "tests/cases/$case.ers"
             $exp = "tests/cases/$case.expected"
             .\eris_stage1.exe check $src

@@ -3,7 +3,7 @@
 ; adds bin\ to User PATH, and sets User ERIS_RUNTIME.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.2.0"
+  #define MyAppVersion "1.2.1"
 #endif
 #ifndef SourceDir
   #define SourceDir "erisscript-windows-x64"

@@ -7,7 +7,7 @@ import { homeDir, tmpDir, platform } from "std:os";
 import { join, dirname, canonicalize } from "std:path";
 import { env, spawnSync } from "std:process";
 
-export const ERIS_VERSION: string = "1.2.0";
+export const ERIS_VERSION: string = "1.2.1";
 
 export class Dep {
   name: string = "";
@@ -265,6 +265,53 @@ export function projectOutput(dir: string): string? {
   return join(root, `${m.name}${ext}`);
 }
 
+function hashGitKey(s: string): string {
+  let h1 = 2166136261;
+  let h2 = 5381;
+  for (const ch of s) {
+    const cp = ch.codePoint();
+    h1 = ((h1 ^ cp) * 16777619) % 4294967296;
+    if (h1 < 0) {
+      h1 = h1 + 4294967296;
+    }
+    h2 = (h2 * 33 + cp) % 4294967296;
+    if (h2 < 0) {
+      h2 = h2 + 4294967296;
+    }
+  }
+  return `${h1}_${h2}`;
+}
+
+function gitStoreDir(dep: Dep): string {
+  const key = hashGitKey(`${dep.git}@${dep.rev}`);
+  return join(storeRoot(), "git", `${dep.name}-${key}`);
+}
+
+function ensureGitDep(dep: Dep): [string, string] {
+  const gitRoot = join(storeRoot(), "git");
+  if (!existsSync(gitRoot)) {
+    mkdirSync(gitRoot);
+  }
+  const dest = gitStoreDir(dep);
+  if (!existsSync(dest)) {
+    const res = spawnSync("git", ["clone", dep.git, dest]);
+    if (res.status !== 0) {
+      return ["", `dependency ${dep.name}: git clone failed (${dep.git}): ${res.stderr.trim()}`];
+    }
+  }
+  if (dep.rev.length > 0) {
+    let co = spawnSync("git", ["-C", dest, "checkout", dep.rev]);
+    if (co.status !== 0) {
+      spawnSync("git", ["-C", dest, "fetch", "--all", "--tags"]);
+      co = spawnSync("git", ["-C", dest, "checkout", dep.rev]);
+      if (co.status !== 0) {
+        return ["", `dependency ${dep.name}: git checkout '${dep.rev}' failed: ${co.stderr.trim()}`];
+      }
+    }
+  }
+  return [dest, ""];
+}
+
 export function resolveProject(dir: string): [ResolvedDep[], string] {
   const root = findProjectRoot(dir);
   if (root === null) {
@@ -297,7 +344,28 @@ export function resolveProject(dir: string): [ResolvedDep[], string] {
       resolved.push(new ResolvedDep(dep.name, ver, canon, canonEntry));
       lock = `${lock}\n[[package]]\nname = "${dep.name}"\nversion = "${ver}"\nsource = "path+${canon}"\nentry = "${canonEntry}"\n`;
     } else if (dep.git.length > 0) {
-      return [[], `dependency ${dep.name}: git dependencies are not yet implemented in selfhost pkg.ers (${dep.git})`];
+      const [target, gerr] = ensureGitDep(dep);
+      if (gerr.length > 0) {
+        return [[], gerr];
+      }
+      const depManifestPath = join(target, "eris.toml");
+      let dm = new Manifest();
+      dm.name = dep.name;
+      dm.version = dep.version.length > 0 ? dep.version : "0.0.0";
+      if (existsSync(depManifestPath)) {
+        dm = parseManifest(readFileSync(depManifestPath));
+      }
+      const entry = packageEntry(target, dm);
+      if (entry === null) {
+        return [[], `dependency ${dep.name}: no entry point found in ${target}`];
+      }
+      const revRes = spawnSync("git", ["-C", target, "rev-parse", "HEAD"]);
+      const commit = revRes.status === 0 && revRes.stdout.trim().length > 0 ? revRes.stdout.trim() : dep.rev;
+      const canon = canonicalize(target) ?? target;
+      const canonEntry = canonicalize(entry) ?? entry;
+      const ver = dm.version.length > 0 ? dm.version : "0.0.0";
+      resolved.push(new ResolvedDep(dep.name, ver, canon, canonEntry));
+      lock = `${lock}\n[[package]]\nname = "${dep.name}"\nversion = "${ver}"\nsource = "git+${dep.git}#${commit}"\nentry = "${canonEntry}"\n`;
     } else {
       return [[], `dependency ${dep.name}: missing path or git source`];
     }
@@ -315,9 +383,24 @@ export function resolveBare(filePath: string, name: string): string? {
   const manifestPath = join(root, "eris.toml");
   const manifest = parseManifest(readFileSync(manifestPath));
   for (const dep of manifest.deps) {
-    if (dep.name === name && dep.path.length > 0) {
+    if (dep.name !== name) {
+      continue;
+    }
+    if (dep.path.length > 0) {
       const target = join(root, dep.path);
       if (!existsSync(target)) {
+        return null;
+      }
+      const dmPath = join(target, "eris.toml");
+      let dm = new Manifest();
+      if (existsSync(dmPath)) {
+        dm = parseManifest(readFileSync(dmPath));
+      }
+      return packageEntry(target, dm);
+    }
+    if (dep.git.length > 0) {
+      const [target, gerr] = ensureGitDep(dep);
+      if (gerr.length > 0) {
         return null;
       }
       const dmPath = join(target, "eris.toml");

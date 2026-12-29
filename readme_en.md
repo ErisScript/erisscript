@@ -4,7 +4,7 @@
 
 **JavaScript syntax, compiled to native code.**
 
-Statically typed · AOT compiled · Fully self-hosted (v1.2.0 release / All-in-One package / zero Rust)
+Statically typed · AOT compiled · Fully self-hosted (v1.2.1 release / All-in-One package / zero Rust)
 
 English | [日本語](README.md)
 
@@ -45,7 +45,7 @@ console.log(square(12)); // 144
 
 ## Install
 
-Download All-in-One packages for your platform from [GitHub Releases](https://github.com/sofia-gros/erisscript/releases/tag/v1.2.0).
+Download All-in-One packages for your platform from [GitHub Releases](https://github.com/sofia-gros/erisscript/releases/tag/v1.2.1).
 
 - **Windows (x64)**: Run `erisscript-windows-x64-setup.exe` (no admin rights required; installs to `%LOCALAPPDATA%\ErisScript` and updates your user `PATH`)
 - **Linux (x64)** / **macOS (arm64, x64)**: Extract the archive and run `./install.sh` (macOS releases are built by an independent workflow so runner queue delays do not block Linux/Windows/Android)

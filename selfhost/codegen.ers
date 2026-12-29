@@ -5807,7 +5807,9 @@ class Codegen {
             msgPtr = mp;
             msgLen = ml;
           }
-          return tvHeap(tySimple(TY.Error), this.callRuntime("eris_error_new", pt, [pt, i64t], [msgPtr, msgLen]));
+          const loc = `at ${this.currentFnName} (${this.sourceName}:${span.line})`;
+          const [stkPtr, stkLen] = this.stringLiteralBytes(loc);
+          return tvHeap(tySimple(TY.Error), this.callRuntime("eris_error_new_at", pt, [pt, i64t, pt, i64t], [msgPtr, msgLen, stkPtr, stkLen]));
         }
         if (kind === "Channel") {
           return tvHeap(dstTy, this.callRuntime("eris_channel_new", pt, [], []));
@@ -6159,7 +6161,9 @@ class Codegen {
         const [mp, ml] = this.strBytes(mv, span);
         const pt = this.ll.ptrTy();
         const i64t = this.ll.i64Ty();
-        return tvHeap(tySimple(TY.Error), this.callRuntime("eris_error_new", pt, [pt, i64t], [mp, ml]));
+        const loc = `at ${this.currentFnName} (${this.sourceName}:${span.line})`;
+        const [sp, sl] = this.stringLiteralBytes(loc);
+        return tvHeap(tySimple(TY.Error), this.callRuntime("eris_error_new_at", pt, [pt, i64t, pt, i64t], [mp, ml, sp, sl]));
       }
       case OP.InstanceOf: {
         const obj = this.loadRawSlot(this.wLocals[op.a]);
@@ -6456,6 +6460,12 @@ class Codegen {
           } else if (u.ty.kind === TY.Array && prop.name === "length") {
             const lenV = tvScalar(tySimple(TY.Int64), this.loadU64At(u.v0, ARR_LEN_OFF));
             val = dstTy.kind === TY.Nullable ? this.wrapNullable(lenV, dstTy) : this.convert(lenV, dstTy, span);
+          } else if (u.ty.kind === TY.Error && (prop.name === "message" || prop.name === "stack")) {
+            const off = prop.name === "stack" ? 56 : 48;
+            const s = this.ll.buildLoad(this.ll.ptrTy(), this.gepBytes(u.v0, off, "err.op"), "err.ov");
+            this.callRetain(s);
+            const sv = tvHeap(tySimple(TY.String), s);
+            val = dstTy.kind === TY.Nullable ? this.wrapNullable(sv, dstTy) : this.convert(sv, dstTy, span);
           } else {
             throw failCG(span, `Stage 5a optional member_get unsupported for ${typeToString(u.ty)}.${prop.name}`);
           }
@@ -6471,6 +6481,11 @@ class Codegen {
           const msg = this.ll.buildLoad(this.ll.ptrTy(), this.gepBytes(obj.v0, 48, "err.mp"), "err.m");
           this.callRetain(msg);
           return tvHeap(tySimple(TY.String), msg);
+        }
+        if (obj.ty.kind === TY.Error && prop.name === "stack") {
+          const stk = this.ll.buildLoad(this.ll.ptrTy(), this.gepBytes(obj.v0, 56, "err.sp"), "err.s");
+          this.callRetain(stk);
+          return tvHeap(tySimple(TY.String), stk);
         }
         if ((obj.ty.kind === TY.Map || obj.ty.kind === TY.Set) && prop.name === "size") {
           return tvScalar(tySimple(TY.Int64), this.loadU64At(obj.v0, MAP_LEN_OFF));

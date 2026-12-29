@@ -2,7 +2,7 @@
   "name": "erisscript",
   "displayName": "ErisScript",
   "description": "Language support and LSP client for ErisScript (.ers)",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "publisher": "erisscript",
   "engines": {
     "vscode": "^1.85.0"

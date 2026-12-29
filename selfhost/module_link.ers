@@ -7,6 +7,7 @@ import { readFileSync, existsSync } from "std:fs";
 import { dirname, join, normalize } from "std:path";
 import { generateCHeaderSource, prefetchCHeaders } from "./cheader.ers";
 import { generateWasmImportSource } from "./wasm_import.ers";
+import { resolveBare } from "./pkg.ers";
 import { Span } from "./diag.ers";
 import {
   EK, SK, TK, PK, PEK, PPK,
@@ -843,8 +844,13 @@ class ModuleLoader {
           depIdx = this.load(rp, "");
         }
       } else {
-        this.errors.push(`${path}:${imp.span.line}:${imp.span.col}: unsupported import '${spec}'`);
-        continue;
+        const bareEntry = resolveBare(path, spec);
+        if (bareEntry !== null) {
+          depIdx = this.load(bareEntry, "");
+        } else {
+          this.errors.push(`${path}:${imp.span.line}:${imp.span.col}: unsupported import '${spec}'`);
+          continue;
+        }
       }
       if (depIdx >= 0) {
         mod.deps.push(new ModDep(depIdx, imp));

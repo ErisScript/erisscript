@@ -1737,6 +1737,13 @@ void *eris_error_new(const uint8_t *msg, int64_t len) {
     return obj;
 }
 
+void *eris_error_new_at(const uint8_t *msg, int64_t len, const uint8_t *stk, int64_t slen) {
+    void *obj = rt_alloc_obj(ERR_SIZE, TAG_ERROR);
+    wr_ptr(obj, ERR_MSG, eris_str_new(msg, len));
+    wr_ptr(obj, ERR_STACK, eris_str_new(stk, slen));
+    return obj;
+}
+
 void eris_exc_push(void *buf, void **slot) {
     if (!buf) {
         fputs("panic: eris_exc_push received null jmp_buf\n", stderr);
@@ -1773,6 +1780,11 @@ void eris_throw(void *err) {
             if (m) {
                 fprintf(stderr, "uncaught error: %.*s\n",
                         (int)rd_i64(m, STR_LEN), (const char *)m + STR_BYTES);
+            }
+            void *stk = rd_ptr(err, ERR_STACK);
+            if (stk && rd_i64(stk, STR_LEN) > 0) {
+                fprintf(stderr, "%.*s\n",
+                        (int)rd_i64(stk, STR_LEN), (const char *)stk + STR_BYTES);
             }
         } else {
             fputs("uncaught error\n", stderr);

@@ -4,7 +4,7 @@
 
 **JavaScript の構文のまま、ネイティブへ。**
 
-静的型付け・AOT コンパイル・完全セルフホスト（v1.2.0 リリース / All-in-One パッケージ / 脱 Rust）
+静的型付け・AOT コンパイル・完全セルフホスト（v1.2.1 リリース / All-in-One パッケージ / 脱 Rust）
 
 [English](readme_en.md) | 日本語
 
@@ -45,7 +45,7 @@ console.log(square(12)); // 144
 
 ## インストール
 
-[GitHub Releases](https://github.com/sofia-gros/erisscript/releases/tag/v1.2.0) から各 OS 向け All-in-One パッケージを取得できます。
+[GitHub Releases](https://github.com/sofia-gros/erisscript/releases/tag/v1.2.1) から各 OS 向け All-in-One パッケージを取得できます。
 
 - **Windows (x64)**: `erisscript-windows-x64-setup.exe` を実行（管理者権限不要、`%LOCALAPPDATA%\ErisScript` にインストールしユーザー `PATH` を自動設定）
 - **Linux (x64)** / **macOS (arm64, x64)**: 配布アーカイブを展開し、`./install.sh` を実行（macOS ビルドはランナー混雑の影響を分離するため独立ワークフローで公開）

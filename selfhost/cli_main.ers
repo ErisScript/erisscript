@@ -26,7 +26,7 @@ import { cmdLsp } from "./lsp.ers";
 
 function usage(): void {
   writeStderr("usage:\n");
-  writeStderr("  eris check <file.ers>\n");
+  writeStderr("  eris check [--lang <en|ja>] <file.ers>\n");
   writeStderr("  eris build [<file.ers>] [-o <out>] [--release] [--target <triple>] [--emit-ir] [--dump-mir] [--link <lib>] [-L <dir>]\n");
   writeStderr("  eris run <file.ers> [--release] [--link <lib>] [-L <dir>] [args...]\n");
   writeStderr("  eris fmt [--write|-w] [--check] <file.ers ...>\n");
@@ -578,6 +578,21 @@ function main(): void {
     } else if (a === "-L" && i + 1 < args.length) {
       i++;
       linkDirs.push(args[i]);
+    } else if (a === "--lang" && i + 1 < args.length) {
+      i++;
+      const _lang = args[i];
+      if (_lang !== "en" && _lang !== "ja") {
+        writeStderr(`error: unsupported --lang value '${_lang}' (expected en or ja)\n`);
+        exit(1);
+        return;
+      }
+    } else if (a.startsWith("--lang=")) {
+      const _lang = a.slice(7);
+      if (_lang !== "en" && _lang !== "ja") {
+        writeStderr(`error: unsupported --lang value '${_lang}' (expected en or ja)\n`);
+        exit(1);
+        return;
+      }
     } else if (a.startsWith("-L") && a.length > 2) {
       linkDirs.push(a.slice(2));
     } else {
