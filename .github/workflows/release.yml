@@ -56,26 +56,35 @@ jobs:
         run: |
           brew install llvm@18
 
-      - name: Setup Rust toolchain
-        if: matrix.build_compiler
-        uses: dtolnay/rust-toolchain@stable
-
       - name: Build self-hosted C ABI runtime
         run: |
           CC="${{ matrix.rt_cc }}" CFLAGS="${{ matrix.rt_cflags }}" \
             bash ./selfhost/runtime/build.sh "dist/lib/liberis_rt_self.a"
 
-      - name: Build ErisScript compiler (Linux)
+      - name: Download ErisScript bootstrap (v0.1.1)
+        if: matrix.build_compiler
+        run: |
+          mkdir -p .bootstrap dist/bin
+          curl -fSL "https://github.com/${{ github.repository }}/releases/download/v0.1.1/erisscript-${{ matrix.name }}.tar.gz" -o .bootstrap/eris.tar.gz
+          tar -xzf .bootstrap/eris.tar.gz -C .bootstrap
+          chmod +x ".bootstrap/erisscript-${{ matrix.name }}/bin/eris"
+
+      - name: Build ErisScript compiler (Linux, zero-Rust self-host)
         if: matrix.build_compiler && startsWith(matrix.os, 'ubuntu')
         env:
-          LLVM_SYS_181_PREFIX: /usr/lib/llvm-18
-        run: cargo build --release --manifest-path compiler/Cargo.toml
+          ERIS_RUNTIME: ${{ github.workspace }}/dist/lib/liberis_rt_self.a
+          ERIS_C_INCLUDE: ${{ github.workspace }}/selfhost:/usr/lib/llvm-18/include
+        run: |
+          "./.bootstrap/erisscript-${{ matrix.name }}/bin/eris" build selfhost/cli_main.ers --release -L /usr/lib/llvm-18/lib --link LLVM-18 -o dist/bin/eris
 
-      - name: Build ErisScript compiler (macOS)
+      - name: Build ErisScript compiler (macOS, zero-Rust self-host)
         if: matrix.build_compiler && startsWith(matrix.os, 'macos')
+        env:
+          ERIS_RUNTIME: ${{ github.workspace }}/dist/lib/liberis_rt_self.a
         run: |
           LLVM_PREFIX="$(brew --prefix llvm@18)"
-          LLVM_SYS_181_PREFIX="$LLVM_PREFIX" cargo build --release --manifest-path compiler/Cargo.toml
+          export ERIS_C_INCLUDE="${{ github.workspace }}/selfhost:$LLVM_PREFIX/include"
+          "./.bootstrap/erisscript-${{ matrix.name }}/bin/eris" build selfhost/cli_main.ers --release -L "$LLVM_PREFIX/lib" --link LLVM-18 -o dist/bin/eris
 
       - name: Package self-contained bundle and installer
         run: |
@@ -87,8 +96,8 @@ jobs:
           cp scripts/install.sh "$PKG/install.sh"
           chmod +x "$PKG/install.sh"
 
-          if [ "${{ matrix.build_compiler }}" = "true" ] && [ -f "compiler/target/release/eris" ]; then
-            cp compiler/target/release/eris "$PKG/bin/eris"
+          if [ "${{ matrix.build_compiler }}" = "true" ] && [ -f "dist/bin/eris" ]; then
+            cp dist/bin/eris "$PKG/bin/eris"
             chmod +x "$PKG/bin/eris"
 
             if [[ "${{ matrix.os }}" == ubuntu* ]]; then
@@ -204,23 +213,37 @@ jobs:
           "LLVM_SYS_181_PREFIX=$prefix" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "$prefix\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
-      - name: Setup Rust toolchain
-        if: matrix.build_compiler
-        uses: dtolnay/rust-toolchain@stable
-
       - name: Build self-hosted C ABI runtime (Win32)
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path "dist\lib" | Out-Null
+          New-Item -ItemType Directory -Force -Path "dist\lib","dist\bin" | Out-Null
           clang --target=${{ matrix.clang_target }} -O2 -Wall -D_CRT_SECURE_NO_WARNINGS -c selfhost\runtime\sync_shim.c -o sync_shim.obj
           clang --target=${{ matrix.clang_target }} -O2 -Wall -D_CRT_SECURE_NO_WARNINGS -c selfhost\runtime\rt_abi.c -o rt_abi.obj
           clang --target=${{ matrix.clang_target }} -O2 -Wall -D_CRT_SECURE_NO_WARNINGS -c selfhost\runtime\rt_os.c -o rt_os.obj
           llvm-lib /out:dist\lib\eris_rt_self.lib sync_shim.obj rt_abi.obj rt_os.obj
 
-      - name: Build ErisScript compiler (Windows)
+      - name: Download ErisScript bootstrap (v0.1.1)
         if: matrix.build_compiler
         shell: pwsh
-        run: cargo build --release --manifest-path compiler\Cargo.toml
+        run: |
+          New-Item -ItemType Directory -Force -Path ".bootstrap" | Out-Null
+          $url = "https://github.com/${{ github.repository }}/releases/download/v0.1.1/erisscript-windows-x64.zip"
+          Invoke-WebRequest -Uri $url -OutFile ".bootstrap\eris.zip"
+          Expand-Archive -Path ".bootstrap\eris.zip" -DestinationPath ".bootstrap" -Force
+
+      - name: Build ErisScript compiler (Windows, zero-Rust self-host)
+        if: matrix.build_compiler
+        shell: pwsh
+        env:
+          ERIS_RUNTIME: ${{ github.workspace }}\dist\lib\eris_rt_self.lib
+        run: |
+          $llvmDir = $env:LLVM_SYS_181_PREFIX
+          $ucrt = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\Include\*\ucrt" -Directory |
+            Sort-Object Name -Descending | Select-Object -First 1 -ExpandProperty FullName
+          $env:ERIS_C_INCLUDE = "${{ github.workspace }}\selfhost;$llvmDir\include;$ucrt"
+          $env:PATH = "$PWD\.bootstrap\erisscript-windows-x64\bin;$env:PATH"
+          & ".bootstrap\erisscript-windows-x64\bin\eris.exe" build selfhost/cli_main.ers --release -L "$llvmDir\lib" --link LLVM-C -o dist\bin\eris.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Package self-contained bundle and installer
         shell: pwsh
@@ -232,8 +255,8 @@ jobs:
           Copy-Item "selfhost\runtime\*.h" "$pkg\include\runtime\" -Force
           Copy-Item scripts\install.ps1 "$pkg\install.ps1"
 
-          if ("${{ matrix.build_compiler }}" -eq "true" -and (Test-Path "compiler\target\release\eris.exe")) {
-            Copy-Item "compiler\target\release\eris.exe" "$pkg\bin\eris.exe"
+          if ("${{ matrix.build_compiler }}" -eq "true" -and (Test-Path "dist\bin\eris.exe")) {
+            Copy-Item "dist\bin\eris.exe" "$pkg\bin\eris.exe"
             $llvmPrefix = $env:LLVM_SYS_181_PREFIX
             if (Test-Path "$llvmPrefix\bin") {
               foreach ($tool in @("lld-link.exe", "ld.lld.exe", "lld.exe")) {

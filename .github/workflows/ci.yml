@@ -1,4 +1,4 @@
-name: CI (Multi-OS Build & Self-Host Check)
+name: CI (Multi-OS Zero-Rust Self-Host Build)
 
 on:
   push:
@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+
+env:
+  ERIS_BOOTSTRAP_TAG: v0.1.1
 
 jobs:
   linux-x64:
@@ -16,21 +19,22 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y llvm-18 llvm-18-dev libclang-18-dev clang-18 lld-18 patchelf
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
       - name: Build self-hosted C ABI runtime
         run: bash ./selfhost/runtime/build.sh "selfhost/runtime/build/liberis_rt_self.a"
-      - name: Build stage0 (Rust bootstrap)
-        env:
-          LLVM_SYS_181_PREFIX: /usr/lib/llvm-18
-        run: cargo build --release --manifest-path compiler/Cargo.toml
-      - name: Build stage1 & stage2 (zero-Rust runtime)
+      - name: Download ErisScript bootstrap (${{ env.ERIS_BOOTSTRAP_TAG }})
+        run: |
+          mkdir -p .bootstrap
+          curl -fSL "https://github.com/${{ github.repository }}/releases/download/${{ env.ERIS_BOOTSTRAP_TAG }}/erisscript-linux-x64.tar.gz" -o .bootstrap/eris.tar.gz
+          tar -xzf .bootstrap/eris.tar.gz -C .bootstrap
+          chmod +x .bootstrap/erisscript-linux-x64/bin/eris
+      - name: Build stage1 & stage2 (zero-Rust self-host)
         env:
           ERIS_RUNTIME: ${{ github.workspace }}/selfhost/runtime/build/liberis_rt_self.a
           ERIS_C_INCLUDE: ${{ github.workspace }}/selfhost:/usr/lib/llvm-18/include
         run: |
           set -x
-          ./compiler/target/release/eris build selfhost/cli_main.ers -L /usr/lib/llvm-18/lib --link LLVM-18 --release -o ./eris_stage1
+          BOOTSTRAP="./.bootstrap/erisscript-linux-x64/bin/eris"
+          "$BOOTSTRAP" build selfhost/cli_main.ers -L /usr/lib/llvm-18/lib --link LLVM-18 --release -o ./eris_stage1
           ./eris_stage1 --version
           ./eris_stage1 build selfhost/cli_main.ers -L /usr/lib/llvm-18/lib --link LLVM-18 --release -o ./eris_stage2
           ./eris_stage2 --version
@@ -81,15 +85,17 @@ jobs:
           & "$prefix\bin\llvm-config.exe" --version
           "LLVM_SYS_181_PREFIX=$prefix" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "$prefix\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
       - name: Build self-hosted C ABI runtime (Win32)
         shell: pwsh
         run: ./selfhost/runtime/build_win.ps1
-      - name: Build stage0 (Rust bootstrap)
+      - name: Download ErisScript bootstrap (${{ env.ERIS_BOOTSTRAP_TAG }})
         shell: pwsh
-        run: cargo build --release --manifest-path compiler\Cargo.toml
-      - name: Build stage1 & verify Windows smoke tests
+        run: |
+          New-Item -ItemType Directory -Force -Path ".bootstrap" | Out-Null
+          $url = "https://github.com/${{ github.repository }}/releases/download/${{ env.ERIS_BOOTSTRAP_TAG }}/erisscript-windows-x64.zip"
+          Invoke-WebRequest -Uri $url -OutFile ".bootstrap\eris.zip"
+          Expand-Archive -Path ".bootstrap\eris.zip" -DestinationPath ".bootstrap" -Force
+      - name: Build stage1 & verify Windows smoke tests (zero-Rust)
         shell: pwsh
         env:
           ERIS_RUNTIME: ${{ github.workspace }}\selfhost\runtime\build\eris_rt_self.lib
@@ -98,7 +104,9 @@ jobs:
           $ucrt = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\Include\*\ucrt" -Directory |
             Sort-Object Name -Descending | Select-Object -First 1 -ExpandProperty FullName
           $env:ERIS_C_INCLUDE = "${{ github.workspace }}\selfhost;$llvmDir\include;$ucrt"
-          .\compiler\target\release\eris.exe build selfhost/cli_main.ers -L "$llvmDir\lib" --link LLVM-C -o .\eris_stage1.exe
+          $bootstrap = ".bootstrap\erisscript-windows-x64\bin\eris.exe"
+          $env:PATH = "$PWD\.bootstrap\erisscript-windows-x64\bin;$env:PATH"
+          & $bootstrap build selfhost/cli_main.ers --release -L "$llvmDir\lib" --link LLVM-C -o .\eris_stage1.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           .\eris_stage1.exe --version
           .\eris_stage1.exe check tests/cases/arithmetic.ers
@@ -107,26 +115,6 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           .\tmp_arith.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Attempt stage1 check selfhost/cli_main.ers (non-fatal during Win32 bringup)
-        shell: pwsh
-        continue-on-error: true
-        env:
-          ERIS_RUNTIME: ${{ github.workspace }}\selfhost\runtime\build\eris_rt_self.lib
-        run: |
-          $llvmDir = $env:LLVM_SYS_181_PREFIX
-          $ucrt = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\Include\*\ucrt" -Directory |
-            Sort-Object Name -Descending | Select-Object -First 1 -ExpandProperty FullName
-          $env:ERIS_C_INCLUDE = "${{ github.workspace }}\selfhost;$llvmDir\include;$ucrt"
-          .\eris_stage1.exe check selfhost/cli_main.ers
-          "CHECK_SELFHOST_EXIT=$LASTEXITCODE"
-
-  macos-runtime:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, macos-15-intel]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-      - name: Build self-hosted C ABI runtime (macOS)
-        run: CC=clang CFLAGS="-O2 -Wall" bash ./selfhost/runtime/build.sh "dist/lib/liberis_rt_self.a"
+          .\eris_stage1.exe build selfhost/cli_main.ers -L "$llvmDir\lib" --link LLVM-C -o .\eris_stage2.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\eris_stage2.exe --version
