@@ -54,12 +54,38 @@ jobs:
           set -euo pipefail
           rm -rf .arm64-bottles .arm64-lib
           mkdir -p .arm64-bottles .arm64-lib
-          for pkg in llvm@18 zstd; do
-            brew fetch --force --bottle-tag=arm64_sequoia "$pkg"
-            tarball="$(brew --cache --bottle-tag=arm64_sequoia "$pkg")"
-            echo "Extracting $pkg from $tarball"
-            tar -xzf "$tarball" -C .arm64-bottles
-          done
+          python3 - <<'PY'
+          import hashlib, json, os, subprocess, urllib.request
+
+          tag = "arm64_sequoia"
+          pkgs = ["llvm@18", "zstd", "lz4", "xz"]
+          for pkg in pkgs:
+              api_url = f"https://formulae.brew.sh/api/formula/{pkg}.json"
+              with urllib.request.urlopen(api_url) as r:
+                  data = json.loads(r.read())
+              files = data["bottle"]["stable"]["files"]
+              if tag not in files:
+                  raise SystemExit(f"missing {tag} bottle for {pkg}; available: {list(files)}")
+              info = files[tag]
+              url = info["url"]
+              want_sha = info["sha256"]
+              out = f".arm64-bottles/{pkg}.tar.gz"
+              print(f"Downloading {pkg} ({tag}) from {url}")
+              subprocess.check_call([
+                  "curl", "-fSL", "--retry", "3",
+                  "-H", "Authorization: Bearer QQ==",
+                  url, "-o", out,
+              ])
+              h = hashlib.sha256()
+              with open(out, "rb") as f:
+                  for chunk in iter(lambda: f.read(1 << 20), b""):
+                      h.update(chunk)
+              got_sha = h.hexdigest()
+              if got_sha != want_sha:
+                  raise SystemExit(f"sha256 mismatch for {pkg}: got {got_sha}, want {want_sha}")
+              subprocess.check_call(["tar", "-xzf", out, "-C", ".arm64-bottles"])
+              os.remove(out)
+          PY
 
           ARM64_LLVM_DIR="$(find .arm64-bottles/llvm@18 -maxdepth 2 -type d -name lib -exec dirname {} \; | head -n 1)"
           if [ -z "$ARM64_LLVM_DIR" ] || [ ! -e "$ARM64_LLVM_DIR/lib/libLLVM.dylib" ]; then
@@ -70,20 +96,22 @@ jobs:
           echo "ARM64_LLVM_DIR=$PWD/$ARM64_LLVM_DIR" >> "$GITHUB_ENV"
 
           # Copy real dylibs first, then preserve aliases for linker/loader resolution.
-          for pkg_dir in .arm64-bottles/llvm@18/* .arm64-bottles/zstd/*; do
-            [ -d "$pkg_dir/lib" ] || continue
-            for f in "$pkg_dir/lib/"*.dylib; do
-              [ -e "$f" ] || [ -L "$f" ] || continue
-              base="$(basename "$f")"
-              if [ -L "$f" ]; then
-                tgt="$(basename "$(readlink "$f")")"
-                if [ ! -e ".arm64-lib/$base" ]; then
-                  ln -s "$tgt" ".arm64-lib/$base"
+          for pkg in llvm@18 zstd lz4 xz; do
+            for pkg_dir in ".arm64-bottles/$pkg"/*; do
+              [ -d "$pkg_dir/lib" ] || continue
+              for f in "$pkg_dir/lib/"*.dylib; do
+                [ -e "$f" ] || [ -L "$f" ] || continue
+                base="$(basename "$f")"
+                if [ -L "$f" ]; then
+                  tgt="$(basename "$(readlink "$f")")"
+                  if [ ! -e ".arm64-lib/$base" ] && [ ! -L ".arm64-lib/$base" ]; then
+                    ln -s "$tgt" ".arm64-lib/$base"
+                  fi
+                elif [ -f "$f" ]; then
+                  cp "$f" ".arm64-lib/$base"
+                  chmod +w ".arm64-lib/$base"
                 fi
-              elif [ -f "$f" ]; then
-                cp "$f" ".arm64-lib/$base"
-                chmod +w ".arm64-lib/$base"
-              fi
+              done
             done
           done
 
