@@ -2020,6 +2020,16 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         self.entry_alloca(ty.into(), name, span)
     }
 
+    /// Allocate a 256-byte, dynamically 16-byte-aligned jmp_buf (required by Win64 _setjmp movdqa).
+    fn entry_alloca_jmp_buf(&self, name: &str, span: Span) -> GResult<PointerValue<'ctx>> {
+        let raw = self.entry_alloca_bytes(272, name, span)?;
+        let i64t = self.context.i64_type();
+        let addr = be(self.builder.build_ptr_to_int(raw, i64t, "jmpbuf.addr"), span)?;
+        let bumped = be(self.builder.build_int_add(addr, i64t.const_int(15, false), "jmpbuf.bump"), span)?;
+        let masked = be(self.builder.build_and(bumped, i64t.const_int(!15u64, false), "jmpbuf.align"), span)?;
+        be(self.builder.build_int_to_ptr(masked, self.ptr_type(), "jmpbuf.ptr"), span)
+    }
+
     /// Slots that receive the leaves of a value of `ty` (used for
     /// multi-leaf returns and branch results).
     fn leaf_slots(&self, ty: &Type, name: &str, span: Span) -> GResult<Vec<PointerValue<'ctx>>> {
@@ -3005,14 +3015,20 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
     // ------------------------------------------------------------------
 
     fn setjmp_fn(&mut self) -> FunctionValue<'ctx> {
-        if let Some(f) = self.module.get_function("setjmp") {
+        let name = if cfg!(target_os = "windows") { "_setjmp" } else { "setjmp" };
+        if let Some(f) = self.module.get_function(name) {
             return f;
         }
-        let ty = self
-            .context
-            .i32_type()
-            .fn_type(&[self.ptr_type().into()], false);
-        let f = self.module.add_function("setjmp", ty, None);
+        let ty = if cfg!(target_os = "windows") {
+            self.context
+                .i32_type()
+                .fn_type(&[self.ptr_type().into(), self.ptr_type().into()], false)
+        } else {
+            self.context
+                .i32_type()
+                .fn_type(&[self.ptr_type().into()], false)
+        };
+        let f = self.module.add_function(name, ty, None);
         let kind = Attribute::get_named_enum_kind_id("returns_twice");
         if kind != 0 {
             f.add_attribute(
@@ -3021,6 +3037,17 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
             );
         }
         f
+    }
+
+    fn call_setjmp(&mut self, buf: PointerValue<'ctx>, span: Span) -> GResult<inkwell::values::IntValue<'ctx>> {
+        let setjmp = self.setjmp_fn();
+        let val = if cfg!(target_os = "windows") {
+            let null = self.ptr_type().const_null();
+            be(self.builder.build_call(setjmp, &[buf.into(), null.into()], "setjmp"), span)?
+        } else {
+            be(self.builder.build_call(setjmp, &[buf.into()], "setjmp"), span)?
+        };
+        Ok(val.try_as_basic_value().basic().unwrap().into_int_value())
     }
 
 
@@ -4210,10 +4237,12 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
             }
             "pop" => {
                 let (size, _) = elem_layout(&elem).unwrap_or((8, 0));
-                let buf = self.entry_alloca_bytes(size.max(1) as u32, "pop.buf", span)?;
-                // Zero the buffer so an absent result has defined
-                // (zero) inner bits.
+                // Zero the buffer in 8-byte chunks, so allocate the rounded-up
+                // size to avoid smashing adjacent stack slots for sub-8-byte
+                // elements such as `bool` (1 byte) or `int32` (4 bytes).
                 let chunks = (size.max(1) + 7) / 8;
+                let alloc_size = chunks * 8;
+                let buf = self.entry_alloca_bytes(alloc_size as u32, "pop.buf", span)?;
                 for c in 0..chunks {
                     let p = self.gep_dyn(buf, self.context.i64_type().const_int((c * 8) as u64, false), span)?;
                     be(self.builder.build_store(p, i64t.const_zero()), span)?;
@@ -13371,10 +13400,10 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
         let i32t = self.context.i32_type();
         let seg_count = self.entry_alloca(i32t.into(), "poll.segcount", span)?;
         be(self.builder.build_store(seg_count, i32t.const_zero()), span)?;
-        let seg_buf = self.entry_alloca_bytes(256, "poll.segbuf", span)?;
+        let seg_buf = self.entry_alloca_jmp_buf("poll.segbuf", span)?;
         let seg_slot = self.entry_alloca(pt, "poll.segslot", span)?;
         be(self.builder.build_store(seg_slot, self.ptr_type().const_null()), span)?;
-        let root_buf = self.entry_alloca_bytes(256, "poll.rootbuf", span)?;
+        let root_buf = self.entry_alloca_jmp_buf("poll.rootbuf", span)?;
         let root_slot = self.entry_alloca(pt, "poll.rootslot", span)?;
         be(self.builder.build_store(root_slot, self.ptr_type().const_null()), span)?;
         self.w_poll = Some(PollState {
@@ -13428,12 +13457,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
             &[root_buf.into(), root_slot.into()],
             span,
         )?;
-        let setjmp = self.setjmp_fn();
-        let result = be(self.builder.build_call(setjmp, &[root_buf.into()], "setjmp"), span)?
-            .try_as_basic_value()
-            .basic()
-            .unwrap()
-            .into_int_value();
+        let result = self.call_setjmp(root_buf, span)?;
         let is_normal = be(
             self.builder.build_int_compare(
                 IntPredicate::EQ,
@@ -13572,12 +13596,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                 span,
             )?;
             be(self.builder.build_store(poll.seg_count, i32t.const_int(1, false)), span)?;
-            let setjmp = self.setjmp_fn();
-            let result = be(self.builder.build_call(setjmp, &[poll.seg_buf.into()], "setjmp"), span)?
-                .try_as_basic_value()
-                .basic()
-                .unwrap()
-                .into_int_value();
+            let result = self.call_setjmp(poll.seg_buf, span)?;
             let is_normal = be(
                 self.builder.build_int_compare(
                     IntPredicate::EQ,
@@ -14257,7 +14276,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                     self.builder.build_store(exc_slot, pt.const_null()),
                     span,
                 )?;
-                let buf = self.entry_alloca_bytes(256, "exc.buf", span)?;
+                let buf = self.entry_alloca_jmp_buf("exc.buf", span)?;
                 let pt_t: BasicTypeEnum<'ctx> = pt.into();
                 self.call_runtime(
                     "eris_exc_push",
@@ -14266,15 +14285,7 @@ impl<'ctx, 'ast> Gen<'ctx, 'ast> {
                     &[buf.into(), exc_slot.into()],
                     span,
                 )?;
-                let setjmp = self.setjmp_fn();
-                let result = be(
-                    self.builder.build_call(setjmp, &[buf.into()], "setjmp"),
-                    span,
-                )?
-                .try_as_basic_value()
-                .basic()
-                .unwrap()
-                .into_int_value();
+                let result = self.call_setjmp(buf, span)?;
                 let zero = self.context.i32_type().const_zero();
                 let is_normal = be(
                     self.builder.build_int_compare(IntPredicate::EQ, result, zero, "try.normal"),

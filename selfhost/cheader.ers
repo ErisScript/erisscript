@@ -4,6 +4,8 @@
 
 import { existsSync, writeFileSync, removeSync } from "std:fs";
 import { env, spawnSync } from "std:process";
+import { platform, tmpDir } from "std:os";
+import { join } from "std:path";
 
 function isIdentStart(ch: string): bool {
   return (ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z") || ch === "_";
@@ -24,13 +26,13 @@ function trimStr(s: string): string {
   return s.trim();
 }
 
-function stripAttrs(s: string): string {
+function stripParenMacro(s: string, kw: string): string {
   let out = s;
   while (true) {
-    const idx = out.indexOf("__attribute__");
+    const idx = out.indexOf(kw);
     if (idx < 0) { break; }
-    let i = idx + 13;
-    while (i < out.length && (out[i] === " " || out[i] === "\t" || out[i] === "\n")) { i++; }
+    let i = idx + kw.length;
+    while (i < out.length && (out[i] === " " || out[i] === "\t" || out[i] === "\n" || out[i] === "\r")) { i++; }
     if (i < out.length && out[i] === "(") {
       let depth = 1;
       i++;
@@ -44,6 +46,15 @@ function stripAttrs(s: string): string {
       break;
     }
   }
+  return out;
+}
+
+function stripAttrs(s: string): string {
+  let out = stripParenMacro(s, "__attribute__");
+  out = stripParenMacro(out, "__declspec");
+  out = stripParenMacro(out, "__pragma");
+  out = stripParenMacro(out, "_Post_writable_byte_size_");
+  out = stripParenMacro(out, "_Out_writes_bytes_");
   const asmIdx = out.indexOf("__asm__");
   if (asmIdx >= 0) {
     out = out.slice(0, asmIdx);
@@ -59,7 +70,7 @@ function stripQuals(s: string): string {
       let j = i + 1;
       while (j < s.length && isIdentChar(s[j])) { j++; }
       const w = s.slice(i, j);
-      if (w !== "const" && w !== "volatile" && w !== "restrict" && w !== "__restrict" && w !== "__restrict__" && w !== "struct" && w !== "enum" && w !== "signed" && w !== "register" && w !== "extern") {
+      if (w !== "const" && w !== "volatile" && w !== "restrict" && w !== "__restrict" && w !== "__restrict__" && w !== "struct" && w !== "enum" && w !== "signed" && w !== "register" && w !== "extern" && w !== "__cdecl" && w !== "__stdcall" && w !== "__fastcall" && w !== "__thiscall" && w !== "__vectorcall" && w !== "__unaligned" && w !== "__ptr64" && w !== "__ptr32" && w !== "__extension__" && w !== "__inline" && w !== "__forceinline" && w !== "_Check_return_" && w !== "_Ret_notnull_" && w !== "_CRTALLOCATOR" && w !== "_CRTRESTRICT") {
         if (out.length > 0 && out[out.length - 1] !== " " && out[out.length - 1] !== "*") {
           out += " ";
         }
@@ -92,6 +103,12 @@ function mapCType(raw: string, typedefs: Map<string, string>, structs: Map<strin
       t = t2.slice(0, t2.length - 10).trim();
     } else if (t2.endsWith("restrict") && (t2.length === 8 || !isIdentChar(t2[t2.length - 9]))) {
       t = t2.slice(0, t2.length - 8).trim();
+    } else if (t2.endsWith("__cdecl") && (t2.length === 7 || !isIdentChar(t2[t2.length - 8]))) {
+      t = t2.slice(0, t2.length - 7).trim();
+    } else if (t2.endsWith("__stdcall") && (t2.length === 9 || !isIdentChar(t2[t2.length - 10]))) {
+      t = t2.slice(0, t2.length - 9).trim();
+    } else if (t2.endsWith("__fastcall") && (t2.length === 10 || !isIdentChar(t2[t2.length - 11]))) {
+      t = t2.slice(0, t2.length - 10).trim();
     } else {
       t = t2;
       break;
@@ -124,6 +141,14 @@ function mapCType(raw: string, typedefs: Map<string, string>, structs: Map<strin
   else if (base === "_Bool" || base === "bool") { mapped = "bool"; }
   else if (base === "float") { mapped = "float32"; }
   else if (base === "double" || base === "long double") { mapped = "float64"; }
+  else if (base === "__int64" || base === "int64_t" || base === "intptr_t" || base === "ptrdiff_t") { mapped = "int64"; }
+  else if (base === "unsigned __int64" || base === "uint64_t" || base === "size_t" || base === "uintptr_t") { mapped = "uint64"; }
+  else if (base === "__int32" || base === "int32_t" || base === "LLVMBool") { mapped = "int32"; }
+  else if (base === "unsigned __int32" || base === "uint32_t") { mapped = "uint32"; }
+  else if (base === "__int16" || base === "int16_t") { mapped = "int16"; }
+  else if (base === "unsigned __int16" || base === "uint16_t") { mapped = "uint16"; }
+  else if (base === "__int8" || base === "int8_t") { mapped = "int8"; }
+  else if (base === "unsigned __int8" || base === "uint8_t") { mapped = "uint8"; }
   else if (structs.get(base) !== null) { mapped = base; }
   else {
     const words = base.split(" ");
@@ -200,20 +225,23 @@ function splitTypeAndName(decl: string): [string, string]? {
 }
 
 export function generateCHeaderSource(header: string, wantedNames: string[]): [string?, string?] {
+  const isWin = platform() === "win32";
+  const sep = isWin ? ";" : ":";
+  const cc = isWin ? "clang" : "cc";
   const ccArgs: string[] = ["-E", "-P", "-x", "c"];
   const incEnv = env("ERIS_C_INCLUDE");
   if (incEnv !== null && incEnv.length > 0) {
-    for (const d of incEnv.split(":")) {
+    for (const d of incEnv.split(sep)) {
       if (d.length > 0) {
         ccArgs.push("-I");
         ccArgs.push(d);
       }
     }
   }
-  const tmpFile = "/tmp/eris_cheader_in.c";
+  const tmpFile = join(tmpDir(), "eris_cheader_in.c");
   writeFileSync(tmpFile, `#include <${header}>\n`);
   ccArgs.push(tmpFile);
-  const res = spawnSync("cc", ccArgs);
+  const res = spawnSync(cc, ccArgs);
   try { removeSync(tmpFile); } catch (e) {}
   if (res.status !== 0) {
     return [null, `failed to preprocess C header '${header}': ${res.stderr.trim()}`];
@@ -226,10 +254,18 @@ export function generateCHeaderSource(header: string, wantedNames: string[]): [s
   const structDefs: string[] = [];
   const fnDecls: string[] = [];
   const seenFns = new Map<string, bool>();
-  const stmts = splitTopLevel(res.stdout, ";");
+  // Drop `#pragma ...` / preprocessor lines left by clang -E -P on MSVC headers
+  const cleanLines: string[] = [];
+  for (const rawLine of res.stdout.replaceAll("\r", "").split("\n")) {
+    const tr = rawLine.trim();
+    if (!tr.startsWith("#")) {
+      cleanLines.push(rawLine);
+    }
+  }
+  const stmts = splitTopLevel(cleanLines.join("\n"), ";");
 
   for (const rawStmt of stmts) {
-    const st = stripAttrs(rawStmt).replace("\n", " ").trim();
+    const st = stripAttrs(rawStmt).replaceAll("\r", " ").replaceAll("\n", " ").trim();
     if (st.length === 0) { continue; }
 
     // typedef struct { ... } Name;
