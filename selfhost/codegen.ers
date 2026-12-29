@@ -8,6 +8,7 @@
 // & constructors, Math/parse helpers, and frame-stack runtime accessors).
 // Stage 5b/5c ops throw a clear CodegenError naming the OP kind.
 
+import { platform } from "std:os";
 import { Span } from "./diag.ers";
 import { BOP, UOP, AOP, TypeExpr, TypeAlias } from "./parser.ers";
 import {
@@ -666,7 +667,7 @@ class Codegen {
     let fn = this.ll.getNamedFunction(name);
     if (fn === null) {
       fn = this.ll.addFunction(name, fty);
-      if (name === "setjmp") {
+      if (name === "setjmp" || name === "_setjmp") {
         this.ll.addFnEnumAttr(fn, "returns_twice", 0);
       }
     }
@@ -3526,9 +3527,16 @@ class Codegen {
         const i32t = this.ll.i32Ty();
         const excSlot = this.entryAlloca(pt, `exc.s${this.tmpCounter++}`);
         this.ll.buildStore(this.ll.constNull(pt), excSlot);
-        const buf = this.entryAlloca(this.ll.arrayTy(this.ll.i8Ty(), 256), `exc.b${this.tmpCounter++}`);
+        const i64t = this.ll.i64Ty();
+        const rawBuf = this.entryAlloca(this.ll.arrayTy(this.ll.i8Ty(), 272), `exc.b${this.tmpCounter++}`);
+        const bufAddr = this.ll.buildPtrToInt(rawBuf, i64t, "jmpbuf.addr");
+        const bufBump = this.ll.buildAdd(bufAddr, this.ll.constInt(i64t, 15, false), "jmpbuf.bump");
+        const bufAlign = this.ll.buildAnd(bufBump, this.ll.constInt(i64t, -16, true), "jmpbuf.align");
+        const buf = this.ll.buildIntToPtr(bufAlign, pt, "jmpbuf.ptr");
         this.callRuntime("eris_exc_push", null, [pt, pt], [buf, excSlot]);
-        const sj = this.callRuntime("setjmp", i32t, [pt], [buf]);
+        const sj = platform() === "win32"
+          ? this.callRuntime("_setjmp", i32t, [pt, pt], [buf, this.ll.constNull(pt)])
+          : this.callRuntime("setjmp", i32t, [pt], [buf]);
         const isNormal = this.ll.buildICmp(ICMP_EQ, sj, this.ll.constInt(i32t, 0, false), "try.ok");
         this.wExcSlots.set(k.landing, excSlot);
         this.wLastExcSlot = excSlot;
