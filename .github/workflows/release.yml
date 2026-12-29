@@ -83,6 +83,10 @@ jobs:
           ERIS_RUNTIME: ${{ github.workspace }}/dist/lib/liberis_rt_self.a
         run: |
           LLVM_PREFIX="$(brew --prefix llvm@18)"
+          mkdir -p .bootstrap/shim
+          printf '#!/bin/bash\nargs=()\nfor a in "$@"; do\n  case "$a" in\n    -Wl,--gc-sections) args+=("-Wl,-dead_strip") ;;\n    -Wl,-s|-s) ;;\n    *) args+=("$a") ;;\n  esac\ndone\nexec /usr/bin/clang "${args[@]}"\n' > .bootstrap/shim/cc
+          chmod +x .bootstrap/shim/cc
+          export PATH="$PWD/.bootstrap/shim:$PATH"
           export ERIS_C_INCLUDE="${{ github.workspace }}/selfhost:$LLVM_PREFIX/include:$(xcrun --show-sdk-path)/usr/include"
           "./.bootstrap/erisscript-${{ matrix.name }}/bin/eris" build selfhost/cli_main.ers --release -L "$LLVM_PREFIX/lib" --link LLVM-18 -o dist/bin/eris
 
