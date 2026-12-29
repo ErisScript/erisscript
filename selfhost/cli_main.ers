@@ -10,7 +10,7 @@
 import { copyFileSync, existsSync, mkdirSync, readFileSync, removeSync, writeFileSync } from "std:fs";
 import { writeStdout, writeStderr } from "std:io";
 import { platform, tmpDir } from "std:os";
-import { join } from "std:path";
+import { dirname, join } from "std:path";
 import { args, env, exit, pid, spawnSync, runSync } from "std:process";
 import { now } from "std:time";
 import { linkModules, linkModulesWithDeps } from "./module_link.ers";
@@ -154,9 +154,68 @@ function findRuntimeLib(release: bool, isWin: bool): string {
   return `runtime/target/${fallbackProf}/${fallbackName}`;
 }
 
+function findBundledWinRoot(rtLib: string): string {
+  const envHome = env("ERIS_HOME");
+  if (envHome !== null && envHome.length > 0 && existsSync(join(envHome, "bin", "lld-link.exe"))) {
+    return envHome;
+  }
+  if (rtLib.length > 0) {
+    const libDir = dirname(rtLib);
+    const rootDir = dirname(libDir);
+    if (existsSync(join(rootDir, "bin", "lld-link.exe"))) {
+      return rootDir;
+    }
+  }
+  return "";
+}
+
 function linkBinary(objPath: string, rtLib: string, outBin: string, release: bool, linkLibs: string[], linkDirs: string[]): bool {
   const isWin = platform() === "win32";
   if (isWin) {
+    const winRoot = findBundledWinRoot(rtLib);
+    const lldExe = winRoot.length > 0 ? join(winRoot, "bin", "lld-link.exe") : "";
+    const winLibsDir = winRoot.length > 0 ? join(winRoot, "lib", "winlibs") : "";
+    const winEntryObj = winLibsDir.length > 0 ? join(winLibsDir, "eris_win_entry.obj") : "";
+    if (lldExe.length > 0 && existsSync(lldExe) && existsSync(winEntryObj)) {
+      const lldArgs: string[] = [
+        "/nologo",
+        `/OUT:${outBin}`,
+        "/SUBSYSTEM:CONSOLE",
+        "/STACK:16777216",
+        "/ENTRY:mainCRTStartup",
+        objPath,
+        rtLib,
+        winEntryObj,
+        `/LIBPATH:${winLibsDir}`,
+      ];
+      if (release) {
+        lldArgs.push("/OPT:REF");
+        lldArgs.push("/OPT:ICF");
+      }
+      for (const d of linkDirs) {
+        lldArgs.push(`/LIBPATH:${d}`);
+      }
+      for (const lib of linkLibs) {
+        if (lib.endsWith(".lib") || lib.endsWith(".a")) {
+          lldArgs.push(lib);
+        } else {
+          lldArgs.push(`${lib}.lib`);
+        }
+      }
+      lldArgs.push("libucrt.a");
+      lldArgs.push("libkernel32.a");
+      lldArgs.push("libuser32.a");
+      lldArgs.push("libadvapi32.a");
+      lldArgs.push("libshell32.a");
+      lldArgs.push("libws2_32.a");
+      lldArgs.push("libbcrypt.a");
+      const res = spawnSync(lldExe, lldArgs);
+      if (res.status !== 0) {
+        writeStderr(`link failed:\n${res.stdout}${res.stderr}\n`);
+        return false;
+      }
+      return true;
+    }
     const clangArgs: string[] = [
       release ? "-O2" : "-O0",
       objPath,

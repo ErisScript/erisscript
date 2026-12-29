@@ -430,11 +430,25 @@ int64_t eris_struct_class_id(void *obj) {
 }
 
 /* ---- Strings ---- */
+static void *rt_alloc_str(int64_t cap) {
+    if (cap < 0) cap = 0;
+    void *p = malloc(STR_BYTES + (size_t)cap + 1);
+    if (!p) {
+        fputs("panic: out of memory\n", stderr);
+        fflush(stderr);
+        exit(1);
+    }
+    memset(p, 0, 48);
+    wr_i64(p, OFF_RC, 1);
+    wr_i64(p, OFF_TAG, TAG_STRING);
+    wr_i64(p, STR_CAP, cap);
+    return p;
+}
+
 void *eris_str_new(const uint8_t *ptr, int64_t len) {
     if (len < 0) len = 0;
-    void *obj = rt_alloc_obj(STR_BYTES + (size_t)len + 1, TAG_STRING);
+    void *obj = rt_alloc_str(len);
     wr_i64(obj, STR_LEN, len);
-    wr_i64(obj, STR_CAP, len);
     uint8_t *dst = (uint8_t *)obj + STR_BYTES;
     if (ptr && len > 0) memcpy(dst, ptr, (size_t)len);
     dst[len] = 0;
@@ -445,9 +459,8 @@ void *eris_str_concat(const uint8_t *a, int64_t alen, const uint8_t *b, int64_t 
     if (alen < 0) alen = 0;
     if (blen < 0) blen = 0;
     int64_t total = alen + blen;
-    void *obj = rt_alloc_obj(STR_BYTES + (size_t)total + 1, TAG_STRING);
+    void *obj = rt_alloc_str(total);
     wr_i64(obj, STR_LEN, total);
-    wr_i64(obj, STR_CAP, total);
     uint8_t *dst = (uint8_t *)obj + STR_BYTES;
     if (a && alen > 0) memcpy(dst, a, (size_t)alen);
     if (b && blen > 0) memcpy(dst + alen, b, (size_t)blen);
@@ -456,6 +469,38 @@ void *eris_str_concat(const uint8_t *a, int64_t alen, const uint8_t *b, int64_t 
 }
 
 void *eris_str_append(void *old_obj, const uint8_t *b, int64_t blen) {
+    if (blen < 0) blen = 0;
+    if (old_obj && rd_i64(old_obj, OFF_TAG) == TAG_STRING &&
+        rd_i64(old_obj, OFF_RC) == 1 && (rd_i64(old_obj, OFF_FLAGS) & 2ULL) == 0) {
+        int64_t alen = rd_i64(old_obj, STR_LEN);
+        int64_t cap = rd_i64(old_obj, STR_CAP);
+        uint8_t *old_bytes = (uint8_t *)old_obj + STR_BYTES;
+        int b_aliases = (b && blen > 0 && b >= old_bytes && b < old_bytes + alen);
+        if (!b_aliases) {
+            if (blen == 0) return old_obj;
+            int64_t total = alen + blen;
+            if (total <= cap) {
+                if (b) memcpy(old_bytes + alen, b, (size_t)blen);
+                old_bytes[total] = 0;
+                wr_i64(old_obj, STR_LEN, total);
+                return old_obj;
+            }
+            int64_t new_cap = cap < 64 ? 64 : cap * 2;
+            if (new_cap < total) new_cap = total;
+            void *grown = realloc(old_obj, STR_BYTES + (size_t)new_cap + 1);
+            if (!grown) {
+                fputs("panic: out of memory\n", stderr);
+                fflush(stderr);
+                exit(1);
+            }
+            uint8_t *dst = (uint8_t *)grown + STR_BYTES;
+            if (b) memcpy(dst + alen, b, (size_t)blen);
+            dst[total] = 0;
+            wr_i64(grown, STR_LEN, total);
+            wr_i64(grown, STR_CAP, new_cap);
+            return grown;
+        }
+    }
     const uint8_t *a = old_obj ? ((const uint8_t *)old_obj + STR_BYTES) : NULL;
     int64_t alen = old_obj ? rd_i64(old_obj, STR_LEN) : 0;
     void *out = eris_str_concat(a, alen, b, blen);
@@ -943,20 +988,38 @@ uint8_t eris_str_char_iter(const uint8_t *s, int64_t len, int64_t pos,
 
 void *eris_str_split(const uint8_t *s, int64_t slen, const uint8_t *sep, int64_t seplen) {
     void *arr = rt_array_new_cap(4, 8, EK_HEAP_PTR);
-    if (seplen <= 0) {
+    if (seplen <= 0 || !s || slen < seplen) {
         void *item = eris_str_new(s, slen);
         eris_array_push(arr, &item);
         return arr;
     }
     int64_t start = 0;
-    for (int64_t i = 0; i <= slen - seplen; ) {
-        if (memcmp(s + i, sep, (size_t)seplen) == 0) {
-            void *item = eris_str_new(s + start, i - start);
+    const uint8_t first = sep[0];
+    if (seplen == 1) {
+        while (start <= slen) {
+            const uint8_t *hit = (start < slen)
+                ? (const uint8_t *)memchr(s + start, first, (size_t)(slen - start))
+                : NULL;
+            if (!hit) break;
+            int64_t idx = (int64_t)(hit - s);
+            void *item = eris_str_new(s + start, idx - start);
             eris_array_push(arr, &item);
-            i += seplen;
-            start = i;
-        } else {
-            i++;
+            start = idx + 1;
+        }
+    } else {
+        int64_t i = 0;
+        while (i <= slen - seplen) {
+            const uint8_t *hit = (const uint8_t *)memchr(s + i, first, (size_t)(slen - seplen - i + 1));
+            if (!hit) break;
+            int64_t idx = (int64_t)(hit - s);
+            if (memcmp(hit + 1, sep + 1, (size_t)(seplen - 1)) == 0) {
+                void *item = eris_str_new(s + start, idx - start);
+                eris_array_push(arr, &item);
+                i = idx + seplen;
+                start = i;
+            } else {
+                i = idx + 1;
+            }
         }
     }
     void *tail = eris_str_new(s + start, slen - start);

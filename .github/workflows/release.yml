@@ -15,7 +15,7 @@ jobs:
       matrix:
         include:
           - name: linux-x64
-            os: ubuntu-latest
+            os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             build_compiler: true
             rt_cc: cc
@@ -46,6 +46,12 @@ jobs:
         if: startsWith(matrix.os, 'ubuntu')
         run: |
           sudo apt-get update
+          if ! apt-cache show llvm-18 >/dev/null 2>&1; then
+            sudo apt-get install -y wget lsb-release software-properties-common gnupg
+            wget -qO /tmp/llvm.sh https://apt.llvm.org/llvm.sh
+            chmod +x /tmp/llvm.sh
+            sudo /tmp/llvm.sh 18
+          fi
           sudo apt-get install -y llvm-18 llvm-18-dev libclang-18-dev clang-18 lld-18 patchelf
           if [ "${{ matrix.name }}" = "linux-x86" ]; then
             sudo apt-get install -y gcc-multilib g++-multilib libc6-dev-i386
@@ -225,6 +231,7 @@ jobs:
           clang --target=${{ matrix.clang_target }} -O2 -Wall -D_CRT_SECURE_NO_WARNINGS -c selfhost\runtime\rt_abi.c -o rt_abi.obj
           clang --target=${{ matrix.clang_target }} -O2 -Wall -D_CRT_SECURE_NO_WARNINGS -c selfhost\runtime\rt_os.c -o rt_os.obj
           llvm-lib /out:dist\lib\eris_rt_self.lib sync_shim.obj rt_abi.obj rt_os.obj
+          clang --target=${{ matrix.clang_target }} -O2 -fno-stack-protector -mno-stack-arg-probe -c selfhost\runtime\eris_win_entry.c -o dist\lib\eris_win_entry.obj
 
       - name: Download ErisScript bootstrap (v1.0.0)
         if: matrix.build_compiler
@@ -273,6 +280,32 @@ jobs:
             }
             if (Test-Path "$llvmPrefix\lib\LLVM-C.lib") {
               Copy-Item "$llvmPrefix\lib\LLVM-C.lib" "$pkg\lib\LLVM-C.lib" -Force
+            }
+            $winlibsOut = "$pkg\lib\winlibs"
+            New-Item -ItemType Directory -Force -Path $winlibsOut | Out-Null
+            if (-not (Test-Path "dist\lib\eris_win_entry.obj")) {
+              throw "dist\lib\eris_win_entry.obj not found"
+            }
+            Copy-Item "dist\lib\eris_win_entry.obj" "$winlibsOut\eris_win_entry.obj" -Force
+            $mingwCandidates = @(
+              "C:\msys64\ucrt64\lib",
+              "C:\msys64\mingw64\lib",
+              "C:\ProgramData\mingw64\mingw64\x86_64-w64-mingw32\lib"
+            )
+            $mingwLib = $mingwCandidates | Where-Object { Test-Path (Join-Path $_ "libkernel32.a") } | Select-Object -First 1
+            if (-not $mingwLib) {
+              choco install mingw -y --no-progress | Out-Null
+              $mingwLib = $mingwCandidates | Where-Object { Test-Path (Join-Path $_ "libkernel32.a") } | Select-Object -First 1
+            }
+            if (-not $mingwLib) {
+              throw "MinGW-w64 import libraries not found; cannot build standalone Windows package."
+            }
+            foreach ($a in @("libucrt.a","libkernel32.a","libuser32.a","libadvapi32.a","libshell32.a","libws2_32.a","libbcrypt.a")) {
+              $srcA = Join-Path $mingwLib $a
+              if (-not (Test-Path $srcA)) {
+                throw "Required MinGW-w64 import library missing: $srcA"
+              }
+              Copy-Item $srcA "$winlibsOut\" -Force
             }
           }
 
