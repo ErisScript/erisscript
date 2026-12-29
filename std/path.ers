@@ -2,32 +2,42 @@ import { rtPathCanonicalize } from "../selfhost/runtime/std_glue.ers";
 
 // std:path — path string manipulation (SPEC §8.2, first tier).
 //
-// Pure ErisScript, no OS access. POSIX semantics on every
-// platform in this version: "/" is the separator, a path is
-// absolute exactly when it starts with "/", and "." / ".." are
-// resolved lexically by `normalize` (symlinks are not consulted).
+// Accepts both "/" and "\" as separators (and Windows drive prefixes
+// such as "C:/..." or "C:\..."). Normalized output uses "/".
 
 export const separator: string = "/";
 
-export function isAbsolute(path: string): bool {
-  return path.startsWith("/");
+function isSep(ch: string): bool {
+  return ch === "/" || ch === "\\";
 }
 
-// Index of the last "/" in `s`, or -1.
+function hasDrivePrefix(path: string): bool {
+  return path.length >= 2 && path.charAt(1) === ":";
+}
+
+export function isAbsolute(path: string): bool {
+  if (path.startsWith("/") || path.startsWith("\\")) {
+    return true;
+  }
+  return hasDrivePrefix(path);
+}
+
+// Index of the last "/" or "\" in `s`, or -1.
 function lastSlash(s: string): int {
   let idx = -1;
   for (let i = 0; i < s.length; i++) {
-    if (s.charAt(i) === "/") {
+    if (isSep(s.charAt(i))) {
       idx = i;
     }
   }
   return idx;
 }
 
-// Remove trailing "/" characters (keeping a lone root "/").
+// Remove trailing "/" or "\" characters (keeping a lone root "/" or "C:/").
 function stripTrailing(path: string): string {
   let end = path.length;
-  while (end > 1 && path.charAt(end - 1) === "/") {
+  const minLen = hasDrivePrefix(path) ? 3 : 1;
+  while (end > minLen && isSep(path.charAt(end - 1))) {
     end -= 1;
   }
   return path.slice(0, end);
@@ -40,9 +50,19 @@ export function normalize(path: string): string {
   if (path.length === 0) {
     return ".";
   }
-  const absolute = isAbsolute(path);
+  const slashPath = path.replaceAll("\\", "/");
+  let prefix = "";
+  let body = slashPath;
+  let absolute = false;
+  if (hasDrivePrefix(slashPath)) {
+    prefix = slashPath.slice(0, 2);
+    body = slashPath.slice(2);
+    absolute = body.startsWith("/");
+  } else if (slashPath.startsWith("/")) {
+    absolute = true;
+  }
   const out: string[] = [];
-  for (const seg of path.split("/")) {
+  for (const seg of body.split("/")) {
     if (seg === "" || seg === ".") {
       continue;
     }
@@ -58,7 +78,10 @@ export function normalize(path: string): string {
   }
   const joined = out.join("/");
   if (absolute) {
-    return "/" + joined;
+    return prefix + "/" + joined;
+  }
+  if (prefix.length > 0) {
+    return joined === "" ? prefix : prefix + joined;
   }
   return joined === "" ? "." : joined;
 }
@@ -80,7 +103,7 @@ export function join(...parts: string[]): string {
 // The final component of `path` ("a/b.txt" -> "b.txt").
 export function basename(path: string): string {
   const clean = stripTrailing(path);
-  if (clean === "/") {
+  if (clean === "/" || clean === "\\") {
     return "/";
   }
   const idx = lastSlash(clean);
@@ -91,7 +114,7 @@ export function basename(path: string): string {
 }
 
 // Everything before the final component ("a/b.txt" -> "a",
-// "b.txt" -> ".", "/b.txt" -> "/").
+// "b.txt" -> ".", "/b.txt" -> "/", "C:\a\b.txt" -> "C:\a").
 export function dirname(path: string): string {
   const clean = stripTrailing(path);
   const idx = lastSlash(clean);
@@ -100,6 +123,9 @@ export function dirname(path: string): string {
   }
   if (idx === 0) {
     return "/";
+  }
+  if (hasDrivePrefix(clean) && idx === 2) {
+    return clean.slice(0, 3);
   }
   return clean.slice(0, idx);
 }
