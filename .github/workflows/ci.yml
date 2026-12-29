@@ -22,13 +22,14 @@ jobs:
         run: bash ./selfhost/runtime/build.sh "selfhost/runtime/build/liberis_rt_self.a"
       - name: Build stage0 (Rust bootstrap)
         env:
-          LLVM_SYS_180_PREFIX: /usr/lib/llvm-18
+          LLVM_SYS_181_PREFIX: /usr/lib/llvm-18
         run: cargo build --release --manifest-path compiler/Cargo.toml
       - name: Build stage1 & stage2 (zero-Rust runtime)
         env:
           ERIS_RUNTIME: ${{ github.workspace }}/selfhost/runtime/build/liberis_rt_self.a
           ERIS_C_INCLUDE: ${{ github.workspace }}/selfhost:/usr/lib/llvm-18/include
         run: |
+          set -x
           ./compiler/target/release/eris build selfhost/cli_main.ers -L /usr/lib/llvm-18/lib --link LLVM-18 --release -o ./eris_stage1
           ./eris_stage1 --version
           ./eris_stage1 build selfhost/cli_main.ers -L /usr/lib/llvm-18/lib --link LLVM-18 --release -o ./eris_stage2
@@ -57,7 +58,7 @@ jobs:
         env:
           ERIS_RUNTIME: ${{ github.workspace }}\selfhost\runtime\build\eris_rt_self.lib
         run: |
-          $llvmDir = $env:LLVM_SYS_180_PREFIX
+          $llvmDir = $env:LLVM_SYS_181_PREFIX
           if (-not $llvmDir) { $llvmDir = "C:\Program Files\LLVM" }
           $ucrt = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\Include\*\ucrt" -Directory |
             Sort-Object Name -Descending | Select-Object -First 1 -ExpandProperty FullName
@@ -77,7 +78,7 @@ jobs:
         env:
           ERIS_RUNTIME: ${{ github.workspace }}\selfhost\runtime\build\eris_rt_self.lib
         run: |
-          $llvmDir = $env:LLVM_SYS_180_PREFIX
+          $llvmDir = $env:LLVM_SYS_181_PREFIX
           if (-not $llvmDir) { $llvmDir = "C:\Program Files\LLVM" }
           $ucrt = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\Include\*\ucrt" -Directory |
             Sort-Object Name -Descending | Select-Object -First 1 -ExpandProperty FullName
