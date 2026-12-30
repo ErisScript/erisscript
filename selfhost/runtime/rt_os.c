@@ -611,6 +611,9 @@ static FILE *rt_fopen_utf8(const char *path, const char *mode) {
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 
 static FILE *rt_fopen_utf8(const char *path, const char *mode) {
     return fopen(path, mode);
@@ -1189,6 +1192,81 @@ int32_t eris_os_process_argc_c(void) {
 
 const char *eris_os_process_argv_c(int32_t i) {
     return eris_process_argv_raw(i);
+}
+
+static char *rt_dup_cstr(const char *s) {
+    if (!s) return NULL;
+    size_t len = strlen(s);
+    char *out = (char *)malloc(len + 1);
+    if (!out) return NULL;
+    memcpy(out, s, len + 1);
+    return out;
+}
+
+char *eris_os_self_exe_c(void) {
+#ifdef _WIN32
+    DWORD cap = 1024;
+    for (int attempt = 0; attempt < 6; attempt++) {
+        wchar_t *wbuf = (wchar_t *)malloc((size_t)cap * sizeof(wchar_t));
+        if (!wbuf) return NULL;
+        DWORD n = GetModuleFileNameW(NULL, wbuf, cap);
+        if (n == 0) {
+            free(wbuf);
+            return NULL;
+        }
+        if (n < cap - 1) {
+            char *utf8 = wide_to_utf8(wbuf, (int)n, NULL);
+            free(wbuf);
+            return utf8;
+        }
+        free(wbuf);
+        cap *= 2;
+    }
+    return NULL;
+#elif defined(__APPLE__)
+    uint32_t sz = 1024;
+    char *buf = (char *)malloc((size_t)sz);
+    if (!buf) return NULL;
+    if (_NSGetExecutablePath(buf, &sz) != 0) {
+        free(buf);
+        buf = (char *)malloc((size_t)sz + 1);
+        if (!buf) return NULL;
+        if (_NSGetExecutablePath(buf, &sz) != 0) {
+            free(buf);
+            return NULL;
+        }
+    }
+    char *res = realpath(buf, NULL);
+    if (res) {
+        free(buf);
+        return res;
+    }
+    return buf;
+#elif defined(__linux__)
+    char *res = realpath("/proc/self/exe", NULL);
+    if (res) return res;
+    size_t cap = 1024;
+    for (int attempt = 0; attempt < 6; attempt++) {
+        char *buf = (char *)malloc(cap);
+        if (!buf) return NULL;
+        ssize_t n = readlink("/proc/self/exe", buf, cap - 1);
+        if (n < 0) {
+            free(buf);
+            break;
+        }
+        if ((size_t)n < cap - 1) {
+            buf[n] = '\0';
+            return buf;
+        }
+        free(buf);
+        cap *= 2;
+    }
+    const char *a0 = eris_process_argv_raw(0);
+    return (a0 && a0[0]) ? rt_dup_cstr(a0) : NULL;
+#else
+    const char *a0 = eris_process_argv_raw(0);
+    return (a0 && a0[0]) ? rt_dup_cstr(a0) : NULL;
+#endif
 }
 
 static ERIS_TLS int32_t g_last_spawn_exit = -1;

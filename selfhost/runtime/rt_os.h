@@ -28,6 +28,7 @@ void eris_os_time_sleep_c(int64_t ms);
 char *eris_os_path_canonicalize_c(const char *path);
 int32_t eris_os_process_argc_c(void);
 const char *eris_os_process_argv_c(int32_t i);
+char *eris_os_self_exe_c(void);
 char *eris_os_process_spawn_sync_c(
     const char *prog,
     const uint8_t *argv_packed, int64_t argv_len,

@@ -7,7 +7,7 @@ import { homeDir, tmpDir, platform } from "std:os";
 import { join, dirname, canonicalize, basename } from "std:path";
 import { args, env, pid, spawnSync } from "std:process";
 import { sha256 } from "std:crypto";
-import { rtProcessArgv0 } from "./runtime/std_glue.ers";
+import { rtProcessArgv0, rtProcessSelfExe } from "./runtime/std_glue.ers";
 
 export const ERIS_VERSION: string = "1.3.2";
 export const DEFAULT_REGISTRY_REPO: string = "ErisScript/eris-registry";
@@ -22,6 +22,16 @@ function hasInstallAssets(root: string): bool {
 
 export function detectInstallRoot(): string? {
   const isWin = platform() === "win32";
+  const selfExe = rtProcessSelfExe();
+  if (selfExe.length > 0) {
+    const canonSelf = canonicalize(selfExe) ?? selfExe;
+    const selfDir = dirname(canonSelf);
+    if (basename(selfDir).toLowerCase() === "bin") {
+      const root = dirname(selfDir);
+      if (hasInstallAssets(root)) { return root; }
+    }
+    if (hasInstallAssets(selfDir)) { return selfDir; }
+  }
   if (platform() === "linux" && existsSync("/proc/self/exe")) {
     const exe = canonicalize("/proc/self/exe");
     if (exe !== null && exe.length > 0) {
@@ -32,8 +42,12 @@ export function detectInstallRoot(): string? {
   const a0 = rtProcessArgv0();
   if (a0.length > 0 && (a0.includes("/") || a0.includes("\\"))) {
     const exe = canonicalize(a0) ?? a0;
-    const root = dirname(dirname(exe));
-    if (hasInstallAssets(root)) { return root; }
+    const selfDir = dirname(exe);
+    if (basename(selfDir).toLowerCase() === "bin") {
+      const root = dirname(selfDir);
+      if (hasInstallAssets(root)) { return root; }
+    }
+    if (hasInstallAssets(selfDir)) { return selfDir; }
   }
   const envRt = env("ERIS_RUNTIME");
   if (envRt !== null && envRt.length > 0) {
@@ -91,6 +105,8 @@ export class BuildConfig {
   link: string[] = [];
   libDirs: string[] = [];
   includeDirs: string[] = [];
+  cSources: string[] = [];
+  cFlags: string[] = [];
   emitIr: bool = false;
   hasEmitIr: bool = false;
   dumpMir: bool = false;
@@ -98,6 +114,43 @@ export class BuildConfig {
   timings: bool = false;
   hasTimings: bool = false;
   lang: string = "";
+}
+
+export class TransitiveBuildFlags {
+  includeDirs: string[] = [];
+  libDirs: string[] = [];
+  link: string[] = [];
+  cSources: string[] = [];
+  cFlags: string[] = [];
+}
+
+function isAbsPath(p: string): bool {
+  if (p.startsWith("/") || p.startsWith("\\")) {
+    return true;
+  }
+  if (p.length >= 2 && p.slice(1, 2) === ":") {
+    return true;
+  }
+  return false;
+}
+
+function resolveDepPath(root: string, p: string): string {
+  if (p.length === 0 || isAbsPath(p) || root.length === 0) {
+    return p;
+  }
+  return join(root, p);
+}
+
+function pushUniqueStr(arr: string[], val: string): void {
+  if (val.length === 0) {
+    return;
+  }
+  for (let i = 0; i < arr.length; i++) {
+    if (arr[i] === val) {
+      return;
+    }
+  }
+  arr.push(val);
 }
 
 export class Manifest {
@@ -371,6 +424,10 @@ function applyBuildKV(cfg: BuildConfig, key: string, val: string): void {
     cfg.libDirs = parseTomlStringArray(val);
   } else if (key === "include_dirs") {
     cfg.includeDirs = parseTomlStringArray(val);
+  } else if (key === "c_sources") {
+    cfg.cSources = parseTomlStringArray(val);
+  } else if (key === "c_flags") {
+    cfg.cFlags = parseTomlStringArray(val);
   } else if (key === "emit_ir") {
     const b = parseTomlBool(val);
     if (b !== null) {
@@ -714,7 +771,7 @@ function resolveDepList(
     dm.version = dep.version.length > 0 ? dep.version : "0.0.0";
 
     if (dep.path.length > 0) {
-      const target = join(root, dep.path);
+      const target = resolveDepPath(root, dep.path);
       if (!existsSync(target)) {
         return `dependency ${dep.name}: path not found: ${target}`;
       }
@@ -809,6 +866,74 @@ export function resolveProject(dir: string): [ResolvedDep[], string] {
   return resolveManifestFile(join(root, "eris.toml"));
 }
 
+function collectDepBuildFlagsRec(
+  curRoot: string,
+  deps: Dep[],
+  visited: Map<string, bool>,
+  out: TransitiveBuildFlags,
+): void {
+  for (let i = 0; i < deps.length; i++) {
+    const dep = deps[i];
+    if (visited.get(dep.name) !== null) {
+      continue;
+    }
+    visited.set(dep.name, true);
+    let target = "";
+    if (dep.path.length > 0) {
+      target = resolveDepPath(curRoot, dep.path);
+    } else if (dep.git.length > 0) {
+      target = gitStoreDir(dep);
+    } else if (dep.version.length > 0 && dep.version !== "*" && dep.version !== "latest") {
+      target = join(storeRoot(), "registry", `${dep.name}-${dep.version}`);
+    }
+    if (target.length === 0 || !existsSync(target)) {
+      continue;
+    }
+    const canon = canonicalize(target) ?? target;
+    const mp = join(canon, "eris.toml");
+    if (!existsSync(mp)) {
+      continue;
+    }
+    const dm = parseManifest(readFileSync(mp));
+    for (let j = 0; j < dm.build.includeDirs.length; j++) {
+      pushUniqueStr(out.includeDirs, resolveDepPath(canon, dm.build.includeDirs[j]));
+    }
+    for (let j = 0; j < dm.build.libDirs.length; j++) {
+      pushUniqueStr(out.libDirs, resolveDepPath(canon, dm.build.libDirs[j]));
+    }
+    for (let j = 0; j < dm.build.link.length; j++) {
+      pushUniqueStr(out.link, dm.build.link[j]);
+    }
+    for (let j = 0; j < dm.build.cSources.length; j++) {
+      pushUniqueStr(out.cSources, resolveDepPath(canon, dm.build.cSources[j]));
+    }
+    for (let j = 0; j < dm.build.cFlags.length; j++) {
+      pushUniqueStr(out.cFlags, dm.build.cFlags[j]);
+    }
+    if (dm.deps.length > 0) {
+      collectDepBuildFlagsRec(canon, dm.deps, visited, out);
+    }
+  }
+}
+
+export function collectDependencyBuildFlags(startPath: string): TransitiveBuildFlags {
+  const out = new TransitiveBuildFlags();
+  const root = findProjectRoot(startPath);
+  if (root === null) {
+    return out;
+  }
+  const mp = join(root, "eris.toml");
+  if (!existsSync(mp)) {
+    return out;
+  }
+  const manifest = parseManifest(readFileSync(mp));
+  const visited = new Map<string, bool>();
+  if (manifest.deps.length > 0) {
+    collectDepBuildFlagsRec(root, manifest.deps, visited, out);
+  }
+  return out;
+}
+
 export function resolveBare(filePath: string, name: string): string? {
   const root = findProjectRoot(filePath);
   if (root === null) {
@@ -821,7 +946,7 @@ export function resolveBare(filePath: string, name: string): string? {
       continue;
     }
     if (dep.path.length > 0) {
-      const target = join(root, dep.path);
+      const target = resolveDepPath(root, dep.path);
       if (!existsSync(target)) {
         return null;
       }
@@ -1150,20 +1275,76 @@ function normalizeTag(raw: string): string {
   return `v${t}`;
 }
 
+function resolveUpdateInstallDir(cliDir: string): string {
+  if (cliDir.length > 0) {
+    return cliDir;
+  }
+  const envInst = env("ERIS_INSTALL_DIR");
+  if (envInst !== null && envInst.length > 0) {
+    return envInst;
+  }
+  let selfExe = rtProcessSelfExe();
+  if (selfExe.length === 0) {
+    const a0 = rtProcessArgv0();
+    if (a0.length > 0 && (a0.includes("/") || a0.includes("\\"))) {
+      selfExe = a0;
+    }
+  }
+  if (selfExe.length > 0) {
+    const selfPath = canonicalize(selfExe) ?? selfExe;
+    const selfDir = dirname(selfPath);
+    if (basename(selfDir).toLowerCase() === "bin") {
+      const parent = dirname(selfDir);
+      if (parent.length > 0 && parent !== "/usr" && parent !== "/usr/local" && parent !== "/") {
+        return parent;
+      }
+    } else if (hasInstallAssets(selfDir)) {
+      return selfDir;
+    }
+  }
+  const detected = detectInstallRoot();
+  if (detected !== null && detected.length > 0) {
+    return detected;
+  }
+  const isWin = platform() === "win32";
+  const h = homeDir() ?? tmpDir();
+  if (isWin) {
+    const localApp = env("LOCALAPPDATA");
+    if (localApp !== null && localApp.length > 0) {
+      return join(localApp, "ErisScript");
+    }
+    return join(h, "AppData", "Local", "ErisScript");
+  }
+  const prefix = env("PREFIX");
+  if (prefix !== null && prefix.length > 0 && existsSync(prefix)) {
+    return join(prefix, "opt", "erisscript");
+  }
+  return join(h, ".local", "share", "erisscript");
+}
+
 export function cmdUpdate(subArgs: string[]): int {
   let checkOnly = false;
   let force = false;
   let targetRaw = "latest";
+  let cliInstallDir = "";
   for (let i = 0; i < subArgs.length; i++) {
     const a = subArgs[i];
     if (a === "--check") {
       checkOnly = true;
     } else if (a === "--force") {
       force = true;
+    } else if ((a === "--dir" || a === "--install-dir") && i + 1 < subArgs.length) {
+      i++;
+      cliInstallDir = subArgs[i];
+    } else if (a.startsWith("--dir=")) {
+      cliInstallDir = a.slice(6);
+    } else if (a.startsWith("--install-dir=")) {
+      cliInstallDir = a.slice(14);
     } else {
       targetRaw = a;
     }
   }
+  const installDir = resolveUpdateInstallDir(cliInstallDir);
   const target = normalizeTag(targetRaw);
   const repoEnv = env("ERIS_UPDATE_REPO");
   const repo = (repoEnv !== null && repoEnv.length > 0) ? repoEnv : DEFAULT_UPDATE_REPO;
@@ -1193,6 +1374,7 @@ export function cmdUpdate(subArgs: string[]): int {
   if (checkOnly) {
     writeStdout(`current: ${curTag}\n`);
     writeStdout(`latest:  ${tag}\n`);
+    writeStdout(`install: ${installDir}\n`);
     if (tag === curTag) {
       writeStdout("eris is up to date.\n");
     } else {
@@ -1206,9 +1388,12 @@ export function cmdUpdate(subArgs: string[]): int {
   }
 
   const asset = detectReleaseAsset();
-  const dlUrl = `https://github.com/${repo}/releases/download/${tag}/${asset}`;
+  const dlOverride = env("ERIS_UPDATE_DOWNLOAD_URL");
+  const dlUrl = (dlOverride !== null && dlOverride.length > 0)
+    ? dlOverride
+    : `https://github.com/${repo}/releases/download/${tag}/${asset}`;
   const workDir = join(tmpDir(), `eris-update-${pid()}`);
-  mkdirSync(workDir);
+  ensureDirRecursive(workDir);
   const archivePath = join(workDir, asset);
   const derr = fetchUrlToFile(dlUrl, archivePath);
   if (derr.length > 0) {
@@ -1217,7 +1402,7 @@ export function cmdUpdate(subArgs: string[]): int {
     return 1;
   }
   const extractDir = join(workDir, "extract");
-  mkdirSync(extractDir);
+  ensureDirRecursive(extractDir);
   const isWin = platform() === "win32";
   if (isWin) {
     const ex = spawnSync("powershell", ["-NoProfile", "-Command", `Expand-Archive -Force '${archivePath}' '${extractDir}'`]);
@@ -1252,38 +1437,44 @@ export function cmdUpdate(subArgs: string[]): int {
     return 1;
   }
 
-  let installDir = "";
-  const envInst = env("ERIS_INSTALL_DIR");
-  if (envInst !== null && envInst.length > 0) {
-    installDir = envInst;
-  } else if (args.length > 0) {
-    const selfPath = canonicalize(args[0]) ?? args[0];
-    const selfBin = dirname(selfPath);
-    if (basename(selfBin) === "bin") {
-      installDir = dirname(selfBin);
+  ensureDirRecursive(installDir);
+  if (isWin) {
+    const oldExe = join(installDir, "bin", "eris.exe.old");
+    if (existsSync(oldExe)) {
+      try { removeSync(oldExe); } catch (e) {}
+    }
+    const curExe = join(installDir, "bin", "eris.exe");
+    if (existsSync(curExe)) {
+      spawnSync("cmd", ["/c", "move", "/y", curExe, oldExe]);
     }
   }
-  if (installDir.length === 0) {
-    const h = homeDir() ?? tmpDir();
-    installDir = join(h, ".local", "share", "erisscript");
-  }
-  mkdirSync(installDir);
-  if (isWin && existsSync(join(installDir, "bin", "eris.exe"))) {
-    spawnSync("cmd", ["/c", "move", "/y", join(installDir, "bin", "eris.exe"), join(installDir, "bin", "eris.exe.old")]);
-  }
-  const subdirs: string[] = ["bin", "lib", "std", "include"];
+  const subdirs: string[] = ["bin", "lib", "std", "include", "selfhost"];
   for (let i = 0; i < subdirs.length; i++) {
     const sd = subdirs[i];
     const sp = join(srcRoot, sd);
     if (existsSync(sp)) {
       const dp = join(installDir, sd);
-      if (existsSync(dp) && !isWin) {
-        try { removeTreeSync(dp); } catch (e) {}
-      }
       if (isWin) {
-        spawnSync("powershell", ["-NoProfile", "-Command", `Copy-Item -Recurse -Force '${sp}' '${installDir}'`]);
+        if (sd !== "bin" && existsSync(dp)) {
+          spawnSync("powershell", ["-NoProfile", "-Command", `Remove-Item -Recurse -Force '${dp}'`]);
+        }
+        ensureDirRecursive(dp);
+        const cpRes = spawnSync("powershell", ["-NoProfile", "-Command", `Copy-Item -Recurse -Force '${sp}\\*' '${dp}'`]);
+        if (cpRes.status !== 0) {
+          try { removeTreeSync(workDir); } catch (e) {}
+          writeStderr(`error: failed to copy ${sd} to ${dp}: ${cpRes.stderr.trim()}\n`);
+          return 1;
+        }
       } else {
-        spawnSync("cp", ["-R", sp, dp]);
+        if (existsSync(dp)) {
+          try { removeTreeSync(dp); } catch (e) {}
+        }
+        const cpRes = spawnSync("cp", ["-R", sp, dp]);
+        if (cpRes.status !== 0) {
+          try { removeTreeSync(workDir); } catch (e) {}
+          writeStderr(`error: failed to copy ${sd} to ${dp}: ${cpRes.stderr.trim()}\n`);
+          return 1;
+        }
       }
     }
   }

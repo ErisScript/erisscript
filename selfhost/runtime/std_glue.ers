@@ -28,6 +28,7 @@ import {
   eris_os_path_canonicalize_c,
   eris_os_process_argc_c,
   eris_os_process_argv_c,
+  eris_os_self_exe_c,
   eris_os_process_spawn_sync_c,
   eris_os_process_last_exit_c,
   eris_os_process_last_stderr_c,
@@ -275,6 +276,18 @@ export function rtProcessArgv0(): string {
     }
   }
   return "";
+}
+
+export function rtProcessSelfExe(): string {
+  unsafe {
+    const p = eris_os_self_exe_c();
+    if (p === null) {
+      return "";
+    }
+    const s = fromCString(p);
+    eris_os_free_c(p);
+    return s;
+  }
 }
 
 function packNulStrings(items: string[]): uint8[] {

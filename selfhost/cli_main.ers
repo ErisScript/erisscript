@@ -21,7 +21,7 @@ import { markShared, transformProgram } from "./mir_async_lower.ers";
 import { optimizeProgram } from "./mir_rc_opt.ers";
 import { CompileOptions, compileToIr, compileToObject } from "./codegen.ers";
 import { setExtraIncludeDirs } from "./cheader.ers";
-import { ERIS_VERSION, erisHome, detectInstallRoot, projectEntry, projectOutput, loadProjectManifest, cmdPkg, cmdCache, cmdInstall, cmdSearch, cmdUpdate } from "./pkg.ers";
+import { ERIS_VERSION, erisHome, detectInstallRoot, projectEntry, projectOutput, loadProjectManifest, collectDependencyBuildFlags, cmdPkg, cmdCache, cmdInstall, cmdSearch, cmdUpdate } from "./pkg.ers";
 import { cmdFmt } from "./fmt.ers";
 import { cmdLsp } from "./lsp.ers";
 
@@ -32,7 +32,7 @@ function usage(): void {
   writeStderr("  eris run [<file.ers>] [--release|--debug] [--cpu <name>] [--link <lib>] [-L <dir>] [-I <dir>] [--no-config] [--] [args...]\n");
   writeStderr("  eris install [-r [eris.toml]] [<pkg>[@ver] | <git-url> [--name <pkg>] [--rev <rev>]]\n");
   writeStderr("  eris search [<query>]\n");
-  writeStderr("  eris update [@latest | vX.Y.Z | --check | --force]\n");
+  writeStderr("  eris update [@latest | vX.Y.Z | --check | --force | --dir <path>]\n");
   writeStderr("  eris fmt [--write|-w] [--check] <file.ers ...>\n");
   writeStderr("  eris lsp\n");
   writeStderr("  eris pkg resolve [<dir>]\n");
@@ -327,7 +327,79 @@ function findBundledWinRoot(rtLib: string): string {
   return "";
 }
 
-function linkBinary(objPath: string, rtLib: string, outBin: string, release: bool, linkLibs: string[], linkDirs: string[]): bool {
+function pushUnique(arr: string[], val: string): void {
+  if (val.length === 0) {
+    return;
+  }
+  for (let i = 0; i < arr.length; i++) {
+    if (arr[i] === val) {
+      return;
+    }
+  }
+  arr.push(val);
+}
+
+function compileCSources(
+  cSources: string[],
+  includeDirs: string[],
+  cFlags: string[],
+  release: bool,
+): [string[], bool] {
+  const objs: string[] = [];
+  if (cSources.length === 0) {
+    return [objs, true];
+  }
+  const cDir = buildCacheDir();
+  if (!existsSync(cDir)) {
+    mkdirSync(cDir);
+  }
+  const isWin = platform() === "win32";
+  const cc = isWin ? "clang" : "cc";
+  const optFlag = release ? "-O2" : "-O0";
+  for (let i = 0; i < cSources.length; i++) {
+    const src = cSources[i];
+    if (!existsSync(src)) {
+      writeStderr(`error: c_sources file not found: ${src}\n`);
+      return [objs, false];
+    }
+    const key = hashStrPair(`${src}|${includeDirs.join(";")}|${cFlags.join(" ")}|${optFlag}`);
+    const obj = join(cDir, `cs-${key}.o`);
+    let upToDate = false;
+    if (existsSync(obj)) {
+      try {
+        const stObj = statSync(obj);
+        const stSrc = statSync(src);
+        if (stObj.mtimeMs >= stSrc.mtimeMs && stObj.size > 0) {
+          upToDate = true;
+        }
+      } catch (e) {}
+    }
+    if (!upToDate) {
+      const argsC: string[] = [optFlag, "-c"];
+      if (!isWin) {
+        argsC.push("-fPIC");
+      }
+      for (let j = 0; j < includeDirs.length; j++) {
+        argsC.push(`-I${includeDirs[j]}`);
+      }
+      for (let j = 0; j < cFlags.length; j++) {
+        argsC.push(cFlags[j]);
+      }
+      argsC.push(src);
+      argsC.push("-o");
+      argsC.push(obj);
+      const res = spawnSync(cc, argsC);
+      if (res.status !== 0) {
+        writeStderr(`c compile failed (${src}):\n${res.stdout}${res.stderr}\n`);
+        return [objs, false];
+      }
+    }
+    objs.push(obj);
+  }
+  return [objs, true];
+}
+
+function linkBinary(objPath: string, rtLib: string, outBin: string, release: bool, linkLibs: string[], linkDirs: string[], extraObjs: string[]): bool {
   const isWin = platform() === "win32";
   if (isWin) {
     const winRoot = findBundledWinRoot(rtLib);
@@ -342,10 +414,13 @@ function linkBinary(objPath: string, rtLib: string, outBin: string, release: boo
         "/STACK:16777216",
         "/ENTRY:mainCRTStartup",
         objPath,
-        rtLib,
-        winEntryObj,
-        `/LIBPATH:${winLibsDir}`,
       ];
+      for (const eo of extraObjs) {
+        lldArgs.push(eo);
+      }
+      lldArgs.push(rtLib);
+      lldArgs.push(winEntryObj);
+      lldArgs.push(`/LIBPATH:${winLibsDir}`);
       if (release) {
         lldArgs.push("/OPT:REF");
         lldArgs.push("/OPT:ICF");
@@ -377,8 +452,11 @@ function linkBinary(objPath: string, rtLib: string, outBin: string, release: boo
     const clangArgs: string[] = [
       release ? "-O2" : "-O0",
       objPath,
-      rtLib,
     ];
+    for (const eo of extraObjs) {
+      clangArgs.push(eo);
+    }
+    clangArgs.push(rtLib);
     for (const d of linkDirs) {
       clangArgs.push(`-L${d}`);
     }
@@ -399,8 +477,11 @@ function linkBinary(objPath: string, rtLib: string, outBin: string, release: boo
   const ccArgs: string[] = [
     release ? "-O2" : "-O0",
     objPath,
-    rtLib,
   ];
+  for (const eo of extraObjs) {
+    ccArgs.push(eo);
+  }
+  ccArgs.push(rtLib);
   for (const d of linkDirs) {
     ccArgs.push(`-L${d}`);
   }
@@ -451,6 +532,8 @@ function runBuild(
   linkLibs: string[],
   linkDirs: string[],
   includeDirs: string[],
+  cSources: string[],
+  cFlags: string[],
 ): bool {
   setExtraIncludeDirs(includeDirs);
   const useCache = !emitIr && !doDumpMir && env("ERIS_NO_CACHE") !== "1";
@@ -470,8 +553,12 @@ function runBuild(
       copyFileSync(cObj, outPath);
       okCached = true;
     } else {
+      const [extraObjs, cOk] = compileCSources(cSources, includeDirs, cFlags, release);
+      if (!cOk) {
+        return false;
+      }
       const rtLibCached = findRuntimeLib(release, platform() === "win32");
-      okCached = linkBinary(cObj, rtLibCached, outPath, release, linkLibs, linkDirs);
+      okCached = linkBinary(cObj, rtLibCached, outPath, release, linkLibs, linkDirs, extraObjs);
     }
     const tDoneCached = now();
     if (showTimings) {
@@ -543,8 +630,17 @@ function runBuild(
     copyFileSync(objPath, outPath);
     ok = true;
   } else {
+    const [extraObjs, cOk] = compileCSources(cSources, includeDirs, cFlags, release);
+    if (!cOk) {
+      try {
+        if (existsSync(objPath)) {
+          removeSync(objPath);
+        }
+      } catch (e) {}
+      return false;
+    }
     const rtLib = findRuntimeLib(release, platform() === "win32");
-    ok = linkBinary(objPath, rtLib, outPath, release, linkLibs, linkDirs);
+    ok = linkBinary(objPath, rtLib, outPath, release, linkLibs, linkDirs, extraObjs);
   }
   const tLink = now();
   if (ok && useCache) {
@@ -755,19 +851,21 @@ function main(): void {
       file = entry;
     }
     if (!noConfig) {
+      const incs: string[] = [];
       const [m, root] = loadProjectManifest(file);
       if (m !== null) {
-        const incs: string[] = [];
         for (let i = 0; i < m.build.includeDirs.length; i++) {
-          incs.push(resolveFromRoot(root, m.build.includeDirs[i]));
+          pushUnique(incs, resolveFromRoot(root, m.build.includeDirs[i]));
         }
-        for (let i = 0; i < cliIncDirs.length; i++) {
-          incs.push(cliIncDirs[i]);
-        }
-        setExtraIncludeDirs(incs);
-      } else {
-        setExtraIncludeDirs(cliIncDirs);
       }
+      const depFlags = collectDependencyBuildFlags(file);
+      for (let i = 0; i < depFlags.includeDirs.length; i++) {
+        pushUnique(incs, depFlags.includeDirs[i]);
+      }
+      for (let i = 0; i < cliIncDirs.length; i++) {
+        pushUnique(incs, cliIncDirs[i]);
+      }
+      setExtraIncludeDirs(incs);
     } else {
       setExtraIncludeDirs(cliIncDirs);
     }
@@ -811,6 +909,8 @@ function main(): void {
     const linkLibs: string[] = [];
     const linkDirs: string[] = [];
     const includeDirs: string[] = [];
+    const cSources: string[] = [];
+    const cFlags: string[] = [];
     if (!noConfig) {
       const [m, root] = loadProjectManifest(file);
       if (m !== null) {
@@ -827,19 +927,41 @@ function main(): void {
         cfgDumpMir = b.dumpMir;
         cfgTimings = b.timings;
         for (let i = 0; i < b.link.length; i++) {
-          linkLibs.push(b.link[i]);
+          pushUnique(linkLibs, b.link[i]);
         }
         for (let i = 0; i < b.libDirs.length; i++) {
-          linkDirs.push(resolveFromRoot(root, b.libDirs[i]));
+          pushUnique(linkDirs, resolveFromRoot(root, b.libDirs[i]));
         }
         for (let i = 0; i < b.includeDirs.length; i++) {
-          includeDirs.push(resolveFromRoot(root, b.includeDirs[i]));
+          pushUnique(includeDirs, resolveFromRoot(root, b.includeDirs[i]));
+        }
+        for (let i = 0; i < b.cSources.length; i++) {
+          pushUnique(cSources, resolveFromRoot(root, b.cSources[i]));
+        }
+        for (let i = 0; i < b.cFlags.length; i++) {
+          pushUnique(cFlags, b.cFlags[i]);
         }
       }
+      const depFlags = collectDependencyBuildFlags(file);
+      for (let i = 0; i < depFlags.link.length; i++) {
+        pushUnique(linkLibs, depFlags.link[i]);
+      }
+      for (let i = 0; i < depFlags.libDirs.length; i++) {
+        pushUnique(linkDirs, depFlags.libDirs[i]);
+      }
+      for (let i = 0; i < depFlags.includeDirs.length; i++) {
+        pushUnique(includeDirs, depFlags.includeDirs[i]);
+      }
+      for (let i = 0; i < depFlags.cSources.length; i++) {
+        pushUnique(cSources, depFlags.cSources[i]);
+      }
+      for (let i = 0; i < depFlags.cFlags.length; i++) {
+        pushUnique(cFlags, depFlags.cFlags[i]);
+      }
     }
-    for (let i = 0; i < cliLinks.length; i++) { linkLibs.push(cliLinks[i]); }
-    for (let i = 0; i < cliLibDirs.length; i++) { linkDirs.push(cliLibDirs[i]); }
-    for (let i = 0; i < cliIncDirs.length; i++) { includeDirs.push(cliIncDirs[i]); }
+    for (let i = 0; i < cliLinks.length; i++) { pushUnique(linkLibs, cliLinks[i]); }
+    for (let i = 0; i < cliLibDirs.length; i++) { pushUnique(linkDirs, cliLibDirs[i]); }
+    for (let i = 0; i < cliIncDirs.length; i++) { pushUnique(includeDirs, cliIncDirs[i]); }
 
     const release = hasCliRelease ? cliRelease : (hasCfgRelease ? cfgRelease : false);
     const targetTriple = cliTarget.length > 0 ? cliTarget : cfgTarget;
@@ -867,7 +989,7 @@ function main(): void {
       outPath = isWasm ? `${stripErsExt(file)}.wasm` : withExeExt(stripErsExt(file));
     }
 
-    exit(runBuild(file, outPath, release, optLevel, targetTriple, cpu, emitIr, doDumpMir, showTimings, linkLibs, linkDirs, includeDirs) ? 0 : 1);
+    exit(runBuild(file, outPath, release, optLevel, targetTriple, cpu, emitIr, doDumpMir, showTimings, linkLibs, linkDirs, includeDirs, cSources, cFlags) ? 0 : 1);
     return;
   }
 
@@ -908,6 +1030,8 @@ function main(): void {
     const linkLibs: string[] = [];
     const linkDirs: string[] = [];
     const includeDirs: string[] = [];
+    const cSources: string[] = [];
+    const cFlags: string[] = [];
     if (!noConfig) {
       const [m, root] = loadProjectManifest(file);
       if (m !== null) {
@@ -917,14 +1041,22 @@ function main(): void {
         cfgOpt = b.optLevel;
         cfgCpu = b.cpu;
         cfgTimings = b.timings;
-        for (let i = 0; i < b.link.length; i++) { linkLibs.push(b.link[i]); }
-        for (let i = 0; i < b.libDirs.length; i++) { linkDirs.push(resolveFromRoot(root, b.libDirs[i])); }
-        for (let i = 0; i < b.includeDirs.length; i++) { includeDirs.push(resolveFromRoot(root, b.includeDirs[i])); }
+        for (let i = 0; i < b.link.length; i++) { pushUnique(linkLibs, b.link[i]); }
+        for (let i = 0; i < b.libDirs.length; i++) { pushUnique(linkDirs, resolveFromRoot(root, b.libDirs[i])); }
+        for (let i = 0; i < b.includeDirs.length; i++) { pushUnique(includeDirs, resolveFromRoot(root, b.includeDirs[i])); }
+        for (let i = 0; i < b.cSources.length; i++) { pushUnique(cSources, resolveFromRoot(root, b.cSources[i])); }
+        for (let i = 0; i < b.cFlags.length; i++) { pushUnique(cFlags, b.cFlags[i]); }
       }
+      const depFlags = collectDependencyBuildFlags(file);
+      for (let i = 0; i < depFlags.link.length; i++) { pushUnique(linkLibs, depFlags.link[i]); }
+      for (let i = 0; i < depFlags.libDirs.length; i++) { pushUnique(linkDirs, depFlags.libDirs[i]); }
+      for (let i = 0; i < depFlags.includeDirs.length; i++) { pushUnique(includeDirs, depFlags.includeDirs[i]); }
+      for (let i = 0; i < depFlags.cSources.length; i++) { pushUnique(cSources, depFlags.cSources[i]); }
+      for (let i = 0; i < depFlags.cFlags.length; i++) { pushUnique(cFlags, depFlags.cFlags[i]); }
     }
-    for (let i = 0; i < cliLinks.length; i++) { linkLibs.push(cliLinks[i]); }
-    for (let i = 0; i < cliLibDirs.length; i++) { linkDirs.push(cliLibDirs[i]); }
-    for (let i = 0; i < cliIncDirs.length; i++) { includeDirs.push(cliIncDirs[i]); }
+    for (let i = 0; i < cliLinks.length; i++) { pushUnique(linkLibs, cliLinks[i]); }
+    for (let i = 0; i < cliLibDirs.length; i++) { pushUnique(linkDirs, cliLibDirs[i]); }
+    for (let i = 0; i < cliIncDirs.length; i++) { pushUnique(includeDirs, cliIncDirs[i]); }
 
     const release = hasCliRelease ? cliRelease : (hasCfgRelease ? cfgRelease : false);
     const cpuEnv = env("ERIS_CPU");
@@ -932,7 +1064,7 @@ function main(): void {
     const showTimings = cliTimings || env("ERIS_TIMINGS") === "1" || cfgTimings;
     const optLevel = optOverride >= 0 ? optOverride : (cfgOpt >= 0 ? cfgOpt : (release ? 3 : 0));
     const binPath = withExeExt(join(tmpDir(), `eris-run-${pid()}`));
-    if (!runBuild(file, binPath, release, optLevel, "", cpu, false, false, showTimings, linkLibs, linkDirs, includeDirs)) {
+    if (!runBuild(file, binPath, release, optLevel, "", cpu, false, false, showTimings, linkLibs, linkDirs, includeDirs, cSources, cFlags)) {
       exit(1);
       return;
     }
