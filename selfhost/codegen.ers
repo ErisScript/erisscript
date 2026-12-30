@@ -391,6 +391,7 @@ class Codegen {
   bbCounter: int = 0;
   tmpCounter: int = 0;
   nextClassId: int = 1;
+  lastPlaceIsArrElem: bool = false;
 
   // Current function/body state.
   currentFn: ptr<void> = null;
@@ -563,10 +564,12 @@ class Codegen {
     } else {
       throw failCG(span, `Stage 5a place root unsupported: ${root.kind}`);
     }
+    let inArrElem = false;
     for (const st of steps) {
       if (curTy.kind === TY.Pointer) {
         p = this.ll.buildLoad(this.ll.ptrTy(), p, "pl.dr");
         curTy = innerOf(curTy);
+        inArrElem = false;
       }
       if (st.kind === PStep.Field) {
         if (curTy.kind === TY.ValueStruct) {
@@ -578,6 +581,7 @@ class Codegen {
           const fl = this.fieldLayoutForTy(curTy, st.name, span);
           curTy = fl.ty;
           p = this.gepBytes(objPtr, fl.offset, "pl.cf");
+          inArrElem = false;
         } else {
           throw failCG(span, `Stage 5a place field on ${typeToString(curTy)}.${st.name}`);
         }
@@ -588,10 +592,12 @@ class Codegen {
         const et = innerOf(curTy);
         p = this.arrayElemPtr(arrPtr, idx, et);
         curTy = et;
+        inArrElem = true;
       } else {
         throw failCG(span, `Stage 5a place step unsupported: ${st.kind}`);
       }
     }
+    this.lastPlaceIsArrElem = inArrElem;
     return [p, curTy];
   }
 
@@ -7184,6 +7190,7 @@ class Codegen {
         if (root === null) { throw failCG(span, "internal: PlaceLoad missing root"); }
         const [p, ct] = this.resolvePlacePtr(root, op.steps, span);
         const raw = this.ll.buildLoad(this.scalarLlvmTy(ct), p, "pl.v");
+        if (this.lastPlaceIsArrElem) { this.ll.setTbaaArrElem(raw); }
         return isHeapOrNullableHeap(ct) ? tvHeap(ct, raw) : tvScalar(ct, raw);
       }
       case OP.PlaceStore: {
@@ -7191,7 +7198,8 @@ class Codegen {
         if (root === null) { throw failCG(span, "internal: PlaceStore missing root"); }
         const [p, ct] = this.resolvePlacePtr(root, op.steps, span);
         const val = this.convert(this.loadRawSlot(this.wLocals[op.a]), ct, span);
-        this.ll.buildStore(val.v0, p);
+        const stInst = this.ll.buildStore(val.v0, p);
+        if (this.lastPlaceIsArrElem) { this.ll.setTbaaArrElem(stInst); }
         return tvVoid(tySimple(TY.Void));
       }
       case OP.PlaceCall: {
