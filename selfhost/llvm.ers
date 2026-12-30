@@ -147,6 +147,7 @@ import {
   LLVMGetDefaultTargetTriple,
   LLVMGetTargetFromTriple,
   LLVMCreateTargetMachine,
+  LLVMCreateTargetDataLayout,
   LLVMDisposeTargetMachine,
   LLVMTargetMachineEmitToFile,
   LLVMCodeGenLevelNone,
@@ -157,6 +158,10 @@ import {
   LLVMCodeModelDefault,
   LLVMObjectFile,
 } from "c:llvm-c/TargetMachine.h";
+import {
+  LLVMSetModuleDataLayout,
+  LLVMDisposeTargetData,
+} from "c:llvm-c/Target.h";
 import {
   LLVMCreatePassBuilderOptions,
   LLVMDisposePassBuilderOptions,
@@ -180,6 +185,7 @@ import {
 } from "c:llvm_target_init.h";
 import { fromCString } from "std:c";
 import { TextEncoder } from "std:encoding";
+import { env } from "std:process";
 
 // Re-export commonly used LLVM constants so codegen only imports ./llvm.ers.
 // Promote via `+ 0` to `int` (int64) so both SysV (`uint32`) and MSVC (`int32`)
@@ -634,7 +640,7 @@ export class Llvm {
   }
 
   // ---- Target & Emission ----
-  emitObject(outPath: string, optLevel: int, targetTriple: string): string? {
+  emitObject(outPath: string, optLevel: int, targetTriple: string, cpu: string): string? {
     unsafe {
       LLVMInitializeX86TargetInfo();
       LLVMInitializeX86Target();
@@ -678,10 +684,12 @@ export class Llvm {
       const reloc = (tripleStr.includes("windows") || tripleStr.includes("darwin") || tripleStr.startsWith("wasm"))
         ? LLVMRelocDefault
         : LLVMRelocPIC;
+      const cpuEnv = env("ERIS_CPU");
+      const cpuName = cpu.length > 0 ? cpu : ((cpuEnv !== null && cpuEnv.length > 0) ? cpuEnv : "generic");
       const tm = LLVMCreateTargetMachine(
         targetBuf[0],
         tripleStr,
-        "generic",
+        cpuName,
         "",
         level,
         reloc,
@@ -693,9 +701,16 @@ export class Llvm {
         free(errBuf);
         return "LLVM target machine creation failed";
       }
+      const td = LLVMCreateTargetDataLayout(tm);
+      if (td !== null) {
+        LLVMSetModuleDataLayout(this.mod, td);
+        LLVMDisposeTargetData(td);
+      }
 
       if (optLevel > 0) {
-        const passName = optLevel === 1 ? "default<O1>" : (optLevel === 2 ? "default<O2>" : "default<O3>");
+        const passName = optLevel === 1
+          ? "default<O1>"
+          : (optLevel === 2 ? "default<O2>" : "default<O3>,function(slp-vectorizer,slp-vectorizer,instcombine)");
         const opts = LLVMCreatePassBuilderOptions();
         const perr = LLVMRunPasses(this.mod, passName, tm, opts);
         LLVMDisposePassBuilderOptions(opts);

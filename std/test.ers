@@ -52,6 +52,25 @@ export function assertThrows(body: () => void): void {
   }
 }
 
+export function assertNotEqual<T>(actual: T, unexpected: T): void {
+  if (actual === unexpected) {
+    throw new Error("assertNotEqual failed: values were unexpectedly equal");
+  }
+}
+
+export function assertApprox(actual: float64, expected: float64, eps: float64): void {
+  const diff = actual >= expected ? actual - expected : expected - actual;
+  if (diff > eps) {
+    throw new Error(`assertApprox failed: |${actual} - ${expected}| > ${eps}`);
+  }
+}
+
+export function assertContains(haystack: string, needle: string): void {
+  if (!haystack.includes(needle)) {
+    throw new Error(`assertContains failed: '${needle}' not found in '${haystack}'`);
+  }
+}
+
 // Print the summary line and return the number of failed tests.
 export function finish(): int {
   console.log(

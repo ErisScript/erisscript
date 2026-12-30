@@ -10,7 +10,29 @@ import { now } from "std:time";
 import { rtParallelPreprocess } from "./runtime/std_glue.ers";
 
 let gCheaderSeq: int = 0;
+let gExtraIncludeDirs: string[] = [];
 const gPreprocessCache = new Map<string, string>();
+
+export function setExtraIncludeDirs(dirs: string[]): void {
+  gExtraIncludeDirs = dirs;
+  gPreprocessCache.clear();
+}
+
+function mergedIncludeEnv(): string {
+  const isWin = platform() === "win32";
+  const sep = isWin ? ";" : ":";
+  const parts: string[] = [];
+  for (let i = 0; i < gExtraIncludeDirs.length; i++) {
+    if (gExtraIncludeDirs[i].length > 0) {
+      parts.push(gExtraIncludeDirs[i]);
+    }
+  }
+  const incRaw = env("ERIS_C_INCLUDE");
+  if (incRaw !== null && incRaw.length > 0) {
+    parts.push(incRaw);
+  }
+  return parts.join(sep);
+}
 
 export function prefetchCHeaders(headers: string[]): void {
   if (env("ERIS_NO_PARALLEL") === "1" || headers.length < 2) {
@@ -30,8 +52,7 @@ export function prefetchCHeaders(headers: string[]): void {
   if (missing.length < 2) {
     return;
   }
-  const incRaw = env("ERIS_C_INCLUDE");
-  const incEnv = incRaw !== null ? incRaw : "";
+  const incEnv = mergedIncludeEnv();
   const results = rtParallelPreprocess(missing, incEnv);
   if (results === null || results.length !== missing.length * 2) {
     return;
@@ -270,8 +291,8 @@ export function generateCHeaderSource(header: string, wantedNames: string[]): [s
     const sep = isWin ? ";" : ":";
     const cc = isWin ? "clang" : "cc";
     const ccArgs: string[] = ["-E", "-P", "-x", "c"];
-    const incEnv = env("ERIS_C_INCLUDE");
-    if (incEnv !== null && incEnv.length > 0) {
+    const incEnv = mergedIncludeEnv();
+    if (incEnv.length > 0) {
       for (const d of incEnv.split(sep)) {
         if (d.length > 0) {
           ccArgs.push("-I");

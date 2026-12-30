@@ -7,7 +7,7 @@
 //   eris cache <status|prune|clear>
 //   eris --version
 
-import { copyFileSync, existsSync, mkdirSync, readFileSync, removeSync, writeFileSync } from "std:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, removeSync, statSync, writeFileSync } from "std:fs";
 import { writeStdout, writeStderr } from "std:io";
 import { platform, tmpDir } from "std:os";
 import { canonicalize, dirname, join, normalize } from "std:path";
@@ -20,15 +20,19 @@ import { lowerProgramRaw } from "./mir_lower.ers";
 import { markShared, transformProgram } from "./mir_async_lower.ers";
 import { optimizeProgram } from "./mir_rc_opt.ers";
 import { CompileOptions, compileToIr, compileToObject } from "./codegen.ers";
-import { ERIS_VERSION, erisHome, projectEntry, projectOutput, cmdPkg, cmdCache } from "./pkg.ers";
+import { setExtraIncludeDirs } from "./cheader.ers";
+import { ERIS_VERSION, erisHome, projectEntry, projectOutput, loadProjectManifest, cmdPkg, cmdCache, cmdInstall, cmdSearch, cmdUpdate } from "./pkg.ers";
 import { cmdFmt } from "./fmt.ers";
 import { cmdLsp } from "./lsp.ers";
 
 function usage(): void {
   writeStderr("usage:\n");
-  writeStderr("  eris check [--lang <en|ja>] <file.ers>\n");
-  writeStderr("  eris build [<file.ers>] [-o <out>] [--release] [--target <triple>] [--emit-ir] [--dump-mir] [--link <lib>] [-L <dir>]\n");
-  writeStderr("  eris run <file.ers> [--release] [--link <lib>] [-L <dir>] [args...]\n");
+  writeStderr("  eris check [--lang <en|ja>] [--no-config] [<file.ers>]\n");
+  writeStderr("  eris build [<file.ers>] [-o <out>] [--release|--debug] [-O0..-O3] [--target <triple>] [--cpu <name>] [--emit-ir] [--dump-mir] [--timings] [--link <lib>] [-L <dir>] [-I <dir>] [--no-config]\n");
+  writeStderr("  eris run [<file.ers>] [--release|--debug] [--cpu <name>] [--link <lib>] [-L <dir>] [-I <dir>] [--no-config] [--] [args...]\n");
+  writeStderr("  eris install [-r [eris.toml]] [<pkg>[@ver] | <git-url> [--name <pkg>] [--rev <rev>]]\n");
+  writeStderr("  eris search [<query>]\n");
+  writeStderr("  eris update [@latest | vX.Y.Z | --check | --force]\n");
   writeStderr("  eris fmt [--write|-w] [--check] <file.ers ...>\n");
   writeStderr("  eris lsp\n");
   writeStderr("  eris pkg resolve [<dir>]\n");
@@ -100,13 +104,22 @@ function isHostTarget(triple: string): bool {
   return false;
 }
 
-function buildCacheKey(inputPath: string, release: bool, optLevel: int, targetTriple: string): string {
+function buildCacheKey(inputPath: string, release: bool, optLevel: int, targetTriple: string, cpu: string, includeDirs: string[]): string {
   const incRaw = env("ERIS_C_INCLUDE");
   const inc = incRaw !== null ? incRaw : "";
+  const extraInc = includeDirs.join(":");
   const canon = canonicalize(inputPath);
   const normInput = canon !== null ? canon : normalize(inputPath);
   const tgt = targetTriple.length > 0 ? targetTriple : "host";
-  const raw = `${ERIS_VERSION}|${platform()}|${tgt}|${release ? "rel" : "dbg"}|O${optLevel}|${inc}|${normInput}`;
+  let binSig = "";
+  try {
+    const argv = args;
+    if (argv.length > 0) {
+      const st = statSync(argv[0]);
+      binSig = `${st.size}:${st.mtimeMs}`;
+    }
+  } catch (e) {}
+  const raw = `${ERIS_VERSION}|${binSig}|${platform()}|${tgt}|${cpu}|${release ? "rel" : "dbg"}|O${optLevel}|${extraInc}|${inc}|${normInput}`;
   return hashStrPair(raw);
 }
 
@@ -176,31 +189,28 @@ function stripErsExt(path: string): string {
 }
 
 function findRuntimeLib(release: bool, isWin: bool): string {
+  const _rel = release;
   const envRt = env("ERIS_RUNTIME");
   if (envRt !== null && envRt.length > 0 && existsSync(envRt)) {
     return envRt;
   }
-  const selfRt = isWin
-    ? "selfhost/runtime/build/eris_rt_self.lib"
-    : "selfhost/runtime/build/liberis_rt_self.a";
+  const libName = isWin ? "eris_rt_self.lib" : "liberis_rt_self.a";
+  const selfRt = `selfhost/runtime/build/${libName}`;
   if (existsSync(selfRt)) {
     return selfRt;
   }
-  const profiles: string[] = release ? ["release", "debug"] : ["debug", "release"];
-  const names: string[] = isWin
-    ? ["eris_runtime.lib", "liberis_runtime.a"]
-    : ["liberis_runtime.a"];
-  for (const prof of profiles) {
-    for (const name of names) {
-      const cand = `runtime/target/${prof}/${name}`;
-      if (existsSync(cand)) {
-        return cand;
-      }
+  const homeRt = join(erisHome(), "lib", libName);
+  if (existsSync(homeRt)) {
+    return homeRt;
+  }
+  if (args.length > 0) {
+    const selfPath = canonicalize(args[0]) ?? args[0];
+    const relRt = join(dirname(dirname(selfPath)), "lib", libName);
+    if (existsSync(relRt)) {
+      return relRt;
     }
   }
-  const fallbackProf = release ? "release" : "debug";
-  const fallbackName = isWin ? "eris_runtime.lib" : "liberis_runtime.a";
-  return `runtime/target/${fallbackProf}/${fallbackName}`;
+  return selfRt;
 }
 
 function findWasmRuntimeLib(): string {
@@ -427,18 +437,21 @@ function runBuild(
   release: bool,
   optLevel: int,
   targetTriple: string,
+  cpu: string,
   emitIr: bool,
   doDumpMir: bool,
+  showTimings: bool,
   linkLibs: string[],
   linkDirs: string[],
+  includeDirs: string[],
 ): bool {
-  const showTimings = env("ERIS_TIMINGS") === "1";
+  setExtraIncludeDirs(includeDirs);
   const useCache = !emitIr && !doDumpMir && env("ERIS_NO_CACHE") !== "1";
   const isWasm = isWasmTarget(targetTriple);
   const isForeignObj = targetTriple.length > 0 && !isWasm && !isHostTarget(targetTriple);
   const tStart = now();
   const cDir = buildCacheDir();
-  const cKey = buildCacheKey(inputPath, release, optLevel, targetTriple);
+  const cKey = buildCacheKey(inputPath, release, optLevel, targetTriple, cpu, includeDirs);
   const cManifest = join(cDir, `${cKey}.manifest`);
   const cObj = join(cDir, `${cKey}.obj`);
   if (useCache && checkBuildCache(cManifest, cObj)) {
@@ -493,6 +506,7 @@ function runBuild(
   }
 
   const opts = new CompileOptions(!release, optLevel, targetTriple);
+  opts.cpu = cpu;
   if (emitIr) {
     try {
       writeStdout(compileToIr(mir, inputPath, opts));
@@ -511,6 +525,10 @@ function runBuild(
     return false;
   }
   const tCodegen = now();
+  const outDir = dirname(outPath);
+  if (outDir.length > 0 && outDir !== "." && !existsSync(outDir)) {
+    mkdirSync(outDir);
+  }
   let ok = false;
   if (isWasm) {
     ok = linkWasmBinary(objPath, findWasmRuntimeLib(), outPath, release);
@@ -536,23 +554,55 @@ function runBuild(
   return ok;
 }
 
+function isAbsPath(p: string): bool {
+  if (p.startsWith("/")) {
+    return true;
+  }
+  if (p.length >= 2 && p.slice(1, 2) === ":") {
+    return true;
+  }
+  return false;
+}
+
+function resolveFromRoot(root: string, p: string): string {
+  if (p.length === 0 || isAbsPath(p) || root.length === 0) {
+    return p;
+  }
+  return join(root, p);
+}
+
 function main(): void {
-  let release = false;
+  let cliRelease = false;
+  let hasCliRelease = false;
   let optOverride = -1;
-  let targetTriple = "";
-  let emitIr = false;
-  let doDumpMir = false;
+  let cliTarget = "";
+  let cliCpu = "";
+  let cliEmitIr = false;
+  let cliDumpMir = false;
+  let cliTimings = false;
+  let noConfig = false;
   let versionFlag = false;
-  const linkLibs: string[] = [];
-  const linkDirs: string[] = [];
+  const cliLinks: string[] = [];
+  const cliLibDirs: string[] = [];
+  const cliIncDirs: string[] = [];
   const rest: string[] = [];
+  let afterDashDash = false;
 
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
-    if (a === "--release") {
-      release = true;
+    if (afterDashDash) {
+      rest.push(a);
+      continue;
+    }
+    if (a === "--") {
+      afterDashDash = true;
+      rest.push(a);
+    } else if (a === "--release") {
+      cliRelease = true;
+      hasCliRelease = true;
     } else if (a === "--debug") {
-      release = false;
+      cliRelease = false;
+      hasCliRelease = true;
     } else if (a === "-O0") {
       optOverride = 0;
     } else if (a === "-O1") {
@@ -563,21 +613,37 @@ function main(): void {
       optOverride = 3;
     } else if (a === "--target" && i + 1 < args.length) {
       i++;
-      targetTriple = normalizeTarget(args[i]);
+      cliTarget = normalizeTarget(args[i]);
     } else if (a.startsWith("--target=")) {
-      targetTriple = normalizeTarget(a.slice(9));
+      cliTarget = normalizeTarget(a.slice(9));
+    } else if (a === "--cpu" && i + 1 < args.length) {
+      i++;
+      cliCpu = args[i];
+    } else if (a.startsWith("--cpu=")) {
+      cliCpu = a.slice(6);
     } else if (a === "--emit-ir" || a === "--ir") {
-      emitIr = true;
+      cliEmitIr = true;
     } else if (a === "--dump-mir") {
-      doDumpMir = true;
+      cliDumpMir = true;
+    } else if (a === "--timings") {
+      cliTimings = true;
+    } else if (a === "--no-config") {
+      noConfig = true;
     } else if (a === "--version" || a === "-V") {
       versionFlag = true;
     } else if (a === "--link" && i + 1 < args.length) {
       i++;
-      linkLibs.push(args[i]);
+      cliLinks.push(args[i]);
     } else if (a === "-L" && i + 1 < args.length) {
       i++;
-      linkDirs.push(args[i]);
+      cliLibDirs.push(args[i]);
+    } else if (a.startsWith("-L") && a.length > 2) {
+      cliLibDirs.push(a.slice(2));
+    } else if (a === "-I" && i + 1 < args.length) {
+      i++;
+      cliIncDirs.push(args[i]);
+    } else if (a.startsWith("-I") && a.length > 2) {
+      cliIncDirs.push(a.slice(2));
     } else if (a === "--lang" && i + 1 < args.length) {
       i++;
       const _lang = args[i];
@@ -593,8 +659,6 @@ function main(): void {
         exit(1);
         return;
       }
-    } else if (a.startsWith("-L") && a.length > 2) {
-      linkDirs.push(a.slice(2));
     } else {
       rest.push(a);
     }
@@ -615,6 +679,30 @@ function main(): void {
   if (cmd === "help" || cmd === "--help" || cmd === "-h") {
     usage();
     exit(0);
+    return;
+  }
+  if (cmd === "install") {
+    const sub: string[] = [];
+    for (let i = 1; i < rest.length; i++) {
+      sub.push(rest[i]);
+    }
+    exit(cmdInstall(sub));
+    return;
+  }
+  if (cmd === "search") {
+    const sub: string[] = [];
+    for (let i = 1; i < rest.length; i++) {
+      sub.push(rest[i]);
+    }
+    exit(cmdSearch(sub));
+    return;
+  }
+  if (cmd === "update") {
+    const sub: string[] = [];
+    for (let i = 1; i < rest.length; i++) {
+      sub.push(rest[i]);
+    }
+    exit(cmdUpdate(sub));
     return;
   }
   if (cmd === "pkg") {
@@ -647,26 +735,49 @@ function main(): void {
   }
 
   if (cmd === "check") {
-    if (rest.length < 2) {
-      usage();
-      exit(1);
-      return;
+    let file = "";
+    if (rest.length >= 2 && rest[1] !== "--") {
+      file = rest[1];
+    } else {
+      const entry = projectEntry(".");
+      if (entry === null) {
+        usage();
+        exit(1);
+        return;
+      }
+      file = entry;
     }
-    exit(runCheck(rest[1]) ? 0 : 1);
+    if (!noConfig) {
+      const [m, root] = loadProjectManifest(file);
+      if (m !== null) {
+        const incs: string[] = [];
+        for (let i = 0; i < m.build.includeDirs.length; i++) {
+          incs.push(resolveFromRoot(root, m.build.includeDirs[i]));
+        }
+        for (let i = 0; i < cliIncDirs.length; i++) {
+          incs.push(cliIncDirs[i]);
+        }
+        setExtraIncludeDirs(incs);
+      } else {
+        setExtraIncludeDirs(cliIncDirs);
+      }
+    } else {
+      setExtraIncludeDirs(cliIncDirs);
+    }
+    exit(runCheck(file) ? 0 : 1);
     return;
   }
 
   if (cmd === "build") {
     let file = "";
-    let outPath = "";
-    const isWasm = isWasmTarget(targetTriple);
-    if (rest.length >= 2) {
+    let cliOut = "";
+    let hasExplicitFile = false;
+    if (rest.length >= 2 && rest[1] !== "--") {
       file = rest[1];
+      hasExplicitFile = true;
       if (rest.length >= 4 && rest[2] === "-o") {
-        outPath = rest[3];
-      } else if (rest.length === 2) {
-        outPath = isWasm ? `${stripErsExt(file)}.wasm` : withExeExt(stripErsExt(file));
-      } else {
+        cliOut = rest[3];
+      } else if (rest.length !== 2) {
         usage();
         exit(1);
         return;
@@ -679,32 +790,142 @@ function main(): void {
         return;
       }
       file = entry;
+    }
+
+    let cfgRelease = false;
+    let hasCfgRelease = false;
+    let cfgOpt = -1;
+    let cfgTarget = "";
+    let cfgCpu = "";
+    let cfgOut = "";
+    let cfgEmitIr = false;
+    let cfgDumpMir = false;
+    let cfgTimings = false;
+    const linkLibs: string[] = [];
+    const linkDirs: string[] = [];
+    const includeDirs: string[] = [];
+    if (!noConfig) {
+      const [m, root] = loadProjectManifest(file);
+      if (m !== null) {
+        const b = m.build;
+        cfgRelease = b.release;
+        hasCfgRelease = b.hasRelease;
+        cfgOpt = b.optLevel;
+        cfgTarget = normalizeTarget(b.target);
+        cfgCpu = b.cpu;
+        if (b.out.length > 0) {
+          cfgOut = resolveFromRoot(root, b.out);
+        }
+        cfgEmitIr = b.emitIr;
+        cfgDumpMir = b.dumpMir;
+        cfgTimings = b.timings;
+        for (let i = 0; i < b.link.length; i++) {
+          linkLibs.push(b.link[i]);
+        }
+        for (let i = 0; i < b.libDirs.length; i++) {
+          linkDirs.push(resolveFromRoot(root, b.libDirs[i]));
+        }
+        for (let i = 0; i < b.includeDirs.length; i++) {
+          includeDirs.push(resolveFromRoot(root, b.includeDirs[i]));
+        }
+      }
+    }
+    for (let i = 0; i < cliLinks.length; i++) { linkLibs.push(cliLinks[i]); }
+    for (let i = 0; i < cliLibDirs.length; i++) { linkDirs.push(cliLibDirs[i]); }
+    for (let i = 0; i < cliIncDirs.length; i++) { includeDirs.push(cliIncDirs[i]); }
+
+    const release = hasCliRelease ? cliRelease : (hasCfgRelease ? cfgRelease : false);
+    const targetTriple = cliTarget.length > 0 ? cliTarget : cfgTarget;
+    const cpuEnv = env("ERIS_CPU");
+    const cpu = cliCpu.length > 0 ? cliCpu : ((cpuEnv !== null && cpuEnv.length > 0) ? cpuEnv : cfgCpu);
+    const emitIr = cliEmitIr || cfgEmitIr;
+    const doDumpMir = cliDumpMir || cfgDumpMir;
+    const showTimings = cliTimings || env("ERIS_TIMINGS") === "1" || cfgTimings;
+    const optLevel = optOverride >= 0 ? optOverride : (cfgOpt >= 0 ? cfgOpt : (release ? 3 : 0));
+    const isWasm = isWasmTarget(targetTriple);
+
+    let outPath = "";
+    if (cliOut.length > 0) {
+      outPath = cliOut;
+    } else if (cfgOut.length > 0 && !hasExplicitFile) {
+      outPath = cfgOut;
+    } else if (!hasExplicitFile) {
       const pout = projectOutput(".");
       if (pout !== null) {
-        outPath = pout;
+        outPath = isWasm ? `${stripErsExt(pout)}.wasm` : pout;
       } else {
         outPath = isWasm ? `${stripErsExt(file)}.wasm` : withExeExt(stripErsExt(file));
       }
+    } else {
+      outPath = isWasm ? `${stripErsExt(file)}.wasm` : withExeExt(stripErsExt(file));
     }
-    const optLevel = optOverride >= 0 ? optOverride : (release ? 3 : 0);
-    exit(runBuild(file, outPath, release, optLevel, targetTriple, emitIr, doDumpMir, linkLibs, linkDirs) ? 0 : 1);
+
+    exit(runBuild(file, outPath, release, optLevel, targetTriple, cpu, emitIr, doDumpMir, showTimings, linkLibs, linkDirs, includeDirs) ? 0 : 1);
     return;
   }
 
   if (cmd === "run") {
-    if (rest.length < 2) {
-      usage();
-      exit(1);
-      return;
-    }
-    const file = rest[1];
+    let file = "";
     const runArgs: string[] = [];
-    for (let i = 2; i < rest.length; i++) {
-      runArgs.push(rest[i]);
+    if (rest.length >= 2 && rest[1] !== "--") {
+      file = rest[1];
+      let startIdx = 2;
+      if (startIdx < rest.length && rest[startIdx] === "--") {
+        startIdx++;
+      }
+      for (let i = startIdx; i < rest.length; i++) {
+        runArgs.push(rest[i]);
+      }
+    } else {
+      const entry = projectEntry(".");
+      if (entry === null) {
+        usage();
+        exit(1);
+        return;
+      }
+      file = entry;
+      let startIdx = 1;
+      if (startIdx < rest.length && rest[startIdx] === "--") {
+        startIdx++;
+      }
+      for (let i = startIdx; i < rest.length; i++) {
+        runArgs.push(rest[i]);
+      }
     }
+
+    let cfgRelease = false;
+    let hasCfgRelease = false;
+    let cfgOpt = -1;
+    let cfgCpu = "";
+    let cfgTimings = false;
+    const linkLibs: string[] = [];
+    const linkDirs: string[] = [];
+    const includeDirs: string[] = [];
+    if (!noConfig) {
+      const [m, root] = loadProjectManifest(file);
+      if (m !== null) {
+        const b = m.build;
+        cfgRelease = b.release;
+        hasCfgRelease = b.hasRelease;
+        cfgOpt = b.optLevel;
+        cfgCpu = b.cpu;
+        cfgTimings = b.timings;
+        for (let i = 0; i < b.link.length; i++) { linkLibs.push(b.link[i]); }
+        for (let i = 0; i < b.libDirs.length; i++) { linkDirs.push(resolveFromRoot(root, b.libDirs[i])); }
+        for (let i = 0; i < b.includeDirs.length; i++) { includeDirs.push(resolveFromRoot(root, b.includeDirs[i])); }
+      }
+    }
+    for (let i = 0; i < cliLinks.length; i++) { linkLibs.push(cliLinks[i]); }
+    for (let i = 0; i < cliLibDirs.length; i++) { linkDirs.push(cliLibDirs[i]); }
+    for (let i = 0; i < cliIncDirs.length; i++) { includeDirs.push(cliIncDirs[i]); }
+
+    const release = hasCliRelease ? cliRelease : (hasCfgRelease ? cfgRelease : false);
+    const cpuEnv = env("ERIS_CPU");
+    const cpu = cliCpu.length > 0 ? cliCpu : ((cpuEnv !== null && cpuEnv.length > 0) ? cpuEnv : cfgCpu);
+    const showTimings = cliTimings || env("ERIS_TIMINGS") === "1" || cfgTimings;
+    const optLevel = optOverride >= 0 ? optOverride : (cfgOpt >= 0 ? cfgOpt : (release ? 3 : 0));
     const binPath = withExeExt(join(tmpDir(), `eris-run-${pid()}`));
-    const optLevel = optOverride >= 0 ? optOverride : (release ? 3 : 0);
-    if (!runBuild(file, binPath, release, optLevel, "", false, false, linkLibs, linkDirs)) {
+    if (!runBuild(file, binPath, release, optLevel, "", cpu, false, false, showTimings, linkLibs, linkDirs, includeDirs)) {
       exit(1);
       return;
     }

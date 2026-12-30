@@ -201,7 +201,9 @@ Linux/macOS/Android では POSIX ソケット、Windows では Winsock2（`selfh
 - `string.codePointAt(index): int?` — UTF-16 コード単位ではなく **コードポイント単位** の位置にある Unicode コードポイント（範囲外は `null`）
 - `String.fromCodePoint(cp): string` — `int` / `char32` から 1 文字の文字列を生成（負数、`U+10FFFF` 超、UTF-16 サロゲートは `Error`）
 - `char32.codePoint(): int` — `char32` から `int` への型付き変換
-- `char32.isAlphabetic(): bool` / `char32.isAlphanumeric(): bool` — 識別子字句解析でも使用される Unicode 判定（`runtime/src/unicode_tables.rs`、`scripts/verify_unicode.sh` で検証）
+- `char32.isAlphabetic(): bool` / `char32.isAlphanumeric(): bool` — 識別子字句解析でも使用される Unicode 判定（`selfhost/runtime/rt_abi.c`）
+- **String プロトタイプ拡張 (v1.3.0)**: `trimStart()`, `trimEnd()`, `repeat(n)`, `padStart(len, pad?)`, `padEnd(len, pad?)`, `lastIndexOf(s)`, `at(index)`
+- **Array プロトタイプ拡張 (v1.3.0)**: `at(index)`, `findIndex(fn)`, `reverse()`, `fill(val, start?, end?)`, `concat(other)`, `isEmpty()`
 
 ## 現バージョンでの既知の差異
 

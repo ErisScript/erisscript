@@ -6454,7 +6454,7 @@ export class Checker {
           return builtinSig([reqParam(tySimple(TY.Int64))], typeNullable(tySimple(TY.Int64)));
         case "includes": case "startsWith": case "endsWith":
           return builtinSig([reqParam(tySimple(TY.String))], tySimple(TY.Bool));
-        case "indexOf":
+        case "indexOf": case "lastIndexOf":
           return builtinSig([reqParam(tySimple(TY.String))], tySimple(TY.Int64));
         case "slice":
           return builtinSig(
@@ -6468,7 +6468,14 @@ export class Checker {
             [reqParam(tySimple(TY.String)), reqParam(tySimple(TY.String))],
             tySimple(TY.String),
           );
-        case "toLowerCase": case "toUpperCase": case "trim":
+        case "repeat":
+          return builtinSig([reqParam(tySimple(TY.Int64))], tySimple(TY.String));
+        case "padStart": case "padEnd":
+          return builtinSig(
+            [reqParam(tySimple(TY.Int64)), optParam(tySimple(TY.String))],
+            tySimple(TY.String),
+          );
+        case "toLowerCase": case "toUpperCase": case "trim": case "trimStart": case "trimEnd":
           return builtinSig([], tySimple(TY.String));
         case "toString":
           return builtinSig([], tySimple(TY.String));
@@ -6490,6 +6497,17 @@ export class Checker {
             [optParam(tySimple(TY.Int64)), optParam(tySimple(TY.Int64))],
             tyInner(TY.Array, elem),
           );
+        case "reverse":
+          return builtinSig([], tyInner(TY.Array, elem));
+        case "fill":
+          return builtinSig(
+            [reqParam(elem), optParam(tySimple(TY.Int64)), optParam(tySimple(TY.Int64))],
+            tyInner(TY.Array, elem),
+          );
+        case "concat":
+          return builtinSig([reqParam(tyInner(TY.Array, elem))], tyInner(TY.Array, elem));
+        case "isEmpty":
+          return builtinSig([], tySimple(TY.Bool));
         case "indexOf":
           return builtinSig([reqParam(elem)], tySimple(TY.Int64));
         case "includes":

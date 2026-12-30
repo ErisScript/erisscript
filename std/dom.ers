@@ -4,6 +4,14 @@
 // ->
 //   div().id("app").className("box").child(h1().child("Hello"))
 
+function escapeHtml(s: string): string {
+  return s
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll("\"", "&quot;");
+}
+
 export class Element {
   tag: string;
   attrs: Map<string, string> = new Map<string, string>();
@@ -47,6 +55,36 @@ export class Element {
     this.children.push(t);
     return this;
   }
+
+  toHtml(): string {
+    if (this.isText) {
+      return escapeHtml(this.textContent);
+    }
+    if (this.tag === "#fragment") {
+      let inner = "";
+      for (let i = 0; i < this.children.length; i++) {
+        inner = inner + this.children[i].toHtml();
+      }
+      return inner;
+    }
+    let out = `<${this.tag}`;
+    this.attrs.forEach((v: string, k: string) => {
+      out = out + ` ${k}="${escapeHtml(v)}"`;
+    });
+    out = out + ">";
+    for (let i = 0; i < this.children.length; i++) {
+      out = out + this.children[i].toHtml();
+    }
+    return out + `</${this.tag}>`;
+  }
+}
+
+export function toHtml(node: Element): string {
+  return node.toHtml();
+}
+
+export function mount(node: Element, selector: string): string {
+  return `<!-- mount:${selector} -->${node.toHtml()}`;
 }
 
 export function text(value: string): Element {

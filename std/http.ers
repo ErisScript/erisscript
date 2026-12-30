@@ -61,6 +61,14 @@ export class HttpResponse {
   static notFound(): HttpResponse {
     return new HttpResponse(404, "Not Found", "text/plain; charset=utf-8", "Not Found");
   }
+
+  static badRequest(msg: string): HttpResponse {
+    return new HttpResponse(400, "Bad Request", "text/plain; charset=utf-8", msg);
+  }
+
+  static internalError(msg: string): HttpResponse {
+    return new HttpResponse(500, "Internal Server Error", "text/plain; charset=utf-8", msg);
+  }
 }
 
 export function parseHttpRequest(raw: string): HttpRequest {
@@ -179,4 +187,70 @@ export function httpRequest(host: string, port: int, method: string, path: strin
 
 export function httpGet(host: string, port: int, path: string): HttpResponse {
   return httpRequest(host, port, "GET", path, "");
+}
+
+export function httpPost(host: string, port: int, path: string, body: string): HttpResponse {
+  return httpRequest(host, port, "POST", path, body);
+}
+
+export function parseQuery(rawPath: string): Map<string, string> {
+  const out = new Map<string, string>();
+  const qIdx = rawPath.indexOf("?");
+  if (qIdx < 0 || qIdx + 1 >= rawPath.length) {
+    return out;
+  }
+  const query = rawPath.slice(qIdx + 1, rawPath.length);
+  const pairs = query.split("&");
+  for (let i = 0; i < pairs.length; i++) {
+    const p = pairs[i];
+    if (p.length === 0) {
+      continue;
+    }
+    const eq = p.indexOf("=");
+    if (eq >= 0) {
+      out.set(p.slice(0, eq), p.slice(eq + 1, p.length));
+    } else {
+      out.set(p, "");
+    }
+  }
+  return out;
+}
+
+export class HttpRouter {
+  methods: string[] = [];
+  paths: string[] = [];
+  handlers: ((req: HttpRequest) => HttpResponse)[] = [];
+
+  get(path: string, handler: (req: HttpRequest) => HttpResponse): HttpRouter {
+    this.methods.push("GET");
+    this.paths.push(path);
+    this.handlers.push(handler);
+    return this;
+  }
+
+  post(path: string, handler: (req: HttpRequest) => HttpResponse): HttpRouter {
+    this.methods.push("POST");
+    this.paths.push(path);
+    this.handlers.push(handler);
+    return this;
+  }
+
+  route(method: string, path: string, handler: (req: HttpRequest) => HttpResponse): HttpRouter {
+    this.methods.push(method.toUpperCase());
+    this.paths.push(path);
+    this.handlers.push(handler);
+    return this;
+  }
+
+  handle(req: HttpRequest): HttpResponse {
+    const qIdx = req.path.indexOf("?");
+    const cleanPath = qIdx >= 0 ? req.path.slice(0, qIdx) : req.path;
+    for (let i = 0; i < this.methods.length; i++) {
+      if (this.methods[i] === req.method.toUpperCase() && this.paths[i] === cleanPath) {
+        const fn = this.handlers[i];
+        return fn(req);
+      }
+    }
+    return HttpResponse.notFound();
+  }
 }

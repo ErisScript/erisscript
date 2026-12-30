@@ -1,10 +1,12 @@
 <div align="center">
 
+<img src="docs/images/erisscript-icon.png" alt="ErisScript" width="112" />
+
 # ErisScript
 
 **JavaScript syntax, compiled to native code.**
 
-Statically typed · AOT compiled · Fully self-hosted (v1.2.1 release / All-in-One package / zero Rust)
+Statically typed · AOT compiled · Fully self-hosted (v1.3.0 / All-in-One package / zero Rust)
 
 English | [日本語](README.md)
 
@@ -18,11 +20,49 @@ ErisScript (Eris for short) is a statically typed programming language with Java
 - No implicit coercion or `undefined`; absence is modeled explicitly with `T?`
 - Direct C header `import` (raw pointer access and C calls restricted to `unsafe {}`)
 - **Browser WebAssembly target (`--target wasm32`) & Rust-style `.wasm` module imports (`std:wasm`)**
-- **Zero-VDOM JSX syntax** desugared directly to chained builder methods (for `wgpu-native` and browser UIs)
-- Automatic memory management via reference counting with cycle collection
-- Compiler and core runtime are **fully self-hosted in ErisScript**
+- **Zero-VDOM JSX syntax** desugared directly to chained builder methods (for `std:ui` + `wgpu-native` and browser UIs)
+- **Official package registry** ([`ErisScript/eris-registry`](https://erisscript.github.io/#registry)), `eris install`, `eris search`, `eris update`, and `eris.toml` `[build]` configuration
+- Automatic memory management via reference counting with adaptive cycle collection (Linux memory leaks fixed)
+- Compiler and core runtime are **fully self-hosted in ErisScript + minimal C11 runtime** (zero remaining Rust runtime code)
 
-On Linux x64 (Ubuntu 24.04), `intloop` and `hello` beat both C (`clang-18 -O2`) and Rust (`rustc -O`), while `sieve` (`0.0920s`, `0.0597s` on lower-jitter runs), `strings` (`0.0062s`), and `structs` (`0.0089s`) run within **1.02–1.05× of Rust** (up to **3.25× faster** on `sieve` and **2.1× faster** on `strings` vs `v1.0.2`). On Windows 11, `fib(38)` (`0.1442s`) beats both C and Rust (see [BENCH.md](BENCH.md)).
+### v1.3.0 Benchmarks (Linux x64 — 6/6 faster than Rust)
+
+| Benchmark | ErisScript v1.3.0 | Rust (`rustc -O`) | C (`clang-18 -O2`) | Speedup vs Rust |
+| --- | ---: | ---: | ---: | ---: |
+| `fib(38)` | **0.0079s** | 0.1693s | 0.1851s | **21.35× faster** |
+| `sieve 10⁷` | **0.0528s** | 0.0564s | 0.0620s | **1.07× faster** |
+| `intloop 10⁸` | **0.5597s** | 0.6275s | 0.6212s | **1.12× faster** |
+| `strings` | **0.0047s** | 0.0083s | 0.0059s | **1.76× faster** |
+| `structs` | **0.0062s** | 0.0088s | 0.0061s | **1.41× faster** |
+| `hello` | **0.0025s** | 0.0028s | 0.0025s | **1.12× faster** |
+
+> Median of 9 interleaved round-robin runs (identical stdout across all 6 workloads; 5/6 wins vs `clang-18 -O2`). See [BENCH.md](BENCH.md) for full details.
+
+### `std:ui` + `wgpu-native` GUI Demo (JSX & Chained Methods)
+
+<p align="center">
+  <img src="docs/images/wgpu_ui_demo.png" alt="ErisScript std:ui + wgpu-native Dashboard" width="760" />
+</p>
+
+`examples/wgpu_ui_app.ers` builds the exact same dashboard twice using `std:ui` — once with **JSX** and once with **fluent chained methods** — asserts `renderToString(jsx) === renderToString(chained)` at runtime, renders it offscreen on a real `wgpu-native` device (Vulkan / WGSL SDF shader), and saves the PNG with a pure ErisScript PNG encoder.
+
+```ts
+// JSX syntax (desugared directly to chained methods at parse time — zero VDOM)
+<Window title="ErisScript v1.3.0" width={960} height={600} padding={20} gap={12}>
+  <Card padding={18} gap={10} bg="#162033" radius={12}>
+    <Text text="ErisScript v1.3.0" fontSize={22} color="#F8FAFC" />
+    <Button width={196} height={38} text="eris build --release" bg="#F43F5E" />
+  </Card>
+</Window>
+
+// Chained-method syntax (produces the EXACT same UiNode tree)
+Window().title("ErisScript v1.3.0").width(960).height(600).padding(20).gap(12)
+  .child(
+    Card().padding(18).gap(10).bg("#162033").radius(12)
+      .child(Text().text("ErisScript v1.3.0").fontSize(22).color("#F8FAFC"))
+      .child(Button().width(196).height(38).text("eris build --release").bg("#F43F5E"))
+  );
+```
 
 ```ts
 function square(value: int): int {
@@ -41,11 +81,11 @@ console.log(square(12)); // 144
 - [Generics & Parallelism (`async` / `await`)](#generics--parallelism-async--await)
 - [Projects & Packages](#projects--packages)
 - [Documentation Index](#documentation-index)
-- [Roadmap](#roadmap)
+- [Release Notes](#whats-new-in-v130)
 
 ## Install
 
-Download All-in-One packages for your platform from [GitHub Releases](https://github.com/sofia-gros/erisscript/releases/tag/v1.2.1).
+Download All-in-One packages for your platform from [GitHub Releases](https://github.com/ErisScript/erisscript/releases) (upgrade existing installs anytime with `eris update @latest`).
 
 - **Windows (x64)**: Run `erisscript-windows-x64-setup.exe` (no admin rights required; installs to `%LOCALAPPDATA%\ErisScript` and updates your user `PATH`)
 - **Linux (x64)** / **macOS (arm64, x64)**: Extract the archive and run `./install.sh` (macOS releases are built by an independent workflow so runner queue delays do not block Linux/Windows/Android)
@@ -62,17 +102,24 @@ eris run hello.ers --release arg1 arg2 # build and run immediately
 eris fmt --write src/main.ers          # format source code
 eris lsp                               # start LSP server (stdio)
 eris build app.ers --target wasm32 --release -o app.wasm
+eris search http                       # search official registry
+eris install -r eris.toml              # install all deps from eris.toml
+eris install mypkg@1.0.0               # install a package from the registry
+eris update --check                    # check for newer releases (@latest / vX.Y.Z / --force)
 ```
 
 ### Subcommands
 
 | Command | Description |
 | --- | --- |
-| `eris check <file.ers>` | Resolve modules and run static type checking only |
-| `eris build [<file.ers>] [-o <out>]` | Compile to a native binary or Wasm (uses `eris.toml` in the current directory if omitted) |
-| `eris run <file.ers> [args...]` | Build to a temporary binary, execute it, and delete it afterwards |
+| `eris check [<file.ers>]` | Resolve modules and run static type checking only (defaults to `eris.toml`) |
+| `eris build [<file.ers>] [-o <out>]` | Compile to a native binary or Wasm (reads `[package]` / `[build]` from `eris.toml` when omitted) |
+| `eris run [<file.ers>] [args...]` | Build to a temporary binary, execute it, and delete it afterwards |
 | `eris fmt [--write\|-w] [--check] <files...>` | Canonical formatter (preserves comments, strings, templates, and JSX) |
 | `eris lsp` | LSP 3.17 language server over stdio (diagnostics, hover, definition, completion, formatting) |
+| `eris search [query]` | Search the official package registry (`ErisScript/eris-registry`) |
+| `eris install [-r [eris.toml] \| <pkg>[@ver] \| <git-url>]` | Install deps from `eris.toml`, the registry, or a Git URL (with `sha256` verification) |
+| `eris update [@latest \| vX.Y.Z \| --check \| --force]` | Check or self-update the ErisScript compiler from GitHub Releases |
 | `eris pkg resolve [<dir>]` | Resolve `eris.toml` dependencies into the shared store and write `eris.lock` |
 | `eris cache <status\|prune\|clear>` | Inspect, prune, or clear the shared cache |
 | `eris --version` (`-V`) | Print the compiler version |
@@ -84,7 +131,9 @@ eris build app.ers --target wasm32 --release -o app.wasm
 | `--debug` / `--release` | Select build mode (debug checks integer overflow with `-O0`; release wraps with `-O3`) |
 | `-O0` / `-O1` / `-O2` / `-O3` | Override optimization level only (does not change overflow semantics) |
 | `--target <triple>` | Cross-compile or target browser WebAssembly (e.g. `wasm32` / `wasm32-unknown-unknown`) |
-| `--link <lib>` / `-L <dir>` | Link an external C library and add a library search path |
+| `--cpu <name>` | Specify LLVM target CPU (e.g. `native`) |
+| `--link <lib>` / `-L <dir>` / `-I <dir>` | Link external C library, add library search path, or add C header include dir |
+| `--timings` / `--no-config` | Print per-phase build timings / ignore `[build]` section in `eris.toml` |
 | `--emit-ir` (or `--ir`) / `--dump-mir` | Print LLVM IR / MIR to stdout |
 | `ERIS_C_INCLUDE` | Extra include directory for `c:` header imports |
 | `ERIS_NO_CACHE=1` | Disable build cache |
@@ -337,6 +386,17 @@ name = "app-a"
 version = "0.1.0"
 main = "src/main.ers"
 
+[build]
+out = "dist/app"
+release = true
+# target = "wasm32"
+# cpu = "native"
+# opt_level = 3
+# link = ["wgpu_native"]
+# link_dirs = ["/path/to/lib"]
+# include_dirs = ["/path/to/include"]
+# timings = true
+
 [dependencies]
 greeter = { version = "0.1.0", path = "../greeter" }
 ```
@@ -350,7 +410,15 @@ A runnable demo lives in `examples/pkg-demo/`.
 | [BENCH.md](BENCH.md) / [BENCH_ja.md](BENCH_ja.md) | Benchmark comparisons against C, Rust, Node.js, and Python |
 | [std/README.md](std/README.md) / [std/README_ja.md](std/README_ja.md) | Standard library (`std:*`), built-in globals, and internal native bindings |
 | [docs/build-and-packages.md](docs/build-and-packages.md) / [docs/build-and-packages_ja.md](docs/build-and-packages_ja.md) | Build modes, linking, cross-compiling, packages, and caching |
-| `examples/` | `libc_demo.ers`, `sdl_window.ers`, `jsx_wgpu_style.ers`, `wgpu_gui_jsx.ers`, `wasm_browser/`, `wasm_import_demo.ers`, `export/`, `pkg-demo/` |
+| `examples/` | `wgpu_ui_app.ers`, `wgpu_gui_jsx.ers`, `jsx_wgpu_style.ers`, `libc_demo.ers`, `sdl_window.ers`, `wasm_browser/`, `wasm_import_demo.ers`, `export/`, `pkg-demo/` |
+
+## What's New in v1.3.0
+
+- **6/6 Benchmarks Faster Than Rust (`rustc -O`)**: `fib(38)` **21.35× faster** (pure self-recursive inlining + 2-pass SLP vectorizer), `sieve 10⁷` **1.07× faster** (global-counter `tryGenBoolCountLoop` + SSE2 `psadbw` `eris_array_count_true`), `intloop 10⁸` **1.12× faster** (non-negative `urem` fast path for signed `%` in `--release`), `strings` **1.76× faster**, `structs` **1.41× faster**, `hello` **1.12× faster** (5/6 wins vs `clang-18 -O2`)
+- **Linux Memory Leak Fix & Zero Rust Leftovers**: Hardened RC ownership across `codegen.ers` and `rt_abi.c`, fixed `eris_array_slice` heap/nullable retention, added non-destructive `emitReleaseTempsFrom` and `for`-init temp release in `mir_lower.ers`, and added adaptive cycle-collector threshold (`g_cc_threshold`) eliminating $O(N^2)$ thrashing. Removed remaining Rust `runtime/` and obsolete Rust-only scripts
+- **Real `std:ui` + `wgpu-native` App & Brand Icon**: `examples/wgpu_ui_app.ers` asserts JSX / chained-method equivalence, renders via Vulkan / WGSL SDF shaders, and exports `docs/images/wgpu_ui_demo.png` with a pure ErisScript PNG writer. Added pink-red JS-style icon (`docs/images/erisscript-icon.png`)
+- **Official Package Registry & CLI Upgrades**: Launched [`ErisScript/eris-registry`](https://erisscript.github.io/#registry) (PR validation CI + GitHub Pages search portal), `eris search`, `eris install` / `eris install -r [eris.toml]` / `eris install <pkg>[@ver]` (with `sha256` verification), `eris update [@latest | vX.Y.Z | --check | --force]`, and full `eris.toml` `[build]` support (`-I`, `--cpu`, `--timings`, `--no-config`, fileless builds)
+- **JS Prototype Extensions**: Added `String.{trimStart, trimEnd, repeat, padStart, padEnd, lastIndexOf}` and `Array.{isEmpty, reverse, fill, concat}` (native & Wasm32)
 
 ## What's New in v1.2.0
 

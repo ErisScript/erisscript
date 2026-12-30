@@ -695,6 +695,159 @@ void *eris_str_split_lazy(const uint8_t *s, int64_t slen, const uint8_t *sep, in
     return eris_str_split(s, slen, sep, seplen);
 }
 
+void *eris_str_split_lazy_obj(void *s_obj, const uint8_t *sep, int64_t seplen) {
+    if (!s_obj) return eris_str_split(NULL, 0, sep, seplen);
+    return eris_str_split((const uint8_t *)s_obj + STR_BYTES, rd_i64(s_obj, STR_LEN), sep, seplen);
+}
+
+static int wasm_isspace(uint8_t c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
+}
+
+static int64_t wasm_utf8_char_count(const uint8_t *s, int64_t len) {
+    if (!s || len <= 0) return 0;
+    int64_t c = 0;
+    for (int64_t i = 0; i < len; i++) {
+        if ((s[i] & 0xC0) != 0x80) c++;
+    }
+    return c;
+}
+
+static int64_t wasm_utf8_byte_to_char(const uint8_t *s, int64_t bpos) {
+    int64_t c = 0;
+    for (int64_t i = 0; i < bpos; i++) {
+        if ((s[i] & 0xC0) != 0x80) c++;
+    }
+    return c;
+}
+
+static int64_t wasm_utf8_char_to_byte(const uint8_t *s, int64_t len, int64_t target) {
+    int64_t c = 0;
+    for (int64_t i = 0; i < len; i++) {
+        if ((s[i] & 0xC0) != 0x80) {
+            if (c == target) return i;
+            c++;
+        }
+    }
+    return len;
+}
+
+void *eris_str_trim_start(const uint8_t *s, int64_t len) {
+    if (!s || len <= 0) return eris_str_new(NULL, 0);
+    int64_t a = 0;
+    while (a < len && wasm_isspace(s[a])) a++;
+    return eris_str_new(s + a, len - a);
+}
+
+void *eris_str_trim_end(const uint8_t *s, int64_t len) {
+    if (!s || len <= 0) return eris_str_new(NULL, 0);
+    int64_t b = len;
+    while (b > 0 && wasm_isspace(s[b - 1])) b--;
+    return eris_str_new(s, b);
+}
+
+void *eris_str_repeat(const uint8_t *s, int64_t len, int64_t count) {
+    if (!s || len <= 0 || count <= 0) return eris_str_new(NULL, 0);
+    if (count == 1) return eris_str_new(s, len);
+    int64_t total = len * count;
+    void *obj = rt_alloc_str(total);
+    wr_i64(obj, STR_LEN, total);
+    uint8_t *dst = (uint8_t *)obj + STR_BYTES;
+    for (int64_t i = 0; i < count; i++) {
+        memcpy(dst + (size_t)(i * len), s, (size_t)len);
+    }
+    dst[total] = 0;
+    return obj;
+}
+
+void *eris_str_pad(const uint8_t *s, int64_t len, int64_t target_chars,
+                   const uint8_t *pad, int64_t padlen, uint8_t at_start) {
+    if (!s) { s = (const uint8_t *)""; len = 0; }
+    int64_t cur_chars = wasm_utf8_char_count(s, len);
+    if (target_chars <= cur_chars) return eris_str_new(s, len);
+    if (!pad || padlen <= 0) {
+        pad = (const uint8_t *)" ";
+        padlen = 1;
+    }
+    int64_t need_chars = target_chars - cur_chars;
+    int64_t pad_chars = wasm_utf8_char_count(pad, padlen);
+    if (pad_chars <= 0) return eris_str_new(s, len);
+    int64_t full_reps = need_chars / pad_chars;
+    int64_t rem_chars = need_chars % pad_chars;
+    int64_t rem_bytes = rem_chars > 0 ? wasm_utf8_char_to_byte(pad, padlen, rem_chars) : 0;
+    int64_t fill_bytes = full_reps * padlen + rem_bytes;
+    int64_t total = len + fill_bytes;
+    void *obj = rt_alloc_str(total);
+    wr_i64(obj, STR_LEN, total);
+    uint8_t *dst = (uint8_t *)obj + STR_BYTES;
+    uint8_t *p_out = at_start ? dst : (dst + len);
+    if (at_start) {
+        if (len > 0) memcpy(dst + (size_t)fill_bytes, s, (size_t)len);
+    } else {
+        if (len > 0) memcpy(dst, s, (size_t)len);
+    }
+    int64_t pos = 0;
+    for (int64_t i = 0; i < full_reps; i++) {
+        memcpy(p_out + (size_t)pos, pad, (size_t)padlen);
+        pos += padlen;
+    }
+    if (rem_bytes > 0) {
+        memcpy(p_out + (size_t)pos, pad, (size_t)rem_bytes);
+    }
+    dst[total] = 0;
+    return obj;
+}
+
+int64_t eris_str_last_index_of(const uint8_t *s, int64_t slen, const uint8_t *n, int64_t nlen) {
+    if (!s || slen < 0) return -1;
+    if (!n || nlen <= 0) return wasm_utf8_char_count(s, slen);
+    if (nlen > slen) return -1;
+    for (int64_t i = slen - nlen; i >= 0; i--) {
+        if (s[i] == n[0] && (nlen == 1 || memcmp(s + i + 1, n + 1, (size_t)(nlen - 1)) == 0)) {
+            return wasm_utf8_byte_to_char(s, i);
+        }
+    }
+    return -1;
+}
+
+int64_t eris_array_count_true(void *arr, int64_t start, int64_t end, uint8_t inclusive) {
+    if (!arr) return 0;
+    int64_t len = rd_i64(arr, ARR_LEN);
+    const uint8_t *data = (const uint8_t *)rd_ptr(arr, ARR_DATA);
+    int64_t hi = inclusive ? end + 1 : end;
+    if (start < 0) start = 0;
+    if (hi > len) hi = len;
+    if (start >= hi || !data) return 0;
+    int64_t cnt = 0;
+    for (int64_t i = start; i < hi; i++) {
+        cnt += data[i] != 0 ? 1 : 0;
+    }
+    return cnt;
+}
+
+void eris_array_reverse(void *arr) {
+    if (!arr) return;
+    int64_t len = rd_i64(arr, ARR_LEN);
+    if (len <= 1) return;
+    int64_t esize = rd_i64(arr, ARR_ESIZE);
+    uint8_t *data = (uint8_t *)rd_ptr(arr, ARR_DATA);
+    if (!data || esize <= 0) return;
+    uint8_t tmp[64];
+    uint8_t *buf = (size_t)esize <= sizeof(tmp) ? tmp : (uint8_t *)malloc((size_t)esize);
+    if (!buf) return;
+    int64_t lo = 0, hi = len - 1;
+    while (lo < hi) {
+        uint8_t *a = data + (size_t)lo * (size_t)esize;
+        uint8_t *b = data + (size_t)hi * (size_t)esize;
+        memcpy(buf, a, (size_t)esize);
+        memcpy(a, b, (size_t)esize);
+        memcpy(b, buf, (size_t)esize);
+        lo++;
+        hi--;
+    }
+    if (buf != tmp) free(buf);
+}
+
 void eris_array_push_repeat_byte(void *arr, int64_t count, uint8_t val) {
     if (!arr || count <= 0) return;
     int64_t len = rd_i64(arr, ARR_LEN);

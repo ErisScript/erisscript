@@ -1,0 +1,56 @@
+// Tests v1.3.0 JavaScript-style String & Array prototype extensions.
+
+// ---- String ----
+const s = "  hello world  ";
+console.log(`[${s.trimStart()}]`);
+console.log(`[${s.trimEnd()}]`);
+console.log("ab".repeat(3));
+console.log(`[${"x".repeat(0)}]`);
+console.log(`[${"x".repeat(-2)}]`);
+console.log("7".padStart(3, "0"));
+console.log("42".padStart(5));
+console.log("hi".padEnd(5, "."));
+console.log("hi".padEnd(4));
+console.log("あ".padStart(3, "0"));
+console.log("banana".lastIndexOf("na"));
+console.log("banana".lastIndexOf("xyz"));
+console.log("あいうあ".lastIndexOf("あ"));
+console.log("hello".at(0) ?? "none");
+console.log("hello".at(-1) ?? "none");
+console.log("hello".at(99) ?? "none");
+console.log("あいう".at(-1) ?? "none");
+
+// ---- Array<int> ----
+const nums: int[] = [10, 20, 30, 40];
+console.log(nums.at(1) ?? -1);
+console.log(nums.at(-1) ?? -1);
+console.log(nums.at(10) ?? -1);
+console.log(nums.findIndex((x: int): bool => x > 25));
+console.log(nums.findIndex((x: int): bool => x > 99));
+console.log(nums.isEmpty());
+const empty: int[] = [];
+console.log(empty.isEmpty());
+
+nums.reverse();
+console.log(nums.join(","));
+
+const extra: int[] = [50, 60];
+const merged = nums.concat(extra);
+console.log(merged.join(","));
+console.log(nums.length);
+
+const filled: int[] = [1, 2, 3, 4, 5];
+filled.fill(9, 1, -1);
+console.log(filled.join(","));
+filled.fill(0);
+console.log(filled.join(","));
+
+// ---- Array<string> (heap RC safety) ----
+const words: string[] = ["alpha", "beta", "gamma"];
+words.reverse();
+console.log(words.join("-"));
+const words2 = words.concat(["delta"]);
+console.log(words2.join("-"));
+words.fill("z", 1, 2);
+console.log(words.join("-"));
+console.log(words2.at(-1) ?? "none");

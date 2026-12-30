@@ -1,5 +1,26 @@
-// std:ui — Decoupled zero-VDOM reactive Signals and fluent JSX-compatible UI tree nodes.
-// Backends (such as external wgpu-native UI libraries or browser DOM) can consume UiNode trees.
+// std:ui — Decoupled zero-VDOM reactive Signals, layout engine, and fluent JSX-compatible UI tree nodes.
+// Backends (such as external wgpu-native UI libraries or browser DOM) can consume UiNode trees
+// or LayoutRect arrays produced by computeLayout().
+
+let gBatchDepth: int = 0;
+let gPendingFns: (() => void)[] = [];
+
+export function batch(fn: () => void): void {
+  gBatchDepth++;
+  try {
+    fn();
+  } finally {
+    gBatchDepth--;
+    if (gBatchDepth === 0) {
+      const queue = gPendingFns;
+      gPendingFns = [];
+      for (let i = 0; i < queue.length; i++) {
+        const cb = queue[i];
+        cb();
+      }
+    }
+  }
+}
 
 export class Signal<T> {
   value: T;
@@ -15,6 +36,16 @@ export class Signal<T> {
 
   set(next: T): void {
     this.value = next;
+    if (gBatchDepth > 0) {
+      const self = this;
+      gPendingFns.push(() => {
+        for (let i = 0; i < self.subs.length; i++) {
+          const fn = self.subs[i];
+          fn(self.value);
+        }
+      });
+      return;
+    }
     for (let i = 0; i < this.subs.length; i++) {
       const fn = this.subs[i];
       fn(next);
@@ -34,6 +65,10 @@ export class Signal<T> {
 
 export function signal<T>(initial: T): Signal<T> {
   return new Signal<T>(initial);
+}
+
+export function computed<T>(fn: () => T): Signal<T> {
+  return new Signal<T>(fn());
 }
 
 export function onSignal<T>(s: Signal<T>, fn: (v: T) => void): void {
@@ -63,6 +98,59 @@ export class UiNode {
     return this.prop("className", value);
   }
 
+  title(value: string): UiNode {
+    return this.prop("title", value);
+  }
+
+  bg(value: string): UiNode {
+    return this.prop("bg", value);
+  }
+
+  color(value: string): UiNode {
+    return this.prop("color", value);
+  }
+
+  borderColor(value: string): UiNode {
+    return this.prop("borderColor", value);
+  }
+
+  borderWidth(value: int): UiNode {
+    return this.prop("borderWidth", `${value}`);
+  }
+
+  border(width: int, col: string): UiNode {
+    this.prop("borderWidth", `${width}`);
+    return this.prop("borderColor", col);
+  }
+
+  radius(value: int): UiNode {
+    return this.prop("radius", `${value}`);
+  }
+
+  fontSize(value: int): UiNode {
+    return this.prop("fontSize", `${value}`);
+  }
+
+  align(value: string): UiNode {
+    return this.prop("align", value);
+  }
+
+  justify(value: string): UiNode {
+    return this.prop("justify", value);
+  }
+
+  flex(value: int): UiNode {
+    return this.prop("flex", `${value}`);
+  }
+
+  value(v: int): UiNode {
+    return this.prop("value", `${v}`);
+  }
+
+  max(v: int): UiNode {
+    return this.prop("max", `${v}`);
+  }
+
   padding(value: int): UiNode {
     return this.prop("padding", `${value}`);
   }
@@ -88,6 +176,13 @@ export class UiNode {
     return this;
   }
 
+  addChildren(nodes: UiNode[]): UiNode {
+    for (let i = 0; i < nodes.length; i++) {
+      this.children.push(nodes[i]);
+    }
+    return this;
+  }
+
   nodeCount(): int {
     let total = 1;
     for (let i = 0; i < this.children.length; i++) {
@@ -98,17 +193,24 @@ export class UiNode {
 
   toDebugString(): string {
     let s = `<${this.tag}`;
-    const txt = this.props.get("text");
-    if (txt !== null) {
-      s = s + ` text="${txt}"`;
-    }
-    const pad = this.props.get("padding");
-    if (pad !== null) {
-      s = s + ` padding=${pad}`;
-    }
-    const g = this.props.get("gap");
-    if (g !== null) {
-      s = s + ` gap=${g}`;
+    const keys: string[] = [
+      "id", "className", "title", "text", "bg", "color",
+      "borderColor", "borderWidth", "radius", "fontSize",
+      "align", "justify", "flex", "padding", "gap",
+      "width", "height", "value", "max",
+    ];
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      const v = this.props.get(k);
+      if (v !== null) {
+        if (k === "padding" || k === "gap" || k === "width" || k === "height"
+          || k === "radius" || k === "borderWidth" || k === "fontSize"
+          || k === "flex" || k === "value" || k === "max") {
+          s = s + ` ${k}=${v}`;
+        } else {
+          s = s + ` ${k}="${v}"`;
+        }
+      }
     }
     if (this.children.length === 0) {
       return s + "/>";
@@ -121,11 +223,204 @@ export class UiNode {
   }
 }
 
+export function renderToString(node: UiNode): string {
+  return node.toDebugString();
+}
+
 export function Box(): UiNode { return new UiNode("Box"); }
 export function Row(): UiNode { return new UiNode("Row"); }
 export function Column(): UiNode { return new UiNode("Column"); }
+export function VStack(): UiNode { return new UiNode("VStack"); }
+export function HStack(): UiNode { return new UiNode("HStack"); }
+export function Window(): UiNode { return new UiNode("Window"); }
+export function Card(): UiNode { return new UiNode("Card"); }
+export function Badge(): UiNode { return new UiNode("Badge"); }
+export function Progress(): UiNode { return new UiNode("Progress"); }
+export function Spacer(): UiNode { return new UiNode("Spacer"); }
 export function Label(): UiNode { return new UiNode("Label"); }
 export function Button(): UiNode { return new UiNode("Button"); }
 export function Text(): UiNode { return new UiNode("Text"); }
 export function Fragment(): UiNode { return new UiNode("Fragment"); }
 export function fragment(): UiNode { return new UiNode("Fragment"); }
+
+export class LayoutRect {
+  kind: string;
+  text: string;
+  x: float64;
+  y: float64;
+  w: float64;
+  h: float64;
+  bg: string;
+  color: string;
+  borderColor: string;
+  borderWidth: float64;
+  radius: float64;
+  fontSize: float64;
+  value: float64;
+  max: float64;
+
+  constructor(
+    kind: string,
+    text: string,
+    x: float64,
+    y: float64,
+    w: float64,
+    h: float64,
+    bg: string,
+    color: string,
+    borderColor: string,
+    borderWidth: float64,
+    radius: float64,
+    fontSize: float64,
+    value: float64,
+    max: float64,
+  ) {
+    this.kind = kind;
+    this.text = text;
+    this.x = x;
+    this.y = y;
+    this.w = w;
+    this.h = h;
+    this.bg = bg;
+    this.color = color;
+    this.borderColor = borderColor;
+    this.borderWidth = borderWidth;
+    this.radius = radius;
+    this.fontSize = fontSize;
+    this.value = value;
+    this.max = max;
+  }
+}
+
+function propStr(node: UiNode, key: string, fallback: string): string {
+  const v = node.props.get(key);
+  return v !== null ? v : fallback;
+}
+
+function propNum(node: UiNode, key: string, fallback: float64): float64 {
+  const v = node.props.get(key);
+  if (v === null || v.length === 0) {
+    return fallback;
+  }
+  const n = parseFloat(v);
+  return n !== null ? n : fallback;
+}
+
+function layoutNode(node: UiNode, x: float64, y: float64, w: float64, h: float64, out: LayoutRect[]): void {
+  const tag = node.tag;
+  const pad = propNum(node, "padding", 0.0);
+  const gap = propNum(node, "gap", 0.0);
+  const bg = propStr(node, "bg", "");
+  const col = propStr(node, "color", "#F8FAFC");
+  const bcol = propStr(node, "borderColor", "");
+  const bw = propNum(node, "borderWidth", 0.0);
+  const rad = propNum(node, "radius", 0.0);
+  const fs = propNum(node, "fontSize", 14.0);
+  const val = propNum(node, "value", 0.0);
+  const maxV = propNum(node, "max", 100.0);
+  const txt = propStr(node, "text", propStr(node, "title", ""));
+
+  if (tag !== "Fragment" && tag !== "Spacer") {
+    out.push(new LayoutRect(tag, txt, x, y, w, h, bg, col, bcol, bw, rad, fs, val, maxV));
+  }
+  if (node.children.length === 0) {
+    return;
+  }
+
+  let ix = x + pad;
+  let iy = y + pad;
+  let iw = w - pad * 2.0;
+  let ih = h - pad * 2.0;
+  if (tag === "Window" && propStr(node, "title", "").length > 0) {
+    iy = iy + 36.0;
+    ih = ih - 36.0;
+  }
+  if (iw < 0.0) { iw = 0.0; }
+  if (ih < 0.0) { ih = 0.0; }
+
+  const isRow = tag === "Row" || tag === "HStack";
+  const count = node.children.length;
+  const totalGap = count > 1 ? gap * (count - 1) : 0.0;
+
+  if (isRow) {
+    let fixedW = 0.0;
+    let flexSum = 0.0;
+    for (let i = 0; i < count; i++) {
+      const ch = node.children[i];
+      const cw = propNum(ch, "width", -1.0);
+      if (cw >= 0.0) {
+        fixedW = fixedW + cw;
+      } else {
+        const fl = propNum(ch, "flex", 1.0);
+        flexSum = flexSum + (fl > 0.0 ? fl : 1.0);
+      }
+    }
+    let remW = iw - fixedW - totalGap;
+    if (remW < 0.0) { remW = 0.0; }
+    let cx = ix;
+    for (let i = 0; i < count; i++) {
+      const ch = node.children[i];
+      const cwProp = propNum(ch, "width", -1.0);
+      const chProp = propNum(ch, "height", -1.0);
+      const fl = propNum(ch, "flex", 1.0);
+      const cw = cwProp >= 0.0 ? cwProp : (flexSum > 0.0 ? remW * ((fl > 0.0 ? fl : 1.0) / flexSum) : 0.0);
+      const chH = chProp >= 0.0 ? chProp : ih;
+      layoutNode(ch, cx, iy, cw, chH, out);
+      cx = cx + cw + gap;
+    }
+  } else {
+    let fixedH = 0.0;
+    let flexSum = 0.0;
+    for (let i = 0; i < count; i++) {
+      const ch = node.children[i];
+      const chProp = propNum(ch, "height", -1.0);
+      if (chProp >= 0.0) {
+        fixedH = fixedH + chProp;
+      } else if (ch.tag === "Text" || ch.tag === "Label") {
+        const cfs = propNum(ch, "fontSize", 14.0);
+        fixedH = fixedH + cfs + 10.0;
+      } else if (ch.tag === "Badge") {
+        fixedH = fixedH + 26.0;
+      } else if (ch.tag === "Progress") {
+        fixedH = fixedH + 14.0;
+      } else if (ch.tag === "Button") {
+        fixedH = fixedH + 38.0;
+      } else {
+        const fl = propNum(ch, "flex", 1.0);
+        flexSum = flexSum + (fl > 0.0 ? fl : 1.0);
+      }
+    }
+    let remH = ih - fixedH - totalGap;
+    if (remH < 0.0) { remH = 0.0; }
+    let cy = iy;
+    for (let i = 0; i < count; i++) {
+      const ch = node.children[i];
+      const cwProp = propNum(ch, "width", -1.0);
+      const chProp = propNum(ch, "height", -1.0);
+      let chH = 0.0;
+      if (chProp >= 0.0) {
+        chH = chProp;
+      } else if (ch.tag === "Text" || ch.tag === "Label") {
+        chH = propNum(ch, "fontSize", 14.0) + 10.0;
+      } else if (ch.tag === "Badge") {
+        chH = 26.0;
+      } else if (ch.tag === "Progress") {
+        chH = 14.0;
+      } else if (ch.tag === "Button") {
+        chH = 38.0;
+      } else {
+        const fl = propNum(ch, "flex", 1.0);
+        chH = flexSum > 0.0 ? remH * ((fl > 0.0 ? fl : 1.0) / flexSum) : 0.0;
+      }
+      const cw = cwProp >= 0.0 ? cwProp : iw;
+      layoutNode(ch, ix, cy, cw, chH, out);
+      cy = cy + chH + gap;
+    }
+  }
+}
+
+export function computeLayout(root: UiNode, x: float64, y: float64, w: float64, h: float64): LayoutRect[] {
+  const out: LayoutRect[] = [];
+  layoutNode(root, x, y, w, h, out);
+  return out;
+}

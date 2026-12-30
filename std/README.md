@@ -201,7 +201,9 @@ Backed by POSIX sockets on Linux/macOS/Android and Winsock2 on Windows (`selfhos
 - `string.codePointAt(index): int?` — Unicode code point at a **code-point index** (not UTF-16 code units); `null` when out of range
 - `String.fromCodePoint(cp): string` — one-character string from `int` or `char32`; throws on negative, `> U+10FFFF`, or UTF-16 surrogates
 - `char32.codePoint(): int` — typed bridge from `char32` to `int`
-- `char32.isAlphabetic(): bool` / `char32.isAlphanumeric(): bool` — Unicode range table predicates used by identifier lexing (`runtime/src/unicode_tables.rs`, verified by `scripts/verify_unicode.sh`)
+- `char32.isAlphabetic(): bool` / `char32.isAlphanumeric(): bool` — Unicode range table predicates used by identifier lexing (`selfhost/runtime/rt_abi.c`)
+- **String prototype extensions (v1.3.0)**: `trimStart()`, `trimEnd()`, `repeat(n)`, `padStart(len, pad?)`, `padEnd(len, pad?)`, `lastIndexOf(s)`, `at(index)`
+- **Array prototype extensions (v1.3.0)**: `at(index)`, `findIndex(fn)`, `reverse()`, `fill(val, start?, end?)`, `concat(other)`, `isEmpty()`
 
 ## Known Deviations
 

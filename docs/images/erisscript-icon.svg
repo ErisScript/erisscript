@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-label="ErisScript">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FB506E"/>
+      <stop offset="50%" stop-color="#F43F5E"/>
+      <stop offset="100%" stop-color="#E11D48"/>
+    </linearGradient>
+    <linearGradient id="sheen" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.14"/>
+      <stop offset="48%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <rect x="0" y="0" width="512" height="512" rx="72" ry="72" fill="url(#bg)"/>
+  <rect x="0" y="0" width="512" height="512" rx="72" ry="72" fill="url(#sheen)"/>
+  <!-- Bold JS-style bottom-right "ES" monogram -->
+  <text x="466" y="454"
+        text-anchor="end"
+        font-family="Inter, 'Helvetica Neue', Arial, 'Liberation Sans', 'DejaVu Sans', sans-serif"
+        font-weight="900"
+        font-size="272"
+        letter-spacing="-10"
+        fill="#FFFFFF">ES</text>
+</svg>

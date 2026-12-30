@@ -178,3 +178,103 @@ export class TaskGroup<T> {
     this.cancelSrc.close();
   }
 }
+
+export class AtomicInt {
+  inner: Mutex<int>;
+
+  constructor(initial: int) {
+    this.inner = new Mutex<int>(initial);
+  }
+
+  load(): int {
+    return this.inner.get();
+  }
+
+  store(val: int): void {
+    this.inner.set(val);
+  }
+
+  add(delta: int): int {
+    return this.inner.update((v: int): int => v + delta);
+  }
+
+  sub(delta: int): int {
+    return this.inner.update((v: int): int => v - delta);
+  }
+
+  compareAndSwap(expected: int, desired: int): bool {
+    let swapped = false;
+    this.inner.update((v: int): int => {
+      if (v === expected) {
+        swapped = true;
+        return desired;
+      }
+      return v;
+    });
+    return swapped;
+  }
+
+  close(): void {
+    this.inner.close();
+  }
+}
+
+export class Once {
+  done: Mutex<bool>;
+
+  constructor() {
+    this.done = new Mutex<bool>(false);
+  }
+
+  call(fn: () => void): bool {
+    let shouldRun = false;
+    this.done.update((v: bool): bool => {
+      if (!v) {
+        shouldRun = true;
+        return true;
+      }
+      return v;
+    });
+    if (shouldRun) {
+      fn();
+    }
+    return shouldRun;
+  }
+
+  isDone(): bool {
+    return this.done.get();
+  }
+
+  close(): void {
+    this.done.close();
+  }
+}
+
+export class WaitGroup {
+  count: AtomicInt;
+
+  constructor() {
+    this.count = new AtomicInt(0);
+  }
+
+  add(delta: int): void {
+    this.count.add(delta);
+  }
+
+  done(): void {
+    this.count.sub(1);
+  }
+
+  pending(): int {
+    return this.count.load();
+  }
+
+  isDone(): bool {
+    return this.count.load() <= 0;
+  }
+
+  close(): void {
+    this.count.close();
+  }
+}
+

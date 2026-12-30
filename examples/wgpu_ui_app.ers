@@ -1,0 +1,536 @@
+// Real wgpu-native + std:ui showcase application.
+// Demonstrates:
+//   1. Building an identical dashboard UI tree with BOTH JSX and fluent chained methods
+//   2. Asserting at runtime that JSX and chained trees produce identical renderToString() output
+//   3. Computing concrete widget geometry via std:ui computeLayout()
+//   4. Rendering the dashboard on a real WebGPU device (wgpu-native v29 + WGSL SDF shader)
+//   5. Reading back RGBA8 pixels from the GPU and writing docs/images/wgpu_ui_demo.png
+//      with a pure ErisScript PNG encoder (CRC32 + Adler32 + zlib stored blocks)
+//
+// Build & run (with wgpu-native extracted at /tmp/wgpu-native):
+//   gcc -O2 -I /tmp/wgpu-native/include -c examples/wgpu_ui_bridge.c -o /tmp/wgpu_ui_bridge.o
+//   ar rcs /tmp/libwgpu_ui_bridge.a /tmp/wgpu_ui_bridge.o
+//   eris build examples/wgpu_ui_app.ers --release \
+//     -I /tmp/wgpu-native/include -I examples \
+//     -L /tmp/wgpu-native/lib -L /tmp \
+//     --link wgpu_ui_bridge --link wgpu_native \
+//     -o /tmp/wgpu_ui_app
+//   LD_LIBRARY_PATH=/tmp/wgpu-native/lib /tmp/wgpu_ui_app docs/images/wgpu_ui_demo.png
+
+import {
+  UiNode, LayoutRect,
+  Window, VStack, HStack, Card, Badge, Progress, Button, Text, fragment,
+  renderToString, computeLayout, signal, computed,
+} from "std:ui";
+import { writeFileBytes } from "std:fs";
+import { toU8 } from "std:bytes";
+import { args } from "std:process";
+import { wgpuGetVersion } from "c:webgpu/wgpu.h";
+import {
+  wgpu_ui_init,
+  wgpu_ui_print_adapter,
+  wgpu_ui_clear_commands,
+  wgpu_ui_add_rect,
+  wgpu_ui_add_text,
+  wgpu_ui_render_and_read,
+  wgpu_ui_read_u8,
+  wgpu_ui_shutdown,
+} from "c:wgpu_ui_bridge.h";
+
+const CANVAS_W: int = 960;
+const CANVAS_H: int = 600;
+
+// Reactive state via std:ui signals
+const versionSig = signal("v1.3.0");
+const benchWinsSig = signal(6);
+const statusLabel = computed(() => `${benchWinsSig.get()}/6 FASTER THAN RUST`);
+
+// 1. JSX UI tree (desugars directly to fluent chained methods — zero virtual DOM)
+function buildJsxDashboard(): UiNode {
+  return (
+    <Window
+      title="ErisScript v1.3.0  //  std:ui + wgpu-native"
+      width={960}
+      height={600}
+      padding={20}
+      gap={12}
+      bg="#0F172A"
+      borderColor="#334155"
+      borderWidth={1}
+      radius={14}
+    >
+      <HStack height={144} gap={14}>
+        <Card flex={3} padding={18} gap={10} bg="#162033" borderColor="#334155" borderWidth={1} radius={12}>
+          <Text text="ErisScript v1.3.0" fontSize={22} color="#F8FAFC" />
+          <Text text="Self-hosted AOT  /  Zero Rust  /  WebGPU UI" fontSize={12} color="#94A3B8" />
+          <HStack height={38} gap={12}>
+            <Button width={196} height={38} text="eris build --release" bg="#F43F5E" color="#FFFFFF" radius={8} />
+            <Badge width={156} height={28} text="ALL-IN-ONE PKG" bg="#2A1626" color="#FB7185" borderColor="#F43F5E" borderWidth={1} radius={14} />
+          </HStack>
+        </Card>
+        <Card flex={2} padding={16} gap={8} bg="#162033" borderColor="#334155" borderWidth={1} radius={12}>
+          <Text text="Release Health" fontSize={14} color="#CBD5E1" />
+          <Badge height={26} text={statusLabel.get()} bg="#132A24" color="#34D399" borderColor="#10B981" borderWidth={1} radius={13} />
+          <Badge height={26} text="Linux RSS Leak: 0 KB" bg="#14233A" color="#60A5FA" borderColor="#3B82F6" borderWidth={1} radius={13} />
+          <Badge height={26} text="eris-registry: ONLINE" bg="#2A1D12" color="#FBBF24" borderColor="#F59E0B" borderWidth={1} radius={13} />
+        </Card>
+      </HStack>
+
+      <Card height={248} padding={18} gap={11} bg="#162033" borderColor="#334155" borderWidth={1} radius={12}>
+        <Text text="BENCHMARKS VS RUSTC -O (LINUX X64, LOWER IS BETTER)" fontSize={12} color="#94A3B8" />
+        <HStack height={20} gap={12}>
+          <Text width={110} text="fib(38)" fontSize={12} color="#E2E8F0" />
+          <Progress flex={1} height={14} value={100} max={100} bg="#0F172A" color="#F43F5E" radius={7} />
+          <Text width={215} text="0.0079s (21.4x vs Rust)" fontSize={12} color="#FB7185" />
+        </HStack>
+        <HStack height={20} gap={12}>
+          <Text width={110} text="sieve 10^7" fontSize={12} color="#E2E8F0" />
+          <Progress flex={1} height={14} value={62} max={100} bg="#0F172A" color="#FB506E" radius={7} />
+          <Text width={215} text="0.0528s (1.07x vs Rust)" fontSize={12} color="#FB7185" />
+        </HStack>
+        <HStack height={20} gap={12}>
+          <Text width={110} text="intloop 10^8" fontSize={12} color="#E2E8F0" />
+          <Progress flex={1} height={14} value={68} max={100} bg="#0F172A" color="#F43F5E" radius={7} />
+          <Text width={215} text="0.5597s (1.12x vs Rust)" fontSize={12} color="#FB7185" />
+        </HStack>
+        <HStack height={20} gap={12}>
+          <Text width={110} text="strings" fontSize={12} color="#E2E8F0" />
+          <Progress flex={1} height={14} value={90} max={100} bg="#0F172A" color="#E11D48" radius={7} />
+          <Text width={215} text="0.0047s (1.76x vs Rust)" fontSize={12} color="#FB7185" />
+        </HStack>
+        <HStack height={20} gap={12}>
+          <Text width={110} text="structs" fontSize={12} color="#E2E8F0" />
+          <Progress flex={1} height={14} value={80} max={100} bg="#0F172A" color="#FB506E" radius={7} />
+          <Text width={215} text="0.0062s (1.41x vs Rust)" fontSize={12} color="#FB7185" />
+        </HStack>
+        <HStack height={20} gap={12}>
+          <Text width={110} text="hello" fontSize={12} color="#E2E8F0" />
+          <Progress flex={1} height={14} value={68} max={100} bg="#0F172A" color="#F43F5E" radius={7} />
+          <Text width={215} text="0.0025s (1.12x vs Rust)" fontSize={12} color="#FB7185" />
+        </HStack>
+      </Card>
+
+      <HStack height={106} gap={14}>
+        <Card flex={1} padding={16} gap={6} bg="#162033" borderColor="#334155" borderWidth={1} radius={12}>
+          <Text text="JSX & Chained Method API" fontSize={13} color="#F8FAFC" />
+          <Text text="JSX lowers to .prop() & .child() calls" fontSize={12} color="#94A3B8" />
+          <Text text="renderToString(jsx) === chainedTree" fontSize={12} color="#34D399" />
+        </Card>
+        <Card flex={1} padding={16} gap={6} bg="#162033" borderColor="#334155" borderWidth={1} radius={12}>
+          <Text text="v1.3.0 Ecosystem" fontSize={13} color="#F8FAFC" />
+          <Text text="eris install -r | search | update" fontSize={12} color="#94A3B8" />
+          <Text text="Stage 2 == Stage 3 | 87/87 | wasm32" fontSize={12} color="#60A5FA" />
+        </Card>
+      </HStack>
+    </Window>
+  );
+}
+
+// 2. Fluent chained-method UI tree (produces the EXACT same UiNode tree as JSX above)
+function buildChainedDashboard(): UiNode {
+  return Window()
+    .title("ErisScript v1.3.0  //  std:ui + wgpu-native")
+    .width(960)
+    .height(600)
+    .padding(20)
+    .gap(12)
+    .bg("#0F172A")
+    .borderColor("#334155")
+    .borderWidth(1)
+    .radius(14)
+    .child(
+      HStack()
+        .height(144)
+        .gap(14)
+        .child(
+          Card()
+            .flex(3)
+            .padding(18)
+            .gap(10)
+            .bg("#162033")
+            .borderColor("#334155")
+            .borderWidth(1)
+            .radius(12)
+            .child(Text().text("ErisScript v1.3.0").fontSize(22).color("#F8FAFC"))
+            .child(Text().text("Self-hosted AOT  /  Zero Rust  /  WebGPU UI").fontSize(12).color("#94A3B8"))
+            .child(
+              HStack()
+                .height(38)
+                .gap(12)
+                .child(Button().width(196).height(38).text("eris build --release").bg("#F43F5E").color("#FFFFFF").radius(8))
+                .child(Badge().width(156).height(28).text("ALL-IN-ONE PKG").bg("#2A1626").color("#FB7185").borderColor("#F43F5E").borderWidth(1).radius(14))
+            )
+        )
+        .child(
+          Card()
+            .flex(2)
+            .padding(16)
+            .gap(8)
+            .bg("#162033")
+            .borderColor("#334155")
+            .borderWidth(1)
+            .radius(12)
+            .child(Text().text("Release Health").fontSize(14).color("#CBD5E1"))
+            .child(Badge().height(26).text(statusLabel.get()).bg("#132A24").color("#34D399").borderColor("#10B981").borderWidth(1).radius(13))
+            .child(Badge().height(26).text("Linux RSS Leak: 0 KB").bg("#14233A").color("#60A5FA").borderColor("#3B82F6").borderWidth(1).radius(13))
+            .child(Badge().height(26).text("eris-registry: ONLINE").bg("#2A1D12").color("#FBBF24").borderColor("#F59E0B").borderWidth(1).radius(13))
+        )
+    )
+    .child(
+      Card()
+        .height(248)
+        .padding(18)
+        .gap(11)
+        .bg("#162033")
+        .borderColor("#334155")
+        .borderWidth(1)
+        .radius(12)
+        .child(Text().text("BENCHMARKS VS RUSTC -O (LINUX X64, LOWER IS BETTER)").fontSize(12).color("#94A3B8"))
+        .child(
+          HStack().height(20).gap(12)
+            .child(Text().width(110).text("fib(38)").fontSize(12).color("#E2E8F0"))
+            .child(Progress().flex(1).height(14).value(100).max(100).bg("#0F172A").color("#F43F5E").radius(7))
+            .child(Text().width(215).text("0.0079s (21.4x vs Rust)").fontSize(12).color("#FB7185"))
+        )
+        .child(
+          HStack().height(20).gap(12)
+            .child(Text().width(110).text("sieve 10^7").fontSize(12).color("#E2E8F0"))
+            .child(Progress().flex(1).height(14).value(62).max(100).bg("#0F172A").color("#FB506E").radius(7))
+            .child(Text().width(215).text("0.0528s (1.07x vs Rust)").fontSize(12).color("#FB7185"))
+        )
+        .child(
+          HStack().height(20).gap(12)
+            .child(Text().width(110).text("intloop 10^8").fontSize(12).color("#E2E8F0"))
+            .child(Progress().flex(1).height(14).value(68).max(100).bg("#0F172A").color("#F43F5E").radius(7))
+            .child(Text().width(215).text("0.5597s (1.12x vs Rust)").fontSize(12).color("#FB7185"))
+        )
+        .child(
+          HStack().height(20).gap(12)
+            .child(Text().width(110).text("strings").fontSize(12).color("#E2E8F0"))
+            .child(Progress().flex(1).height(14).value(90).max(100).bg("#0F172A").color("#E11D48").radius(7))
+            .child(Text().width(215).text("0.0047s (1.76x vs Rust)").fontSize(12).color("#FB7185"))
+        )
+        .child(
+          HStack().height(20).gap(12)
+            .child(Text().width(110).text("structs").fontSize(12).color("#E2E8F0"))
+            .child(Progress().flex(1).height(14).value(80).max(100).bg("#0F172A").color("#FB506E").radius(7))
+            .child(Text().width(215).text("0.0062s (1.41x vs Rust)").fontSize(12).color("#FB7185"))
+        )
+        .child(
+          HStack().height(20).gap(12)
+            .child(Text().width(110).text("hello").fontSize(12).color("#E2E8F0"))
+            .child(Progress().flex(1).height(14).value(68).max(100).bg("#0F172A").color("#F43F5E").radius(7))
+            .child(Text().width(215).text("0.0025s (1.12x vs Rust)").fontSize(12).color("#FB7185"))
+        )
+    )
+    .child(
+      HStack()
+        .height(106)
+        .gap(14)
+        .child(
+          Card()
+            .flex(1)
+            .padding(16)
+            .gap(6)
+            .bg("#162033")
+            .borderColor("#334155")
+            .borderWidth(1)
+            .radius(12)
+            .child(Text().text("JSX & Chained Method API").fontSize(13).color("#F8FAFC"))
+            .child(Text().text("JSX lowers to .prop() & .child() calls").fontSize(12).color("#94A3B8"))
+            .child(Text().text("renderToString(jsx) === chainedTree").fontSize(12).color("#34D399"))
+        )
+        .child(
+          Card()
+            .flex(1)
+            .padding(16)
+            .gap(6)
+            .bg("#162033")
+            .borderColor("#334155")
+            .borderWidth(1)
+            .radius(12)
+            .child(Text().text("v1.3.0 Ecosystem").fontSize(13).color("#F8FAFC"))
+            .child(Text().text("eris install -r | search | update").fontSize(12).color("#94A3B8"))
+            .child(Text().text("Stage 2 == Stage 3 | 87/87 | wasm32").fontSize(12).color("#60A5FA"))
+        )
+    );
+}
+
+// --- Color parsing helper (#RRGGBB -> [r, g, b]) ---
+function hexNibble(ch: int): int {
+  if (ch >= 48 && ch <= 57) { return ch - 48; }
+  if (ch >= 65 && ch <= 70) { return ch - 55; }
+  if (ch >= 97 && ch <= 102) { return ch - 87; }
+  return 0;
+}
+
+function parseHexColor(hex: string): [float64, float64, float64] {
+  if (hex.length < 7 || !hex.startsWith("#")) {
+    return [0.0, 0.0, 0.0];
+  }
+  const r = hexNibble(hex.codePointAt(1) ?? 0) * 16 + hexNibble(hex.codePointAt(2) ?? 0);
+  const g = hexNibble(hex.codePointAt(3) ?? 0) * 16 + hexNibble(hex.codePointAt(4) ?? 0);
+  const b = hexNibble(hex.codePointAt(5) ?? 0) * 16 + hexNibble(hex.codePointAt(6) ?? 0);
+  return [r / 255.0, g / 255.0, b / 255.0];
+}
+
+// --- Emit LayoutRect[] into wgpu-native WGSL draw commands ---
+function emitLayoutToGpu(rects: LayoutRect[]): void {
+  for (let i = 0; i < rects.length; i++) {
+    const r = rects[i];
+    const [cr, cg, cb] = parseHexColor(r.color);
+
+    if (r.kind === "Window") {
+      const [br, bg, bb] = parseHexColor(r.bg);
+      const [er, eg, eb] = parseHexColor(r.borderColor);
+      unsafe {
+        // Outer window shell (slightly translucent so subtle backdrop glow peeks through)
+        wgpu_ui_add_rect(r.x, r.y, r.w, r.h, br, bg, bb, 0.90, br, bg, bb, 0.90, er, eg, eb, 0.85, r.radius, r.borderWidth, 0.0, 0.0);
+        // Titlebar strip
+        wgpu_ui_add_rect(r.x + 1.0, r.y + 1.0, r.w - 2.0, 42.0, 0.118, 0.161, 0.231, 0.96, 0.086, 0.125, 0.192, 0.96, 0.0, 0.0, 0.0, 0.0, 12.0, 0.0, 1.0, 0.0);
+        // Bottom divider line under titlebar
+        wgpu_ui_add_rect(r.x + 1.0, r.y + 42.0, r.w - 2.0, 1.0, er, eg, eb, 0.65, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        // Window control dots
+        wgpu_ui_add_rect(r.x + 18.0, r.y + 15.0, 12.0, 12.0, 0.957, 0.247, 0.369, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 6.0, 0.0, 0.0, 0.0);
+        wgpu_ui_add_rect(r.x + 38.0, r.y + 15.0, 12.0, 12.0, 0.984, 0.749, 0.141, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 6.0, 0.0, 0.0, 0.0);
+        wgpu_ui_add_rect(r.x + 58.0, r.y + 15.0, 12.0, 12.0, 0.204, 0.827, 0.600, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 6.0, 0.0, 0.0, 0.0);
+        // Title text
+        wgpu_ui_add_text(r.x + 86.0, r.y + 14.0, r.text, 2.0, 0.886, 0.910, 0.941, 1.0);
+        // Right titlebar pill
+        wgpu_ui_add_rect(r.x + r.w - 134.0, r.y + 10.0, 114.0, 22.0, 0.165, 0.086, 0.149, 1.0, 0.0, 0.0, 0.0, 0.0, 0.957, 0.247, 0.369, 0.9, 11.0, 1.0, 0.0, 0.0);
+        wgpu_ui_add_text(r.x + r.w - 120.0, r.y + 16.5, "WGPU VULKAN", 1.32, 0.984, 0.443, 0.522, 1.0);
+      }
+      continue;
+    }
+
+    if (r.kind === "Card") {
+      const [br, bg, bb] = parseHexColor(r.bg);
+      const [er, eg, eb] = parseHexColor(r.borderColor);
+      unsafe {
+        wgpu_ui_add_rect(r.x, r.y, r.w, r.h, br, bg, bb, 0.93, br, bg, bb, 0.93, er, eg, eb, 0.72, r.radius, r.borderWidth, 0.0, 14.0);
+        // Subtle top pink-red highlight line on first hero card
+        if (i === 2) {
+          wgpu_ui_add_rect(r.x + 14.0, r.y + 1.0, r.w - 28.0, 2.0, 0.984, 0.314, 0.431, 0.95, 0.882, 0.114, 0.282, 0.20, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0);
+          // Mini ES brand badge inside top-right of hero card
+          const bx = r.x + r.w - 64.0;
+          const by = r.y + 14.0;
+          wgpu_ui_add_rect(bx, by, 46.0, 46.0, 0.984, 0.314, 0.431, 1.0, 0.882, 0.114, 0.282, 1.0, 1.0, 1.0, 1.0, 0.22, 10.0, 1.0, 1.0, 10.0);
+          wgpu_ui_add_text(bx + 11.0, by + 20.0, "ES", 2.8, 1.0, 1.0, 1.0, 1.0);
+        }
+      }
+      continue;
+    }
+
+    if (r.kind === "Button") {
+      const [br, bg, bb] = parseHexColor(r.bg);
+      unsafe {
+        wgpu_ui_add_rect(r.x, r.y, r.w, r.h, 0.984, 0.314, 0.431, 1.0, 0.882, 0.114, 0.282, 1.0, br, bg, bb, 0.0, r.radius, 0.0, 1.0, 10.0);
+        const tw = r.text.length * 6.0 * 1.5;
+        const tx = r.x + (r.w - tw) * 0.5;
+        const ty = r.y + (r.h - 7.0 * 1.5) * 0.5;
+        wgpu_ui_add_text(tx, ty, r.text, 1.5, cr, cg, cb, 1.0);
+      }
+      continue;
+    }
+
+    if (r.kind === "Badge") {
+      const [br, bg, bb] = parseHexColor(r.bg);
+      const [er, eg, eb] = parseHexColor(r.borderColor);
+      unsafe {
+        wgpu_ui_add_rect(r.x, r.y, r.w, r.h, br, bg, bb, 0.98, br, bg, bb, 0.98, er, eg, eb, 0.92, r.radius, r.borderWidth, 0.0, 0.0);
+        const sc = 1.45;
+        const tw = r.text.length * 6.0 * sc;
+        const tx = r.x + (r.w - tw) * 0.5;
+        const ty = r.y + (r.h - 7.0 * sc) * 0.5;
+        wgpu_ui_add_text(tx, ty, r.text, sc, cr, cg, cb, 1.0);
+      }
+      continue;
+    }
+
+    if (r.kind === "Progress") {
+      const [br, bg, bb] = parseHexColor(r.bg);
+      const ratio = r.max > 0.0 ? (r.value / r.max) : 0.0;
+      const clamped = ratio < 0.0 ? 0.0 : (ratio > 1.0 ? 1.0 : ratio);
+      const fw = r.w * clamped;
+      unsafe {
+        wgpu_ui_add_rect(r.x, r.y + 2.0, r.w, r.h, br, bg, bb, 0.96, 0.0, 0.0, 0.0, 0.0, 0.20, 0.25, 0.33, 0.85, r.radius, 1.0, 0.0, 0.0);
+        if (fw > 4.0) {
+          wgpu_ui_add_rect(r.x, r.y + 2.0, fw, r.h, 0.984, 0.314, 0.431, 1.0, cr, cg, cb, 1.0, 0.0, 0.0, 0.0, 0.0, r.radius, 0.0, 1.0, 0.0);
+        }
+      }
+      continue;
+    }
+
+    if (r.kind === "Text" || r.kind === "Label") {
+      let sc = 1.5;
+      if (r.fontSize >= 20.0) { sc = 3.0; }
+      else if (r.fontSize >= 14.0) { sc = 1.9; }
+      else if (r.fontSize >= 13.0) { sc = 1.7; }
+      else { sc = 1.45; }
+      const ty = r.y + (r.h - 7.0 * sc) * 0.5;
+      unsafe {
+        wgpu_ui_add_text(r.x, ty, r.text, sc, cr, cg, cb, 1.0);
+      }
+    }
+  }
+}
+
+// --- Pure ErisScript PNG writer (CRC32 + Adler32 + zlib stored blocks) ---
+function pushU32BE(out: uint8[], v: int): void {
+  out.push(toU8((v >> 24) & 255));
+  out.push(toU8((v >> 16) & 255));
+  out.push(toU8((v >> 8) & 255));
+  out.push(toU8(v & 255));
+}
+
+function makeCrcTable(): int[] {
+  const tbl: int[] = [];
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) {
+      if ((c & 1) !== 0) {
+        c = 3988292384 ^ ((c >> 1) & 2147483647);
+      } else {
+        c = (c >> 1) & 2147483647;
+      }
+    }
+    tbl.push(c);
+  }
+  return tbl;
+}
+
+function crc32(tbl: int[], data: uint8[], start: int, len: int): int {
+  let c = 4294967295;
+  for (let i = 0; i < len; i++) {
+    const b = data[start + i] + 0;
+    const idx = (c ^ b) & 255;
+    c = tbl[idx] ^ ((c >> 8) & 16777215);
+  }
+  return (c ^ 4294967295) & 4294967295;
+}
+
+function pushChunk(png: uint8[], tbl: int[], t0: int, t1: int, t2: int, t3: int, payload: uint8[]): void {
+  pushU32BE(png, payload.length);
+  const typeStart = png.length;
+  png.push(toU8(t0));
+  png.push(toU8(t1));
+  png.push(toU8(t2));
+  png.push(toU8(t3));
+  for (let i = 0; i < payload.length; i++) {
+    png.push(payload[i]);
+  }
+  const crc = crc32(tbl, png, typeStart, 4 + payload.length);
+  pushU32BE(png, crc);
+}
+
+function writePngFromGpu(path: string, w: int, h: int): void {
+  const rowBytes = w * 4;
+  const rawLen = h * (1 + rowBytes);
+  const zdata: uint8[] = [];
+  // zlib header (deflate, 32K window, no dict, fastest)
+  zdata.push(toU8(120));
+  zdata.push(toU8(1));
+
+  let s1 = 1;
+  let s2 = 0;
+  let offset = 0;
+  const maxBlock = 65535;
+
+  // Build scanline stream with filter byte 0 before each row and chunk into stored deflate blocks
+  const raw: uint8[] = [];
+  for (let y = 0; y < h; y++) {
+    raw.push(toU8(0));
+    s1 = (s1 + 0) % 65521;
+    s2 = (s2 + s1) % 65521;
+    const rowBase = y * rowBytes;
+    for (let x = 0; x < rowBytes; x++) {
+      let b = 0;
+      unsafe { b = wgpu_ui_read_u8(rowBase + x) + 0; }
+      raw.push(toU8(b));
+      s1 = (s1 + b) % 65521;
+      s2 = (s2 + s1) % 65521;
+    }
+  }
+
+  while (offset < rawLen) {
+    let blen = rawLen - offset;
+    if (blen > maxBlock) { blen = maxBlock; }
+    const isFinal = (offset + blen) >= rawLen ? 1 : 0;
+    zdata.push(toU8(isFinal));
+    zdata.push(toU8(blen & 255));
+    zdata.push(toU8((blen >> 8) & 255));
+    const nlen = blen ^ 65535;
+    zdata.push(toU8(nlen & 255));
+    zdata.push(toU8((nlen >> 8) & 255));
+    for (let i = 0; i < blen; i++) {
+      zdata.push(raw[offset + i]);
+    }
+    offset += blen;
+  }
+  const adler = ((s2 << 16) | s1) & 4294967295;
+  pushU32BE(zdata, adler);
+
+  const tbl = makeCrcTable();
+  const png: uint8[] = [137, 80, 78, 71, 13, 10, 26, 10];
+  const ihdr: uint8[] = [];
+  pushU32BE(ihdr, w);
+  pushU32BE(ihdr, h);
+  ihdr.push(toU8(8)); // bit depth
+  ihdr.push(toU8(6)); // RGBA
+  ihdr.push(toU8(0)); // compression
+  ihdr.push(toU8(0)); // filter
+  ihdr.push(toU8(0)); // interlace
+  pushChunk(png, tbl, 73, 72, 68, 82, ihdr); // IHDR
+  pushChunk(png, tbl, 73, 68, 65, 84, zdata); // IDAT
+  const iend: uint8[] = [];
+  pushChunk(png, tbl, 73, 69, 78, 68, iend); // IEND
+  writeFileBytes(path, png);
+}
+
+function main(): int {
+  const outPath = args.length > 0 ? args[0] : "docs/images/wgpu_ui_demo.png";
+
+  const jsxTree = buildJsxDashboard();
+  const chainedTree = buildChainedDashboard();
+  const jsxStr = renderToString(jsxTree);
+  const chainedStr = renderToString(chainedTree);
+  if (jsxStr !== chainedStr) {
+    console.error("ERROR: JSX and chained trees differ!");
+    console.error("JSX:    ", jsxStr);
+    console.error("CHAINED:", chainedStr);
+    return 1;
+  }
+  console.log("trees_match: true (nodes=" + `${jsxTree.nodeCount()}` + ", version=" + versionSig.get() + ")");
+
+  const rects = computeLayout(jsxTree, 0.0, 0.0, 960.0, 600.0);
+  console.log("layout_rects:", rects.length);
+
+  unsafe {
+    const ver = wgpuGetVersion();
+    console.log("wgpu_version:", ver);
+    const rc = wgpu_ui_init(CANVAS_W, CANVAS_H);
+    if (rc !== 0) {
+      console.error("wgpu_ui_init failed:", rc);
+      return 1;
+    }
+    wgpu_ui_print_adapter();
+    wgpu_ui_clear_commands();
+    emitLayoutToGpu(rects);
+
+    const rrc = wgpu_ui_render_and_read();
+    if (rrc !== 0) {
+      console.error("wgpu_ui_render_and_read failed:", rrc);
+      wgpu_ui_shutdown();
+      return 1;
+    }
+    writePngFromGpu(outPath, CANVAS_W, CANVAS_H);
+    wgpu_ui_shutdown();
+  }
+  console.log("wrote_png:", outPath);
+  return 0;
+}
+
+const exitCode = main();
+if (exitCode !== 0) {
+  throw new Error(`wgpu_ui_app exited with ${exitCode}`);
+}

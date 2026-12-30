@@ -1191,6 +1191,19 @@ export class BodyB {
     }
   }
 
+  emitReleaseTempsFrom(markIn: int, span: Span): void {
+    let mark = markIn;
+    if (mark > this.temps.length) {
+      mark = this.temps.length;
+    }
+    for (let i = this.temps.length - 1; i >= mark; i--) {
+      const t = this.temps[i];
+      if (!t.consumed) {
+        this.emit(stmtRelease(t.local), span);
+      }
+    }
+  }
+
   endTempFrame(span: Span): void {
     let mark = 0;
     const m = this.tempMarks.pop();
@@ -2269,7 +2282,7 @@ class Lowerer {
     if (this.unwindFinallys(b, true, span)) {
       return;
     }
-    b.releaseTempsFrom(0, span);
+    b.emitReleaseTempsFrom(0, span);
     b.releaseScopesFrom(0, span);
     if (retLocal === -1) {
       b.setTerm(termReturnVoid(), span);
@@ -2287,7 +2300,7 @@ class Lowerer {
     if (this.unwindFinallys(b, false, span)) {
       return;
     }
-    b.releaseTempsFrom(target.tempMark, span);
+    b.emitReleaseTempsFrom(target.tempMark, span);
     b.releaseScopesFrom(target.varDepth, span);
     b.goto(target.breakB, span);
   }
@@ -2307,7 +2320,7 @@ class Lowerer {
     if (this.unwindFinallys(b, false, span)) {
       return;
     }
-    b.releaseTempsFrom(target.tempMark, span);
+    b.emitReleaseTempsFrom(target.tempMark, span);
     b.releaseScopesFrom(target.varDepth, span);
     b.goto(target.continueB, span);
   }
@@ -2432,7 +2445,7 @@ class Lowerer {
         continue;
       }
       b.releaseScopesFrom(varDepth, span);
-      b.releaseTempsFrom(tempMark, span);
+      b.emitReleaseTempsFrom(tempMark, span);
       break;
     }
     b.setTerm(termThrow(obj), span);
@@ -2446,7 +2459,7 @@ class Lowerer {
     tryB.finallyStmts = finalizer;
     tryB.loopDepth = b.loops.length;
     tryB.varDepth = b.scopes.length;
-    tryB.tempMark = b.tempMarks.length === 0 ? 0 : b.tempMarks[b.tempMarks.length - 1];
+    tryB.tempMark = b.temps.length;
     tryB.landing = landingBb;
     tryB.setjmpBlock = b.cur;
     b.setTerm(termSetjmp(bodyBb, landingBb), span);
@@ -2841,7 +2854,7 @@ class Lowerer {
       endBb,
       condBb,
       b.scopes.length,
-      b.tempMarks.length === 0 ? 0 : b.tempMarks[b.tempMarks.length - 1],
+      b.temps.length,
       false,
     ));
     try {
@@ -2976,9 +2989,192 @@ class Lowerer {
     return true;
   }
 
+  tryGenBoolCountLoop(b: BodyB, init: ForInit?, condition: Expr?, update: Expr?, body: Stmt, span: Span): bool {
+    if (init === null || init.kind !== 0 || condition === null || update === null) { return false; }
+    const decl = init.decl;
+    if (decl === null || decl.declarations.length !== 1) { return false; }
+    const d0 = decl.declarations[0];
+    if (d0.pattern.kind !== PK.Identifier) { return false; }
+    const dIdent = d0.pattern.ident;
+    const initExpr = d0.init;
+    if (dIdent === null || initExpr === null) { return false; }
+    const loopName = dIdent.name;
+
+    if (condition.kind !== EK.Binary) { return false; }
+    const isIncl = condition.op === BOP.LessThanOrEqual;
+    if (condition.op !== BOP.LessThan && !isIncl) { return false; }
+    const cLeft = condition.left;
+    const cRight = condition.right;
+    if (cLeft === null || cRight === null || cLeft.kind !== EK.Identifier) { return false; }
+    const cLeftId = cLeft.ident;
+    if (cLeftId === null || cLeftId.name !== loopName) { return false; }
+
+    let endExprOk = false;
+    if (cRight.kind === EK.Literal) {
+      const rLit = cRight.literal;
+      if (rLit !== null && rLit.kind === LK.Int) { endExprOk = true; }
+    } else if (cRight.kind === EK.Identifier) {
+      const rId = cRight.ident;
+      if (rId !== null && rId.name !== loopName) {
+        const rLocal = b.lookupVar(rId.name);
+        if (rLocal !== -1 && b.localTy(rLocal).kind === TY.Int64) {
+          endExprOk = true;
+        } else {
+          const rGlob = this.findGlobal(rId.name);
+          if (rGlob !== null && rGlob.ty.kind === TY.Int64) { endExprOk = true; }
+        }
+      }
+    }
+    if (!endExprOk) { return false; }
+
+    let initExprOk = false;
+    if (initExpr.kind === EK.Literal) {
+      const iLit = initExpr.literal;
+      if (iLit !== null && iLit.kind === LK.Int) { initExprOk = true; }
+    } else if (initExpr.kind === EK.Identifier) {
+      const iId = initExpr.ident;
+      if (iId !== null) {
+        const iLocal = b.lookupVar(iId.name);
+        if (iLocal !== -1 && b.localTy(iLocal).kind === TY.Int64) {
+          initExprOk = true;
+        } else {
+          const iGlob = this.findGlobal(iId.name);
+          if (iGlob !== null && iGlob.ty.kind === TY.Int64) { initExprOk = true; }
+        }
+      }
+    }
+    if (!initExprOk) { return false; }
+
+    let updOk = false;
+    if (update.kind === EK.Update && update.op === UPD.Increment) {
+      const uArg = update.argument;
+      if (uArg !== null && uArg.kind === EK.Identifier) {
+        const uId = uArg.ident;
+        if (uId !== null && uId.name === loopName) { updOk = true; }
+      }
+    } else if (update.kind === EK.Assignment && update.op === AOP.AddAssign) {
+      const uTgt = update.target;
+      const uVal = update.value;
+      if (uTgt !== null && uVal !== null && uTgt.kind === EK.Identifier && uVal.kind === EK.Literal) {
+        const uTgtId = uTgt.ident;
+        const uLit = uVal.literal;
+        if (uTgtId !== null && uLit !== null && uTgtId.name === loopName && uLit.kind === LK.Int && uLit.text === "1") {
+          updOk = true;
+        }
+      }
+    }
+    if (!updOk) { return false; }
+
+    let ifStmt: Stmt? = null;
+    if (body.kind === SK.If) {
+      ifStmt = body;
+    } else if (body.kind === SK.Block && body.body.length === 1 && body.body[0].kind === SK.If) {
+      ifStmt = body.body[0];
+    }
+    if (ifStmt === null) { return false; }
+    if (ifStmt.alternate !== null) { return false; }
+    const test = ifStmt.condition;
+    const cons = ifStmt.consequent;
+    if (test === null || cons === null) { return false; }
+    if (test.kind !== EK.Member || test.optional || test.propKind !== 1) { return false; }
+    const objExpr = test.object;
+    const propExpr = test.propExpr;
+    if (objExpr === null || propExpr === null || objExpr.kind !== EK.Identifier || propExpr.kind !== EK.Identifier) {
+      return false;
+    }
+    const arrIdent = objExpr.ident;
+    const idxIdent = propExpr.ident;
+    if (arrIdent === null || idxIdent === null || idxIdent.name !== loopName) { return false; }
+    const arrName = arrIdent.name;
+    if (arrName === loopName) { return false; }
+    let arrTy: Ty? = null;
+    const arrVar = b.lookupVar(arrName);
+    if (arrVar !== -1) {
+      arrTy = b.localTy(arrVar);
+    } else {
+      const arrGlob = this.findGlobal(arrName);
+      if (arrGlob !== null) { arrTy = arrGlob.ty; }
+    }
+    if (arrTy === null || arrTy.kind !== TY.Array) { return false; }
+    const elemTy = arrTy.inner;
+    if (elemTy === null || elemTy.kind !== TY.Bool) { return false; }
+
+    let incStmt: Stmt? = null;
+    if (cons.kind === SK.Expression) {
+      incStmt = cons;
+    } else if (cons.kind === SK.Block && cons.body.length === 1 && cons.body[0].kind === SK.Expression) {
+      incStmt = cons.body[0];
+    }
+    if (incStmt === null) { return false; }
+    const incE = incStmt.expr;
+    if (incE === null) { return false; }
+    let cntName = "";
+    if (incE.kind === EK.Update && incE.op === UPD.Increment) {
+      const cArg = incE.argument;
+      if (cArg !== null && cArg.kind === EK.Identifier) {
+        const cId = cArg.ident;
+        if (cId !== null) { cntName = cId.name; }
+      }
+    } else if (incE.kind === EK.Assignment && incE.op === AOP.AddAssign) {
+      const cTgt = incE.target;
+      const cVal = incE.value;
+      if (cTgt !== null && cVal !== null && cTgt.kind === EK.Identifier && cVal.kind === EK.Literal) {
+        const cTgtId = cTgt.ident;
+        const cLit = cVal.literal;
+        if (cTgtId !== null && cLit !== null && cLit.kind === LK.Int && cLit.text === "1") {
+          cntName = cTgtId.name;
+        }
+      }
+    }
+    if (cntName.length === 0 || cntName === loopName || cntName === arrName) { return false; }
+    const cntLocal = b.lookupVar(cntName);
+    let cntIsGlobal = false;
+    if (cntLocal !== -1) {
+      if (b.localTy(cntLocal).kind !== TY.Int64 || b.localKind(cntLocal) === LOK.Cell) {
+        return false;
+      }
+    } else {
+      const cntGlob = this.findGlobal(cntName);
+      if (cntGlob === null || cntGlob.ty.kind !== TY.Int64) {
+        return false;
+      }
+      cntIsGlobal = true;
+    }
+
+    const mark = b.temps.length;
+    const [startLocal] = this.expr(b, initExpr);
+    if (b.localTy(startLocal).kind !== TY.Int64) {
+      b.releaseTempsFrom(mark, span);
+      return false;
+    }
+    const [endLocal] = this.expr(b, cRight);
+    const [arrLocal] = this.expr(b, objExpr);
+    const inclLocal = b.produceReg(tySimple(TY.Bool), opConstBool(isIncl), span, false);
+    const callArgs: MirCallArg[] = [
+      callArgValue(startLocal, span),
+      callArgValue(endLocal, span),
+      callArgValue(inclLocal, span),
+    ];
+    const deltaLocal = b.produceReg(tySimple(TY.Int64), opCallMember(arrLocal, propNamed("__eris_count_true"), callArgs, false), span, false);
+    if (cntIsGlobal) {
+      const curCnt = b.produceReg(tySimple(TY.Int64), opLoadGlobal(cntName), span, false);
+      const sumLocal = b.produceReg(tySimple(TY.Int64), opBinary(BOP.Add, curCnt, deltaLocal), span, false);
+      b.emit(stmtStoreGlobal(cntName, sumLocal), span);
+    } else {
+      const sumLocal = b.produceReg(tySimple(TY.Int64), opBinary(BOP.Add, cntLocal, deltaLocal), span, false);
+      b.emit(stmtStoreLocal(cntLocal, sumLocal), span);
+    }
+    b.releaseTempsFrom(mark, span);
+    return true;
+  }
+
   genFor(b: BodyB, init: ForInit?, condition: Expr?, update: Expr?, body: Stmt, span: Span): void {
     b.pushScope();
     if (this.tryGenArrayPushFillLoop(b, init, condition, update, body, span)) {
+      b.popScope();
+      return;
+    }
+    if (this.tryGenBoolCountLoop(b, init, condition, update, body, span)) {
       b.popScope();
       return;
     }
@@ -2986,9 +3182,11 @@ class Lowerer {
       if (init.kind === 0) {
         const decl = init.decl;
         if (decl !== null) {
+          const initMark = b.temps.length;
           for (const declarator of decl.declarations) {
             this.genVarDeclarator(b, decl, declarator);
           }
+          b.releaseTempsFrom(initMark, decl.span);
         }
       } else {
         const ie = init.expr;
@@ -3059,7 +3257,7 @@ class Lowerer {
       endBb,
       rebindBb,
       b.scopes.length,
-      b.tempMarks.length === 0 ? 0 : b.tempMarks[b.tempMarks.length - 1],
+      b.temps.length,
       false,
     ));
     try {
@@ -3190,7 +3388,7 @@ class Lowerer {
       endBb,
       ctContinue,
       switchDepth,
-      b.tempMarks.length === 0 ? 0 : b.tempMarks[b.tempMarks.length - 1],
+      b.temps.length,
       true,
     ));
     let failed = false;
@@ -5313,13 +5511,13 @@ class Lowerer {
       if (name === "pop" || name === "at") {
         return typeNullable(elem);
       }
-      if (name === "slice" || name === "sort") {
+      if (name === "slice" || name === "sort" || name === "reverse" || name === "fill" || name === "concat") {
         return tyInner(TY.Array, elem);
       }
       if (name === "indexOf" || name === "findIndex") {
         return tySimple(TY.Int64);
       }
-      if (name === "includes" || name === "some" || name === "every") {
+      if (name === "includes" || name === "some" || name === "every" || name === "isEmpty") {
         return tySimple(TY.Bool);
       }
       if (name === "join" || name === "toString") {
@@ -5445,7 +5643,7 @@ class Lowerer {
       if (name === "includes" || name === "startsWith" || name === "endsWith") {
         return tySimple(TY.Bool);
       }
-      if (name === "indexOf") {
+      if (name === "indexOf" || name === "lastIndexOf") {
         return tySimple(TY.Int64);
       }
       if (name === "slice") {

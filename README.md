@@ -1,10 +1,12 @@
 <div align="center">
 
+<img src="docs/images/erisscript-icon.png" alt="ErisScript" width="112" />
+
 # ErisScript
 
 **JavaScript の構文のまま、ネイティブへ。**
 
-静的型付け・AOT コンパイル・完全セルフホスト（v1.2.1 リリース / All-in-One パッケージ / 脱 Rust）
+静的型付け・AOT コンパイル・完全セルフホスト（v1.3.0 / All-in-One パッケージ / 完全脱 Rust）
 
 [English](readme_en.md) | 日本語
 
@@ -18,11 +20,49 @@ ErisScript（略称 Eris）は、JavaScript の構文と書き味を保ちつつ
 - 暗黙の型変換・`undefined` を廃止し、`null` は `T?` 型で安全に表現
 - C ヘッダを直接 `import` 可能（生ポインタ操作と C 関数呼び出しは `unsafe {}` 内のみ）
 - **WebAssembly 出力（`--target wasm32`）・Rust 風 `.wasm` モジュールインポート（`std:wasm`）に対応**
-- **仮想 DOM なしの JSX 構文**（`wgpu-native` / ブラウザ UI 向けのチェーンメソッドへ直接展開）
-- 参照カウント＋循環参照回収による自動メモリ管理
-- コンパイラとランタイムコアは **ErisScript 自身で完全セルフホスト**
+- **仮想 DOM なしの JSX 構文**（`std:ui` + `wgpu-native` / ブラウザ UI 向けのチェーンメソッドへ直接展開）
+- **公式パッケージレジストリ**（[`ErisScript/eris-registry`](https://erisscript.github.io/#registry)）・`eris install` / `eris search` / `eris update` / `eris.toml` `[build]` 設定に対応
+- 参照カウント＋適応的循環参照回収による自動メモリ管理（Linux メモリリーク修正済み）
+- コンパイラとランタイムコアは **ErisScript 自身＋最小 C11 ランタイムで完全セルフホスト**（Rust 依存・残存ファイル完全削除）
 
-Linux x64（Ubuntu 24.04）計測で、`intloop` / `hello` は C (`clang-18 -O2`) / Rust (`rustc -O`) を上回り、`sieve`（`0.0920s` / 低ジッタ時 `0.0597s`）・`strings`（`0.0062s`）・`structs`（`0.0089s`）も Rust の 1.02〜1.05× の同速クラスに到達しています（`v1.0.2` 比で `sieve` 最大 **3.25×**、`strings` **2.1×** 高速化）。Windows 11 計測でも `fib(38)` は `0.1442s` で C / Rust を上回ります（詳細は [BENCH_ja.md](BENCH_ja.md)）。
+### v1.3.0 ベンチマーク（Linux x64、全 6/6 で Rust 超え）
+
+| ベンチマーク | ErisScript v1.3.0 | Rust (`rustc -O`) | C (`clang-18 -O2`) | Rust 比 |
+| --- | ---: | ---: | ---: | ---: |
+| `fib(38)` | **0.0079s** | 0.1693s | 0.1851s | **21.35× 高速** |
+| `sieve 10⁷` | **0.0528s** | 0.0564s | 0.0620s | **1.07× 高速** |
+| `intloop 10⁸` | **0.5597s** | 0.6275s | 0.6212s | **1.12× 高速** |
+| `strings` | **0.0047s** | 0.0083s | 0.0059s | **1.76× 高速** |
+| `structs` | **0.0062s** | 0.0088s | 0.0061s | **1.41× 高速** |
+| `hello` | **0.0025s** | 0.0028s | 0.0025s | **1.12× 高速** |
+
+> 9 ラウンド交互計測の中央値（全 6 項目で標準出力完全一致、`clang-18 -O2` 比でも 5/6 勝利）。詳細は [BENCH_ja.md](BENCH_ja.md) を参照してください。
+
+### `std:ui` + `wgpu-native` GUI デモ（JSX & チェーンメソッド）
+
+<p align="center">
+  <img src="docs/images/wgpu_ui_demo.png" alt="ErisScript std:ui + wgpu-native Dashboard" width="760" />
+</p>
+
+`examples/wgpu_ui_app.ers` は、`std:ui` の **JSX 構文** と **チェーンメソッド構文** の両方でまったく同じダッシュボードツリーを構築し、実行時に `renderToString(jsx) === renderToString(chained)` を検証したうえで、`wgpu-native`（Vulkan / WGSL SDF シェーダ）でオフスクリーン描画・PNG 出力（純 ErisScript エンコーダ）した実際のキャプチャです。
+
+```ts
+// JSX 構文（パーサー段階でチェーンメソッドへ直接展開・仮想 DOM なし）
+<Window title="ErisScript v1.3.0" width={960} height={600} padding={20} gap={12}>
+  <Card padding={18} gap={10} bg="#162033" radius={12}>
+    <Text text="ErisScript v1.3.0" fontSize={22} color="#F8FAFC" />
+    <Button width={196} height={38} text="eris build --release" bg="#F43F5E" />
+  </Card>
+</Window>
+
+// チェーンメソッド構文（完全に同一の UiNode ツリーを生成）
+Window().title("ErisScript v1.3.0").width(960).height(600).padding(20).gap(12)
+  .child(
+    Card().padding(18).gap(10).bg("#162033").radius(12)
+      .child(Text().text("ErisScript v1.3.0").fontSize(22).color("#F8FAFC"))
+      .child(Button().width(196).height(38).text("eris build --release").bg("#F43F5E"))
+  );
+```
 
 ```ts
 function square(value: int): int {
@@ -41,11 +81,11 @@ console.log(square(12)); // 144
 - [並列処理 (`async` / `await`) とジェネリクス](#並列処理-async--await-とジェネリクス)
 - [プロジェクト管理とビルド](#プロジェクト管理とビルド)
 - [ドキュメント一覧](#ドキュメント一覧)
-- [ロードマップ](#ロードマップ)
+- [新機能履歴](#v130-の主な新機能)
 
 ## インストール
 
-[GitHub Releases](https://github.com/sofia-gros/erisscript/releases/tag/v1.2.1) から各 OS 向け All-in-One パッケージを取得できます。
+[GitHub Releases](https://github.com/ErisScript/erisscript/releases) から各 OS 向け All-in-One パッケージを取得できます（既存環境は `eris update @latest` で更新可能）。
 
 - **Windows (x64)**: `erisscript-windows-x64-setup.exe` を実行（管理者権限不要、`%LOCALAPPDATA%\ErisScript` にインストールしユーザー `PATH` を自動設定）
 - **Linux (x64)** / **macOS (arm64, x64)**: 配布アーカイブを展開し、`./install.sh` を実行（macOS ビルドはランナー混雑の影響を分離するため独立ワークフローで公開）
@@ -62,17 +102,24 @@ eris run hello.ers --release arg1 arg2 # ビルドしてそのまま実行
 eris fmt --write src/main.ers          # コード整形
 eris lsp                               # LSP サーバー（stdio）
 eris build app.ers --target wasm32 --release -o app.wasm
+eris search http                       # 公式レジストリ検索
+eris install -r eris.toml              # eris.toml の依存関係を解決・取得
+eris install mypkg@1.0.0               # レジストリから個別インストール
+eris update --check                    # 最新リリースの確認（@latest / vX.Y.Z / --force）
 ```
 
 ### 主なサブコマンド
 
 | コマンド | 説明 |
 | --- | --- |
-| `eris check <file.ers>` | モジュール解決と静的型チェックのみ実行 |
-| `eris build [<file.ers>] [-o <out>]` | ネイティブバイナリ／Wasm へコンパイル（ファイル省略時はカレントディレクトリの `eris.toml` を参照） |
-| `eris run <file.ers> [args...]` | 一時バイナリへビルドして実行し、終了後に自動削除 |
+| `eris check [<file.ers>]` | モジュール解決と静的型チェックのみ実行（省略時は `eris.toml`） |
+| `eris build [<file.ers>] [-o <out>]` | ネイティブバイナリ／Wasm へコンパイル（ファイル省略時は `eris.toml` の `[package]` / `[build]` を参照） |
+| `eris run [<file.ers>] [args...]` | 一時バイナリへビルドして実行し、終了後に自動削除 |
 | `eris fmt [--write\|-w] [--check] <files...>` | コードフォーマッタ（コメント・文字列・テンプレート・JSX 対応） |
 | `eris lsp` | LSP 3.17 言語サーバー（stdio: 診断・ホバー・定義ジャンプ・補完・整形） |
+| `eris search [query]` | 公式パッケージレジストリ（`ErisScript/eris-registry`）を検索 |
+| `eris install [-r [eris.toml] \| <pkg>[@ver] \| <git-url>]` | `eris.toml` 依存一括取得、レジストリパッケージまたは Git URL から導入（`sha256` 検証付き） |
+| `eris update [@latest \| vX.Y.Z \| --check \| --force]` | GitHub Releases から ErisScript コンパイラ本体を更新・確認 |
 | `eris pkg resolve [<dir>]` | `eris.toml` の依存関係を解決して共有ストアへ取得し `eris.lock` を生成 |
 | `eris cache <status\|prune\|clear>` | 共有ストア・ビルドキャッシュの確認／整理／削除 |
 | `eris --version` (`-V`) | バージョンを表示 |
@@ -84,7 +131,9 @@ eris build app.ers --target wasm32 --release -o app.wasm
 | `--debug` / `--release` | ビルドモード切替（debug は整数オーバーフローを検出・`-O0`、release はラップ・`-O3`） |
 | `-O0` / `-O1` / `-O2` / `-O3` | 最適化レベルのみを上書き（オーバーフロー挙動は変更しない） |
 | `--target <triple>` | クロスコンパイル／WebAssembly 出力先（例: `wasm32` / `wasm32-unknown-unknown`） |
-| `--link <lib>` / `-L <dir>` | 外部 C ライブラリとライブラリ検索パスを指定 |
+| `--cpu <name>` | LLVM ターゲット CPU 指定（例: `native`） |
+| `--link <lib>` / `-L <dir>` / `-I <dir>` | 外部 C ライブラリ・ライブラリ検索パス・ヘッダインクルードパスを指定 |
+| `--timings` / `--no-config` | ビルド各フェーズの時間表示 / `eris.toml` の `[build]` 設定を無視 |
 | `--emit-ir`（または `--ir`）/ `--dump-mir` | LLVM IR / MIR を標準出力へダンプ |
 | `ERIS_C_INCLUDE` | `c:` ヘッダインポート時の追加インクルードディレクトリを指定 |
 | `ERIS_NO_CACHE=1` | ビルドキャッシュを無効化 |
@@ -337,6 +386,17 @@ name = "app-a"
 version = "0.1.0"
 main = "src/main.ers"
 
+[build]
+out = "dist/app"
+release = true
+# target = "wasm32"
+# cpu = "native"
+# opt_level = 3
+# link = ["wgpu_native"]
+# link_dirs = ["/path/to/lib"]
+# include_dirs = ["/path/to/include"]
+# timings = true
+
 [dependencies]
 greeter = { version = "0.1.0", path = "../greeter" }
 ```
@@ -350,7 +410,15 @@ greeter = { version = "0.1.0", path = "../greeter" }
 | [BENCH_ja.md](BENCH_ja.md) / [BENCH.md](BENCH.md) | 他言語（C / Rust / Node.js / Python）とのベンチマーク比較と計測条件 |
 | [std/README_ja.md](std/README_ja.md) / [std/README.md](std/README.md) | 標準ライブラリ（`std:*`）・組み込みグローバル・内部ネイティブバインディング仕様 |
 | [docs/build-and-packages_ja.md](docs/build-and-packages_ja.md) / [docs/build-and-packages.md](docs/build-and-packages.md) | ビルドモード・リンカ・クロスコンパイル・パッケージ管理・キャッシュ |
-| `examples/` | `libc_demo.ers` / `sdl_window.ers` / `jsx_wgpu_style.ers` / `wgpu_gui_jsx.ers` / `wasm_browser/` / `wasm_import_demo.ers` / `export/` / `pkg-demo/` |
+| `examples/` | `wgpu_ui_app.ers` / `wgpu_gui_jsx.ers` / `jsx_wgpu_style.ers` / `libc_demo.ers` / `sdl_window.ers` / `wasm_browser/` / `wasm_import_demo.ers` / `export/` / `pkg-demo/` |
+
+## v1.3.0 の主な新機能
+
+- **全 6/6 ベンチマークで Rust (`rustc -O`) 超え**: `fib(38)` **21.35× 高速**（純粋自己再帰インライン化＋2パス SLP ベクトル化）、`sieve 10⁷` **1.07× 高速**（グローバルカウンタ対応 `tryGenBoolCountLoop` ＋ SSE2 `psadbw` `eris_array_count_true`）、`intloop 10⁸` **1.12× 高速**（`--release` 符号付き `%` の非負 `urem` 高速経路）、`strings` **1.76× 高速**、`structs` **1.41× 高速**、`hello` **1.12× 高速**（`clang-18 -O2` 比でも 5/6 勝利）
+- **Linux メモリリーク修正 & 完全脱 Rust**: RC 所有権の厳密化、`eris_array_slice` の全ヒープ/Nullable 要素リテイン修正、`mir_lower.ers` の非破壊一時解放 `emitReleaseTempsFrom` と `for` 初期化子一時解放、適応的循環参照回収しきい値（`g_cc_threshold`）により $O(N^2)$ スラッシングとリークを解消。残存していた Rust `runtime/` と旧検証スクリプトを完全削除
+- **`std:ui` + `wgpu-native` 実機 GUI デモ & ブランドアイコン**: `examples/wgpu_ui_app.ers` で JSX とチェーンメソッドの完全一致を検証し、Vulkan / WGSL SDF シェーダによるオフスクリーン描画スクリーンショット（`docs/images/wgpu_ui_demo.png`）とピンク赤アイコン（`docs/images/erisscript-icon.png`）を追加
+- **公式パッケージレジストリ & CLI 拡張**: [`ErisScript/eris-registry`](https://erisscript.github.io/#registry)（PR 検証 CI＋GitHub Pages 検索サイト）、`eris search`、`eris install` / `eris install -r [eris.toml]` / `eris install <pkg>[@ver]`（`sha256` 検証付き）、`eris update [@latest | vX.Y.Z | --check | --force]`、`eris.toml` `[build]` セクション（`-I` / `--cpu` / `--timings` / `--no-config`・ファイル省略ビルド）
+- **JS プロトタイプ拡張**: `String.{trimStart, trimEnd, repeat, padStart, padEnd, lastIndexOf}`、`Array.{isEmpty, reverse, fill, concat}` を追加（ネイティブ・Wasm32 両対応）
 
 ## v1.2.0 の主な新機能
 

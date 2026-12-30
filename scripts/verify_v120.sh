@@ -387,4 +387,186 @@ else
     echo "SKIP eris pkg git dependency test (git not installed)"
 fi
 
-echo "=== ALL v1.2.1 VERIFICATIONS PASSED ==="
+echo "=== 11. Memory leak RSS regression check ==="
+"$ERIS_ABS" build tests/memory_stress.ers --release -o "$TMP_DIR/memory_stress"
+python3 - "$TMP_DIR/memory_stress" <<'PY'
+import os, subprocess, sys
+p = subprocess.Popen([sys.argv[1]], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+_, status, ru = os.wait4(p.pid, 0)
+rc = os.waitstatus_to_exitcode(status)
+out = p.stdout.read().decode().strip()
+err = p.stderr.read().decode().strip()
+assert rc == 0, f"memory_stress exited {rc}: {err}"
+assert out == "6292890", f"unexpected memory_stress output: {out!r}"
+assert ru.ru_maxrss < 20480, f"memory_stress RSS too high: {ru.ru_maxrss} KB"
+print(f"PASS memory_stress RSS: {ru.ru_maxrss} KB (< 20480 KB)")
+PY
+
+echo "=== 12. Version check (1.3.0) ==="
+ver_out="$("$ERIS_ABS" --version)"
+if [ "$ver_out" != "eris 1.3.0" ]; then
+    echo "FAIL expected 'eris 1.3.0', got '$ver_out'" >&2
+    exit 1
+fi
+echo "PASS version check: $ver_out"
+
+echo "=== 13. Prototype extensions (release) ==="
+"$ERIS_ABS" build tests/cases/proto_extensions.ers --release -o "$TMP_DIR/proto_extensions"
+proto_out="$("$TMP_DIR/proto_extensions")"
+proto_exp="$(cat tests/cases/proto_extensions.expected)"
+if [ "$proto_out" != "$proto_exp" ]; then
+    echo "FAIL proto_extensions mismatch" >&2
+    diff -u <(printf '%s\n' "$proto_exp") <(printf '%s\n' "$proto_out") >&2 || true
+    exit 1
+fi
+echo "PASS proto_extensions (release)"
+
+echo "=== 14. eris.toml [build] config & CLI override ==="
+mkdir -p "$TMP_DIR/build-cfg/src"
+cat > "$TMP_DIR/build-cfg/eris.toml" <<'EOF'
+[package]
+name = "cfg_app"
+version = "0.1.0"
+entry = "src/main.ers"
+
+[build]
+out = "dist/cfg_out"
+mode = "release"
+opt_level = 2
+cpu = "generic"
+timings = true
+include_dirs = [
+  "src"
+]
+EOF
+cat > "$TMP_DIR/build-cfg/src/main.ers" <<'EOF'
+console.log("cfg-build-ok");
+EOF
+(cd "$TMP_DIR/build-cfg" && "$ERIS_ABS" check && "$ERIS_ABS" build 2>"$TMP_DIR/cfg.err")
+if [ ! -x "$TMP_DIR/build-cfg/dist/cfg_out" ]; then
+    echo "FAIL [build] out binary not produced" >&2
+    exit 1
+fi
+grep -q "\[eris build\]" "$TMP_DIR/cfg.err" || { echo "FAIL timings from eris.toml did not fire" >&2; exit 1; }
+cfg_out="$("$TMP_DIR/build-cfg/dist/cfg_out")"
+[ "$cfg_out" = "cfg-build-ok" ] || { echo "FAIL cfg_out output: $cfg_out" >&2; exit 1; }
+(cd "$TMP_DIR/build-cfg" && "$ERIS_ABS" build src/main.ers -o "$TMP_DIR/cli_override" --no-config)
+[ "$("$TMP_DIR/cli_override")" = "cfg-build-ok" ] || { echo "FAIL --no-config override" >&2; exit 1; }
+cfg_run="$(cd "$TMP_DIR/build-cfg" && "$ERIS_ABS" run)"
+[ "$cfg_run" = "cfg-build-ok" ] || { echo "FAIL fileless eris run: $cfg_run" >&2; exit 1; }
+echo "PASS eris.toml [build] config & CLI override"
+
+echo "=== 15. eris install / -r / git / registry search & install ==="
+mkdir -p "$TMP_DIR/reg-pkg/hello-reg-1.0.0/src" "$TMP_DIR/reg-srv/packages/h" "$TMP_DIR/reg-app/src"
+cat > "$TMP_DIR/reg-pkg/hello-reg-1.0.0/eris.toml" <<'EOF'
+[package]
+name = "hello-reg"
+version = "1.0.0"
+entry = "src/lib.ers"
+EOF
+cat > "$TMP_DIR/reg-pkg/hello-reg-1.0.0/src/lib.ers" <<'EOF'
+export function hi(name: string): string {
+  return `hi-reg:${name}`;
+}
+EOF
+tar -czf "$TMP_DIR/reg-srv/hello-reg-1.0.0.tar.gz" -C "$TMP_DIR/reg-pkg" hello-reg-1.0.0
+REG_SHA="$(sha256sum "$TMP_DIR/reg-srv/hello-reg-1.0.0.tar.gz" | awk '{print $1}')"
+
+python3 - "$TMP_DIR/reg-srv" "$REG_SHA" <<'PY'
+import json, os, sys
+srv, sha = sys.argv[1], sys.argv[2]
+with open(os.path.join(srv, "port.txt"), "w") as f:
+    f.write("")
+PY
+
+python3 - "$TMP_DIR/reg-srv" "$REG_SHA" "$TMP_DIR/reg-app" "$ERIS_ABS" "$TMP_DIR/reg-home" <<'PY'
+import functools, http.server, json, os, subprocess, sys, threading
+
+srv, sha, app, eris, ehome = sys.argv[1:6]
+handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=srv)
+class QuietHandler(http.server.SimpleHTTPRequestHandler):
+    def __init__(self, *a, **kw):
+        super().__init__(*a, directory=srv, **kw)
+    def log_message(self, *a):
+        pass
+
+httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), QuietHandler)
+port = httpd.server_address[1]
+base = f"http://127.0.0.1:{port}"
+
+meta = {
+    "name": "hello-reg",
+    "description": "Sample registry package",
+    "repository": "https://github.com/ErisScript/hello-reg",
+    "license": "MIT",
+    "authors": ["Tester"],
+    "keywords": ["sample", "hello"],
+    "latest": "1.0.0",
+    "versions": {
+        "1.0.0": {
+            "tag": "v1.0.0",
+            "tarball": f"{base}/hello-reg-1.0.0.tar.gz",
+            "sha256": sha,
+            "eris": ">=1.3.0",
+        }
+    }
+}
+idx = {
+    "schemaVersion": 1,
+    "count": 1,
+    "packages": [{
+        "name": "hello-reg",
+        "description": "Sample registry package",
+        "repository": "https://github.com/ErisScript/hello-reg",
+        "license": "MIT",
+        "authors": ["Tester"],
+        "keywords": ["sample", "hello"],
+        "latest": "1.0.0",
+        "versionCount": 1,
+        "path": "packages/h/hello-reg.json",
+    }]
+}
+with open(os.path.join(srv, "packages", "h", "hello-reg.json"), "w") as f:
+    json.dump(meta, f)
+with open(os.path.join(srv, "index.json"), "w") as f:
+    json.dump(idx, f)
+with open(os.path.join(srv, "release.json"), "w") as f:
+    json.dump({"tag_name": "v1.3.0", "assets": []}, f)
+
+t = threading.Thread(target=httpd.serve_forever, daemon=True)
+t.start()
+try:
+    env = os.environ.copy()
+    env["ERIS_HOME"] = ehome
+    env["ERIS_REGISTRY_URL"] = base
+    env["ERIS_UPDATE_API_URL"] = f"{base}/release.json"
+
+    s_out = subprocess.check_output([eris, "search", "hello"], env=env, text=True)
+    assert "hello-reg (v1.0.0)" in s_out, f"bad search output: {s_out!r}"
+
+    with open(os.path.join(app, "eris.toml"), "w") as f:
+        f.write('[package]\nname = "reg_app"\nversion = "0.1.0"\nentry = "src/main.ers"\n')
+    with open(os.path.join(app, "src", "main.ers"), "w") as f:
+        f.write('import { hi } from "hello-reg";\nconsole.log(hi("registry"));\n')
+
+    subprocess.check_call([eris, "install", "hello-reg"], cwd=app, env=env)
+    with open(os.path.join(app, "eris.toml")) as f:
+        toml_txt = f.read()
+    assert 'hello-reg = "1.0.0"' in toml_txt, f"eris.toml not updated: {toml_txt!r}"
+    assert os.path.exists(os.path.join(app, "eris.lock")), "missing eris.lock"
+
+    r_out = subprocess.check_output([eris, "run"], cwd=app, env=env, text=True).strip()
+    assert r_out == "hi-reg:registry", f"unexpected app output: {r_out!r}"
+
+    # Manifest install (-r)
+    subprocess.check_call([eris, "install", "-r", os.path.join(app, "eris.toml")], env=env)
+
+    # Update --check against mock API
+    u_out = subprocess.check_output([eris, "update", "--check"], env=env, text=True)
+    assert "eris is up to date." in u_out, f"bad update --check output: {u_out!r}"
+    print("PASS registry search, install, -r, and update --check")
+finally:
+    httpd.shutdown()
+PY
+
+echo "=== ALL v1.3.0 VERIFICATIONS PASSED ==="

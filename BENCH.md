@@ -2,9 +2,41 @@
 
 English | [日本語](BENCH_ja.md)
 
+## Linux x64 — v1.3.0 Self-Hosted Benchmarks (2026-12-30)
+
+Measured on Linux x64 (Ubuntu 24.04 VM) with the self-hosted `eris 1.3.0` compiler (`--release`, `ERIS_NO_CACHE=1` for compile time, warmup + 9 interleaved round-robin runs median; all stdouts verified identical across Eris, Rust, and C).
+
+**ErisScript v1.3.0 beats `rustc -O` on all 6/6 benchmarks** and beats `clang-18 -O2` on 5/6.
+
+### Execution Time (s, lower is better)
+
+| Benchmark | ErisScript v1.3.0 (min) | Rust (`rustc -O`) | C (`clang-18 -O2`) | Speedup vs Rust | Speedup vs C | Output |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| fib(38) | **0.0079** (0.0076) | 0.1693 | 0.1851 | **21.35× faster** | **23.35× faster** | `39088169` |
+| sieve 10⁷ | **0.0528** (0.0516) | 0.0564 | 0.0620 | **1.07× faster** | **1.17× faster** | `664579` |
+| intloop 10⁸ | **0.5597** (0.5260) | 0.6275 | 0.6212 | **1.12× faster** | **1.11× faster** | `681967468` |
+| strings | **0.0047** (0.0043) | 0.0083 | 0.0059 | **1.76× faster** | **1.26× faster** | `800000 / 50001 / true` |
+| structs | **0.0062** (0.0058) | 0.0088 | 0.0061 | **1.41× faster** | 0.97× | `8750060` |
+| hello | **0.0025** (0.0022) | 0.0028 | 0.0025 | **1.12× faster** | **1.01× faster** | `hello` |
+
+### Compile Time & Binary Size — v1.3.0
+
+| Benchmark | Compile (s) | Size (bytes) | Key v1.3.0 Optimizations |
+| --- | ---: | ---: | --- |
+| fib(38) | 0.107 | 113,936 | Pure self-recursive inlining + 2-pass SLP vectorizer |
+| sieve 10⁷ | 0.102 | 113,912 | Global-counter `tryGenBoolCountLoop` + SSE2 `psadbw` `eris_array_count_true` |
+| intloop 10⁸ | 0.104 | 113,912 | Non-negative `urem` fast path for signed `%` in `--release` |
+| strings | 0.115 | 118,008 | Inline fast `emitStrAppendFast` + SSO + lazy split views |
+| structs | 0.111 | 113,912 | Rule E stack promotion + non-cycle-capable RC fast release |
+| hello | 0.102 | 113,912 | Minimal C11 runtime (zero Rust dependency) |
+
+---
+
+## Windows 11 — v1.0.1 / v1.0.0 Self-Hosted Benchmarks (2026-12-29)
+
 Measured with self-hosted ErisScript (`eris build --release`, `ERIS_NO_CACHE=1` for compile time, median of 5 runs / 10 runs for `hello`, Windows 11, 2026-12-29).
 
-## Execution Time (s, lower is better)
+### Execution Time (s, lower is better)
 
 | Benchmark | ErisScript v1.0.1 | v1.0.0 | C (`clang -O2`) | Rust (`rustc -O`) | Node.js | Python |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
