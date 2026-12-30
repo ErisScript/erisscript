@@ -6,7 +6,7 @@
 
 **JavaScript syntax, compiled to native code.**
 
-Statically typed · AOT compiled · Fully self-hosted (v1.3.0 / All-in-One package / zero Rust)
+Statically typed · AOT compiled · Fully self-hosted (v1.3.3 / All-in-One package / zero Rust)
 
 English | [日本語](README.md)
 
@@ -21,23 +21,22 @@ ErisScript (Eris for short) is a statically typed programming language with Java
 - Direct C header `import` (raw pointer access and C calls restricted to `unsafe {}`)
 - **Browser WebAssembly target (`--target wasm32`) & Rust-style `.wasm` module imports (`std:wasm`)**
 - **Zero-VDOM JSX syntax** desugared directly to chained builder methods (for `std:ui` + `wgpu-native` and browser UIs)
-- **Official package registry** ([`ErisScript/eris-registry`](https://erisscript.github.io/#registry)), `eris install`, `eris search`, `eris update`, and `eris.toml` `[build]` configuration
+- **Official package registry** ([`ErisScript/eris-registry`](https://erisscript.github.io/#registry)), `eris install`, `eris search`, `eris update` (auto-detects custom install dirs & `--dir`), `eris test`, and transitive `eris.toml` `[build]` flags & `c_sources` compilation
 - Automatic memory management via reference counting with adaptive cycle collection (Linux memory leaks fixed)
 - Compiler and core runtime are **fully self-hosted in ErisScript + minimal C11 runtime** (zero remaining Rust runtime code)
 
-### v1.3.0 / v1.3.1 Fair Microbenchmark Audit (Linux x64)
+### v1.3.3 Microbenchmarks (Linux x64)
 
-| Benchmark | ErisScript median ± sd | Rust (`rustc -O`) | C (`clang-18 -O2`) | Ratio vs Rust (notes) |
+| Benchmark | ErisScript median ± sd | Rust (`rustc -O`) | C (`gcc -O3`) | Ratio vs Rust (notes) |
 | --- | ---: | ---: | ---: | --- |
-| `fib(38)` (CLI arg) | `0.0087 ± 0.0004s` | `0.1745s` | `0.1721s` | **20.04×** (1-level self-rec inline + CSE recurrence opt) |
-| `fib(40)` (CLI arg) | `0.0159 ± 0.0018s` | `0.4390s` | `0.4403s` | **27.66×** ($O(1.618^n) \to O(1.466^n)$) |
-| `sieve` (`10 × 10⁷`) | `0.5088 ± 0.0242s` | `0.5133s` | `0.6223s` | **1.01×** (within noise, tied with Rust) |
-| `intloop` (`10⁸`) | `0.5559 ± 0.0099s` | `0.6276s` | `0.6451s` | **1.13×** (`urem` fast path vs `srem`) |
-| `strings` (`300 × 800KB`) | `0.3045 ± 0.0221s` | `0.8606s` | `0.6850s` | **2.83×** (lazy split view `FLAG_LAZY_SPLIT`) |
-| `structs` (`Vec3[10] × 50M`) | `0.8038 ± 0.0311s` | `0.3148s` | `0.1891s` | **0.39×** (2.55× slower — optimization target) |
-| `hello` (startup / size) | `0.0027 ± 0.0008s` | `0.0030s` | `0.0025s` | **`98.1 KB` stripped / `111.2 KB` unstripped** |
+| `structs` (`Vec3[10] × 50M`) | **`0.1845 ± 0.0075s`** | `0.3193s` | `0.1859s` | **1.73×** (TBAA LICM/SIMD, matches C — `0.8038s → 0.1845s`) |
+| `intloop` (`10⁸`) | `0.5564 ± 0.0158s` | `0.6199s` | `0.6425s` | **1.11×** (`urem` fast path vs `srem`) |
+| `sieve` (`10 × 10⁷`) | `0.5292 ± 0.0471s` | `0.5479s` | `0.5491s` | **1.04×** (within noise, tied with Rust/C) |
+| `strings` (`300 × 800KB`) | `0.2977 ± 0.0727s` | `0.8915s` | `0.6257s` | **2.99×** (lazy split view `FLAG_LAZY_SPLIT`) |
+| `fib(40)` (CLI arg) | `0.0143 ± 0.0003s` | `0.4220s` | `0.3503s` | **29.50×** (1-level self-rec inline + CSE recurrence opt) |
+| `hello` (startup / size) | `0.0025 ± 0.0003s` | `0.0027s` | `0.0022s` | **`98.1 KB` stripped / `111.2 KB` unstripped** |
 
-> 9 interleaved round-robin runs covering **5 small microbenchmarks plus startup/size** — NOT a claim of universal superiority over Rust or C. See [BENCH.md](BENCH.md) for `objdump -d` proof, stdev, min–max, and methodology.
+> Interleaved round-robin runs covering **5 small microbenchmarks plus startup/size** (`structs`: 9 runs, others: 5 runs) — NOT a claim of universal superiority over Rust or C. See [BENCH.md](BENCH.md) for `objdump -d` proof, stdev, min–max, and methodology.
 
 ### `std:ui` + `wgpu-native` GUI Demo (JSX & Chained Methods)
 

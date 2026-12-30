@@ -2,6 +2,25 @@
 
 English | [日本語](BENCH_ja.md)
 
+## Linux x64 — v1.3.3 Self-Hosted Benchmarks (2026-12-30)
+
+Measured on Linux x64 (Ubuntu 24.04 VM) with the self-hosted `eris 1.3.3` compiler (`--release`, `ERIS_NO_CACHE=1`). Execution time is **median ± stdev (min–max)** across interleaved round-robin runs after 1 warmup (`structs`: **9 runs**, others: **5 runs**; `rustc -O` and `gcc -O3` baselines; identical stdout verified across all languages).
+
+- **Key v1.3.3 optimization (`structs`)**: Attached `!tbaa !3` (`eris_arr_elem`) metadata to `OP.PlaceLoad` and `OP.PlaceStore` when accessing array element buffers in `selfhost/codegen.ers`. LLVM can now prove element writes never alias the array header's `data` pointer, hoisting `0x50(%rbx)` out of the 50M-iteration loop and promoting/vectorizing all 30 doubles (`0.8038s → 0.1845s`, **4.36× faster** — now **1.73× faster than Rust** and matching `gcc -O3`).
+
+> **Scope note**: These are **5 small microbenchmarks plus process startup/binary size** — NOT a claim that ErisScript beats Rust or C across all workloads. See the Technical Audit Notes below for `fib` recurrence optimization, `intloop` `urem` fast path, `strings` lazy split view, and `sieve` variance.
+
+| Benchmark | ErisScript v1.3.3 median ± sd (min–max) | Rust (`rustc -O`) median ± sd | C (`gcc -O3`) median ± sd | Ratio vs Rust | Ratio vs C | Compile (s) | Size (unstripped / stripped) | Output |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `structs` (`Vec3[10] × 50M`) | **`0.1845 ± 0.0075`** (`0.1779–0.2037`) | `0.3193 ± 0.0116` | `0.1859 ± 0.0092` | **1.73×** (TBAA LICM/SIMD) | **1.01×** | 0.142 | 113,912 / 100,496 B | `437500060` |
+| `intloop` (`10⁸`) | `0.5564 ± 0.0158` (`0.5287–0.5708`) | `0.6199 ± 0.0258` | `0.6425 ± 0.0107` | **1.11×** (`urem` fast path) | **1.15×** | 0.101 | 113,912 / 100,496 B | `681967468` |
+| `sieve` (`10 × 10⁷`) | `0.5292 ± 0.0471` (`0.5150–0.6249`) | `0.5479 ± 0.0303` | `0.5491 ± 0.0401` | **1.04×** (within noise) | **1.04×** | 0.105 | 113,912 / 100,496 B | `6645790` |
+| `strings` (`300 × 800KB`) | `0.2977 ± 0.0727` (`0.2876–0.4255`) | `0.8915 ± 0.1561` | `0.6257 ± 0.1119` | **2.99×** (lazy split view) | **2.10×** | 0.117 | 118,008 / 104,592 B | `240000000 / 15000300 / true` |
+| `fib(40)` (CLI arg) | `0.0143 ± 0.0003` (`0.0139–0.0147`) | `0.4220 ± 0.0080` | `0.3503 ± 0.0061` | **29.50×** (recurrence opt) | **24.49×** | 0.231 | 134,608 / 116,952 B | `102334155` |
+| `hello` (startup only) | `0.0025 ± 0.0003` (`0.0023–0.0031`) | `0.0027 ± 0.0004` | `0.0022 ± 0.0001` | startup only | startup only | 0.090 | **113,912 / 100,496 B** | `hello` |
+
+---
+
 ## Linux x64 — v1.3.0 / v1.3.1 Fair Self-Hosted Benchmarks (2026-12-30 Audit)
 
 Measured on Linux x64 (Ubuntu 24.04 VM) with the self-hosted `eris 1.3.0` compiler (`--release`; `v1.3.1` only bundles Windows ICU DLLs with no codegen or runtime changes). Compile time uses `ERIS_NO_CACHE=1`. Execution time is **median ± stdev (min–max)** across **9 interleaved round-robin runs** after 1 warmup (`rustc -O` and `clang-18 -O2` baselines; identical stdout verified across all languages).
