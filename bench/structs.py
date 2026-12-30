@@ -1,5 +1,5 @@
 a = [[1.0, 2.0, 3.0] for _ in range(10)]
-for _ in range(1000000):
+for _ in range(50000000):
     for v in a:
         v[0] += 0.5
         v[1] += 0.25

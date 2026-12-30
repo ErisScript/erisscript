@@ -2,33 +2,78 @@
 
 English | [日本語](BENCH_ja.md)
 
-## Linux x64 — v1.3.0 Self-Hosted Benchmarks (2026-12-30)
+## Linux x64 — v1.3.0 / v1.3.1 Fair Self-Hosted Benchmarks (2026-12-30 Audit)
 
-Measured on Linux x64 (Ubuntu 24.04 VM) with the self-hosted `eris 1.3.0` compiler (`--release`, `ERIS_NO_CACHE=1` for compile time, warmup + 9 interleaved round-robin runs median; all stdouts verified identical across Eris, Rust, and C).
+Measured on Linux x64 (Ubuntu 24.04 VM) with the self-hosted `eris 1.3.0` compiler (`--release`; `v1.3.1` only bundles Windows ICU DLLs with no codegen or runtime changes). Compile time uses `ERIS_NO_CACHE=1`. Execution time is **median ± stdev (min–max)** across **9 interleaved round-robin runs** after 1 warmup (`rustc -O` and `clang-18 -O2` baselines; identical stdout verified across all languages).
 
-**ErisScript v1.3.0 beats `rustc -O` on all 6/6 benchmarks** and beats `clang-18 -O2` on 5/6.
+> **Scope note**: These are **5 small microbenchmarks plus process startup/binary size** — NOT a claim that ErisScript beats Rust or C across all workloads. This audit fixes the earlier mismatched `structs.ers` workload (10 scalar vars vs array loop), scales short benchmarks into the 0.3–0.9s range, and corrects the stale v1.2.0 `90.2 KB` binary-size figure.
 
 ### Execution Time (s, lower is better)
 
-| Benchmark | ErisScript v1.3.0 (min) | Rust (`rustc -O`) | C (`clang-18 -O2`) | Speedup vs Rust | Speedup vs C | Output |
+| Benchmark | ErisScript median ± sd (min–max) | Rust (`rustc -O`) median ± sd | C (`clang-18 -O2`) median ± sd | Ratio vs Rust | Ratio vs C | Output |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| fib(38) | **0.0079** (0.0076) | 0.1693 | 0.1851 | **21.35× faster** | **23.35× faster** | `39088169` |
-| sieve 10⁷ | **0.0528** (0.0516) | 0.0564 | 0.0620 | **1.07× faster** | **1.17× faster** | `664579` |
-| intloop 10⁸ | **0.5597** (0.5260) | 0.6275 | 0.6212 | **1.12× faster** | **1.11× faster** | `681967468` |
-| strings | **0.0047** (0.0043) | 0.0083 | 0.0059 | **1.76× faster** | **1.26× faster** | `800000 / 50001 / true` |
-| structs | **0.0062** (0.0058) | 0.0088 | 0.0061 | **1.41× faster** | 0.97× | `8750060` |
-| hello | **0.0025** (0.0022) | 0.0028 | 0.0025 | **1.12× faster** | **1.01× faster** | `hello` |
+| `fib(38)` (CLI arg) | `0.0087 ± 0.0004` (`0.0084–0.0097`) | `0.1745 ± 0.0062` | `0.1721 ± 0.0093` | **20.04×** (recurrence opt) | **19.76×** | `39088169` |
+| `fib(40)` (CLI arg) | `0.0159 ± 0.0018` (`0.0144–0.0198`) | `0.4390 ± 0.0249` | `0.4403 ± 0.0139` | **27.66×** (recurrence opt) | **27.74×** | `102334155` |
+| `sieve` (`10 × 10⁷`) | `0.5088 ± 0.0242` (`0.4768–0.5617`) | `0.5133 ± 0.0229` | `0.6223 ± 0.0360` | **1.01×** (within noise) | **1.22×** | `6645790` |
+| `intloop` (`10⁸`) | `0.5559 ± 0.0099` (`0.5428–0.5696`) | `0.6276 ± 0.0108` | `0.6451 ± 0.0160` | **1.13×** (`urem` fast path) | **1.16×** | `681967468` |
+| `strings` (`300 × 800KB`) | `0.3045 ± 0.0221` (`0.2920–0.3652`) | `0.8606 ± 0.0314` | `0.6850 ± 0.0495` | **2.83×** (lazy split view) | **2.25×** | `240000000 / 15000300 / true` |
+| `structs` (`Vec3[10] × 50M`) | `0.8038 ± 0.0311` (`0.7943–0.8817`) | `0.3148 ± 0.0088` | `0.1891 ± 0.0131` | **0.39×** (2.55× slower) | **0.24×** | `437500060` |
+| `hello` (startup only) | `0.0027 ± 0.0008` (`0.0024–0.0050`) | `0.0030 ± 0.0002` | `0.0025 ± 0.0005` | startup only | startup only | `hello` |
 
-### Compile Time & Binary Size — v1.3.0
+### Compile Time & Binary Size (v1.3.0 / v1.3.1)
 
-| Benchmark | Compile (s) | Size (bytes) | Key v1.3.0 Optimizations |
-| --- | ---: | ---: | --- |
-| fib(38) | 0.107 | 113,936 | Pure self-recursive inlining + 2-pass SLP vectorizer |
-| sieve 10⁷ | 0.102 | 113,912 | Global-counter `tryGenBoolCountLoop` + SSE2 `psadbw` `eris_array_count_true` |
-| intloop 10⁸ | 0.104 | 113,912 | Non-negative `urem` fast path for signed `%` in `--release` |
-| strings | 0.115 | 118,008 | Inline fast `emitStrAppendFast` + SSO + lazy split views |
-| structs | 0.111 | 113,912 | Rule E stack promotion + non-cycle-capable RC fast release |
-| hello | 0.102 | 113,912 | Minimal C11 runtime (zero Rust dependency) |
+| Benchmark | Compile (s) | Unstripped (bytes) | Stripped (bytes) |
+| --- | ---: | ---: | ---: |
+| `fib` (CLI arg) | 0.242 | 134,520 | 116,952 |
+| `sieve` (`10 × 10⁷`) | 0.117 | 113,912 | 100,496 |
+| `intloop` (`10⁸`) | 0.105 | 113,912 | 100,496 |
+| `strings` (`300 × 800KB`) | 0.111 | 118,008 | 104,592 |
+| `structs` (`Vec3[10] × 50M`) | 0.135 | 113,912 | 100,496 |
+| `hello` | 0.092 | **113,912 (111.2 KB)** | **100,496 (98.1 KB)** |
+
+> The previously shown `90.2 KB` was from v1.2.0. Current v1.3.0 / v1.3.1 `hello` size is **`100,496 B` (`98.1 KB`) stripped** / **`113,912 B` (`111.2 KB`) unstripped**.
+
+### Technical Audit Notes
+
+#### 1. `fib` — Recurrence Transformation, NOT 20× Faster Function Calls
+- **Verified NOT constant-folded**: `bench/fib.{ers,rs,c,js,py}` read `n` from runtime CLI arguments (`args[0]` / `argv[1]`). `<main>` calls `eris_os_process_argc_c` / `eris_os_process_argv_c` / `eris_parse_int` before `call <fib>`, and runtime scales with input (`38` → `0.0087s`, `40` → `0.0159s`).
+- **Actual optimization**: `isPureSelfRecFn` / `emitInlinePureSelfCall` in `selfhost/codegen.ers:3140` inlines 1 level of pure single-arg integer self-recursion. LLVM's CSE pass then deduplicates the repeated `fib(n-3)` call, rewriting the recurrence into **`fib(n) = fib(n-2) + 2*fib(n-3) + fib(n-4)`**.
+- **Asymptotic call-count reduction**: Drops from $O(1.618^n)$ to $O(1.466^n)$ — roughly 38× fewer calls at `n=38` and 52× fewer at `n=40` (~`2.5 ns`/call).
+- **`objdump -d` excerpt (`fib_eris` `<fib>`)**:
+  ```asm
+  0000000000002680 <fib>:
+      ...
+      269c: lea -0x2(%rax),%rdi
+      26a3: call 2680 <fib>        ; fib(n - 2)
+      26ab: lea -0x3(%r14),%rdi
+      26af: call 2680 <fib>        ; fib(n - 3) (deduplicated via CSE)
+      ...
+      26ba: add %rax,%rbx          ; fib(n-2) + fib(n-3)
+      ...
+      26c8: add $0xfffffffffffffffc,%rdi
+      26cc: call 2680 <fib>        ; fib(n - 4)
+      26d1: add %r14,%rax          ; fib(n-3) + fib(n-4)
+      26d4: add %rax,%rbx          ; fib(n-2) + 2*fib(n-3) + fib(n-4)
+  ```
+- **Takeaway**: Report this as a pure self-recursion transformation, NOT "20× faster call overhead".
+
+#### 2. `sieve` (`10 × 10⁷`) — Statistically Tied with Rust
+- ErisScript `0.5088s ± 0.0242s` vs Rust `0.5133s ± 0.0229s` (`1.01×`). Distributions fully overlap (within noise). Beats C (`0.6223s ± 0.0360s`) by `1.22×` via SSE2 `psadbw` (`eris_array_count_true`).
+
+#### 3. `intloop` (`10⁸`) — Codegen Difference (`urem` vs `srem`)
+- ErisScript `0.5559s ± 0.0099s` vs Rust `0.6276s ± 0.0108s` (non-overlapping, >6σ).
+- Disassembly confirms ErisScript `--release` emits a `(lhs | rhs) >= 0` guard using unsigned `urem` (4-op `mul` chain), falling back to `srem` for negative operands, whereas `rustc -O` emits signed `srem` (7-op sign-corrected dependency chain).
+
+#### 4. `strings` (`300 × 800KB`) — Lazy Split View Strategy
+- ErisScript `0.3045s ± 0.0221s` vs Rust `0.8606s ± 0.0314s` (`2.83×`).
+- Transparency note: ErisScript's `split("e")` uses a lazy split view (`FLAG_LAZY_SPLIT`), whereas Rust eagerly collects into `Vec<&str>`. Final `parts.length` and `parts.join("e")` comparison match identically.
+
+#### 5. `structs` (`Vec3[10] × 50M`) — Honest Gap (2.55× Slower Than Rust)
+- Previously `structs.ers` used 10 scalar variables (`v0..v9`) while Rust/C looped over an array. Rewritten to an identical `Vec3[10]` array + inner loop (`50M` outer iterations).
+- ErisScript `0.8038s ± 0.0311s` vs Rust `0.3148s ± 0.0088s` (`0.39×`, 2.55× slower) and C `0.1891s ± 0.0131s`, due to repeated array header/bounds loads inside the inner loop. Tracked for optimization in v1.3.2+.
+
+#### 6. `hello` — Startup Latency & Binary Size
+- Only ~2–3 ms total (process startup), separated from compute benchmarks and reported alongside binary size (`98.1 KB` stripped / `111.2 KB` unstripped).
 
 ---
 

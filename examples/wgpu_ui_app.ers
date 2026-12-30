@@ -41,15 +41,15 @@ const CANVAS_W: int = 960;
 const CANVAS_H: int = 600;
 
 // Reactive state via std:ui signals
-const versionSig = signal("v1.3.0");
-const benchWinsSig = signal(6);
-const statusLabel = computed(() => `${benchWinsSig.get()}/6 FASTER THAN RUST`);
+const versionSig = signal("v1.3.1");
+const testsSig = signal(87);
+const statusLabel = computed(() => `TESTS: ${testsSig.get()}/87 PASS`);
 
 // 1. JSX UI tree (desugars directly to fluent chained methods — zero virtual DOM)
 function buildJsxDashboard(): UiNode {
   return (
     <Window
-      title="ErisScript v1.3.0  //  std:ui + wgpu-native"
+      title="ErisScript v1.3.1  //  std:ui + wgpu-native"
       width={960}
       height={600}
       padding={20}
@@ -61,8 +61,8 @@ function buildJsxDashboard(): UiNode {
     >
       <HStack height={144} gap={14}>
         <Card flex={3} padding={18} gap={10} bg="#162033" borderColor="#334155" borderWidth={1} radius={12}>
-          <Text text="ErisScript v1.3.0" fontSize={22} color="#F8FAFC" />
-          <Text text="Self-hosted AOT  /  Zero Rust  /  WebGPU UI" fontSize={12} color="#94A3B8" />
+          <Text text="ErisScript v1.3.1" fontSize={22} color="#F8FAFC" />
+          <Text text="Self-hosted LLVM 18 AOT  /  Zero Rust  /  WebGPU UI" fontSize={12} color="#94A3B8" />
           <HStack height={38} gap={12}>
             <Button width={196} height={38} text="eris build --release" bg="#F43F5E" color="#FFFFFF" radius={8} />
             <Badge width={156} height={28} text="ALL-IN-ONE PKG" bg="#2A1626" color="#FB7185" borderColor="#F43F5E" borderWidth={1} radius={14} />
@@ -77,36 +77,36 @@ function buildJsxDashboard(): UiNode {
       </HStack>
 
       <Card height={248} padding={18} gap={11} bg="#162033" borderColor="#334155" borderWidth={1} radius={12}>
-        <Text text="BENCHMARKS VS RUSTC -O (LINUX X64, LOWER IS BETTER)" fontSize={12} color="#94A3B8" />
+        <Text text="FAIR MICROBENCHMARKS (LINUX X64, 9-ROUND MEDIAN, VS RUSTC -O)" fontSize={12} color="#94A3B8" />
         <HStack height={20} gap={12}>
-          <Text width={110} text="fib(38)" fontSize={12} color="#E2E8F0" />
-          <Progress flex={1} height={14} value={100} max={100} bg="#0F172A" color="#F43F5E" radius={7} />
-          <Text width={215} text="0.0079s (21.4x vs Rust)" fontSize={12} color="#FB7185" />
+          <Text width={128} text="fib(40) [opt]" fontSize={12} color="#E2E8F0" />
+          <Progress flex={1} height={14} value={95} max={100} bg="#0F172A" color="#3B82F6" radius={7} />
+          <Text width={246} text="0.0159s (O(1.47^n) CSE)" fontSize={12} color="#93C5FD" />
         </HStack>
         <HStack height={20} gap={12}>
-          <Text width={110} text="sieve 10^7" fontSize={12} color="#E2E8F0" />
-          <Progress flex={1} height={14} value={62} max={100} bg="#0F172A" color="#FB506E" radius={7} />
-          <Text width={215} text="0.0528s (1.07x vs Rust)" fontSize={12} color="#FB7185" />
+          <Text width={128} text="sieve 10x10^7" fontSize={12} color="#E2E8F0" />
+          <Progress flex={1} height={14} value={50} max={100} bg="#0F172A" color="#94A3B8" radius={7} />
+          <Text width={246} text="0.5088s (1.01x, ~tie)" fontSize={12} color="#CBD5E1" />
         </HStack>
         <HStack height={20} gap={12}>
-          <Text width={110} text="intloop 10^8" fontSize={12} color="#E2E8F0" />
-          <Progress flex={1} height={14} value={68} max={100} bg="#0F172A" color="#F43F5E" radius={7} />
-          <Text width={215} text="0.5597s (1.12x vs Rust)" fontSize={12} color="#FB7185" />
+          <Text width={128} text="intloop 10^8" fontSize={12} color="#E2E8F0" />
+          <Progress flex={1} height={14} value={56} max={100} bg="#0F172A" color="#10B981" radius={7} />
+          <Text width={246} text="0.5559s (1.13x urem)" fontSize={12} color="#6EE7B7" />
         </HStack>
         <HStack height={20} gap={12}>
-          <Text width={110} text="strings" fontSize={12} color="#E2E8F0" />
-          <Progress flex={1} height={14} value={90} max={100} bg="#0F172A" color="#E11D48" radius={7} />
-          <Text width={215} text="0.0047s (1.76x vs Rust)" fontSize={12} color="#FB7185" />
+          <Text width={128} text="strings x300" fontSize={12} color="#E2E8F0" />
+          <Progress flex={1} height={14} value={78} max={100} bg="#0F172A" color="#10B981" radius={7} />
+          <Text width={246} text="0.3045s (2.83x lazy)" fontSize={12} color="#6EE7B7" />
         </HStack>
         <HStack height={20} gap={12}>
-          <Text width={110} text="structs" fontSize={12} color="#E2E8F0" />
-          <Progress flex={1} height={14} value={80} max={100} bg="#0F172A" color="#FB506E" radius={7} />
-          <Text width={215} text="0.0062s (1.41x vs Rust)" fontSize={12} color="#FB7185" />
+          <Text width={128} text="structs 50M" fontSize={12} color="#E2E8F0" />
+          <Progress flex={1} height={14} value={22} max={100} bg="#0F172A" color="#F59E0B" radius={7} />
+          <Text width={246} text="0.8038s (0.39x array)" fontSize={12} color="#FCD34D" />
         </HStack>
         <HStack height={20} gap={12}>
-          <Text width={110} text="hello" fontSize={12} color="#E2E8F0" />
-          <Progress flex={1} height={14} value={68} max={100} bg="#0F172A" color="#F43F5E" radius={7} />
-          <Text width={215} text="0.0025s (1.12x vs Rust)" fontSize={12} color="#FB7185" />
+          <Text width={128} text="hello size" fontSize={12} color="#E2E8F0" />
+          <Progress flex={1} height={14} value={62} max={100} bg="#0F172A" color="#F43F5E" radius={7} />
+          <Text width={246} text="98.1 KB strip / 111.2 KB" fontSize={12} color="#FDA4AF" />
         </HStack>
       </Card>
 
@@ -117,7 +117,7 @@ function buildJsxDashboard(): UiNode {
           <Text text="renderToString(jsx) === chainedTree" fontSize={12} color="#34D399" />
         </Card>
         <Card flex={1} padding={16} gap={6} bg="#162033" borderColor="#334155" borderWidth={1} radius={12}>
-          <Text text="v1.3.0 Ecosystem" fontSize={13} color="#F8FAFC" />
+          <Text text="v1.3.1 Ecosystem" fontSize={13} color="#F8FAFC" />
           <Text text="eris install -r | search | update" fontSize={12} color="#94A3B8" />
           <Text text="Stage 2 == Stage 3 | 87/87 | wasm32" fontSize={12} color="#60A5FA" />
         </Card>
@@ -129,7 +129,7 @@ function buildJsxDashboard(): UiNode {
 // 2. Fluent chained-method UI tree (produces the EXACT same UiNode tree as JSX above)
 function buildChainedDashboard(): UiNode {
   return Window()
-    .title("ErisScript v1.3.0  //  std:ui + wgpu-native")
+    .title("ErisScript v1.3.1  //  std:ui + wgpu-native")
     .width(960)
     .height(600)
     .padding(20)
@@ -151,8 +151,8 @@ function buildChainedDashboard(): UiNode {
             .borderColor("#334155")
             .borderWidth(1)
             .radius(12)
-            .child(Text().text("ErisScript v1.3.0").fontSize(22).color("#F8FAFC"))
-            .child(Text().text("Self-hosted AOT  /  Zero Rust  /  WebGPU UI").fontSize(12).color("#94A3B8"))
+            .child(Text().text("ErisScript v1.3.1").fontSize(22).color("#F8FAFC"))
+            .child(Text().text("Self-hosted LLVM 18 AOT  /  Zero Rust  /  WebGPU UI").fontSize(12).color("#94A3B8"))
             .child(
               HStack()
                 .height(38)
@@ -185,42 +185,42 @@ function buildChainedDashboard(): UiNode {
         .borderColor("#334155")
         .borderWidth(1)
         .radius(12)
-        .child(Text().text("BENCHMARKS VS RUSTC -O (LINUX X64, LOWER IS BETTER)").fontSize(12).color("#94A3B8"))
+        .child(Text().text("FAIR MICROBENCHMARKS (LINUX X64, 9-ROUND MEDIAN, VS RUSTC -O)").fontSize(12).color("#94A3B8"))
         .child(
           HStack().height(20).gap(12)
-            .child(Text().width(110).text("fib(38)").fontSize(12).color("#E2E8F0"))
-            .child(Progress().flex(1).height(14).value(100).max(100).bg("#0F172A").color("#F43F5E").radius(7))
-            .child(Text().width(215).text("0.0079s (21.4x vs Rust)").fontSize(12).color("#FB7185"))
+            .child(Text().width(128).text("fib(40) [opt]").fontSize(12).color("#E2E8F0"))
+            .child(Progress().flex(1).height(14).value(95).max(100).bg("#0F172A").color("#3B82F6").radius(7))
+            .child(Text().width(246).text("0.0159s (O(1.47^n) CSE)").fontSize(12).color("#93C5FD"))
         )
         .child(
           HStack().height(20).gap(12)
-            .child(Text().width(110).text("sieve 10^7").fontSize(12).color("#E2E8F0"))
-            .child(Progress().flex(1).height(14).value(62).max(100).bg("#0F172A").color("#FB506E").radius(7))
-            .child(Text().width(215).text("0.0528s (1.07x vs Rust)").fontSize(12).color("#FB7185"))
+            .child(Text().width(128).text("sieve 10x10^7").fontSize(12).color("#E2E8F0"))
+            .child(Progress().flex(1).height(14).value(50).max(100).bg("#0F172A").color("#94A3B8").radius(7))
+            .child(Text().width(246).text("0.5088s (1.01x, ~tie)").fontSize(12).color("#CBD5E1"))
         )
         .child(
           HStack().height(20).gap(12)
-            .child(Text().width(110).text("intloop 10^8").fontSize(12).color("#E2E8F0"))
-            .child(Progress().flex(1).height(14).value(68).max(100).bg("#0F172A").color("#F43F5E").radius(7))
-            .child(Text().width(215).text("0.5597s (1.12x vs Rust)").fontSize(12).color("#FB7185"))
+            .child(Text().width(128).text("intloop 10^8").fontSize(12).color("#E2E8F0"))
+            .child(Progress().flex(1).height(14).value(56).max(100).bg("#0F172A").color("#10B981").radius(7))
+            .child(Text().width(246).text("0.5559s (1.13x urem)").fontSize(12).color("#6EE7B7"))
         )
         .child(
           HStack().height(20).gap(12)
-            .child(Text().width(110).text("strings").fontSize(12).color("#E2E8F0"))
-            .child(Progress().flex(1).height(14).value(90).max(100).bg("#0F172A").color("#E11D48").radius(7))
-            .child(Text().width(215).text("0.0047s (1.76x vs Rust)").fontSize(12).color("#FB7185"))
+            .child(Text().width(128).text("strings x300").fontSize(12).color("#E2E8F0"))
+            .child(Progress().flex(1).height(14).value(78).max(100).bg("#0F172A").color("#10B981").radius(7))
+            .child(Text().width(246).text("0.3045s (2.83x lazy)").fontSize(12).color("#6EE7B7"))
         )
         .child(
           HStack().height(20).gap(12)
-            .child(Text().width(110).text("structs").fontSize(12).color("#E2E8F0"))
-            .child(Progress().flex(1).height(14).value(80).max(100).bg("#0F172A").color("#FB506E").radius(7))
-            .child(Text().width(215).text("0.0062s (1.41x vs Rust)").fontSize(12).color("#FB7185"))
+            .child(Text().width(128).text("structs 50M").fontSize(12).color("#E2E8F0"))
+            .child(Progress().flex(1).height(14).value(22).max(100).bg("#0F172A").color("#F59E0B").radius(7))
+            .child(Text().width(246).text("0.8038s (0.39x array)").fontSize(12).color("#FCD34D"))
         )
         .child(
           HStack().height(20).gap(12)
-            .child(Text().width(110).text("hello").fontSize(12).color("#E2E8F0"))
-            .child(Progress().flex(1).height(14).value(68).max(100).bg("#0F172A").color("#F43F5E").radius(7))
-            .child(Text().width(215).text("0.0025s (1.12x vs Rust)").fontSize(12).color("#FB7185"))
+            .child(Text().width(128).text("hello size").fontSize(12).color("#E2E8F0"))
+            .child(Progress().flex(1).height(14).value(62).max(100).bg("#0F172A").color("#F43F5E").radius(7))
+            .child(Text().width(246).text("98.1 KB strip / 111.2 KB").fontSize(12).color("#FDA4AF"))
         )
     )
     .child(
@@ -249,7 +249,7 @@ function buildChainedDashboard(): UiNode {
             .borderColor("#334155")
             .borderWidth(1)
             .radius(12)
-            .child(Text().text("v1.3.0 Ecosystem").fontSize(13).color("#F8FAFC"))
+            .child(Text().text("v1.3.1 Ecosystem").fontSize(13).color("#F8FAFC"))
             .child(Text().text("eris install -r | search | update").fontSize(12).color("#94A3B8"))
             .child(Text().text("Stage 2 == Stage 3 | 87/87 | wasm32").fontSize(12).color("#60A5FA"))
         )

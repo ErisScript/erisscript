@@ -25,18 +25,19 @@ ErisScript（略称 Eris）は、JavaScript の構文と書き味を保ちつつ
 - 参照カウント＋適応的循環参照回収による自動メモリ管理（Linux メモリリーク修正済み）
 - コンパイラとランタイムコアは **ErisScript 自身＋最小 C11 ランタイムで完全セルフホスト**（Rust 依存・残存ファイル完全削除）
 
-### v1.3.0 ベンチマーク（Linux x64、全 6/6 で Rust 超え）
+### v1.3.0 / v1.3.1 マイクロベンチマーク再監査（Linux x64）
 
-| ベンチマーク | ErisScript v1.3.0 | Rust (`rustc -O`) | C (`clang-18 -O2`) | Rust 比 |
-| --- | ---: | ---: | ---: | ---: |
-| `fib(38)` | **0.0079s** | 0.1693s | 0.1851s | **21.35× 高速** |
-| `sieve 10⁷` | **0.0528s** | 0.0564s | 0.0620s | **1.07× 高速** |
-| `intloop 10⁸` | **0.5597s** | 0.6275s | 0.6212s | **1.12× 高速** |
-| `strings` | **0.0047s** | 0.0083s | 0.0059s | **1.76× 高速** |
-| `structs` | **0.0062s** | 0.0088s | 0.0061s | **1.41× 高速** |
-| `hello` | **0.0025s** | 0.0028s | 0.0025s | **1.12× 高速** |
+| ベンチマーク | ErisScript 中央値 ± sd | Rust (`rustc -O`) | C (`clang-18 -O2`) | Rust 比（備考） |
+| --- | ---: | ---: | ---: | --- |
+| `fib(38)`（実行時引数） | `0.0087 ± 0.0004s` | `0.1745s` | `0.1721s` | **20.04×**（1段自己再帰インライン＋CSE による漸化式変換） |
+| `fib(40)`（実行時引数） | `0.0159 ± 0.0018s` | `0.4390s` | `0.4403s` | **27.66×**（$O(1.618^n) \to O(1.466^n)$） |
+| `sieve`（`10 × 10⁷`） | `0.5088 ± 0.0242s` | `0.5133s` | `0.6223s` | **1.01×**（誤差範囲・Rust と同等） |
+| `intloop`（`10⁸`） | `0.5559 ± 0.0099s` | `0.6276s` | `0.6451s` | **1.13×**（`urem` 高速経路 vs `srem`） |
+| `strings`（`300 × 800KB`） | `0.3045 ± 0.0221s` | `0.8606s` | `0.6850s` | **2.83×**（遅延分割ビュー `FLAG_LAZY_SPLIT`） |
+| `structs`（`Vec3[10] × 50M`） | `0.8038 ± 0.0311s` | `0.3148s` | `0.1891s` | **0.39×**（条件を揃えると 2.55× 低速・改善課題） |
+| `hello`（起動 / サイズ） | `0.0027 ± 0.0008s` | `0.0030s` | `0.0025s` | **strip 後 `98.1 KB`（非 strip `111.2 KB`）** |
 
-> 9 ラウンド交互計測の中央値（全 6 項目で標準出力完全一致、`clang-18 -O2` 比でも 5/6 勝利）。詳細は [BENCH_ja.md](BENCH_ja.md) を参照してください。
+> 5 つの小さなマイクロベンチマーク＋起動時間・サイズの 9 ラウンド交互計測結果です（あらゆる処理で Rust/C を上回るという主張ではありません）。`objdump -d` 確認・標準偏差・min–max・再測定の詳細は [BENCH_ja.md](BENCH_ja.md) を参照してください。
 
 ### `std:ui` + `wgpu-native` GUI デモ（JSX & チェーンメソッド）
 
@@ -48,18 +49,18 @@ ErisScript（略称 Eris）は、JavaScript の構文と書き味を保ちつつ
 
 ```ts
 // JSX 構文（パーサー段階でチェーンメソッドへ直接展開・仮想 DOM なし）
-<Window title="ErisScript v1.3.0" width={960} height={600} padding={20} gap={12}>
+<Window title="ErisScript v1.3.1" width={960} height={600} padding={20} gap={12}>
   <Card padding={18} gap={10} bg="#162033" radius={12}>
-    <Text text="ErisScript v1.3.0" fontSize={22} color="#F8FAFC" />
+    <Text text="ErisScript v1.3.1" fontSize={22} color="#F8FAFC" />
     <Button width={196} height={38} text="eris build --release" bg="#F43F5E" />
   </Card>
 </Window>
 
 // チェーンメソッド構文（完全に同一の UiNode ツリーを生成）
-Window().title("ErisScript v1.3.0").width(960).height(600).padding(20).gap(12)
+Window().title("ErisScript v1.3.1").width(960).height(600).padding(20).gap(12)
   .child(
     Card().padding(18).gap(10).bg("#162033").radius(12)
-      .child(Text().text("ErisScript v1.3.0").fontSize(22).color("#F8FAFC"))
+      .child(Text().text("ErisScript v1.3.1").fontSize(22).color("#F8FAFC"))
       .child(Button().width(196).height(38).text("eris build --release").bg("#F43F5E"))
   );
 ```
@@ -414,7 +415,7 @@ greeter = { version = "0.1.0", path = "../greeter" }
 
 ## v1.3.0 の主な新機能
 
-- **全 6/6 ベンチマークで Rust (`rustc -O`) 超え**: `fib(38)` **21.35× 高速**（純粋自己再帰インライン化＋2パス SLP ベクトル化）、`sieve 10⁷` **1.07× 高速**（グローバルカウンタ対応 `tryGenBoolCountLoop` ＋ SSE2 `psadbw` `eris_array_count_true`）、`intloop 10⁸` **1.12× 高速**（`--release` 符号付き `%` の非負 `urem` 高速経路）、`strings` **1.76× 高速**、`structs` **1.41× 高速**、`hello` **1.12× 高速**（`clang-18 -O2` 比でも 5/6 勝利）
+- **ベンチマーク最適化 & 公平再監査**: 純粋自己再帰 1 段インライン化＋LLVM CSE（`fib` の漸化式を `fib(n-2) + 2*fib(n-3) + fib(n-4)` へ変換、`O(1.618^n) → O(1.466^n)`）、グローバルカウンタ対応 `tryGenBoolCountLoop` ＋ SSE2 `psadbw` `eris_array_count_true`（`sieve` は Rust と同等・C 比 `1.22×`）、`--release` 非負 `urem` 高速経路（`intloop` Rust 比 `1.13×`）、遅延分割ビュー（`strings` Rust 比 `2.83×`）。条件を揃えた `structs`（`Vec3[10] × 50M`）は現状 Rust 比 `0.39×`（改善課題）として [BENCH_ja.md](BENCH_ja.md) に明記
 - **Linux メモリリーク修正 & 完全脱 Rust**: RC 所有権の厳密化、`eris_array_slice` の全ヒープ/Nullable 要素リテイン修正、`mir_lower.ers` の非破壊一時解放 `emitReleaseTempsFrom` と `for` 初期化子一時解放、適応的循環参照回収しきい値（`g_cc_threshold`）により $O(N^2)$ スラッシングとリークを解消。残存していた Rust `runtime/` と旧検証スクリプトを完全削除
 - **`std:ui` + `wgpu-native` 実機 GUI デモ & ブランドアイコン**: `examples/wgpu_ui_app.ers` で JSX とチェーンメソッドの完全一致を検証し、Vulkan / WGSL SDF シェーダによるオフスクリーン描画スクリーンショット（`docs/images/wgpu_ui_demo.png`）とピンク赤アイコン（`docs/images/erisscript-icon.png`）を追加
 - **公式パッケージレジストリ & CLI 拡張**: [`ErisScript/eris-registry`](https://erisscript.github.io/#registry)（PR 検証 CI＋GitHub Pages 検索サイト）、`eris search`、`eris install` / `eris install -r [eris.toml]` / `eris install <pkg>[@ver]`（`sha256` 検証付き）、`eris update [@latest | vX.Y.Z | --check | --force]`、`eris.toml` `[build]` セクション（`-I` / `--cpu` / `--timings` / `--no-config`・ファイル省略ビルド）

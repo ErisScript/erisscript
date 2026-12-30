@@ -25,18 +25,19 @@ ErisScript (Eris for short) is a statically typed programming language with Java
 - Automatic memory management via reference counting with adaptive cycle collection (Linux memory leaks fixed)
 - Compiler and core runtime are **fully self-hosted in ErisScript + minimal C11 runtime** (zero remaining Rust runtime code)
 
-### v1.3.0 Benchmarks (Linux x64 — 6/6 faster than Rust)
+### v1.3.0 / v1.3.1 Fair Microbenchmark Audit (Linux x64)
 
-| Benchmark | ErisScript v1.3.0 | Rust (`rustc -O`) | C (`clang-18 -O2`) | Speedup vs Rust |
-| --- | ---: | ---: | ---: | ---: |
-| `fib(38)` | **0.0079s** | 0.1693s | 0.1851s | **21.35× faster** |
-| `sieve 10⁷` | **0.0528s** | 0.0564s | 0.0620s | **1.07× faster** |
-| `intloop 10⁸` | **0.5597s** | 0.6275s | 0.6212s | **1.12× faster** |
-| `strings` | **0.0047s** | 0.0083s | 0.0059s | **1.76× faster** |
-| `structs` | **0.0062s** | 0.0088s | 0.0061s | **1.41× faster** |
-| `hello` | **0.0025s** | 0.0028s | 0.0025s | **1.12× faster** |
+| Benchmark | ErisScript median ± sd | Rust (`rustc -O`) | C (`clang-18 -O2`) | Ratio vs Rust (notes) |
+| --- | ---: | ---: | ---: | --- |
+| `fib(38)` (CLI arg) | `0.0087 ± 0.0004s` | `0.1745s` | `0.1721s` | **20.04×** (1-level self-rec inline + CSE recurrence opt) |
+| `fib(40)` (CLI arg) | `0.0159 ± 0.0018s` | `0.4390s` | `0.4403s` | **27.66×** ($O(1.618^n) \to O(1.466^n)$) |
+| `sieve` (`10 × 10⁷`) | `0.5088 ± 0.0242s` | `0.5133s` | `0.6223s` | **1.01×** (within noise, tied with Rust) |
+| `intloop` (`10⁸`) | `0.5559 ± 0.0099s` | `0.6276s` | `0.6451s` | **1.13×** (`urem` fast path vs `srem`) |
+| `strings` (`300 × 800KB`) | `0.3045 ± 0.0221s` | `0.8606s` | `0.6850s` | **2.83×** (lazy split view `FLAG_LAZY_SPLIT`) |
+| `structs` (`Vec3[10] × 50M`) | `0.8038 ± 0.0311s` | `0.3148s` | `0.1891s` | **0.39×** (2.55× slower — optimization target) |
+| `hello` (startup / size) | `0.0027 ± 0.0008s` | `0.0030s` | `0.0025s` | **`98.1 KB` stripped / `111.2 KB` unstripped** |
 
-> Median of 9 interleaved round-robin runs (identical stdout across all 6 workloads; 5/6 wins vs `clang-18 -O2`). See [BENCH.md](BENCH.md) for full details.
+> 9 interleaved round-robin runs covering **5 small microbenchmarks plus startup/size** — NOT a claim of universal superiority over Rust or C. See [BENCH.md](BENCH.md) for `objdump -d` proof, stdev, min–max, and methodology.
 
 ### `std:ui` + `wgpu-native` GUI Demo (JSX & Chained Methods)
 
@@ -48,18 +49,18 @@ ErisScript (Eris for short) is a statically typed programming language with Java
 
 ```ts
 // JSX syntax (desugared directly to chained methods at parse time — zero VDOM)
-<Window title="ErisScript v1.3.0" width={960} height={600} padding={20} gap={12}>
+<Window title="ErisScript v1.3.1" width={960} height={600} padding={20} gap={12}>
   <Card padding={18} gap={10} bg="#162033" radius={12}>
-    <Text text="ErisScript v1.3.0" fontSize={22} color="#F8FAFC" />
+    <Text text="ErisScript v1.3.1" fontSize={22} color="#F8FAFC" />
     <Button width={196} height={38} text="eris build --release" bg="#F43F5E" />
   </Card>
 </Window>
 
 // Chained-method syntax (produces the EXACT same UiNode tree)
-Window().title("ErisScript v1.3.0").width(960).height(600).padding(20).gap(12)
+Window().title("ErisScript v1.3.1").width(960).height(600).padding(20).gap(12)
   .child(
     Card().padding(18).gap(10).bg("#162033").radius(12)
-      .child(Text().text("ErisScript v1.3.0").fontSize(22).color("#F8FAFC"))
+      .child(Text().text("ErisScript v1.3.1").fontSize(22).color("#F8FAFC"))
       .child(Button().width(196).height(38).text("eris build --release").bg("#F43F5E"))
   );
 ```
@@ -414,7 +415,7 @@ A runnable demo lives in `examples/pkg-demo/`.
 
 ## What's New in v1.3.0
 
-- **6/6 Benchmarks Faster Than Rust (`rustc -O`)**: `fib(38)` **21.35× faster** (pure self-recursive inlining + 2-pass SLP vectorizer), `sieve 10⁷` **1.07× faster** (global-counter `tryGenBoolCountLoop` + SSE2 `psadbw` `eris_array_count_true`), `intloop 10⁸` **1.12× faster** (non-negative `urem` fast path for signed `%` in `--release`), `strings` **1.76× faster**, `structs` **1.41× faster**, `hello` **1.12× faster** (5/6 wins vs `clang-18 -O2`)
+- **Compiler Optimizations & Fair Benchmark Audit**: Added 1-level pure self-recursion inlining + LLVM CSE (`fib` recurrence rewrite `O(1.618^n) → O(1.466^n)`), global-counter `tryGenBoolCountLoop` + SSE2 `psadbw` `eris_array_count_true` (`sieve` tied with Rust, `1.22×` vs C), non-negative `urem` fast path in `--release` (`intloop` `1.13×` vs Rust), and lazy split views (`strings` `2.83×` vs Rust). Fair `structs` (`Vec3[10] × 50M`) is honestly tracked at `0.39×` vs Rust in [BENCH.md](BENCH.md)
 - **Linux Memory Leak Fix & Zero Rust Leftovers**: Hardened RC ownership across `codegen.ers` and `rt_abi.c`, fixed `eris_array_slice` heap/nullable retention, added non-destructive `emitReleaseTempsFrom` and `for`-init temp release in `mir_lower.ers`, and added adaptive cycle-collector threshold (`g_cc_threshold`) eliminating $O(N^2)$ thrashing. Removed remaining Rust `runtime/` and obsolete Rust-only scripts
 - **Real `std:ui` + `wgpu-native` App & Brand Icon**: `examples/wgpu_ui_app.ers` asserts JSX / chained-method equivalence, renders via Vulkan / WGSL SDF shaders, and exports `docs/images/wgpu_ui_demo.png` with a pure ErisScript PNG writer. Added pink-red JS-style icon (`docs/images/erisscript-icon.png`)
 - **Official Package Registry & CLI Upgrades**: Launched [`ErisScript/eris-registry`](https://erisscript.github.io/#registry) (PR validation CI + GitHub Pages search portal), `eris search`, `eris install` / `eris install -r [eris.toml]` / `eris install <pkg>[@ver]` (with `sha256` verification), `eris update [@latest | vX.Y.Z | --check | --force]`, and full `eris.toml` `[build]` support (`-I`, `--cpu`, `--timings`, `--no-config`, fileless builds)

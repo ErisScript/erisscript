@@ -1,5 +1,9 @@
+import { args } from "std:process";
+
 function fib(n: int): int {
   if (n < 2) { return n; }
   return fib(n - 1) + fib(n - 2);
 }
-console.log(fib(38));
+
+const n = args.length > 0 ? (parseInt(args[0]) ?? 40) : 40;
+console.log(fib(n));
