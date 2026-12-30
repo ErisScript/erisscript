@@ -1702,14 +1702,20 @@ class Lowerer {
       if (member.kind === 0) {
         // Field.
         const mname = member.name;
-        members.push(mirMemberField(
+        const mm = mirMemberField(
           mname === null ? "" : mname.name,
           member.ty,
           -1,
           member.optional,
           member.isStatic,
           member.span,
-        ));
+        );
+        const minit = member.init;
+        if (member.ty === null && minit !== null) {
+          const inferred = this.exprTy(minit);
+          mm.resolvedTy = member.optional ? typeNullable(inferred) : inferred;
+        }
+        members.push(mm);
       } else {
         const func = member.func;
         if (func !== null) {
@@ -5495,6 +5501,13 @@ class Lowerer {
           return ret;
         }
       }
+      const fldTy = this.tryNamedFieldTy(b, objTy, name, e.span);
+      if (fldTy !== null && fldTy.kind === TY.Function) {
+        const ret = fldTy.inner;
+        if (ret !== null) {
+          return ret;
+        }
+      }
       // Interface method signatures.
       for (const iface of this.interfaces) {
         if (iface.name.name === objTy.name) {
@@ -5513,6 +5526,16 @@ class Lowerer {
               }
             }
           }
+        }
+      }
+      return this.exprTy(e);
+    }
+    if (objTy.kind === TY.Object) {
+      const fldTy = this.tryNamedFieldTy(b, objTy, name, e.span);
+      if (fldTy !== null && fldTy.kind === TY.Function) {
+        const ret = fldTy.inner;
+        if (ret !== null) {
+          return ret;
         }
       }
       return this.exprTy(e);
@@ -6070,6 +6093,18 @@ class Lowerer {
           return [out, ret];
         }
       }
+      if (vty.kind === TY.Nullable) {
+        const inner = vty.inner;
+        if (inner !== null && inner.kind === TY.Function) {
+          const ret = inner.inner;
+          if (ret !== null) {
+            const uw = b.produceReg(inner, opUnwrapNullable(v, inner), span, false);
+            const args = this.evalCallArgs(b, arguments);
+            const out = b.produce(ret, opCallValue(uw, args), span);
+            return [out, ret];
+          }
+        }
+      }
       this.fail(span, "`" + ident.name + "` is not a function");
       return [-1, tySimple(TY.Never)];
     }
@@ -6083,6 +6118,18 @@ class Lowerer {
           const args = this.evalCallArgs(b, arguments);
           const out = b.produce(ret, opCallValue(v, args), span);
           return [out, ret];
+        }
+      }
+      if (gty.kind === TY.Nullable) {
+        const inner = gty.inner;
+        if (inner !== null && inner.kind === TY.Function) {
+          const ret = inner.inner;
+          if (ret !== null) {
+            const uw = b.produceReg(inner, opUnwrapNullable(v, inner), span, false);
+            const args = this.evalCallArgs(b, arguments);
+            const out = b.produce(ret, opCallValue(uw, args), span);
+            return [out, ret];
+          }
         }
       }
       this.fail(span, "`" + ident.name + "` is not a function");

@@ -949,6 +949,7 @@ export class Parser {
   pos: int = 0;
   imports: Import[] = [];
   exports: Pair[] = [];
+  reexpCounter: int = 0;
   // Error-flow sentinel (see the header note): `fail` stores the
   // error in `pending` and throws `sentinel`; catch sites compare
   // by identity.
@@ -1625,18 +1626,40 @@ export class Parser {
       return stmt;
     }
     if (this.eat(K.LBrace)) {
+      const items: Pair[] = [];
       while (!this.at(K.RBrace)) {
         const local = this.parseIdent();
         let exported = local.name;
         if (this.eatIdent("as")) {
           exported = this.parseIdent().name;
         }
-        this.exports.push(new Pair(exported, local.name));
+        items.push(new Pair(exported, local.name));
         if (!this.eat(K.Comma)) {
           break;
         }
       }
       this.expect(K.RBrace, "`}` after export list");
+      if (this.eat(K.From)) {
+        let source = "";
+        if (this.currentKind() === K.StringLit) {
+          source = this.bump().text;
+        } else {
+          this.fail(this.errorHere("expected a module path string in re-export"));
+        }
+        const impNames: Pair[] = [];
+        for (const it of items) {
+          const synth = `__reexp_${this.reexpCounter++}_${it.b}`;
+          impNames.push(new Pair(it.b, synth));
+          this.exports.push(new Pair(it.a, synth));
+        }
+        this.consumeStatementEnd();
+        const span = spanJoin(start, this.previousSpan() ?? start);
+        this.imports.push(new Import(impNames, source, span));
+        return new Stmt(SK.Empty, span);
+      }
+      for (const it of items) {
+        this.exports.push(it);
+      }
       this.consumeStatementEnd();
       const span = spanJoin(start, this.previousSpan() ?? start);
       return new Stmt(SK.Empty, span);

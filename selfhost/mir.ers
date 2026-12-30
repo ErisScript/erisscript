@@ -198,6 +198,7 @@ export class MirMember {
   // Field payload.
   name: string = "";
   ty: TypeExpr? = null;
+  resolvedTy: Ty? = null;
   // A small body evaluating the initializer; -1 when absent.
   init: int = -1;
   optional: bool = false;

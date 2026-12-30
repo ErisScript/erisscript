@@ -1,0 +1,35 @@
+function triple(x: int): int {
+  return x * 3;
+}
+
+class Runner {
+  cb: (x: int) => int;
+  optCb: ((x: int) => int)? = null;
+
+  constructor(factor: int) {
+    this.cb = (x) => x * factor;
+  }
+
+  run(x: int): int {
+    return this.cb(x);
+  }
+
+  runOpt(x: int): int {
+    const fn = this.optCb;
+    if (fn !== null) {
+      return fn(x);
+    }
+    return -1;
+  }
+}
+
+const r = new Runner(4);
+const a = r.run(5);
+const b = r.cb(6);
+r.cb = triple;
+const c = r.run(5);
+r.optCb = (x) => x + 10;
+const d = r.runOpt(7);
+const obj = { f: (x: int): int => x + 100 };
+const e = obj.f(2);
+console.log(a, b, c, d, e);

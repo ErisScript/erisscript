@@ -1,0 +1,6 @@
+export { addOne, doubleVal as dbl, LEAF_TAG as tag } from "./leaf.ers";
+
+export function localHelper(): string {
+  const addOne = "local";
+  return addOne;
+}

@@ -1954,6 +1954,17 @@ class Codegen {
   }
 
   // ---- Simple class layout & descriptors (Stage 5a: Box in branches.ers) ----
+  memberFieldTy(m: MirMember): Ty {
+    if (m.ty !== null) {
+      return this.resolveTe(m.ty);
+    }
+    const rt = m.resolvedTy;
+    if (rt !== null) {
+      return rt;
+    }
+    return tySimple(TY.Void);
+  }
+
   resolveTe(te: TypeExpr?): Ty {
     if (te === null) {
       return tySimple(TY.Void);
@@ -1965,7 +1976,7 @@ class Codegen {
         const flds: TyField[] = [];
         for (const m of decl.members) {
           if (m.kind === MMK.Field && !m.isStatic) {
-            flds.push(new TyField(m.name, this.resolveTe(m.ty)));
+            flds.push(new TyField(m.name, this.memberFieldTy(m)));
           }
         }
         return tyValueStruct(raw.name, flds);
@@ -1985,7 +1996,7 @@ class Codegen {
     if (decl !== null) {
       for (const m of decl.members) {
         if (m.kind === MMK.Field && m.isStatic && m.name === field) {
-          ty = this.resolveTe(m.ty);
+          ty = this.memberFieldTy(m);
           break;
         }
       }
@@ -2088,7 +2099,7 @@ class Codegen {
     }
     for (const m of decl.members) {
       if (m.kind === MMK.Field && !m.isStatic) {
-        const fty = this.resolveTe(m.ty);
+        const fty = this.memberFieldTy(m);
         off = alignUp(off, 8);
         fields.push(new ClassFieldLayout(m.name, fty, off));
         if (isHeapOwning(fty) || (fty.kind === TY.Nullable && isHeapOwning(innerOf(fty)))) {
@@ -2241,7 +2252,7 @@ class Codegen {
         }
         for (const m of gdecl.members) {
           if (m.kind === MMK.Field && !m.isStatic) {
-            const fty = this.resolveTe(m.ty);
+            const fty = this.memberFieldTy(m);
             off = alignUp(off, 8);
             fields.push(new ClassFieldLayout(m.name, fty, off));
             if (isHeapOwning(fty) || (fty.kind === TY.Nullable && isHeapOwning(innerOf(fty)))) {
@@ -5501,13 +5512,31 @@ class Codegen {
         return tvPair(minfo.retTy, l0, l1);
       }
     }
+    if (obj.ty.kind === TY.Object) {
+      for (const f of obj.ty.fields) {
+        if (f.name === name && f.ty.kind === TY.Function) {
+          const fl = this.fieldLayoutForTy(obj.ty, name, span);
+          const raw = this.ll.buildLoad(this.ll.ptrTy(), this.gepBytes(obj.v0, fl.offset, "ofld"), "ofv");
+          return this.emitCallValue(tvHeap(fl.ty, raw), args, dstTy, span);
+        }
+      }
+    }
     if (obj.ty.kind === TY.Named) {
-      const cands: FnInfo[] = [];
-      const candCids: int[] = [];
       let isKnownClass = false;
       for (const mc of this.mir.classes) {
         if (mc.name === obj.ty.name) { isKnownClass = true; break; }
       }
+      if (isKnownClass && this.findMethodFn(obj.ty.name, name, span) === null) {
+        const cl = this.ensureClassLayoutForTy(obj.ty, span);
+        for (const fl of cl.fields) {
+          if (fl.name === name && fl.ty.kind === TY.Function) {
+            const raw = this.ll.buildLoad(this.ll.ptrTy(), this.gepBytes(obj.v0, fl.offset, "cfld"), "cfv");
+            return this.emitCallValue(tvHeap(fl.ty, raw), args, dstTy, span);
+          }
+        }
+      }
+      const cands: FnInfo[] = [];
+      const candCids: int[] = [];
       for (const mc of this.mir.classes) {
         if (isKnownClass) {
           let cur: string = mc.name;
@@ -5597,6 +5626,34 @@ class Codegen {
       }
     }
     throw failCG(span, `Stage 5a call_member unsupported for ${typeToString(obj.ty)}.${name}`);
+  }
+
+  emitCallValue(callee: TVal, args: MirCallArg[], dstTy: Ty, span: Span): TVal {
+    const pt = this.ll.ptrTy();
+    const fnPtr = this.ll.buildLoad(pt, this.gepBytes(callee.v0, STRUCT_FIELDS_OFF, "cl.fn"), "cl.fp");
+    const paramTys: Ty[] = callee.ty.kind === TY.Function ? callee.ty.items : [];
+    const retTy: Ty = (callee.ty.kind === TY.Function && callee.ty.inner !== null) ? innerOf(callee.ty) : dstTy;
+    const llvmParamTys: ptr<void>[] = [pt];
+    const llvmArgs: ptr<void>[] = [callee.v0];
+    for (let i = 0; i < args.length; i++) {
+      const av = this.loadRawSlot(this.wLocals[args[i].local]);
+      const tTy = i < paramTys.length ? paramTys[i] : av.ty;
+      const conv = this.convert(av, tTy, span);
+      for (const lt of this.leafTypes(tTy)) {
+        llvmParamTys.push(lt);
+      }
+      for (const lf of valLeaves(conv)) {
+        llvmArgs.push(lf);
+      }
+    }
+    const retLeaves = this.leafTypes(retTy);
+    const llvmRet = retLeaves.length === 0 ? this.ll.voidTy() : retLeaves[0];
+    const clFty = this.ll.fnTy(llvmRet, llvmParamTys, false);
+    const res = this.ll.buildCall(clFty, fnPtr, llvmArgs, retLeaves.length === 0 ? "" : "ccall");
+    if (retLeaves.length === 0) {
+      return tvVoid(retTy);
+    }
+    return isHeapOrNullableHeap(retTy) ? tvHeap(retTy, res) : tvScalar(retTy, res);
   }
 
   genSplicedBody(bodyIdx: int, dstTy: Ty, span: Span): TVal {
@@ -6844,31 +6901,7 @@ class Codegen {
       }
       case OP.CallValue: {
         const callee = this.loadRawSlot(this.wLocals[op.a]);
-        const pt = this.ll.ptrTy();
-        const fnPtr = this.ll.buildLoad(pt, this.gepBytes(callee.v0, STRUCT_FIELDS_OFF, "cl.fn"), "cl.fp");
-        const paramTys: Ty[] = callee.ty.kind === TY.Function ? callee.ty.items : [];
-        const retTy: Ty = (callee.ty.kind === TY.Function && callee.ty.inner !== null) ? innerOf(callee.ty) : dstTy;
-        const llvmParamTys: ptr<void>[] = [pt];
-        const llvmArgs: ptr<void>[] = [callee.v0];
-        for (let i = 0; i < op.args.length; i++) {
-          const av = this.loadRawSlot(this.wLocals[op.args[i].local]);
-          const tTy = i < paramTys.length ? paramTys[i] : av.ty;
-          const conv = this.convert(av, tTy, span);
-          for (const lt of this.leafTypes(tTy)) {
-            llvmParamTys.push(lt);
-          }
-          for (const lf of valLeaves(conv)) {
-            llvmArgs.push(lf);
-          }
-        }
-        const retLeaves = this.leafTypes(retTy);
-        const llvmRet = retLeaves.length === 0 ? this.ll.voidTy() : retLeaves[0];
-        const clFty = this.ll.fnTy(llvmRet, llvmParamTys, false);
-        const res = this.ll.buildCall(clFty, fnPtr, llvmArgs, retLeaves.length === 0 ? "" : "ccall");
-        if (retLeaves.length === 0) {
-          return tvVoid(retTy);
-        }
-        return isHeapOrNullableHeap(retTy) ? tvHeap(retTy, res) : tvScalar(retTy, res);
+        return this.emitCallValue(callee, op.args, dstTy, span);
       }
       case OP.CallMember: {
         const obj = this.loadRawSlot(this.wLocals[op.a]);

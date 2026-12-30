@@ -1,0 +1,4 @@
+import { addOne, dbl, tag, localHelper } from "./reexport_mods/mid.ers";
+
+const doubled = dbl(addOne(4));
+console.log(doubled, tag, localHelper());

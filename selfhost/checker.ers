@@ -3181,6 +3181,7 @@ export class Checker {
       context.preregistered.add(name.name);
     }
     this.declContexts.push(context);
+    this.inferClassFieldTypes(statements);
     for (const stmt of statements) {
       this.checkStatement(stmt);
     }
@@ -4000,6 +4001,72 @@ export class Checker {
     }
   }
 
+  inferClassFieldTypes(statements: Stmt[]): void {
+    for (const stmt of statements) {
+      if (stmt.kind !== SK.ClassDeclaration) {
+        continue;
+      }
+      const decl = stmt.classDecl;
+      if (decl === null || decl.isValue) {
+        continue;
+      }
+      const className = decl.name.name;
+      const info = this.classInfo(className);
+      if (info === null) {
+        continue;
+      }
+      const typeParams: string[] = [];
+      for (const tp of decl.typeParams) {
+        typeParams.push(tp.name);
+      }
+      const thisArgs: Ty[] = [];
+      for (const tp of typeParams) {
+        thisArgs.push(tyTypeVar(tp));
+      }
+      const thisTy = tyNamed(className, thisArgs);
+      if (typeParams.length > 0) {
+        this.pushTypeVars(typeParams);
+      }
+      for (const member of decl.members) {
+        if (member.kind !== 0 || member.ty !== null) {
+          continue;
+        }
+        const memberName = member.name;
+        const init0 = member.init;
+        if (memberName === null || init0 === null || init0.kind === EK.Literal) {
+          continue;
+        }
+        if (!member.isStatic) {
+          this.thisStack.push(thisTy);
+        }
+        const rawInferred = this.checkExpr(init0);
+        if (!member.isStatic) {
+          this.thisStack.pop();
+        }
+        if (rawInferred.kind === TY.Never || rawInferred.kind === TY.Void) {
+          continue;
+        }
+        const inferred = member.optional ? typeNullable(rawInferred) : rawInferred;
+        if (member.isStatic) {
+          for (let i = 0; i < info.staticFields.length; i++) {
+            if (info.staticFields[i].name === memberName.name) {
+              info.staticFields[i] = new TyField(memberName.name, inferred);
+            }
+          }
+        } else {
+          for (let i = 0; i < info.fields.length; i++) {
+            if (info.fields[i].name === memberName.name) {
+              info.fields[i] = new ClassFieldInfo(memberName.name, inferred, member.optional, true);
+            }
+          }
+        }
+      }
+      if (typeParams.length > 0) {
+        this.popTypeVars();
+      }
+    }
+  }
+
   checkClassDecl(classDecl: ClassDecl): void {
     const className = classDecl.name.name;
     const info = this.classInfo(className);
@@ -4027,13 +4094,27 @@ export class Checker {
       if (memberName === null) {
         continue;
       }
+      let fieldTy: Ty? = null;
+      if (member.isStatic) {
+        for (const sf of info.staticFields) {
+          if (sf.name === memberName.name) {
+            fieldTy = sf.ty;
+          }
+        }
+      } else {
+        for (const f of info.fields) {
+          if (f.name === memberName.name) {
+            fieldTy = f.ty;
+          }
+        }
+      }
       if (member.ty === null) {
         const init0 = member.init;
         if (init0 !== null) {
-          if (init0.kind !== EK.Literal) {
+          if (fieldTy === null || fieldTy.kind === TY.Never || fieldTy.kind === TY.Void) {
             this.error(
               member.span,
-              `field \`${memberName.name}\` needs a type annotation; its type cannot be inferred from a non-literal initializer`,
+              `field \`${memberName.name}\` needs a type annotation; could not infer a concrete type from initializer`,
             );
           }
         } else {
@@ -4045,24 +4126,10 @@ export class Checker {
       }
       const init = member.init;
       if (init !== null) {
-        let fieldTy: Ty? = null;
-        if (member.isStatic) {
-          for (const sf of info.staticFields) {
-            if (sf.name === memberName.name) {
-              fieldTy = sf.ty;
-            }
-          }
-        } else {
-          for (const f of info.fields) {
-            if (f.name === memberName.name) {
-              fieldTy = f.ty;
-            }
-          }
-        }
         if (!member.isStatic) {
           this.thisStack.push(thisTy);
         }
-        if (fieldTy !== null) {
+        if (fieldTy !== null && fieldTy.kind !== TY.Never && fieldTy.kind !== TY.Void) {
           const actual = this.checkExprExpected(init, fieldTy);
           this.requireAssignable(actual, fieldTy, init.span, `initializer for field \`${memberName.name}\``);
         } else {
@@ -5905,7 +5972,21 @@ export class Checker {
     } else if (object.kind === EK.Identifier) {
       const objIdent = object.ident;
       const symbol = objIdent !== null ? this.lookup(objIdent.name) : null;
-      ty = symbol !== null ? symbol.ty : null;
+      if (symbol !== null) {
+        ty = symbol.ty;
+      } else if (objIdent !== null) {
+        const sci = this.classInfo(objIdent.name);
+        if (sci !== null) {
+          for (const sf of sci.staticFields) {
+            if (sf.name === name) {
+              return true;
+            }
+          }
+          return false;
+        }
+      }
+    } else {
+      ty = this.exprTypes.get(object.span.start);
     }
     if (ty === null) {
       return false;
@@ -6022,8 +6103,13 @@ export class Checker {
         }
       }
       if (ty.kind === TY.Function) {
-        this.error(expr.span, "cannot assign to a method");
-        return null;
+        const obj = expr.object;
+        const propIdent = expr.propIdent;
+        if (obj === null || expr.propKind !== 0 || propIdent === null
+          || !this.receiverDeclaresField(obj, propIdent.name)) {
+          this.error(expr.span, "cannot assign to a method");
+          return null;
+        }
       }
       if (ty.kind === TY.Never) {
         return null;

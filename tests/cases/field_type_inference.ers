@@ -1,0 +1,32 @@
+class Helper {
+  v: int;
+  constructor(v: int) {
+    this.v = v;
+  }
+  get(): int {
+    return this.v;
+  }
+}
+
+function makeLabel(): string {
+  return "inferred";
+}
+
+class Holder {
+  helper = new Helper(7);
+  nums = [1, 2, 3];
+  label = makeLabel();
+  total = 10 + 5;
+  opt? = new Helper(3);
+  static shared = new Helper(9);
+
+  summary(): string {
+    const opt = this.opt;
+    const o = opt !== null ? opt.get() : 0;
+    return `${this.helper.get()} ${this.nums.length} ${this.label} ${this.total} ${o} ${Holder.shared.get()}`;
+  }
+}
+
+const h = new Holder();
+h.nums.push(4);
+console.log(h.summary());

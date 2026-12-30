@@ -1,0 +1,9 @@
+export function addOne(x: int): int {
+  return x + 1;
+}
+
+export function doubleVal(x: int): int {
+  return x * 2;
+}
+
+export const LEAF_TAG: string = "leaf";
