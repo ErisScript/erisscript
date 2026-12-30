@@ -6,7 +6,7 @@ $ErrorActionPreference = "Stop"
 Write-Host "Installing ErisScript to $InstallDir"
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 
-foreach ($sub in @("bin", "lib", "std", "include")) {
+foreach ($sub in @("bin", "lib", "std", "include", "selfhost")) {
     $dst = Join-Path $InstallDir $sub
     if (Test-Path $dst) { Remove-Item -Recurse -Force $dst }
     $src = Join-Path $PSScriptRoot $sub

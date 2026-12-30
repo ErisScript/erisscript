@@ -76,7 +76,7 @@ jobs:
       - name: Package All-in-One bundle
         run: |
           PKG="erisscript-${{ matrix.name }}"
-          mkdir -p "$PKG/bin" "$PKG/lib" "$PKG/include/runtime"
+          mkdir -p "$PKG/bin" "$PKG/lib" "$PKG/include/runtime" "$PKG/selfhost/runtime"
           cp dist/lib/liberis_rt_self.a "$PKG/lib/"
           if [ -f "dist/lib/liberis_rt_wasm.a" ]; then
             cp dist/lib/liberis_rt_wasm.a "$PKG/lib/"
@@ -84,6 +84,8 @@ jobs:
           fi
           cp -r std "$PKG/"
           cp selfhost/runtime/*.h "$PKG/include/runtime/" 2>/dev/null || true
+          cp selfhost/runtime/*.ers "$PKG/selfhost/runtime/" 2>/dev/null || true
+          cp selfhost/runtime/*.h "$PKG/selfhost/runtime/" 2>/dev/null || true
           cp scripts/install.sh "$PKG/install.sh"
           chmod +x "$PKG/install.sh"
 
@@ -231,7 +233,7 @@ jobs:
         shell: pwsh
         run: |
           $pkg = "erisscript-${{ matrix.name }}"
-          New-Item -ItemType Directory -Force -Path "$pkg\bin","$pkg\lib","$pkg\include\runtime" | Out-Null
+          New-Item -ItemType Directory -Force -Path "$pkg\bin","$pkg\lib","$pkg\include\runtime","$pkg\selfhost\runtime" | Out-Null
           Copy-Item dist\lib\eris_rt_self.lib "$pkg\lib\"
           if (Test-Path "dist\lib\liberis_rt_wasm.a") {
             Copy-Item "dist\lib\liberis_rt_wasm.a" "$pkg\lib\" -Force
@@ -239,6 +241,8 @@ jobs:
           }
           Copy-Item -Recurse std "$pkg\std"
           Copy-Item "selfhost\runtime\*.h" "$pkg\include\runtime\" -Force
+          Copy-Item "selfhost\runtime\*.ers" "$pkg\selfhost\runtime\" -Force
+          Copy-Item "selfhost\runtime\*.h" "$pkg\selfhost\runtime\" -Force
           Copy-Item scripts\install.ps1 "$pkg\install.ps1"
 
           if ("${{ matrix.build_compiler }}" -eq "true" -and (Test-Path "dist\bin\eris.exe")) {
@@ -364,9 +368,11 @@ jobs:
       - name: Package bundle and installer
         run: |
           PKG="erisscript-${{ matrix.name }}"
-          mkdir -p "$PKG/bin" "$PKG/lib" "$PKG/include/runtime"
+          mkdir -p "$PKG/bin" "$PKG/lib" "$PKG/include/runtime" "$PKG/selfhost/runtime"
           cp dist/lib/liberis_rt_self.a "$PKG/lib/"
           cp selfhost/runtime/*.h "$PKG/include/runtime/" 2>/dev/null || true
+          cp selfhost/runtime/*.ers "$PKG/selfhost/runtime/" 2>/dev/null || true
+          cp selfhost/runtime/*.h "$PKG/selfhost/runtime/" 2>/dev/null || true
           cp -r std "$PKG/"
           cp scripts/install.sh "$PKG/install.sh"
           chmod +x "$PKG/install.sh"

@@ -176,12 +176,14 @@ jobs:
           set -euo pipefail
           LLVM_PREFIX="$(brew --prefix llvm@18)"
           PKG="erisscript-${{ matrix.name }}"
-          mkdir -p "$PKG/bin" "$PKG/lib" "$PKG/include/runtime"
+          mkdir -p "$PKG/bin" "$PKG/lib" "$PKG/include/runtime" "$PKG/selfhost/runtime"
           cp dist/lib/liberis_rt_self.a "$PKG/lib/"
           cp dist/lib/liberis_rt_wasm.a "$PKG/lib/"
           cp selfhost/runtime/wasm/eris_wasm.js "$PKG/lib/"
           cp -r std "$PKG/"
           cp selfhost/runtime/*.h "$PKG/include/runtime/" 2>/dev/null || true
+          cp selfhost/runtime/*.ers "$PKG/selfhost/runtime/" 2>/dev/null || true
+          cp selfhost/runtime/*.h "$PKG/selfhost/runtime/" 2>/dev/null || true
           cp scripts/install.sh "$PKG/install.sh"
           chmod +x "$PKG/install.sh"
 

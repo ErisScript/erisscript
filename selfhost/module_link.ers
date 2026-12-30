@@ -5,10 +5,27 @@
 
 import { readFileSync, existsSync } from "std:fs";
 import { dirname, join, normalize } from "std:path";
+import { env } from "std:process";
 import { generateCHeaderSource, prefetchCHeaders } from "./cheader.ers";
 import { generateWasmImportSource } from "./wasm_import.ers";
-import { resolveBare } from "./pkg.ers";
+import { detectInstallRoot, resolveBare } from "./pkg.ers";
 import { Span } from "./diag.ers";
+
+function resolveStdModule(sn: string): string {
+  const stdEnv = env("ERIS_STD_DIR");
+  if (stdEnv !== null && stdEnv.length > 0) {
+    const p = join(stdEnv, `${sn}.ers`);
+    if (existsSync(p)) { return p; }
+  }
+  const cwdPath = `std/${sn}.ers`;
+  if (existsSync(cwdPath)) { return cwdPath; }
+  const root = detectInstallRoot();
+  if (root !== null) {
+    const p = join(root, "std", `${sn}.ers`);
+    if (existsSync(p)) { return p; }
+  }
+  return cwdPath;
+}
 import {
   EK, SK, TK, PK, PEK, PPK,
   Ident, Pair, Import, Program, Pattern, PatternElem, PatternProp,
@@ -827,7 +844,7 @@ class ModuleLoader {
       let depIdx = -1;
       if (spec.startsWith("std:")) {
         const sn = spec.slice(4);
-        const sp = `std/${sn}.ers`;
+        const sp = resolveStdModule(sn);
         depIdx = this.load(sp, sn);
       } else if (spec.startsWith("c:")) {
         const hdr = spec.slice(2);
@@ -960,7 +977,7 @@ class ModuleLoader {
     for (const imp of prog.imports) {
       if (imp.source.startsWith("std:")) {
         const sn = imp.source.slice(4);
-        const depIdx = this.load(`std/${sn}.ers`, sn);
+        const depIdx = this.load(resolveStdModule(sn), sn);
         if (depIdx >= 0) {
           mod.deps.push(new ModDep(depIdx, imp));
         }

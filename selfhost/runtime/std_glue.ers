@@ -262,6 +262,21 @@ export function rtProcessArgs(): string[] {
   return out;
 }
 
+export function rtProcessArgv0(): string {
+  let n: int32 = 0;
+  unsafe { n = eris_os_process_argc_c(); }
+  if (n <= 0) {
+    return "";
+  }
+  unsafe {
+    const p = eris_os_process_argv_c(0);
+    if (p !== null) {
+      return fromCString(p);
+    }
+  }
+  return "";
+}
+
 function packNulStrings(items: string[]): uint8[] {
   const enc = new TextEncoder();
   const out: uint8[] = [];

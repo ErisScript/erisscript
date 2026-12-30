@@ -7,10 +7,67 @@ import { homeDir, tmpDir, platform } from "std:os";
 import { join, dirname, canonicalize, basename } from "std:path";
 import { args, env, pid, spawnSync } from "std:process";
 import { sha256 } from "std:crypto";
+import { rtProcessArgv0 } from "./runtime/std_glue.ers";
 
 export const ERIS_VERSION: string = "1.3.1";
 export const DEFAULT_REGISTRY_REPO: string = "ErisScript/eris-registry";
 export const DEFAULT_UPDATE_REPO: string = "ErisScript/erisscript";
+
+function hasInstallAssets(root: string): bool {
+  if (root.length === 0) { return false; }
+  const isWin = platform() === "win32";
+  const rtName = isWin ? "eris_rt_self.lib" : "liberis_rt_self.a";
+  return existsSync(join(root, "std", "fs.ers")) || existsSync(join(root, "lib", rtName));
+}
+
+export function detectInstallRoot(): string? {
+  const isWin = platform() === "win32";
+  if (platform() === "linux" && existsSync("/proc/self/exe")) {
+    const exe = canonicalize("/proc/self/exe");
+    if (exe !== null && exe.length > 0) {
+      const root = dirname(dirname(exe));
+      if (hasInstallAssets(root)) { return root; }
+    }
+  }
+  const a0 = rtProcessArgv0();
+  if (a0.length > 0 && (a0.includes("/") || a0.includes("\\"))) {
+    const exe = canonicalize(a0) ?? a0;
+    const root = dirname(dirname(exe));
+    if (hasInstallAssets(root)) { return root; }
+  }
+  const envRt = env("ERIS_RUNTIME");
+  if (envRt !== null && envRt.length > 0) {
+    const root = dirname(dirname(envRt));
+    if (hasInstallAssets(root)) { return root; }
+  }
+  const eh = erisHome();
+  if (hasInstallAssets(eh)) { return eh; }
+  if (isWin) {
+    const localApp = env("LOCALAPPDATA");
+    if (localApp !== null && localApp.length > 0) {
+      const winDef = join(localApp, "ErisScript");
+      if (hasInstallAssets(winDef)) { return winDef; }
+    }
+  } else {
+    const h = homeDir();
+    if (h !== null && h.length > 0) {
+      const unixDef = join(h, ".local", "share", "erisscript");
+      if (hasInstallAssets(unixDef)) { return unixDef; }
+    }
+  }
+  return null;
+}
+
+function ensureDirRecursive(dir: string): void {
+  if (dir.length === 0 || existsSync(dir)) { return; }
+  const parent = dirname(dir);
+  if (parent.length > 0 && parent !== dir && !existsSync(parent)) {
+    ensureDirRecursive(parent);
+  }
+  if (!existsSync(dir)) {
+    mkdirSync(dir);
+  }
+}
 
 export class Dep {
   name: string = "";
@@ -508,7 +565,7 @@ function gitStoreDir(dep: Dep): string {
 function ensureGitDep(dep: Dep): [string, string] {
   const gitRoot = join(storeRoot(), "git");
   if (!existsSync(gitRoot)) {
-    mkdirSync(gitRoot);
+    ensureDirRecursive(gitRoot);
   }
   const dest = gitStoreDir(dep);
   if (!existsSync(dest)) {
@@ -590,7 +647,7 @@ function ensureRegistryDep(name: string, wantVersion: string): [string, string, 
   }
   const regRoot = join(storeRoot(), "registry");
   if (!existsSync(regRoot)) {
-    mkdirSync(regRoot);
+    ensureDirRecursive(regRoot);
   }
   const dest = join(regRoot, `${name}-${resolvedVer}`);
   const srcLabel = `registry+${base}#${name}@${resolvedVer}`;
@@ -610,7 +667,7 @@ function ensureRegistryDep(name: string, wantVersion: string): [string, string, 
         return ["", "", "", `sha256 mismatch for ${name}@${resolvedVer}: expected ${vinfo.sha256}, got ${digest}`];
       }
     }
-    mkdirSync(dest);
+    ensureDirRecursive(dest);
     const ex = spawnSync("tar", ["-xzf", tgzPath, "-C", dest, "--strip-components=1"]);
     try { removeSync(tgzPath); } catch (e) {}
     if (ex.status !== 0) {
@@ -636,6 +693,96 @@ function ensureRegistryDep(name: string, wantVersion: string): [string, string, 
   return ["", "", "", `registry package '${name}@${resolvedVer}' has neither tarball nor repository`];
 }
 
+function resolveDepList(
+  root: string,
+  deps: Dep[],
+  visited: Map<string, bool>,
+  resolved: ResolvedDep[],
+  lockChunks: string[],
+): string {
+  for (const dep of deps) {
+    if (visited.get(dep.name) !== null) {
+      continue;
+    }
+    visited.set(dep.name, true);
+    let canon = "";
+    let canonEntry = "";
+    let ver = "0.0.0";
+    let srcLabel = "";
+    let dm = new Manifest();
+    dm.name = dep.name;
+    dm.version = dep.version.length > 0 ? dep.version : "0.0.0";
+
+    if (dep.path.length > 0) {
+      const target = join(root, dep.path);
+      if (!existsSync(target)) {
+        return `dependency ${dep.name}: path not found: ${target}`;
+      }
+      const depManifestPath = join(target, "eris.toml");
+      if (existsSync(depManifestPath)) {
+        dm = parseManifest(readFileSync(depManifestPath));
+      }
+      const entry = packageEntry(target, dm);
+      if (entry === null) {
+        return `dependency ${dep.name}: no entry point found in ${target}`;
+      }
+      canon = canonicalize(target) ?? target;
+      canonEntry = canonicalize(entry) ?? entry;
+      ver = dm.version.length > 0 ? dm.version : "0.0.0";
+      srcLabel = `path+${canon}`;
+    } else if (dep.git.length > 0) {
+      const [target, gerr] = ensureGitDep(dep);
+      if (gerr.length > 0) {
+        return gerr;
+      }
+      const depManifestPath = join(target, "eris.toml");
+      if (existsSync(depManifestPath)) {
+        dm = parseManifest(readFileSync(depManifestPath));
+      }
+      const entry = packageEntry(target, dm);
+      if (entry === null) {
+        return `dependency ${dep.name}: no entry point found in ${target}`;
+      }
+      const revRes = spawnSync("git", ["-C", target, "rev-parse", "HEAD"]);
+      const commit = revRes.status === 0 && revRes.stdout.trim().length > 0 ? revRes.stdout.trim() : dep.rev;
+      canon = canonicalize(target) ?? target;
+      canonEntry = canonicalize(entry) ?? entry;
+      ver = dm.version.length > 0 ? dm.version : "0.0.0";
+      srcLabel = `git+${dep.git}#${commit}`;
+    } else if (dep.version.length > 0) {
+      const [target, rver, rsrc, rerr] = ensureRegistryDep(dep.name, dep.version);
+      if (rerr.length > 0) {
+        return rerr;
+      }
+      const depManifestPath = join(target, "eris.toml");
+      dm.version = rver;
+      if (existsSync(depManifestPath)) {
+        dm = parseManifest(readFileSync(depManifestPath));
+      }
+      const entry = packageEntry(target, dm);
+      if (entry === null) {
+        return `dependency ${dep.name}: no entry point found in ${target}`;
+      }
+      canon = canonicalize(target) ?? target;
+      canonEntry = canonicalize(entry) ?? entry;
+      ver = rver;
+      srcLabel = rsrc;
+    } else {
+      return `dependency ${dep.name}: missing path, git, or version source`;
+    }
+
+    resolved.push(new ResolvedDep(dep.name, ver, canon, canonEntry));
+    lockChunks.push(`\n[[package]]\nname = "${dep.name}"\nversion = "${ver}"\nsource = "${srcLabel}"\nentry = "${canonEntry}"\n`);
+    if (dm.deps.length > 0) {
+      const subErr = resolveDepList(canon, dm.deps, visited, resolved, lockChunks);
+      if (subErr.length > 0) {
+        return subErr;
+      }
+    }
+  }
+  return "";
+}
+
 export function resolveManifestFile(manifestPath: string): [ResolvedDep[], string] {
   if (!existsSync(manifestPath)) {
     return [[], `manifest not found: ${manifestPath}`];
@@ -643,78 +790,14 @@ export function resolveManifestFile(manifestPath: string): [ResolvedDep[], strin
   const root = dirname(manifestPath).length > 0 ? dirname(manifestPath) : ".";
   const manifest = parseManifest(readFileSync(manifestPath));
   const resolved: ResolvedDep[] = [];
-  let lock = "# eris.lock — generated by eris\n";
-  for (const dep of manifest.deps) {
-    if (dep.path.length > 0) {
-      const target = join(root, dep.path);
-      if (!existsSync(target)) {
-        return [[], `dependency ${dep.name}: path not found: ${target}`];
-      }
-      const depManifestPath = join(target, "eris.toml");
-      let dm = new Manifest();
-      dm.name = dep.name;
-      dm.version = dep.version.length > 0 ? dep.version : "0.0.0";
-      if (existsSync(depManifestPath)) {
-        dm = parseManifest(readFileSync(depManifestPath));
-      }
-      const entry = packageEntry(target, dm);
-      if (entry === null) {
-        return [[], `dependency ${dep.name}: no entry point found in ${target}`];
-      }
-      const canon = canonicalize(target) ?? target;
-      const canonEntry = canonicalize(entry) ?? entry;
-      const ver = dm.version.length > 0 ? dm.version : "0.0.0";
-      resolved.push(new ResolvedDep(dep.name, ver, canon, canonEntry));
-      lock = `${lock}\n[[package]]\nname = "${dep.name}"\nversion = "${ver}"\nsource = "path+${canon}"\nentry = "${canonEntry}"\n`;
-    } else if (dep.git.length > 0) {
-      const [target, gerr] = ensureGitDep(dep);
-      if (gerr.length > 0) {
-        return [[], gerr];
-      }
-      const depManifestPath = join(target, "eris.toml");
-      let dm = new Manifest();
-      dm.name = dep.name;
-      dm.version = dep.version.length > 0 ? dep.version : "0.0.0";
-      if (existsSync(depManifestPath)) {
-        dm = parseManifest(readFileSync(depManifestPath));
-      }
-      const entry = packageEntry(target, dm);
-      if (entry === null) {
-        return [[], `dependency ${dep.name}: no entry point found in ${target}`];
-      }
-      const revRes = spawnSync("git", ["-C", target, "rev-parse", "HEAD"]);
-      const commit = revRes.status === 0 && revRes.stdout.trim().length > 0 ? revRes.stdout.trim() : dep.rev;
-      const canon = canonicalize(target) ?? target;
-      const canonEntry = canonicalize(entry) ?? entry;
-      const ver = dm.version.length > 0 ? dm.version : "0.0.0";
-      resolved.push(new ResolvedDep(dep.name, ver, canon, canonEntry));
-      lock = `${lock}\n[[package]]\nname = "${dep.name}"\nversion = "${ver}"\nsource = "git+${dep.git}#${commit}"\nentry = "${canonEntry}"\n`;
-    } else if (dep.version.length > 0) {
-      const [target, rver, srcLabel, rerr] = ensureRegistryDep(dep.name, dep.version);
-      if (rerr.length > 0) {
-        return [[], rerr];
-      }
-      const depManifestPath = join(target, "eris.toml");
-      let dm = new Manifest();
-      dm.name = dep.name;
-      dm.version = rver;
-      if (existsSync(depManifestPath)) {
-        dm = parseManifest(readFileSync(depManifestPath));
-      }
-      const entry = packageEntry(target, dm);
-      if (entry === null) {
-        return [[], `dependency ${dep.name}: no entry point found in ${target}`];
-      }
-      const canon = canonicalize(target) ?? target;
-      const canonEntry = canonicalize(entry) ?? entry;
-      resolved.push(new ResolvedDep(dep.name, rver, canon, canonEntry));
-      lock = `${lock}\n[[package]]\nname = "${dep.name}"\nversion = "${rver}"\nsource = "${srcLabel}"\nentry = "${canonEntry}"\n`;
-    } else {
-      return [[], `dependency ${dep.name}: missing path, git, or version source`];
-    }
+  const visited = new Map<string, bool>();
+  const lockChunks: string[] = ["# eris.lock — generated by eris\n"];
+  const err = resolveDepList(root, manifest.deps, visited, resolved, lockChunks);
+  if (err.length > 0) {
+    return [[], err];
   }
   const lockPath = join(root, "eris.lock");
-  writeFileSync(lockPath, lock);
+  writeFileSync(lockPath, lockChunks.join(""));
   return [resolved, ""];
 }
 
@@ -816,7 +899,8 @@ function upsertDependencyInManifest(manifestPath: string, name: string, spec: st
           }
           out.push(lines[i]);
         }
-        writeFileSync(manifestPath, out.join("\n"));
+        const joined = out.join("\n");
+        writeFileSync(manifestPath, joined.endsWith("\n") ? joined : `${joined}\n`);
         return;
       }
       lines.push(entryLine);
@@ -826,7 +910,8 @@ function upsertDependencyInManifest(manifestPath: string, name: string, spec: st
       lines.push(entryLine);
     }
   }
-  writeFileSync(manifestPath, lines.join("\n"));
+  const joined = lines.join("\n");
+  writeFileSync(manifestPath, joined.endsWith("\n") ? joined : `${joined}\n`);
 }
 
 function isGitLikeSpec(s: string): bool {

@@ -21,7 +21,7 @@ import { markShared, transformProgram } from "./mir_async_lower.ers";
 import { optimizeProgram } from "./mir_rc_opt.ers";
 import { CompileOptions, compileToIr, compileToObject } from "./codegen.ers";
 import { setExtraIncludeDirs } from "./cheader.ers";
-import { ERIS_VERSION, erisHome, projectEntry, projectOutput, loadProjectManifest, cmdPkg, cmdCache, cmdInstall, cmdSearch, cmdUpdate } from "./pkg.ers";
+import { ERIS_VERSION, erisHome, detectInstallRoot, projectEntry, projectOutput, loadProjectManifest, cmdPkg, cmdCache, cmdInstall, cmdSearch, cmdUpdate } from "./pkg.ers";
 import { cmdFmt } from "./fmt.ers";
 import { cmdLsp } from "./lsp.ers";
 
@@ -203,9 +203,9 @@ function findRuntimeLib(release: bool, isWin: bool): string {
   if (existsSync(homeRt)) {
     return homeRt;
   }
-  if (args.length > 0) {
-    const selfPath = canonicalize(args[0]) ?? args[0];
-    const relRt = join(dirname(dirname(selfPath)), "lib", libName);
+  const root = detectInstallRoot();
+  if (root !== null) {
+    const relRt = join(root, "lib", libName);
     if (existsSync(relRt)) {
       return relRt;
     }
@@ -225,6 +225,13 @@ function findWasmRuntimeLib(): string {
   const homeRt = join(erisHome(), "lib", "liberis_rt_wasm.a");
   if (existsSync(homeRt)) {
     return homeRt;
+  }
+  const root = detectInstallRoot();
+  if (root !== null) {
+    const relRt = join(root, "lib", "liberis_rt_wasm.a");
+    if (existsSync(relRt)) {
+      return relRt;
+    }
   }
   return repoRt;
 }

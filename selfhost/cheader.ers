@@ -8,6 +8,7 @@ import { platform, tmpDir } from "std:os";
 import { join } from "std:path";
 import { now } from "std:time";
 import { rtParallelPreprocess } from "./runtime/std_glue.ers";
+import { detectInstallRoot } from "./pkg.ers";
 
 let gCheaderSeq: int = 0;
 let gExtraIncludeDirs: string[] = [];
@@ -30,6 +31,16 @@ function mergedIncludeEnv(): string {
   const incRaw = env("ERIS_C_INCLUDE");
   if (incRaw !== null && incRaw.length > 0) {
     parts.push(incRaw);
+  }
+  const root = detectInstallRoot();
+  if (root !== null) {
+    const incDir = join(root, "include");
+    if (existsSync(incDir)) { parts.push(incDir); }
+    const shDir = join(root, "selfhost");
+    if (existsSync(shDir)) { parts.push(shDir); }
+  }
+  if (existsSync("selfhost/runtime/rt_os.h")) {
+    parts.push("selfhost");
   }
   return parts.join(sep);
 }

@@ -15,12 +15,15 @@ fi
 
 echo "Installing ErisScript to $INSTALL_DIR"
 mkdir -p "$INSTALL_DIR" "$BIN_LINK_DIR"
-rm -rf "$INSTALL_DIR/bin" "$INSTALL_DIR/lib" "$INSTALL_DIR/std" "$INSTALL_DIR/include"
+rm -rf "$INSTALL_DIR/bin" "$INSTALL_DIR/lib" "$INSTALL_DIR/std" "$INSTALL_DIR/include" "$INSTALL_DIR/selfhost"
 cp -r "$SCRIPT_DIR/bin" "$INSTALL_DIR/bin"
 cp -r "$SCRIPT_DIR/lib" "$INSTALL_DIR/lib"
 cp -r "$SCRIPT_DIR/std" "$INSTALL_DIR/std"
 if [ -d "$SCRIPT_DIR/include" ]; then
   cp -r "$SCRIPT_DIR/include" "$INSTALL_DIR/include"
+fi
+if [ -d "$SCRIPT_DIR/selfhost" ]; then
+  cp -r "$SCRIPT_DIR/selfhost" "$INSTALL_DIR/selfhost"
 fi
 
 if [ -f "$INSTALL_DIR/bin/eris" ]; then
