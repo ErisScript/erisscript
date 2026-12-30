@@ -1,0 +1,38 @@
+name: Feature Request / 機能提案
+description: Suggest a language, stdlib, CLI, or tooling improvement / 新機能・言語機能・標準ライブラリ・ツールの提案
+title: "[feat]: "
+labels: ["enhancement", "triage"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / Motivation (課題・背景)
+      description: What problem does this solve? / どのような課題を解決しますか？
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area / 対象領域
+      options:
+        - Compiler / Language
+        - Runtime / Memory
+        - Standard Library (std:*)
+        - CLI / Package Manager / Registry
+        - WebAssembly / JSX / UI
+        - Editor / LSP / Formatter
+        - Docs / Examples
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Design / API (提案する仕様・API)
+      placeholder: Describe the desired behavior, syntax, or library API.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered / 代替案
+      description: Optional notes on existing workarounds or alternatives.

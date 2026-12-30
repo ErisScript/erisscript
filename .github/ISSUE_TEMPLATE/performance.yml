@@ -1,0 +1,31 @@
+name: Performance / Benchmark Issue (性能・ベンチマーク)
+description: Report a performance regression or submit a fair benchmark comparison / 性能低下の報告やベンチマーク検証結果
+title: "[perf]: "
+labels: ["performance", "triage"]
+body:
+  - type: textarea
+    id: workload
+    attributes:
+      label: Workload / Benchmark (対象ワークロード)
+      description: Link or paste the exact source code for all compared languages.
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Environment (OS / CPU / Compiler Versions)
+      placeholder: "Ubuntu 24.04 x64, eris 1.3.1, rustc 1.100.0, clang-18"
+    validations:
+      required: true
+  - type: textarea
+    id: results
+    attributes:
+      label: Measurements & Variance (計測結果・分散)
+      description: Please include number of rounds, median/mean, stdev, min-max, and stdout verification.
+    validations:
+      required: true
+  - type: textarea
+    id: analysis
+    attributes:
+      label: Disassembly / Profiling Notes (objdump・解析メモ)
+      description: Optional `objdump -d`, `perf stat`, or LLVM IR findings.

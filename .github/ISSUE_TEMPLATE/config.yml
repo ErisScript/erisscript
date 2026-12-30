@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Official Documentation / 公式ドキュメント
+    url: https://erisscript.github.io/#docs
+    about: Language guide, CLI reference, eris.toml, std:*, and C/Wasm interop
+  - name: Package Registry / パッケージレジストリ
+    url: https://erisscript.github.io/#registry
+    about: Search and browse official ErisScript packages
+  - name: Publish a Package / パッケージ公開申請
+    url: https://github.com/ErisScript/eris-registry
+    about: Submit or update packages via PR in ErisScript/eris-registry
