@@ -21,7 +21,7 @@ import {
 import {
   Ty, TY, TyField, CheckOutput, GenericCall, CFnInfo, typeEquals, typeToString,
   typeNullable, typeUnion, typeObject, tySimple, tyInner, tyMap, tyItems,
-  tyFunction, tyNamed, tyValueStruct, tyTypeVar,
+  tyFunction, tyNamed, tyValueStruct, tyTypeVar, spanTypeKey,
 } from "./checker.ers";
 import {
   isStringy, isHeapOwning, isNumeric, promoteNumeric, joinTypes,
@@ -1332,6 +1332,7 @@ export class ExprBodySpec {
 class Lowerer {
   program: Program;
   exprTypes: Map<int, Ty>;
+  exprSpanTypes: Map<int, Ty>;
   genericCalls: Map<int, GenericCall>;
   cFunctions: Map<string, CFnInfo>;
   valueTypes: Map<string, TyField[]>;
@@ -1357,6 +1358,7 @@ class Lowerer {
   constructor(program: Program, check: CheckOutput) {
     this.program = program;
     this.exprTypes = check.exprTypes;
+    this.exprSpanTypes = check.exprSpanTypes;
     this.genericCalls = check.genericCalls;
     this.cFunctions = check.cFunctions;
     this.valueTypes = check.valueTypes;
@@ -1375,11 +1377,26 @@ class Lowerer {
   }
 
   exprTy(e: Expr): Ty {
+    const exact = this.exprSpanTypes.get(spanTypeKey(e.span));
+    if (exact !== null) {
+      return exact;
+    }
     const ty = this.exprTypes.get(e.span.start);
     if (ty === null) {
       return tySimple(TY.Never);
     }
     return ty;
+  }
+
+  exprPtr(b: BodyB, e: Expr): [int, Ty] {
+    if (e.kind === EK.This && b.thisLocal !== -1) {
+      const ty = b.localTy(b.thisLocal);
+      if (ty.kind === TY.Pointer) {
+        const p = b.produce(ty, opCopy(b.thisLocal), e.span);
+        return [p, ty];
+      }
+    }
+    return this.expr(b, e);
   }
 
   // Resolve a function AST node to its declaration index (span
@@ -4118,7 +4135,7 @@ class Lowerer {
           return prefix ? [nw, fieldTy] : [old, fieldTy];
         }
         if (objTy.kind === TY.Pointer) {
-          const [ptr] = this.expr(b, object);
+          const [ptr] = this.exprPtr(b, object);
           if (argument.propKind === 0) {
             const propIdent = argument.propIdent;
             if (propIdent !== null) {
@@ -4980,7 +4997,7 @@ class Lowerer {
     const objTy = this.placeObjectTy(b, object);
     // Through a raw pointer: `p.field` / `p[i]`.
     if (objTy.kind === TY.Pointer || objTy.kind === TY.CString) {
-      const [ptr] = this.expr(b, object);
+      const [ptr] = this.exprPtr(b, object);
       let pointee = tySimple(TY.UInt8);
       if (objTy.kind === TY.Pointer) {
         const inner = objTy.inner;
@@ -5843,7 +5860,9 @@ class Lowerer {
         return -1;
       }
     }
-    const [obj, objTy] = this.expr(b, object);
+    const [obj, objTy] = object.kind === EK.This && !optional
+      ? this.exprPtr(b, object)
+      : this.expr(b, object);
     // Phase 9: member access through a raw pointer.
     if ((objTy.kind === TY.Pointer || objTy.kind === TY.CString) && !optional) {
       const resultTy = this.placeFieldTy(b, objTy, memberExpr, span);
@@ -6287,7 +6306,7 @@ class Lowerer {
         let root: MirPlaceRoot;
         let steps: MirPlaceStep[] = [];
         if (isPointerReceiver) {
-          const [ptr] = this.expr(b, object);
+          const [ptr] = this.exprPtr(b, object);
           root = placeRootDeref(ptr);
         } else {
           const [r, s] = this.exprPlace(b, object);

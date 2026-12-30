@@ -5580,6 +5580,15 @@ class Codegen {
         }
         return tvVoid(tySimple(TY.Void));
       }
+      if (!isKnownClass) {
+        let isKnownIface = false;
+        for (const mi of this.mir.interfaces) {
+          if (mi.name.name === obj.ty.name) { isKnownIface = true; break; }
+        }
+        if (isKnownIface) {
+          return dstTy.kind !== TY.Void ? this.zeroVal(dstTy) : tvVoid(tySimple(TY.Void));
+        }
+      }
     }
     throw failCG(span, `Stage 5a call_member unsupported for ${typeToString(obj.ty)}.${name}`);
   }

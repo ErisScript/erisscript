@@ -1,0 +1,11 @@
+// Regression test: nested ternary inside bitwise-and + comparison
+// previously collided on span.start in checker exprTypes.
+const flags: int[] = [1, 2, 3, 4];
+let oddCount = 0;
+for (let i = 0; i < 6; i++) {
+  const isOdd = ((i < flags.length ? flags[i] : 1) & 1) !== 0;
+  if (isOdd) {
+    oddCount = oddCount + 1;
+  }
+}
+console.log(oddCount);

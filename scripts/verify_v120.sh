@@ -402,10 +402,11 @@ assert ru.ru_maxrss < 20480, f"memory_stress RSS too high: {ru.ru_maxrss} KB"
 print(f"PASS memory_stress RSS: {ru.ru_maxrss} KB (< 20480 KB)")
 PY
 
-echo "=== 12. Version check (1.3.0) ==="
+EXPECTED_VER="$(grep -oP 'ERIS_VERSION: string = "\K[^"]+' selfhost/pkg.ers)"
+echo "=== 12. Version check ($EXPECTED_VER) ==="
 ver_out="$("$ERIS_ABS" --version)"
-if [ "$ver_out" != "eris 1.3.0" ]; then
-    echo "FAIL expected 'eris 1.3.0', got '$ver_out'" >&2
+if [ "$ver_out" != "eris $EXPECTED_VER" ]; then
+    echo "FAIL expected 'eris $EXPECTED_VER', got '$ver_out'" >&2
     exit 1
 fi
 echo "PASS version check: $ver_out"
@@ -530,8 +531,9 @@ with open(os.path.join(srv, "packages", "h", "hello-reg.json"), "w") as f:
     json.dump(meta, f)
 with open(os.path.join(srv, "index.json"), "w") as f:
     json.dump(idx, f)
+cur_ver = subprocess.check_output([eris, "--version"], text=True).strip().split()[-1]
 with open(os.path.join(srv, "release.json"), "w") as f:
-    json.dump({"tag_name": "v1.3.0", "assets": []}, f)
+    json.dump({"tag_name": f"v{cur_ver}", "assets": []}, f)
 
 t = threading.Thread(target=httpd.serve_forever, daemon=True)
 t.start()

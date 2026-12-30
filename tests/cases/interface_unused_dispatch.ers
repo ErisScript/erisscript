@@ -1,0 +1,15 @@
+// Regression test: calling a method on an interface with zero implementing
+// classes in the compilation unit must not fail Stage 5a codegen.
+interface UnusedRunner {
+  run(): int;
+  stop(): void;
+}
+
+function invokeUnused(r: UnusedRunner): int {
+  const v = r.run();
+  r.stop();
+  return v;
+}
+
+const _keep = invokeUnused;
+console.log("ok", true);

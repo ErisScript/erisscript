@@ -533,9 +533,14 @@ export class GenericCall {
   }
 }
 
+export function spanTypeKey(span: Span): int {
+  return (span.start << 32) | (span.end & 4294967295);
+}
+
 export class CheckOutput {
   errors: CheckError[] = [];
   exprTypes: Map<int, Ty> = new Map<int, Ty>();
+  exprSpanTypes: Map<int, Ty> = new Map<int, Ty>();
   genericCalls: Map<int, GenericCall> = new Map<int, GenericCall>();
   cFunctions: Map<string, CFnInfo> = new Map<string, CFnInfo>();
   valueTypes: Map<string, TyField[]> = new Map<string, TyField[]>();
@@ -1469,6 +1474,7 @@ function cloneNarrowed(map: Map<int, Ty>): Map<int, Ty> {
 export class Checker {
   errors: CheckError[] = [];
   exprTypes: Map<int, Ty> = new Map<int, Ty>();
+  exprSpanTypes: Map<int, Ty> = new Map<int, Ty>();
   genericCalls: Map<int, GenericCall> = new Map<int, GenericCall>();
   scopes: Scope[] = [];
   narrowed: Map<int, Ty> = new Map<int, Ty>();
@@ -1522,10 +1528,16 @@ export class Checker {
     const out = new CheckOutput();
     out.errors = this.errors;
     out.exprTypes = this.exprTypes;
+    out.exprSpanTypes = this.exprSpanTypes;
     out.genericCalls = this.genericCalls;
     out.cFunctions = this.cFunctions;
     out.valueTypes = this.valueTypesOut;
     return out;
+  }
+
+  setExprType(span: Span, ty: Ty): void {
+    this.exprTypes.set(span.start, ty);
+    this.exprSpanTypes.set(spanTypeKey(span), ty);
   }
 
   error(span: Span, message: string): void {
@@ -4904,7 +4916,7 @@ export class Checker {
 
   typeExpr(expr: Expr, expected: Ty?): Ty {
     const ty = this.typeExprInner(expr, expected);
-    this.exprTypes.set(expr.span.start, ty);
+    this.setExprType(expr.span, ty);
     return ty;
   }
 
@@ -5020,7 +5032,7 @@ export class Checker {
           if (right.kind === EK.Identifier && rightIdent !== null
             && (this.classDecls.has(rightIdent.name) || this.interfaceDecls.has(rightIdent.name))) {
             const named = tyNamed(rightIdent.name, []);
-            this.exprTypes.set(right.span.start, named);
+            this.setExprType(right.span, named);
             rightTy = named;
           } else {
             rightTy = this.checkExpr(right);
@@ -5941,15 +5953,15 @@ export class Checker {
       const innerTy = this.checkExpr(inner);
       if (innerTy.kind === TY.Pointer) {
         const pointee = innerTy.inner ?? tySimple(TY.Never);
-        this.exprTypes.set(expr.span.start, pointee);
+        this.setExprType(expr.span, pointee);
         return pointee;
       }
       if (innerTy.kind === TY.CString) {
         const pointee = tySimple(TY.UInt8);
-        this.exprTypes.set(expr.span.start, pointee);
+        this.setExprType(expr.span, pointee);
         return pointee;
       }
-      this.exprTypes.set(expr.span.start, innerTy);
+      this.setExprType(expr.span, innerTy);
       if (innerTy.kind === TY.Never) {
         return tySimple(TY.Never);
       }
@@ -5982,7 +5994,7 @@ export class Checker {
         this.error(ident.span, `\`${ident.name}\` is used before it is assigned a value`);
         return null;
       }
-      this.exprTypes.set(expr.span.start, symbol.ty);
+      this.setExprType(expr.span, symbol.ty);
       return symbol.ty;
     }
     if (expr.kind === EK.Member) {
@@ -6056,7 +6068,7 @@ export class Checker {
       if (this.lookup(ident.name) === null
         && (this.classDecls.has(ident.name) || this.valueDecls.has(ident.name))) {
         const className = ident.name;
-        this.exprTypes.set(object.span.start, tyNamed(className, []));
+        this.setExprType(object.span, tyNamed(className, []));
         const propIdent = expr.propIdent;
         if (expr.propKind === 0 && propIdent !== null) {
           return this.staticMemberType(className, propIdent.name, span);
@@ -6582,13 +6594,13 @@ export class Checker {
     const argFunc = arg.func;
     if (arg.kind === EK.Function && argFunc !== null) {
       ty = this.checkFunctionCtx(argFunc, provided, null, false);
-      this.exprTypes.set(arg.span.start, ty);
+      this.setExprType(arg.span, ty);
     } else if (arg.kind === EK.ArrowFunction) {
       ty = this.checkArrowCtx(
         arg.params, arg.returnType, arg.arrowBodyKind, arg.arrowExpr, arg.body,
         provided, null, arg.span, arg.isAsync,
       );
-      this.exprTypes.set(arg.span.start, ty);
+      this.setExprType(arg.span, ty);
     } else {
       ty = this.checkExpr(arg);
       const sig = sigFromType(ty);
@@ -7016,12 +7028,12 @@ export class Checker {
         && (this.classDecls.has(objectIdent.name) || this.valueDecls.has(objectIdent.name))) {
         const className = objectIdent.name;
         const memberName = calleeProp.name;
-        this.exprTypes.set(calleeObject.span.start, tyNamed(className, []));
+        this.setExprType(calleeObject.span, tyNamed(className, []));
         if (this.valueDecls.has(className)) {
           const info = this.valueInfo(className);
           const sig = info !== null ? info.statics.get(memberName) : null;
           if (sig !== null) {
-            this.exprTypes.set(callee.span.start, sigAsType(sig));
+            this.setExprType(callee.span, sigAsType(sig));
             this.validateArguments(sig, args, span);
             return sigCallRet(sig);
           }
@@ -7034,7 +7046,7 @@ export class Checker {
         const info = this.classInfo(className);
         const sig = info !== null ? info.statics.get(memberName) : null;
         if (sig !== null) {
-          this.exprTypes.set(callee.span.start, sigAsType(sig));
+          this.setExprType(callee.span, sigAsType(sig));
           this.validateArguments(sig, args, span);
           return sigCallRet(sig);
         }
@@ -7066,18 +7078,18 @@ export class Checker {
       }
       const builtinSig2 = this.methodSignature(effective, memberName);
       if (builtinSig2 !== null) {
-        this.exprTypes.set(callee.span.start, sigAsType(builtinSig2));
+        this.setExprType(callee.span, sigAsType(builtinSig2));
         this.validateArguments(builtinSig2, args, span);
         return wrap ? typeNullable(sigCallRet(builtinSig2)) : sigCallRet(builtinSig2);
       }
       const namedSig = this.namedMethod(effective, memberName);
       if (namedSig !== null) {
-        this.exprTypes.set(callee.span.start, sigAsType(namedSig));
+        this.setExprType(callee.span, sigAsType(namedSig));
         this.validateArguments(namedSig, args, span);
         return wrap ? typeNullable(sigCallRet(namedSig)) : sigCallRet(namedSig);
       }
       const memberTy = this.memberFieldType(effective, memberName, callee.span);
-      this.exprTypes.set(callee.span.start, memberTy);
+      this.setExprType(callee.span, memberTy);
       return this.callFunctionType(memberTy, args, expr.optional, callee, span, wrap);
     }
     const calleeTy = this.checkExpr(callee);
@@ -7716,7 +7728,7 @@ export class Checker {
         }
         const elem = resolved.length > 0 ? resolved[0] : tySimple(TY.Never);
         const ty = tyNamed("Channel", [elem]);
-        this.exprTypes.set(callee.span.start, ty);
+        this.setExprType(callee.span, ty);
         return ty;
       }
       if (name === "Map" || name === "Set" || name === "Array") {
@@ -7737,7 +7749,7 @@ export class Checker {
           return tySimple(TY.Never);
         }
         const ty = constructed;
-        this.exprTypes.set(callee.span.start, ty);
+        this.setExprType(callee.span, ty);
         if (args.length > 1) {
           this.error(span, `\`new ${name}\` takes at most one iterable argument`);
         }
@@ -7838,7 +7850,7 @@ export class Checker {
             }
           }
           const ty = tyNamed(name, ordered);
-          this.exprTypes.set(callee.span.start, ty);
+          this.setExprType(callee.span, ty);
           return ty;
         }
         const ordered: Ty[] = [];
@@ -7846,7 +7858,7 @@ export class Checker {
           ordered.push(subst.get(param) ?? tySimple(TY.Never));
         }
         const ty = tyNamed(name, ordered);
-        this.exprTypes.set(callee.span.start, ty);
+        this.setExprType(callee.span, ty);
         this.validateArguments(ctor, args, span);
         return ty;
       }
@@ -7866,7 +7878,7 @@ export class Checker {
             resolved.push(this.resolveType(arg));
           }
           const ty = tyNamed(name, resolved);
-          this.exprTypes.set(callee.span.start, ty);
+          this.setExprType(callee.span, ty);
           for (const argument of args) {
             this.checkArgumentPlain(argument);
           }
