@@ -9,6 +9,8 @@ import { Program, SK, parse } from "./parser.ers";
 import { linkModules } from "./module_link.ers";
 import { checkWithOutput } from "./checker.ers";
 import { formatSource } from "./fmt.ers";
+import { setExtraIncludeDirs } from "./cheader.ers";
+import { loadProjectManifest, collectDependencyBuildFlags } from "./pkg.ers";
 
 // ---- JSON helpers ----
 
@@ -558,6 +560,29 @@ function publishDiagnostics(uri: string, text: string): void {
       }
       try {
         if (existsSync(usedPath)) {
+          const incs: string[] = [];
+          const [m, root] = loadProjectManifest(filePath);
+          if (m !== null) {
+            for (let i = 0; i < m.build.includeDirs.length; i++) {
+              const inc = m.build.includeDirs[i];
+              if (inc.length > 0) {
+                const abs = (inc.startsWith("/") || inc.startsWith("\\") || (inc.length >= 2 && inc.slice(1, 2) === ":"))
+                  ? inc
+                  : join(root, inc);
+                if (!containsStr(incs, abs)) {
+                  incs.push(abs);
+                }
+              }
+            }
+          }
+          const depFlags = collectDependencyBuildFlags(filePath);
+          for (let i = 0; i < depFlags.includeDirs.length; i++) {
+            const inc = depFlags.includeDirs[i];
+            if (inc.length > 0 && !containsStr(incs, inc)) {
+              incs.push(inc);
+            }
+          }
+          setExtraIncludeDirs(incs);
           const linked = linkModules(usedPath);
           const lprog = linked[0];
           const lerrs = linked[1];
