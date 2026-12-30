@@ -250,7 +250,7 @@ jobs:
                 if (Test-Path $tp) { Copy-Item $tp "$pkg\bin\" -Force }
               }
               Get-ChildItem "$llvmPrefix\bin" -Filter "*.dll" |
-                Where-Object { $_.Name -match '^(LLVM|libLLVM|libxml2|zstd|zlib|libz|iconv|charset|ffi)' } |
+                Where-Object { $_.Name -match '^(LLVM|libLLVM|libxml2|zstd|zlib|libz|iconv|charset|ffi|icu|liblzma)' } |
                 ForEach-Object { Copy-Item $_.FullName "$pkg\bin\" -Force }
             }
             if (Test-Path "$llvmPrefix\lib\LLVM-C.lib") {
@@ -282,8 +282,15 @@ jobs:
               }
               Copy-Item $srcA "$winlibsOut\" -Force
             }
-            & "$pkg\bin\eris.exe" --version
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            # Run smoke test with isolated PATH so missing transitive DLLs (e.g. icuuc*.dll) fail in CI.
+            $origPath = $env:PATH
+            $env:PATH = "$PWD\$pkg\bin;$env:SystemRoot\System32"
+            try {
+              & "$pkg\bin\eris.exe" --version
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            } finally {
+              $env:PATH = $origPath
+            }
           }
 
           Compress-Archive -Path "$pkg" -DestinationPath "$pkg.zip" -Force
