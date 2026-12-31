@@ -138,6 +138,8 @@ All-in-One packages are available from [GitHub Releases](https://github.com/Eris
 
 Update an existing installation: `eris update @latest`
 
+Linux (x64) requirement: glibc 2.38 or newer (Ubuntu 23.10 / 24.04 or later, or an equivalent distribution). The LLVM libraries the compiler uses, including their dependencies (libedit / libtinfo and friends), are all bundled in the package, so there is nothing extra to install.
+
 ---
 
 ## CLI Overview
