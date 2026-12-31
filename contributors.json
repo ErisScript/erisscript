@@ -14,15 +14,15 @@
     {
       "id": "last2014",
       "name": "Last2014",
-      "handle": "@last2014@misskey.systems",
-      "url": "https://misskey.systems/@last2014",
+      "handle": "@last2014",
+      "url": "https://about.last2014.com",
       "platform": "Misskey",
-      "badge": "Special Thanks · Misskey",
-      "role_ja": ".gitignore (*.wasm) 追加・ライセンス表記改善",
-      "role_en": "Added *.wasm to .gitignore & improved license",
+      "badge": "Special Thanks",
+      "role_ja": "機能追加・改善・バグ修正",
+      "role_en": "Add Feat & Enhance & Bug Fix",
       "accent": "#86b300",
       "avatar": "docs/images/contributors/last2014-avatar.webp",
-      "avatar_url": "https://misskey.systems/proxy/avatar.webp?url=https%3A%2F%2Fstorage.misskey.systems%2Fe985df06-e428-4cbd-9c23-1e1c112ee5a6.webp&avatar=1"
+      "avatar_url": "https://about.last2014.com/avatar.png"
     }
   ]
 }

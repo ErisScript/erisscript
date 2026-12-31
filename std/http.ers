@@ -1,6 +1,12 @@
-// std:http — Lightweight HTTP/1.1 client and server built on std:net.
+// std:http — Lightweight HTTP/1.1 client and server built on std:net,
+// plus a curl-backed HTTPS client (TLS is not implemented in std:net).
 import { TcpListener, TcpStream } from "std:net";
 import { TextEncoder, TextDecoder } from "std:encoding";
+import { spawnSync, pid } from "std:process";
+import { readFileSync, readFileBytes, writeFileBytes, removeSync, existsSync } from "std:fs";
+import { tmpDir } from "std:os";
+import { join } from "std:path";
+import { now } from "std:time";
 
 export class HttpRequest {
   method: string;
@@ -142,55 +148,284 @@ export class HttpServer {
   }
 }
 
-export function httpRequest(host: string, port: int, method: string, path: string, body: string): HttpResponse {
-  const enc = new TextEncoder();
-  const bodyBytes = enc.encode(body);
-  let reqStr = `${method} ${path} HTTP/1.1\r\nHost: ${host}:${port}\r\nConnection: close\r\n`;
-  if (bodyBytes.length > 0) {
-    reqStr = reqStr + `Content-Length: ${bodyBytes.length}\r\n`;
+// Byte-oriented HTTP response (for binary payloads and custom headers).
+export class HttpBytesResponse {
+  status: int;
+  statusText: string;
+  contentType: string;
+  body: uint8[];
+
+  constructor(status: int, statusText: string, contentType: string, body: uint8[]) {
+    this.status = status;
+    this.statusText = statusText;
+    this.contentType = contentType;
+    this.body = body;
   }
-  reqStr = reqStr + `\r\n${body}`;
+}
+
+function sliceBytes(raw: uint8[], start: int, end: int): uint8[] {
+  const out: uint8[] = [];
+  for (let i = start; i < end; i++) {
+    out.push(raw[i]);
+  }
+  return out;
+}
+
+function concatBytes(a: uint8[], b: uint8[]): uint8[] {
+  const out: uint8[] = [];
+  for (let i = 0; i < a.length; i++) {
+    out.push(a[i]);
+  }
+  for (let i = 0; i < b.length; i++) {
+    out.push(b[i]);
+  }
+  return out;
+}
+
+// Index of the first "\r\n\r\n" in `raw`, or -1.
+function findHeaderEnd(raw: uint8[]): int {
+  const n = raw.length;
+  for (let i = 0; i + 3 < n; i++) {
+    const b0 = raw[i] + 0;
+    const b1 = raw[i + 1] + 0;
+    const b2 = raw[i + 2] + 0;
+    const b3 = raw[i + 3] + 0;
+    if (b0 === 13 && b1 === 10 && b2 === 13 && b3 === 10) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+// Value of the last `name:` header line (case-insensitive), or "".
+function findHeaderValue(headerText: string, name: string): string {
+  const target = name.toLowerCase();
+  let found = "";
+  for (const line of headerText.split("\r\n")) {
+    const colon = line.indexOf(":");
+    if (colon > 0) {
+      if (line.slice(0, colon).trim().toLowerCase() === target) {
+        found = line.slice(colon + 1, line.length).trim();
+      }
+    }
+  }
+  return found;
+}
+
+function lastStatusLine(headerText: string): string {
+  let last = "";
+  for (const line of headerText.split("\r\n")) {
+    if (line.startsWith("HTTP/")) {
+      last = line;
+    }
+  }
+  return last;
+}
+
+function parseStatusLine(statusLine: string): [int, string] {
+  if (statusLine.length === 0) {
+    return [0, ""];
+  }
+  const parts = statusLine.split(" ");
+  let status = 0;
+  if (parts.length > 1) {
+    status = parseInt(parts[1]) ?? 0;
+  }
+  let statusText = "";
+  if (parts.length > 2) {
+    statusText = parts.slice(2, parts.length).join(" ");
+  }
+  return [status, statusText];
+}
+
+function buildHttpRequest(
+  host: string,
+  port: int,
+  method: string,
+  path: string,
+  body: uint8[],
+  headers: Map<string, string>,
+): uint8[] {
+  let head = `${method} ${path} HTTP/1.1\r\nHost: ${host}:${port}\r\nConnection: close\r\n`;
+  for (const [k, v] of headers) {
+    head = head + `${k}: ${v}\r\n`;
+  }
+  if (body.length > 0) {
+    head = head + `Content-Length: ${body.length}\r\n`;
+  }
+  head = head + "\r\n";
+  const enc = new TextEncoder();
+  return concatBytes(enc.encode(head), body);
+}
+
+// Plain HTTP request returning raw response bytes. `headers` are sent
+// as-is in addition to Host and Connection: close.
+export function httpRequestBytes(
+  host: string,
+  port: int,
+  method: string,
+  path: string,
+  body: uint8[],
+  headers: Map<string, string> = new Map<string, string>(),
+): HttpBytesResponse {
   const stream = TcpStream.connect(host, port);
-  let raw = "";
+  let raw: uint8[] = [];
   try {
-    stream.writeString(reqStr);
-    const dec = new TextDecoder();
-    raw = dec.decode(stream.readAll());
+    stream.write(buildHttpRequest(host, port, method, path, body, headers));
+    raw = stream.readAll();
   } finally {
     stream.close();
   }
-  const sepIdx = raw.indexOf("\r\n\r\n");
-  const head = sepIdx >= 0 ? raw.slice(0, sepIdx) : raw;
-  const respBody = sepIdx >= 0 ? raw.slice(sepIdx + 4, raw.length) : "";
-  const lines = head.split("\r\n");
-  let status = 0;
-  let statusText = "";
-  if (lines.length > 0) {
-    const parts = lines[0].split(" ");
-    if (parts.length > 1) {
-      const parsed = parseInt(parts[1]) ?? 0;
-      status = parsed;
-    }
-    if (parts.length > 2) {
-      statusText = parts[2];
-    }
-  }
+  const headerEnd = findHeaderEnd(raw);
+  const dec = new TextDecoder();
+  const headText = headerEnd >= 0 ? dec.decode(sliceBytes(raw, 0, headerEnd)) : dec.decode(raw);
+  const respBody: uint8[] = headerEnd >= 0 ? sliceBytes(raw, headerEnd + 4, raw.length) : sliceBytes(raw, raw.length, raw.length);
+  const st = parseStatusLine(lastStatusLine(headText));
   let ctype = "text/plain";
-  for (let i = 1; i < lines.length; i++) {
-    const ln = lines[i];
-    if (ln.toLowerCase().startsWith("content-type:")) {
-      ctype = ln.slice(13, ln.length).trim();
-    }
+  const ct = findHeaderValue(headText, "content-type");
+  if (ct.length > 0) {
+    ctype = ct;
   }
-  return new HttpResponse(status, statusText, ctype, respBody);
+  return new HttpBytesResponse(st[0], st[1], ctype, respBody);
+}
+
+export function httpRequest(host: string, port: int, method: string, path: string, body: string): HttpResponse {
+  const enc = new TextEncoder();
+  const dec = new TextDecoder();
+  const raw = httpRequestBytes(host, port, method, path, enc.encode(body), new Map<string, string>());
+  return new HttpResponse(raw.status, raw.statusText, raw.contentType, dec.decode(raw.body));
 }
 
 export function httpGet(host: string, port: int, path: string): HttpResponse {
   return httpRequest(host, port, "GET", path, "");
 }
 
+export function httpGetBytes(
+  host: string,
+  port: int,
+  path: string,
+  headers: Map<string, string> = new Map<string, string>(),
+): HttpBytesResponse {
+  return httpRequestBytes(host, port, "GET", path, [], headers);
+}
+
 export function httpPost(host: string, port: int, path: string, body: string): HttpResponse {
   return httpRequest(host, port, "POST", path, body);
+}
+
+export function httpPostBytes(
+  host: string,
+  port: int,
+  path: string,
+  body: uint8[],
+  headers: Map<string, string> = new Map<string, string>(),
+): HttpBytesResponse {
+  return httpRequestBytes(host, port, "POST", path, body, headers);
+}
+
+// HTTPS client. TLS is delegated to the system `curl` executable so that
+// this module stays free of native TLS/OpenSSL link dependencies.
+
+let httpsTmpSeq = 0;
+
+function nextHttpsTmpBase(): string {
+  httpsTmpSeq = httpsTmpSeq + 1;
+  return join(tmpDir(), `eris_https_${pid()}_${now()}_${httpsTmpSeq}`);
+}
+
+// HTTPS request returning raw response bytes. `headers` are passed as
+// `Name: Value` curl headers; redirects are not followed.
+export function httpsRequestBytes(
+  host: string,
+  port: int,
+  method: string,
+  path: string,
+  body: uint8[],
+  headers: Map<string, string> = new Map<string, string>(),
+): HttpBytesResponse {
+  const base = nextHttpsTmpBase();
+  const bodyOut = base + ".body";
+  const headerOut = base + ".hdr";
+  const bodyIn = base + ".in";
+  const tmpFiles: string[] = [bodyOut, headerOut, bodyIn];
+  const args: string[] = ["-sS", "-X", method, "-o", bodyOut, "-D", headerOut, "-w", "%{http_code}"];
+  for (const [k, v] of headers) {
+    args.push("-H");
+    args.push(`${k}: ${v}`);
+  }
+  try {
+    if (body.length > 0) {
+      writeFileBytes(bodyIn, body);
+      args.push("--data-binary");
+      args.push("@" + bodyIn);
+    }
+    args.push(`https://${host}:${port}${path}`);
+    const res = spawnSync("curl", args);
+    if (res.status !== 0) {
+      throw new Error(`HTTPS request to ${host}:${port}${path} failed (curl exit ${res.status}): ${res.stderr.trim()}`);
+    }
+    const status = parseInt(res.stdout.trim()) ?? 0;
+    if (status <= 0) {
+      throw new Error(`HTTPS request to ${host}:${port}${path} failed: invalid HTTP status`);
+    }
+    const headerText = readFileSync(headerOut);
+    const bodyBytes = readFileBytes(bodyOut);
+    const st = parseStatusLine(lastStatusLine(headerText));
+    let ctype = "application/octet-stream";
+    const ct = findHeaderValue(headerText, "content-type");
+    if (ct.length > 0) {
+      ctype = ct;
+    }
+    return new HttpBytesResponse(status, st[1], ctype, bodyBytes);
+  } finally {
+    for (const f of tmpFiles) {
+      if (existsSync(f)) {
+        removeSync(f);
+      }
+    }
+  }
+}
+
+export function httpsRequest(
+  host: string,
+  port: int,
+  method: string,
+  path: string,
+  body: string,
+  headers: Map<string, string> = new Map<string, string>(),
+): HttpResponse {
+  const enc = new TextEncoder();
+  const dec = new TextDecoder();
+  const raw = httpsRequestBytes(host, port, method, path, enc.encode(body), headers);
+  return new HttpResponse(raw.status, raw.statusText, raw.contentType, dec.decode(raw.body));
+}
+
+export function httpsGet(
+  host: string,
+  port: int,
+  path: string,
+  headers: Map<string, string> = new Map<string, string>(),
+): HttpResponse {
+  return httpsRequest(host, port, "GET", path, "", headers);
+}
+
+export function httpsGetBytes(
+  host: string,
+  port: int,
+  path: string,
+  headers: Map<string, string> = new Map<string, string>(),
+): HttpBytesResponse {
+  return httpsRequestBytes(host, port, "GET", path, [], headers);
+}
+
+export function httpsPost(
+  host: string,
+  port: int,
+  path: string,
+  body: string,
+  headers: Map<string, string> = new Map<string, string>(),
+): HttpResponse {
+  return httpsRequest(host, port, "POST", path, body, headers);
 }
 
 export function parseQuery(rawPath: string): Map<string, string> {

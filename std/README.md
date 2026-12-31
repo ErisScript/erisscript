@@ -36,7 +36,7 @@ The compiler locates this directory in the following order:
 | `std:ui` | Decoupled zero-VDOM reactive `Signal` and fluent JSX `UiNode` tree builders |
 | `std:wasm` | Sandboxed `.wasm` loader with fuel/memory limits and string marshaling |
 | `std:net` | Cross-platform TCP and UDP sockets (POSIX + Win32) |
-| `std:http` | Lightweight HTTP/1.1 client and server built on `std:net` |
+| `std:http` | Lightweight HTTP/1.1 client and server built on `std:net`, plus an HTTPS client |
 | `std:sqlite` | Direct `c:sqlite3.h` SQLite database wrapper (`--link sqlite3`) |
 
 ## Modules
@@ -182,7 +182,9 @@ Backed by POSIX sockets on Linux/macOS/Android and Winsock2 on Windows (`selfhos
 - `HttpRequest`, `HttpResponse` (`text`, `json`, `notFound`)
 - `parseHttpRequest(raw)`, `formatHttpResponse(res)`
 - `HttpServer` (`bind`, `localPort`, `serveOnce`, `serve`, `close`)
-- `httpRequest(host, port, method, path, body)`, `httpGet(host, port, path)`
+- `httpRequest(host, port, method, path, body)`, `httpGet(host, port, path)`, `httpPost(host, port, path, body)`
+- `HttpBytesResponse`, `httpRequestBytes`, `httpGetBytes`, `httpPostBytes` — binary bodies and extra headers over plain HTTP (`std:net`)
+- `httpsRequest(host, port, method, path, body, headers?)`, `httpsGet`, `httpsPost`, `httpsRequestBytes`, `httpsGetBytes` — HTTPS client; TLS is delegated to the system `curl` executable; `headers` is a `Map<string, string>` of `Name: Value` entries
 
 ### `std:sqlite` — SQLite Bindings (`--link sqlite3`)
 

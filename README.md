@@ -216,7 +216,7 @@ eris build                # 引数なしで eris.toml を参照してビルド
 
 <!-- CONTRIBUTORS:START -->
 <p>
-  <a href="https://misskey.systems/@last2014"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/contributors/last2014-ja-dark.svg" /><img src="docs/images/contributors/last2014-ja-light.svg" width="380" alt="Last2014 (@last2014@misskey.systems) — .gitignore (*.wasm) 追加・ライセンス表記改善" /></picture></a>
+  <a href="https://about.last2014.com"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/contributors/last2014-ja-dark.svg" /><img src="docs/images/contributors/last2014-ja-light.svg" width="380" alt="Last2014 (@last2014) — 機能追加・改善・バグ修正" /></picture></a>
   <a href="https://github.com/sofia-gros"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/contributors/gh-sofia-gros-ja-dark.svg" /><img src="docs/images/contributors/gh-sofia-gros-ja-light.svg" width="380" alt="sofia-gros (@sofia-gros) — ErisScript 開発者・メンテナー" /></picture></a>
 </p>
 <!-- CONTRIBUTORS:END -->

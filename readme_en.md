@@ -216,7 +216,7 @@ In particular, the `fib` number does not mean "function calls are many times fas
 
 <!-- CONTRIBUTORS:START -->
 <p>
-  <a href="https://misskey.systems/@last2014"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/contributors/last2014-en-dark.svg" /><img src="docs/images/contributors/last2014-en-light.svg" width="380" alt="Last2014 (@last2014@misskey.systems) — Added *.wasm to .gitignore &amp; improved license" /></picture></a>
+  <a href="https://about.last2014.com"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/contributors/last2014-en-dark.svg" /><img src="docs/images/contributors/last2014-en-light.svg" width="380" alt="Last2014 (@last2014) — Add Feat &amp; Enhance &amp; Bug Fix" /></picture></a>
   <a href="https://github.com/sofia-gros"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/contributors/gh-sofia-gros-en-dark.svg" /><img src="docs/images/contributors/gh-sofia-gros-en-light.svg" width="380" alt="sofia-gros (@sofia-gros) — Creator &amp; Maintainer" /></picture></a>
 </p>
 <!-- CONTRIBUTORS:END -->
