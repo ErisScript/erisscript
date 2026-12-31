@@ -51,7 +51,7 @@ ErisScript はそのための言語です。
 | メモリ | 参照カウント＋適応的循環参照回収 |
 | 並列 | `async` / `await` を複数コアで実行 |
 | C 互換 | C ヘッダを直接 `import`。生ポインタと C 呼び出しは `unsafe {}` 内のみ |
-| 出力 | ネイティブバイナリ / WebAssembly（`--target wasm32`） |
+| 出力 | ネイティブバイナリ / WebAssembly（`--target wasm32` / `--target wasm32-wasip2` WIT Component） |
 
 標準ライブラリ: `std:fs` `std:path` `std:io` `std:os` `std:process` `std:time` `std:json` `std:test` `std:c` `std:encoding` `std:regex` `std:channel` `std:bytes` `std:crypto` `std:sync` `std:ui` `std:dom` `std:wasm` `std:net` `std:http` `std:sqlite`  
 詳細は [std/README_ja.md](std/README_ja.md)。
@@ -149,11 +149,12 @@ JSX（仮想 DOM なし・チェーンメソッドへ直接展開）:
 | `eris run [<file.ers>] [args...]` | ビルドして実行（一時バイナリは自動削除） |
 | `eris fmt [--write] <files...>` | コード整形 |
 | `eris lsp` | LSP 3.17 サーバー（stdio） |
+| `eris wit <path> [--world <name>] [-o <out.ers>] [--check]` | WIT の検証と ErisScript バインディング生成 |
 | `eris search [query]` | 公式パッケージレジストリを検索 |
 | `eris install ...` | 依存関係の取得 / レジストリからインストール |
 | `eris update [@latest \| vX.Y.Z]` | コンパイラ本体の更新 |
 
-主なフラグ: `--release` / `--debug` / `-O0`〜`-O3` / `--target <triple>` / `--link <lib>` / `-L` / `-I`
+主なフラグ: `--release` / `--debug` / `-O0`〜`-O3` / `--target <triple>` / `--wit <path>` / `--world <name>` / `--zed-api-version <ver>` / `--link <lib>` / `-L` / `-I`
 
 詳細は [docs/build-and-packages_ja.md](docs/build-and-packages_ja.md) を参照。
 

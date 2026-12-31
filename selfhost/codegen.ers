@@ -91,6 +91,8 @@ export class CompileOptions {
   optLevel: int = 0;
   targetTriple: string = "";
   cpu: string = "";
+  wasmImports: Map<string, string> = new Map<string, string>();
+  wasmExports: Map<string, string> = new Map<string, string>();
   constructor(checked: bool, optLevel: int, targetTriple: string) {
     this.checked = checked;
     this.optLevel = optLevel;
@@ -200,6 +202,31 @@ function nativeSymbol(merged: string): string? {
   if (mod === "encoding") {
     if (fname === "_encodeUtf8") { return "eris_std_encoding_encode"; }
     if (fname === "_decodeUtf8") { return "eris_std_encoding_decode"; }
+    return null;
+  }
+  if (mod === "wasm") {
+    if (fname === "cabiRetArea") { return "eris_cabi_ret_area"; }
+    if (fname === "cabiAlloc") { return "eris_cabi_alloc"; }
+    if (fname === "cabiFree") { return "eris_cabi_free"; }
+    if (fname === "cabiLoadU8") { return "eris_cabi_load_u8"; }
+    if (fname === "cabiLoadU16") { return "eris_cabi_load_u16"; }
+    if (fname === "cabiLoadI32") { return "eris_cabi_load_i32"; }
+    if (fname === "cabiLoadI64") { return "eris_cabi_load_i64"; }
+    if (fname === "cabiLoadF32") { return "eris_cabi_load_f32"; }
+    if (fname === "cabiLoadF64") { return "eris_cabi_load_f64"; }
+    if (fname === "cabiStoreU8") { return "eris_cabi_store_u8"; }
+    if (fname === "cabiStoreU16") { return "eris_cabi_store_u16"; }
+    if (fname === "cabiStoreI32") { return "eris_cabi_store_i32"; }
+    if (fname === "cabiStoreI64") { return "eris_cabi_store_i64"; }
+    if (fname === "cabiStoreF32") { return "eris_cabi_store_f32"; }
+    if (fname === "cabiStoreF64") { return "eris_cabi_store_f64"; }
+    if (fname === "cabiReadString") { return "eris_cabi_str_read"; }
+    if (fname === "cabiStringByteLen") { return "eris_cabi_str_len"; }
+    if (fname === "cabiCopyString") { return "eris_cabi_str_copy"; }
+    if (fname === "cabiWriteString") { return "eris_cabi_str_write"; }
+    if (fname === "cabiReadBytes") { return "eris_cabi_bytes_read"; }
+    if (fname === "cabiBytesLen") { return "eris_cabi_bytes_len"; }
+    if (fname === "cabiCopyBytes") { return "eris_cabi_bytes_copy"; }
     return null;
   }
   return null;
@@ -375,6 +402,8 @@ class Codegen {
   sourceName: string;
   checked: bool;
   isWasmTarget: bool;
+  wasmImports: Map<string, string> = new Map<string, string>();
+  wasmExports: Map<string, string> = new Map<string, string>();
   encoder: TextEncoder = new TextEncoder();
 
   globals: Map<string, VarSlot> = new Map<string, VarSlot>();
@@ -428,6 +457,8 @@ class Codegen {
     this.sourceName = sourceName;
     this.checked = opts.checked;
     this.isWasmTarget = opts.targetTriple.startsWith("wasm");
+    this.wasmImports = opts.wasmImports;
+    this.wasmExports = opts.wasmExports;
     for (const b of mir.bodies) {
       if (b.isAsync) { this.hasAsync = true; break; }
     }
@@ -2405,14 +2436,35 @@ class Codegen {
     }
     let sym = name;
     let traceName = name;
+    let witImportSpec: string? = null;
+    let witExportName: string? = null;
+    const lastDollar = name.lastIndexOf("$");
+    const tailName = lastDollar >= 0 ? name.slice(lastDollar + 1) : name;
     if (decl.isNative) {
-      const ns = nativeSymbol(name);
-      if (ns === null) {
-        throw failCG(decl.span, `no native implementation bound to ${name}`);
+      let imp = this.wasmImports.get(name);
+      if (imp === null) {
+        imp = this.wasmImports.get(tailName);
       }
-      sym = ns;
+      if (imp !== null) {
+        sym = tailName;
+        witImportSpec = imp;
+      } else {
+        const ns = nativeSymbol(name);
+        if (ns === null) {
+          throw failCG(decl.span, `no native implementation bound to ${name}`);
+        }
+        sym = ns;
+      }
     } else if (name === "main") {
       sym = `__eris_user_main_${declIdx}`;
+    } else if (this.isWasmTarget && !decl.isMethod) {
+      let exp = this.wasmExports.get(name);
+      if (exp === null && !name.includes("$")) {
+        exp = this.wasmExports.get(tailName);
+      }
+      if (exp !== null) {
+        witExportName = exp;
+      }
     }
     let fty: ptr<void> = null;
     if (decl.isNative && name.startsWith("c$") && retTy.kind === TY.ValueStruct && this.valueTypeSize(retTy) <= 8) {
@@ -2427,9 +2479,22 @@ class Codegen {
     let fn = this.ll.getNamedFunction(sym);
     if (fn === null) {
       fn = this.ll.addFunction(sym, fty);
-      if (!decl.isNative && !name.startsWith("c$") && !(this.isWasmTarget && !decl.isMethod && !name.includes("$"))) {
+      if (!decl.isNative && !name.startsWith("c$") && witExportName === null && !(this.isWasmTarget && !decl.isMethod && !name.includes("$"))) {
         this.ll.setLinkage(fn, LINK_INTERNAL);
       }
+    }
+    if (witImportSpec !== null) {
+      const tabIdx = witImportSpec.indexOf("\t");
+      if (tabIdx >= 0) {
+        const impMod = witImportSpec.slice(0, tabIdx);
+        const impName = witImportSpec.slice(tabIdx + 1);
+        this.ll.addTargetDependentFnAttr(fn, "wasm-import-module", impMod);
+        this.ll.addTargetDependentFnAttr(fn, "wasm-import-name", impName);
+      }
+    }
+    if (witExportName !== null) {
+      this.ll.setLinkage(fn, LINK_EXTERNAL);
+      this.ll.addTargetDependentFnAttr(fn, "wasm-export-name", witExportName);
     }
     const info = new FnInfo(fn, fty, traceName, paramTys, paramNames, paramDefaults, retTy, decl.isNative);
     if (decl.params.length > 0 && decl.params[decl.params.length - 1].rest) {
@@ -7435,7 +7500,8 @@ export function compileToObject(mir: MirProgram, moduleName: string, outPath: st
       }
     }
     const t2 = now();
-    const eerr = ll.emitObject(outPath, opts.optLevel, opts.targetTriple, opts.cpu);
+    const emitTriple = opts.targetTriple === "wasm32-wasip2" ? "wasm32-unknown-unknown" : opts.targetTriple;
+    const eerr = ll.emitObject(outPath, opts.optLevel, emitTriple, opts.cpu);
     const t3 = now();
     if (eerr !== null) {
       throw new Error(`LLVM emit object failed: ${eerr}`);

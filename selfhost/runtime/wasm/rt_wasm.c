@@ -5,8 +5,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define WASM_IMPORT(name) __attribute__((import_module("env"), import_name(name)))
 #define WASM_EXPORT(name) __attribute__((export_name(name)))
+
+#ifndef ERIS_WASM_COMPONENT
+#define WASM_IMPORT(name) __attribute__((import_module("env"), import_name(name)))
 
 /* ---- Browser host imports ---- */
 WASM_IMPORT("eris_wasm_log")    extern void host_log(const uint8_t *ptr, int32_t len);
@@ -20,6 +22,22 @@ WASM_IMPORT("eris_dom_set_attr") extern void host_dom_set_attr(int32_t id, const
 WASM_IMPORT("eris_dom_append")   extern void host_dom_append(int32_t parent, int32_t child);
 WASM_IMPORT("eris_dom_mount")    extern void host_dom_mount(const uint8_t *sel, int32_t slen, int32_t root);
 WASM_IMPORT("eris_dom_clear")    extern void host_dom_clear(int32_t id);
+#else
+/* ---- Wasm Component / WASI P2 mode: zero "env" imports ---- */
+static inline void host_log(const uint8_t *ptr, int32_t len) { (void)ptr; (void)len; }
+static inline void host_err(const uint8_t *ptr, int32_t len) { (void)ptr; (void)len; }
+static inline void host_panic(const uint8_t *ptr, int32_t len) { (void)ptr; (void)len; __builtin_trap(); }
+static inline double host_now_ms(void) { return 0.0; }
+
+static inline int32_t host_dom_create(const uint8_t *tag, int32_t len) { (void)tag; (void)len; return 0; }
+static inline int32_t host_dom_text(const uint8_t *txt, int32_t len) { (void)txt; (void)len; return 0; }
+static inline void host_dom_set_attr(int32_t id, const uint8_t *k, int32_t kl, const uint8_t *v, int32_t vl) {
+    (void)id; (void)k; (void)kl; (void)v; (void)vl;
+}
+static inline void host_dom_append(int32_t parent, int32_t child) { (void)parent; (void)child; }
+static inline void host_dom_mount(const uint8_t *sel, int32_t slen, int32_t root) { (void)sel; (void)slen; (void)root; }
+static inline void host_dom_clear(int32_t id) { (void)id; }
+#endif
 
 /* ---- Freestanding memory primitives ---- */
 void *memcpy(void *dst, const void *src, size_t n) {
@@ -690,7 +708,30 @@ void eris_array_materialize(void *arr) {
     (void)arr;
 }
 
-extern void *eris_str_split(const uint8_t *s, int64_t slen, const uint8_t *sep, int64_t seplen);
+void *eris_str_split(const uint8_t *s, int64_t slen, const uint8_t *sep, int64_t seplen) {
+    void *arr = eris_array_new((int64_t)sizeof(void *), EK_STRING);
+    if (!s || slen < 0) slen = 0;
+    if (!sep || seplen <= 0) {
+        void *part = eris_str_new(s, slen);
+        eris_array_push(arr, &part);
+        return arr;
+    }
+    int64_t start = 0;
+    int64_t i = 0;
+    while (i + seplen <= slen) {
+        if (memcmp(s + i, sep, (size_t)seplen) == 0) {
+            void *part = eris_str_new(s + start, i - start);
+            eris_array_push(arr, &part);
+            i += seplen;
+            start = i;
+        } else {
+            i++;
+        }
+    }
+    void *tail = eris_str_new(s + start, slen - start);
+    eris_array_push(arr, &tail);
+    return arr;
+}
 void *eris_str_split_lazy(const uint8_t *s, int64_t slen, const uint8_t *sep, int64_t seplen) {
     return eris_str_split(s, slen, sep, seplen);
 }
@@ -1067,3 +1108,171 @@ void eris_wasm_dom_mount(const char *sel, int64_t slen, int32_t root) {
 void eris_wasm_dom_clear(int32_t id) {
     host_dom_clear(id);
 }
+
+/* ---- WebAssembly Component Model Canonical ABI support ---- */
+#ifndef EK_U8
+#define EK_U8 6
+#endif
+
+WASM_EXPORT("cabi_realloc")
+void *cabi_realloc(void *orig_ptr, size_t orig_size, size_t align, size_t new_size) {
+    if (new_size == 0) {
+        return (void *)(uintptr_t)(align > 0 ? align : 1U);
+    }
+    if (orig_ptr == NULL || orig_size == 0) {
+        return malloc(new_size);
+    }
+    void *np = malloc(new_size);
+    if (!np) {
+        __builtin_trap();
+    }
+    size_t copy_n = orig_size < new_size ? orig_size : new_size;
+    memcpy(np, orig_ptr, copy_n);
+    free(orig_ptr);
+    return np;
+}
+
+static uint8_t g_cabi_ret_area[1024] __attribute__((aligned(16)));
+
+int32_t eris_cabi_ret_area(void) {
+    return (int32_t)(uintptr_t)g_cabi_ret_area;
+}
+
+int32_t eris_cabi_alloc(int32_t size, int32_t align) {
+    if (size <= 0) {
+        return align > 0 ? align : 1;
+    }
+    return (int32_t)(uintptr_t)cabi_realloc(NULL, 0, align > 0 ? (size_t)align : 1U, (size_t)size);
+}
+
+void eris_cabi_free(int32_t ptr) {
+    if (ptr > 16) {
+        free((void *)(uintptr_t)ptr);
+    }
+}
+
+int32_t eris_cabi_load_u8(int32_t addr) {
+    uint8_t v = 0;
+    memcpy(&v, (const void *)(uintptr_t)addr, 1);
+    return (int32_t)v;
+}
+
+int32_t eris_cabi_load_u16(int32_t addr) {
+    uint16_t v = 0;
+    memcpy(&v, (const void *)(uintptr_t)addr, 2);
+    return (int32_t)v;
+}
+
+int32_t eris_cabi_load_i32(int32_t addr) {
+    int32_t v = 0;
+    memcpy(&v, (const void *)(uintptr_t)addr, 4);
+    return v;
+}
+
+int64_t eris_cabi_load_i64(int32_t addr) {
+    int64_t v = 0;
+    memcpy(&v, (const void *)(uintptr_t)addr, 8);
+    return v;
+}
+
+float eris_cabi_load_f32(int32_t addr) {
+    float v = 0.0f;
+    memcpy(&v, (const void *)(uintptr_t)addr, 4);
+    return v;
+}
+
+double eris_cabi_load_f64(int32_t addr) {
+    double v = 0.0;
+    memcpy(&v, (const void *)(uintptr_t)addr, 8);
+    return v;
+}
+
+void eris_cabi_store_u8(int32_t addr, int32_t v) {
+    uint8_t b = (uint8_t)v;
+    memcpy((void *)(uintptr_t)addr, &b, 1);
+}
+
+void eris_cabi_store_u16(int32_t addr, int32_t v) {
+    uint16_t b = (uint16_t)v;
+    memcpy((void *)(uintptr_t)addr, &b, 2);
+}
+
+void eris_cabi_store_i32(int32_t addr, int32_t v) {
+    memcpy((void *)(uintptr_t)addr, &v, 4);
+}
+
+void eris_cabi_store_i64(int32_t addr, int64_t v) {
+    memcpy((void *)(uintptr_t)addr, &v, 8);
+}
+
+void eris_cabi_store_f32(int32_t addr, float v) {
+    memcpy((void *)(uintptr_t)addr, &v, 4);
+}
+
+void eris_cabi_store_f64(int32_t addr, double v) {
+    memcpy((void *)(uintptr_t)addr, &v, 8);
+}
+
+void *eris_cabi_str_read(int32_t ptr, int32_t len) {
+    if (ptr == 0 || len <= 0) {
+        return eris_str_new(NULL, 0);
+    }
+    return eris_str_new((const uint8_t *)(uintptr_t)ptr, (int64_t)len);
+}
+
+int32_t eris_cabi_str_len(const void *s) {
+    if (!s) return 0;
+    int64_t l = rd_i64(s, STR_LEN);
+    return l > 0 ? (int32_t)l : 0;
+}
+
+int32_t eris_cabi_str_copy(const void *s) {
+    if (!s) return 1;
+    int64_t len = rd_i64(s, STR_LEN);
+    if (len <= 0) return 1;
+    void *buf = malloc((size_t)len);
+    if (!buf) __builtin_trap();
+    memcpy(buf, (const uint8_t *)s + STR_BYTES, (size_t)len);
+    return (int32_t)(uintptr_t)buf;
+}
+
+void eris_cabi_str_write(const void *s, int32_t ptr_addr, int32_t len_addr) {
+    int32_t len = eris_cabi_str_len(s);
+    int32_t ptr = eris_cabi_str_copy(s);
+    eris_cabi_store_i32(ptr_addr, ptr);
+    eris_cabi_store_i32(len_addr, len);
+}
+
+void *eris_cabi_bytes_read(int32_t ptr, int32_t len) {
+    void *arr = rt_alloc_obj(ARR_SIZE, TAG_ARRAY);
+    wr_i64(arr, ARR_ESIZE, 1);
+    wr_i64(arr, ARR_EKIND, EK_U8);
+    if (ptr != 0 && len > 0) {
+        uint8_t *buf = (uint8_t *)malloc((size_t)len);
+        if (!buf) __builtin_trap();
+        memcpy(buf, (const void *)(uintptr_t)ptr, (size_t)len);
+        wr_ptr(arr, ARR_DATA, buf);
+        wr_i64(arr, ARR_LEN, (int64_t)len);
+        wr_i64(arr, ARR_CAP, (int64_t)len);
+    }
+    return arr;
+}
+
+int32_t eris_cabi_bytes_len(const void *arr) {
+    if (!arr) return 0;
+    int64_t l = rd_i64(arr, ARR_LEN);
+    return l > 0 ? (int32_t)l : 0;
+}
+
+int32_t eris_cabi_bytes_copy(const void *arr) {
+    if (!arr) return 1;
+    int64_t len = rd_i64(arr, ARR_LEN);
+    if (len <= 0) return 1;
+    const void *data = rd_ptr(arr, ARR_DATA);
+    if (!data) return 1;
+    void *buf = malloc((size_t)len);
+    if (!buf) __builtin_trap();
+    memcpy(buf, data, (size_t)len);
+    return (int32_t)(uintptr_t)buf;
+}
+

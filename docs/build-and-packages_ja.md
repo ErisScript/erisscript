@@ -54,6 +54,22 @@ eris build --target x86_64-pc-windows-msvc app.ers -o app.obj   # COFF
 eris build --target aarch64-apple-darwin   app.ers -o app.o     # Mach-O
 eris build --target aarch64-unknown-linux-gnu app.ers -o app.o  # ELF
 eris build --target wasm32 app.ers --release -o app.wasm
+eris build --target wasm32-wasip2 app.ers --release -o app.wasm
+```
+
+### Wasm Component Model (WIT) / WASI Preview 2（`v1.4.0`）
+
+```bash
+# WIT ファイルまたはパッケージディレクトリの検証
+eris wit path/to/wit --world my-world --check
+
+# ErisScript バインディングと Canonical ABI ヘルパーの生成
+eris wit path/to/wit --world my-world -o src/wit_bindings.ers
+
+# Wasm Component のビルド（必要に応じて zed:api-version 等のカスタムセクションを埋め込み）
+eris build src/lib.ers --target wasm32-wasip2 --wit path/to/wit --world my-world --release -o dist/ext.wasm
+eris build src/lib.ers --target wasm32-wasip2 --wit path/to/wit --world extension --zed-api-version 0.7.0 --release -o extension.wasm
+eris build src/lib.ers --target wasm32-wasip2 --wasm-custom-section my:sec=deadbeef --release -o app.wasm
 ```
 
 ---
@@ -79,7 +95,10 @@ main = "src/main.ers"          # 省略時は lib.ers / src/lib.ers / main.ers /
 [build]
 out = "dist/app"
 release = true
-# target = "wasm32"
+# target = "wasm32"            # Wasm Component 出力時は "wasm32-wasip2"
+# wit = "wit"
+# world = "extension"
+# zed_api_version = "0.7.0"
 # cpu = "native"
 # opt_level = 3
 # link = ["wgpu_native"]
@@ -113,6 +132,7 @@ widget  = { version = "1.2.0", git = "https://example.com/widget.git", rev = "v1
 | `ERIS_NO_CACHE=1` | ビルドキャッシュを無効化 |
 | `ERIS_C_INCLUDE` | `c:` ヘッダインポート時の追加インクルードパス |
 | `ERIS_RUNTIME` | リンクするランタイムライブラリを明示指定 |
+| `ERIS_WASM_COMPONENT_RUNTIME` | `--target wasm32-wasip2` 用の `liberis_rt_wasm_component.a` を明示指定 |
 | `ERIS_TIMINGS=1` | コンパイル各フェーズの時間を表示 |
 | `ERIS_VERIFY_IR=1` | LLVM IR 検証を有効化 |
 | `ERIS_LANG=ja` | 診断メッセージの言語 |

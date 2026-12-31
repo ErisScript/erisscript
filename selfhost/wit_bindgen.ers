@@ -1,0 +1,854 @@
+// selfhost/wit_bindgen.ers — Canonical ABI layout/flattening calculator,
+// deterministic Wasm import/export symbol maps, and ErisScript bindings generator.
+
+import {
+  WTY,
+  WitType,
+  WitFunc,
+  WitTypeDef,
+  WitInterface,
+  WitWorld,
+  WitPackage,
+  resolveTypeRef,
+} from "./wit_parser.ers";
+
+export const MAX_FLAT_PARAMS: int = 16;
+export const MAX_FLAT_RESULTS: int = 1;
+
+export function alignUpAbi(val: int, align: int): int {
+  if (align <= 1) { return val; }
+  const rem = val % align;
+  if (rem === 0) { return val; }
+  return val + (align - rem);
+}
+
+export function kebabToSnake(s: string): string {
+  return s.replaceAll("-", "_");
+}
+
+export function kebabToCamel(s: string): string {
+  const parts = s.split("-");
+  let out = "";
+  for (let i = 0; i < parts.length; i++) {
+    const p = parts[i];
+    if (p.length === 0) { continue; }
+    if (out.length === 0) {
+      out += p;
+    } else {
+      out += p.slice(0, 1).toUpperCase() + p.slice(1);
+    }
+  }
+  return out;
+}
+
+export function kebabToPascal(s: string): string {
+  const parts = s.split("-");
+  let out = "";
+  for (let i = 0; i < parts.length; i++) {
+    const p = parts[i];
+    if (p.length === 0) { continue; }
+    out += p.slice(0, 1).toUpperCase() + p.slice(1);
+  }
+  return out;
+}
+
+export function escapeErisIdent(name: string): string {
+  if (name === "type" || name === "function" || name === "class" || name === "interface" ||
+      name === "enum" || name === "const" || name === "let" || name === "var" ||
+      name === "return" || name === "if" || name === "else" || name === "for" ||
+      name === "while" || name === "switch" || name === "case" || name === "default" ||
+      name === "new" || name === "this" || name === "super" || name === "export" ||
+      name === "import" || name === "from" || name === "null" || name === "true" ||
+      name === "false" || name === "void" || name === "try" || name === "catch" ||
+      name === "throw" || name === "break" || name === "continue" || name === "in" ||
+      name === "of" || name === "as" || name === "is" || name === "async" ||
+      name === "await" || name === "string" || name === "number" || name === "boolean" ||
+      name === "bool" || name === "int" || name === "float" || name === "char" ||
+      name === "static" || name === "extends" || name === "implements" ||
+      name === "constructor" || name === "delete" || name === "typeof" || name === "declare" ||
+      name === "namespace" || name === "package" || name === "module" || name === "object") {
+    return `${name}_`;
+  }
+  return name;
+}
+
+export function safeFieldName(kebab: string): string {
+  return escapeErisIdent(kebabToCamel(kebab));
+}
+
+export function safeVarName(kebab: string): string {
+  return escapeErisIdent(kebabToCamel(kebab));
+}
+
+export class AbiLayout {
+  size: int = 0;
+  align: int = 1;
+
+  constructor(size: int, align: int) {
+    this.size = size;
+    this.align = align;
+  }
+}
+
+export function discrimSizeAlign(caseCount: int): AbiLayout {
+  if (caseCount <= 256) { return new AbiLayout(1, 1); }
+  if (caseCount <= 65536) { return new AbiLayout(2, 2); }
+  return new AbiLayout(4, 4);
+}
+
+export function flagsSizeAlign(flagCount: int): AbiLayout {
+  if (flagCount <= 8) { return new AbiLayout(1, 1); }
+  if (flagCount <= 16) { return new AbiLayout(2, 2); }
+  const words = (flagCount + 31) / 32;
+  return new AbiLayout(words * 4, 4);
+}
+
+function abiSizeAlignDepth(
+  ty: WitType,
+  pkg: WitPackage,
+  scopeIface: WitInterface?,
+  scopeWorld: WitWorld?,
+  depth: int,
+): AbiLayout {
+  if (depth > 24) { return new AbiLayout(4, 4); }
+  const k = ty.kind;
+  if (k === WTY.Bool || k === WTY.U8 || k === WTY.S8) { return new AbiLayout(1, 1); }
+  if (k === WTY.U16 || k === WTY.S16) { return new AbiLayout(2, 2); }
+  if (k === WTY.U32 || k === WTY.S32 || k === WTY.F32 || k === WTY.Char || k === WTY.Own || k === WTY.Borrow) {
+    return new AbiLayout(4, 4);
+  }
+  if (k === WTY.U64 || k === WTY.S64 || k === WTY.F64) { return new AbiLayout(8, 8); }
+  if (k === WTY.String || k === WTY.List) { return new AbiLayout(8, 4); }
+  if (k === WTY.Tuple) {
+    let off = 0;
+    let maxA = 1;
+    for (let i = 0; i < ty.elems.length; i++) {
+      const el = abiSizeAlignDepth(ty.elems[i], pkg, scopeIface, scopeWorld, depth + 1);
+      if (el.align > maxA) { maxA = el.align; }
+      off = alignUpAbi(off, el.align) + el.size;
+    }
+    return new AbiLayout(alignUpAbi(off, maxA), maxA);
+  }
+  if (k === WTY.Option) {
+    const innerRaw = ty.inner;
+    let pSize = 0;
+    let pAlign = 1;
+    if (innerRaw !== null) {
+      const il = abiSizeAlignDepth(innerRaw, pkg, scopeIface, scopeWorld, depth + 1);
+      pSize = il.size;
+      pAlign = il.align;
+    }
+    const maxA = pAlign > 1 ? pAlign : 1;
+    return new AbiLayout(alignUpAbi(alignUpAbi(1, pAlign) + pSize, maxA), maxA);
+  }
+  if (k === WTY.Result) {
+    let maxSize = 0;
+    let maxAlign = 1;
+    const okRaw = ty.okTy;
+    if (okRaw !== null) {
+      const ol = abiSizeAlignDepth(okRaw, pkg, scopeIface, scopeWorld, depth + 1);
+      if (ol.size > maxSize) { maxSize = ol.size; }
+      if (ol.align > maxAlign) { maxAlign = ol.align; }
+    }
+    const errRaw = ty.errTy;
+    if (errRaw !== null) {
+      const el = abiSizeAlignDepth(errRaw, pkg, scopeIface, scopeWorld, depth + 1);
+      if (el.size > maxSize) { maxSize = el.size; }
+      if (el.align > maxAlign) { maxAlign = el.align; }
+    }
+    const total = alignUpAbi(alignUpAbi(1, maxAlign) + maxSize, maxAlign);
+    return new AbiLayout(total, maxAlign);
+  }
+  if (k === WTY.Named) {
+    const res = resolveTypeRef(pkg, scopeIface, scopeWorld, ty.name);
+    if (res === null) {
+      return new AbiLayout(4, 4);
+    }
+    const td = res.def;
+    if (td.kind === "alias") {
+      const at = td.aliasTy;
+      if (at !== null) {
+        return abiSizeAlignDepth(at, pkg, res.ownerIface, res.ownerWorld, depth + 1);
+      }
+      return new AbiLayout(4, 4);
+    }
+    if (td.kind === "resource") {
+      return new AbiLayout(4, 4);
+    }
+    if (td.kind === "enum") {
+      return discrimSizeAlign(td.cases.length);
+    }
+    if (td.kind === "flags") {
+      return flagsSizeAlign(td.flagNames.length);
+    }
+    if (td.kind === "record") {
+      let off = 0;
+      let maxA = 1;
+      for (let i = 0; i < td.fields.length; i++) {
+        const fl = abiSizeAlignDepth(td.fields[i].ty, pkg, res.ownerIface, res.ownerWorld, depth + 1);
+        if (fl.align > maxA) { maxA = fl.align; }
+        off = alignUpAbi(off, fl.align) + fl.size;
+      }
+      return new AbiLayout(alignUpAbi(off, maxA), maxA);
+    }
+    if (td.kind === "variant") {
+      const dl = discrimSizeAlign(td.cases.length);
+      let maxAlign = dl.align;
+      let maxPayload = 0;
+      for (let i = 0; i < td.cases.length; i++) {
+        const pRaw = td.cases[i].payload;
+        if (pRaw !== null) {
+          const pl = abiSizeAlignDepth(pRaw, pkg, res.ownerIface, res.ownerWorld, depth + 1);
+          if (pl.size > maxPayload) { maxPayload = pl.size; }
+          if (pl.align > maxAlign) { maxAlign = pl.align; }
+        }
+      }
+      const total = alignUpAbi(alignUpAbi(dl.size, maxAlign) + maxPayload, maxAlign);
+      return new AbiLayout(total, maxAlign);
+    }
+  }
+  return new AbiLayout(4, 4);
+}
+
+export function abiSizeAlign(
+  ty: WitType,
+  pkg: WitPackage,
+  scopeIface: WitInterface?,
+  scopeWorld: WitWorld?,
+): AbiLayout {
+  return abiSizeAlignDepth(ty, pkg, scopeIface, scopeWorld, 0);
+}
+
+function joinFlatType(a: string, b: string): string {
+  if (a === b) { return a; }
+  if ((a === "i32" && b === "f32") || (a === "f32" && b === "i32")) { return "i32"; }
+  return "i64";
+}
+
+function joinFlatLists(acc: string[], next: string[]): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < acc.length; i++) {
+    out.push(acc[i]);
+  }
+  for (let i = 0; i < next.length; i++) {
+    if (i < out.length) {
+      out[i] = joinFlatType(out[i], next[i]);
+    } else {
+      out.push(next[i]);
+    }
+  }
+  return out;
+}
+
+function flattenTypeDepth(
+  ty: WitType,
+  pkg: WitPackage,
+  scopeIface: WitInterface?,
+  scopeWorld: WitWorld?,
+  depth: int,
+): string[] {
+  if (depth > 24) { return ["i32"]; }
+  const k = ty.kind;
+  if (k === WTY.Bool || k === WTY.U8 || k === WTY.S8 || k === WTY.U16 || k === WTY.S16 ||
+      k === WTY.U32 || k === WTY.S32 || k === WTY.Char || k === WTY.Own || k === WTY.Borrow) {
+    return ["i32"];
+  }
+  if (k === WTY.U64 || k === WTY.S64) { return ["i64"]; }
+  if (k === WTY.F32) { return ["f32"]; }
+  if (k === WTY.F64) { return ["f64"]; }
+  if (k === WTY.String || k === WTY.List) { return ["i32", "i32"]; }
+  if (k === WTY.Tuple) {
+    const out: string[] = [];
+    for (let i = 0; i < ty.elems.length; i++) {
+      const fl = flattenTypeDepth(ty.elems[i], pkg, scopeIface, scopeWorld, depth + 1);
+      for (let j = 0; j < fl.length; j++) { out.push(fl[j]); }
+    }
+    return out;
+  }
+  if (k === WTY.Option) {
+    const out: string[] = ["i32"];
+    const innerRaw = ty.inner;
+    if (innerRaw !== null) {
+      const fl = flattenTypeDepth(innerRaw, pkg, scopeIface, scopeWorld, depth + 1);
+      for (let j = 0; j < fl.length; j++) { out.push(fl[j]); }
+    }
+    return out;
+  }
+  if (k === WTY.Result) {
+    let payload: string[] = [];
+    const okRaw = ty.okTy;
+    if (okRaw !== null) {
+      payload = joinFlatLists(payload, flattenTypeDepth(okRaw, pkg, scopeIface, scopeWorld, depth + 1));
+    }
+    const errRaw = ty.errTy;
+    if (errRaw !== null) {
+      payload = joinFlatLists(payload, flattenTypeDepth(errRaw, pkg, scopeIface, scopeWorld, depth + 1));
+    }
+    const out: string[] = ["i32"];
+    for (let j = 0; j < payload.length; j++) { out.push(payload[j]); }
+    return out;
+  }
+  if (k === WTY.Named) {
+    const res = resolveTypeRef(pkg, scopeIface, scopeWorld, ty.name);
+    if (res === null) { return ["i32"]; }
+    const td = res.def;
+    if (td.kind === "alias") {
+      const at = td.aliasTy;
+      if (at !== null) {
+        return flattenTypeDepth(at, pkg, res.ownerIface, res.ownerWorld, depth + 1);
+      }
+      return ["i32"];
+    }
+    if (td.kind === "resource" || td.kind === "enum") {
+      return ["i32"];
+    }
+    if (td.kind === "flags") {
+      const out: string[] = [];
+      const words = td.flagNames.length <= 0 ? 1 : (td.flagNames.length + 31) / 32;
+      for (let i = 0; i < words; i++) { out.push("i32"); }
+      return out;
+    }
+    if (td.kind === "record") {
+      const out: string[] = [];
+      for (let i = 0; i < td.fields.length; i++) {
+        const fl = flattenTypeDepth(td.fields[i].ty, pkg, res.ownerIface, res.ownerWorld, depth + 1);
+        for (let j = 0; j < fl.length; j++) { out.push(fl[j]); }
+      }
+      return out;
+    }
+    if (td.kind === "variant") {
+      let payload: string[] = [];
+      for (let i = 0; i < td.cases.length; i++) {
+        const pRaw = td.cases[i].payload;
+        if (pRaw !== null) {
+          payload = joinFlatLists(payload, flattenTypeDepth(pRaw, pkg, res.ownerIface, res.ownerWorld, depth + 1));
+        }
+      }
+      const out: string[] = ["i32"];
+      for (let j = 0; j < payload.length; j++) { out.push(payload[j]); }
+      return out;
+    }
+  }
+  return ["i32"];
+}
+
+export function flattenType(
+  ty: WitType,
+  pkg: WitPackage,
+  scopeIface: WitInterface?,
+  scopeWorld: WitWorld?,
+): string[] {
+  return flattenTypeDepth(ty, pkg, scopeIface, scopeWorld, 0);
+}
+
+function typeUsesMemory(
+  ty: WitType,
+  pkg: WitPackage,
+  scopeIface: WitInterface?,
+  scopeWorld: WitWorld?,
+  depth: int,
+): bool {
+  if (depth > 24) { return false; }
+  const k = ty.kind;
+  if (k === WTY.String || k === WTY.List) { return true; }
+  if (k === WTY.Option) {
+    const innerRaw = ty.inner;
+    return innerRaw !== null ? typeUsesMemory(innerRaw, pkg, scopeIface, scopeWorld, depth + 1) : false;
+  }
+  if (k === WTY.Result) {
+    const okRaw = ty.okTy;
+    if (okRaw !== null && typeUsesMemory(okRaw, pkg, scopeIface, scopeWorld, depth + 1)) { return true; }
+    const errRaw = ty.errTy;
+    if (errRaw !== null && typeUsesMemory(errRaw, pkg, scopeIface, scopeWorld, depth + 1)) { return true; }
+    return false;
+  }
+  if (k === WTY.Tuple) {
+    for (let i = 0; i < ty.elems.length; i++) {
+      if (typeUsesMemory(ty.elems[i], pkg, scopeIface, scopeWorld, depth + 1)) { return true; }
+    }
+    return false;
+  }
+  if (k === WTY.Named) {
+    const res = resolveTypeRef(pkg, scopeIface, scopeWorld, ty.name);
+    if (res === null) { return false; }
+    const td = res.def;
+    if (td.kind === "alias") {
+      const at = td.aliasTy;
+      return at !== null ? typeUsesMemory(at, pkg, res.ownerIface, res.ownerWorld, depth + 1) : false;
+    }
+    if (td.kind === "record") {
+      for (let i = 0; i < td.fields.length; i++) {
+        if (typeUsesMemory(td.fields[i].ty, pkg, res.ownerIface, res.ownerWorld, depth + 1)) { return true; }
+      }
+    }
+    if (td.kind === "variant") {
+      for (let i = 0; i < td.cases.length; i++) {
+        const pRaw = td.cases[i].payload;
+        if (pRaw !== null && typeUsesMemory(pRaw, pkg, res.ownerIface, res.ownerWorld, depth + 1)) { return true; }
+      }
+    }
+  }
+  return false;
+}
+
+function typeHasString(
+  ty: WitType,
+  pkg: WitPackage,
+  scopeIface: WitInterface?,
+  scopeWorld: WitWorld?,
+  depth: int,
+): bool {
+  if (depth > 24) { return false; }
+  const k = ty.kind;
+  if (k === WTY.String) { return true; }
+  if (k === WTY.List || k === WTY.Option) {
+    const innerRaw = ty.inner;
+    return innerRaw !== null ? typeHasString(innerRaw, pkg, scopeIface, scopeWorld, depth + 1) : false;
+  }
+  if (k === WTY.Result) {
+    const okRaw = ty.okTy;
+    if (okRaw !== null && typeHasString(okRaw, pkg, scopeIface, scopeWorld, depth + 1)) { return true; }
+    const errRaw = ty.errTy;
+    if (errRaw !== null && typeHasString(errRaw, pkg, scopeIface, scopeWorld, depth + 1)) { return true; }
+    return false;
+  }
+  if (k === WTY.Tuple) {
+    for (let i = 0; i < ty.elems.length; i++) {
+      if (typeHasString(ty.elems[i], pkg, scopeIface, scopeWorld, depth + 1)) { return true; }
+    }
+    return false;
+  }
+  if (k === WTY.Named) {
+    const res = resolveTypeRef(pkg, scopeIface, scopeWorld, ty.name);
+    if (res === null) { return false; }
+    const td = res.def;
+    if (td.kind === "alias") {
+      const at = td.aliasTy;
+      return at !== null ? typeHasString(at, pkg, res.ownerIface, res.ownerWorld, depth + 1) : false;
+    }
+    if (td.kind === "record") {
+      for (let i = 0; i < td.fields.length; i++) {
+        if (typeHasString(td.fields[i].ty, pkg, res.ownerIface, res.ownerWorld, depth + 1)) { return true; }
+      }
+    }
+    if (td.kind === "variant") {
+      for (let i = 0; i < td.cases.length; i++) {
+        const pRaw = td.cases[i].payload;
+        if (pRaw !== null && typeHasString(pRaw, pkg, res.ownerIface, res.ownerWorld, depth + 1)) { return true; }
+      }
+    }
+  }
+  return false;
+}
+
+export class CoreFuncSig {
+  params: string[] = [];
+  results: string[] = [];
+  spilledParams: bool = false;
+  retptr: bool = false;
+  requiresMemory: bool = false;
+  requiresRealloc: bool = false;
+  hasString: bool = false;
+  resultLayout: AbiLayout = new AbiLayout(0, 1);
+}
+
+export function computeCoreFuncSig(
+  fn: WitFunc,
+  isLiftExport: bool,
+  pkg: WitPackage,
+  scopeIface: WitInterface?,
+  scopeWorld: WitWorld?,
+): CoreFuncSig {
+  const sig = new CoreFuncSig();
+  const flatParams: string[] = [];
+  let paramMem = false;
+  let resultMem = false;
+  let hasStr = false;
+
+  if (fn.kind === "method") {
+    flatParams.push("i32"); // implicit self: borrow<R>
+  }
+  for (let i = 0; i < fn.params.length; i++) {
+    const pty = fn.params[i].ty;
+    if (typeUsesMemory(pty, pkg, scopeIface, scopeWorld, 0)) { paramMem = true; }
+    if (typeHasString(pty, pkg, scopeIface, scopeWorld, 0)) { hasStr = true; }
+    const fl = flattenType(pty, pkg, scopeIface, scopeWorld);
+    for (let j = 0; j < fl.length; j++) { flatParams.push(fl[j]); }
+  }
+  if (flatParams.length > MAX_FLAT_PARAMS) {
+    sig.spilledParams = true;
+    sig.params.push("i32");
+    paramMem = true;
+  } else {
+    for (let i = 0; i < flatParams.length; i++) {
+      sig.params.push(flatParams[i]);
+    }
+  }
+
+  const resRaw = fn.result;
+  if (resRaw !== null) {
+    if (typeUsesMemory(resRaw, pkg, scopeIface, scopeWorld, 0)) { resultMem = true; }
+    if (typeHasString(resRaw, pkg, scopeIface, scopeWorld, 0)) { hasStr = true; }
+    sig.resultLayout = abiSizeAlign(resRaw, pkg, scopeIface, scopeWorld);
+    const flatRes = flattenType(resRaw, pkg, scopeIface, scopeWorld);
+    if (flatRes.length > MAX_FLAT_RESULTS) {
+      sig.retptr = true;
+      if (isLiftExport) {
+        sig.results.push("i32");
+      } else {
+        sig.params.push("i32");
+      }
+      resultMem = true;
+    } else if (flatRes.length === 1) {
+      sig.results.push(flatRes[0]);
+    }
+  }
+
+  sig.hasString = hasStr;
+  sig.requiresMemory = paramMem || resultMem || sig.spilledParams || sig.retptr;
+  // For canon lift (export), realloc is needed if params use memory.
+  // For canon lower (import), realloc is needed if result uses memory.
+  if (isLiftExport) {
+    sig.requiresRealloc = paramMem;
+  } else {
+    sig.requiresRealloc = resultMem;
+  }
+  return sig;
+}
+
+export class WitSymbolMaps {
+  imports: Map<string, string> = new Map<string, string>();
+  exports: Map<string, string> = new Map<string, string>();
+}
+
+function registerResourceImportSymbols(
+  maps: WitSymbolMaps,
+  prefix: string,
+  coreMod: string,
+  td: WitTypeDef,
+): void {
+  const rSnake = kebabToSnake(td.name);
+  maps.imports.set(`${prefix}__drop_${rSnake}`, `${coreMod}\t[resource-drop]${td.name}`);
+  for (let i = 0; i < td.methods.length; i++) {
+    const mf = td.methods[i];
+    const mSnake = kebabToSnake(mf.name);
+    if (mf.kind === "method") {
+      maps.imports.set(`${prefix}__method_${rSnake}__${mSnake}`, `${coreMod}\t[method]${td.name}.${mf.name}`);
+    } else if (mf.kind === "static") {
+      maps.imports.set(`${prefix}__static_${rSnake}__${mSnake}`, `${coreMod}\t[static]${td.name}.${mf.name}`);
+    } else if (mf.kind === "constructor") {
+      maps.imports.set(`${prefix}__ctor_${rSnake}`, `${coreMod}\t[constructor]${td.name}`);
+    }
+  }
+}
+
+export function buildWitSymbolMaps(pkg: WitPackage, world: WitWorld): WitSymbolMaps {
+  const maps = new WitSymbolMaps();
+
+  // World-level resources (imported by default in Component Model world).
+  for (let i = 0; i < world.typeDefs.length; i++) {
+    const td = world.typeDefs[i];
+    if (td.kind === "resource") {
+      registerResourceImportSymbols(maps, "wit_imp_root", "$root", td);
+    }
+  }
+
+  for (let i = 0; i < world.items.length; i++) {
+    const it = world.items[i];
+    if (!it.isExport && it.kind === "func") {
+      const fSnake = kebabToSnake(it.name);
+      maps.imports.set(`wit_imp_root__${fSnake}`, `$root\t${it.name}`);
+    } else if (it.isExport && it.kind === "func") {
+      const fSnake = kebabToSnake(it.name);
+      const fCamel = kebabToCamel(it.name);
+      maps.exports.set(fSnake, it.name);
+      maps.exports.set(fCamel, it.name);
+      maps.exports.set(`wit_exp_${fSnake}`, it.name);
+      maps.exports.set(`cabi_post_${fSnake}`, `cabi_post_${it.name}`);
+      maps.exports.set(`cabi_post_${fCamel}`, `cabi_post_${it.name}`);
+    } else if (!it.isExport && it.kind === "interface") {
+      const ifaceRaw = pkg.findInterface(it.name);
+      if (ifaceRaw !== null) {
+        const fullMod = it.ifacePath.includes(":") ? it.ifacePath : pkg.ifaceFullName(ifaceRaw.name);
+        const iPrefix = `wit_imp_${kebabToSnake(ifaceRaw.name)}`;
+        for (let j = 0; j < ifaceRaw.typeDefs.length; j++) {
+          if (ifaceRaw.typeDefs[j].kind === "resource") {
+            registerResourceImportSymbols(maps, iPrefix, fullMod, ifaceRaw.typeDefs[j]);
+          }
+        }
+        for (let j = 0; j < ifaceRaw.funcs.length; j++) {
+          const fn = ifaceRaw.funcs[j];
+          maps.imports.set(`${iPrefix}__${kebabToSnake(fn.name)}`, `${fullMod}\t${fn.name}`);
+        }
+      }
+    } else if (it.isExport && it.kind === "interface") {
+      const ifaceRaw = pkg.findInterface(it.name);
+      if (ifaceRaw !== null) {
+        const fullMod = it.ifacePath.includes(":") ? it.ifacePath : pkg.ifaceFullName(ifaceRaw.name);
+        const iSnake = kebabToSnake(ifaceRaw.name);
+        for (let j = 0; j < ifaceRaw.funcs.length; j++) {
+          const fn = ifaceRaw.funcs[j];
+          const fSnake = kebabToSnake(fn.name);
+          maps.exports.set(`wit_exp_${iSnake}__${fSnake}`, `${fullMod}#${fn.name}`);
+          maps.exports.set(`cabi_post_${iSnake}__${fSnake}`, `cabi_post_${fullMod}#${fn.name}`);
+        }
+      }
+    }
+  }
+
+  return maps;
+}
+
+// ---- ErisScript bindings code generator ----
+
+function coreValToErisTy(v: string): string {
+  if (v === "i32") { return "int32"; }
+  if (v === "i64") { return "int64"; }
+  if (v === "f32") { return "float32"; }
+  if (v === "f64") { return "float64"; }
+  return "int32";
+}
+
+function witTypeToErisComment(ty: WitType): string {
+  const k = ty.kind;
+  if (k === WTY.Bool) { return "bool"; }
+  if (k === WTY.U8) { return "u8"; }
+  if (k === WTY.U16) { return "u16"; }
+  if (k === WTY.U32) { return "u32"; }
+  if (k === WTY.U64) { return "u64"; }
+  if (k === WTY.S8) { return "s8"; }
+  if (k === WTY.S16) { return "s16"; }
+  if (k === WTY.S32) { return "s32"; }
+  if (k === WTY.S64) { return "s64"; }
+  if (k === WTY.F32) { return "f32"; }
+  if (k === WTY.F64) { return "f64"; }
+  if (k === WTY.Char) { return "char"; }
+  if (k === WTY.String) { return "string"; }
+  if (k === WTY.List) {
+    const inner = ty.inner;
+    return inner !== null ? `list<${witTypeToErisComment(inner)}>` : "list<?>";
+  }
+  if (k === WTY.Option) {
+    const inner = ty.inner;
+    return inner !== null ? `option<${witTypeToErisComment(inner)}>` : "option<?>";
+  }
+  if (k === WTY.Result) {
+    const ok = ty.okTy;
+    const err = ty.errTy;
+    const okS = ok !== null ? witTypeToErisComment(ok) : "_";
+    const errS = err !== null ? witTypeToErisComment(err) : "_";
+    return `result<${okS}, ${errS}>`;
+  }
+  if (k === WTY.Tuple) {
+    const parts: string[] = [];
+    for (let i = 0; i < ty.elems.length; i++) {
+      parts.push(witTypeToErisComment(ty.elems[i]));
+    }
+    return `tuple<${parts.join(", ")}>`;
+  }
+  if (k === WTY.Own) {
+    const inner = ty.inner;
+    return inner !== null ? `own<${witTypeToErisComment(inner)}>` : "own<?>";
+  }
+  if (k === WTY.Borrow) {
+    const inner = ty.inner;
+    return inner !== null ? `borrow<${witTypeToErisComment(inner)}>` : "borrow<?>";
+  }
+  return ty.name;
+}
+
+function emitCoreDeclare(symName: string, sig: CoreFuncSig, comment: string): string {
+  const params: string[] = [];
+  for (let i = 0; i < sig.params.length; i++) {
+    if (sig.retptr && i === sig.params.length - 1) {
+      params.push(`retptr: int32`);
+    } else {
+      params.push(`a${i}: ${coreValToErisTy(sig.params[i])}`);
+    }
+  }
+  const retTy = sig.results.length === 1 ? coreValToErisTy(sig.results[0]) : "void";
+  return `// ${comment}\nexport declare function ${symName}(${params.join(", ")}): ${retTy};\n`;
+}
+
+function emitTypeDefs(defs: WitTypeDef[], scopeTag: string): string {
+  let out = "";
+  for (let i = 0; i < defs.length; i++) {
+    const td = defs[i];
+    const cls = kebabToPascal(td.name);
+    if (td.kind === "enum") {
+      out += `export class ${scopeTag}${cls} {\n`;
+      for (let j = 0; j < td.cases.length; j++) {
+        out += `  static ${escapeErisIdent(kebabToCamel(td.cases[j].name))}: int32 = ${j};\n`;
+      }
+      out += `}\n\n`;
+    } else if (td.kind === "flags") {
+      out += `export class ${scopeTag}${cls} {\n`;
+      for (let j = 0; j < td.flagNames.length; j++) {
+        out += `  static ${escapeErisIdent(kebabToCamel(td.flagNames[j]))}: int32 = ${1 << j};\n`;
+      }
+      out += `}\n\n`;
+    } else if (td.kind === "record") {
+      out += `// WIT record ${td.name}\nexport class ${scopeTag}${cls} {\n`;
+      for (let j = 0; j < td.fields.length; j++) {
+        const f = td.fields[j];
+        out += `  // ${f.name}: ${witTypeToErisComment(f.ty)}\n`;
+      }
+      out += `  addr: int32 = 0;\n  constructor(addr: int32) { this.addr = addr; }\n}\n\n`;
+    } else if (td.kind === "variant") {
+      out += `// WIT variant ${td.name}\nexport class ${scopeTag}${cls} {\n`;
+      for (let j = 0; j < td.cases.length; j++) {
+        const c = td.cases[j];
+        const cp = c.payload;
+        const pNote = cp !== null ? ` (${witTypeToErisComment(cp)})` : "";
+        out += `  static TAG_${kebabToSnake(c.name).toUpperCase()}: int32 = ${j}; // ${c.name}${pNote}\n`;
+      }
+      out += `  tag: int32 = 0;\n  constructor(tag: int32) { this.tag = tag; }\n}\n\n`;
+    } else if (td.kind === "resource") {
+      out += `// WIT resource ${td.name}\nexport class ${scopeTag}${cls} {\n`;
+      out += `  handle: int32 = 0;\n  constructor(handle: int32) { this.handle = handle; }\n}\n\n`;
+    }
+  }
+  return out;
+}
+
+export function generateWitBindings(pkg: WitPackage, world: WitWorld): string {
+  let out = "";
+  out += `// Auto-generated by \`eris wit\` from package ${pkg.fullPkgName()}, world ${world.name}\n`;
+  out += `// Compile with: eris build <entry.ers> --target wasm32-wasip2 --wit <wit-path> --world ${world.name}\n\n`;
+  out += `import {\n`;
+  out += `  cabiRetArea, cabiAlloc, cabiFree,\n`;
+  out += `  cabiLoadU8, cabiLoadU16, cabiLoadI32, cabiLoadI64, cabiLoadF32, cabiLoadF64,\n`;
+  out += `  cabiStoreU8, cabiStoreU16, cabiStoreI32, cabiStoreI64, cabiStoreF32, cabiStoreF64,\n`;
+  out += `  cabiReadString, cabiStringByteLen, cabiCopyString, cabiWriteString,\n`;
+  out += `  cabiReadBytes, cabiBytesLen, cabiCopyBytes,\n`;
+  out += `} from "std:wasm";\n\n`;
+
+  out += `// ---- Canonical ABI string/option/result helpers ----\n`;
+  out += `export function witOff(addr: int32, off: int32): int32 {\n`;
+  out += `  return addr + off;\n`;
+  out += `}\n\n`;
+  out += `export function witWriteResultOkString(retptr: int32, val: string): int32 {\n`;
+  out += `  const off4: int32 = 4;\n`;
+  out += `  const off8: int32 = 8;\n`;
+  out += `  cabiStoreU8(retptr, 0);\n`;
+  out += `  cabiWriteString(val, retptr + off4, retptr + off8);\n`;
+  out += `  return retptr;\n`;
+  out += `}\n\n`;
+  out += `export function witWriteResultErrString(retptr: int32, msg: string): int32 {\n`;
+  out += `  const off4: int32 = 4;\n`;
+  out += `  const off8: int32 = 8;\n`;
+  out += `  cabiStoreU8(retptr, 1);\n`;
+  out += `  cabiWriteString(msg, retptr + off4, retptr + off8);\n`;
+  out += `  return retptr;\n`;
+  out += `}\n\n`;
+  out += `export function witWriteResultOkNone(retptr: int32): int32 {\n`;
+  out += `  const off4: int32 = 4;\n`;
+  out += `  cabiStoreU8(retptr, 0);\n`;
+  out += `  cabiStoreU8(retptr + off4, 0);\n`;
+  out += `  return retptr;\n`;
+  out += `}\n\n`;
+  out += `export function witWriteResultOkUnit(retptr: int32): int32 {\n`;
+  out += `  cabiStoreU8(retptr, 0);\n`;
+  out += `  return retptr;\n`;
+  out += `}\n\n`;
+  out += `export function witWriteNone(retptr: int32): int32 {\n`;
+  out += `  cabiStoreU8(retptr, 0);\n`;
+  out += `  return retptr;\n`;
+  out += `}\n\n`;
+
+  // World-level types
+  if (world.typeDefs.length > 0) {
+    out += `// ---- World Types (${world.name}) ----\n`;
+    out += emitTypeDefs(world.typeDefs, "");
+  }
+
+  // Imported interfaces
+  for (let i = 0; i < world.items.length; i++) {
+    const it = world.items[i];
+    if (!it.isExport && it.kind === "interface") {
+      const ifaceRaw = pkg.findInterface(it.name);
+      if (ifaceRaw === null) { continue; }
+      const fullMod = it.ifacePath.includes(":") ? it.ifacePath : pkg.ifaceFullName(ifaceRaw.name);
+      const iSnake = kebabToSnake(ifaceRaw.name);
+      const iPascal = kebabToPascal(ifaceRaw.name);
+      out += `// ---- Imported Interface: ${fullMod} ----\n`;
+      if (ifaceRaw.typeDefs.length > 0) {
+        out += emitTypeDefs(ifaceRaw.typeDefs, iPascal);
+      }
+      for (let j = 0; j < ifaceRaw.typeDefs.length; j++) {
+        const td = ifaceRaw.typeDefs[j];
+        if (td.kind === "resource") {
+          const rSnake = kebabToSnake(td.name);
+          out += `export declare function wit_imp_${iSnake}__drop_${rSnake}(handle: int32): void;\n`;
+          for (let m = 0; m < td.methods.length; m++) {
+            const mf = td.methods[m];
+            const ms = computeCoreFuncSig(mf, false, pkg, ifaceRaw, world);
+            const mSnake = kebabToSnake(mf.name);
+            let sym = `wit_imp_${iSnake}__method_${rSnake}__${mSnake}`;
+            if (mf.kind === "static") { sym = `wit_imp_${iSnake}__static_${rSnake}__${mSnake}`; }
+            if (mf.kind === "constructor") { sym = `wit_imp_${iSnake}__ctor_${rSnake}`; }
+            out += emitCoreDeclare(sym, ms, `${fullMod} [${mf.kind}]${td.name}.${mf.name}`);
+          }
+        }
+      }
+      for (let j = 0; j < ifaceRaw.funcs.length; j++) {
+        const fn = ifaceRaw.funcs[j];
+        const fs = computeCoreFuncSig(fn, false, pkg, ifaceRaw, world);
+        const fSnake = kebabToSnake(fn.name);
+        out += emitCoreDeclare(`wit_imp_${iSnake}__${fSnake}`, fs, `${fullMod}.${fn.name}`);
+      }
+      out += `\n`;
+    }
+  }
+
+  // World-level resource imports
+  out += `// ---- World Imported Resources ----\n`;
+  for (let i = 0; i < world.typeDefs.length; i++) {
+    const td = world.typeDefs[i];
+    if (td.kind === "resource") {
+      const rSnake = kebabToSnake(td.name);
+      out += `export declare function wit_imp_root__drop_${rSnake}(handle: int32): void;\n`;
+      for (let m = 0; m < td.methods.length; m++) {
+        const mf = td.methods[m];
+        const ms = computeCoreFuncSig(mf, false, pkg, null, world);
+        const mSnake = kebabToSnake(mf.name);
+        let sym = `wit_imp_root__method_${rSnake}__${mSnake}`;
+        if (mf.kind === "static") { sym = `wit_imp_root__static_${rSnake}__${mSnake}`; }
+        if (mf.kind === "constructor") { sym = `wit_imp_root__ctor_${rSnake}`; }
+        out += emitCoreDeclare(sym, ms, `$root [${mf.kind}]${td.name}.${mf.name}`);
+      }
+    }
+  }
+  out += `\n`;
+
+  // World-level function imports
+  out += `// ---- World Imported Functions ----\n`;
+  for (let i = 0; i < world.items.length; i++) {
+    const it = world.items[i];
+    const fnImp = it.func;
+    if (!it.isExport && it.kind === "func" && fnImp !== null) {
+      const fs = computeCoreFuncSig(fnImp, false, pkg, null, world);
+      out += emitCoreDeclare(`wit_imp_root__${kebabToSnake(it.name)}`, fs, `$root.${it.name}`);
+    }
+  }
+  out += `\n`;
+
+  // World-level export signatures (documentation comments for implementers)
+  out += `// ---- World Export Signatures (implement in your entry .ers) ----\n`;
+  for (let i = 0; i < world.items.length; i++) {
+    const it = world.items[i];
+    const fnExp = it.func;
+    if (it.isExport && it.kind === "func" && fnExp !== null) {
+      const fs = computeCoreFuncSig(fnExp, true, pkg, null, world);
+      const pList: string[] = [];
+      for (let p = 0; p < fs.params.length; p++) {
+        pList.push(`a${p}: ${coreValToErisTy(fs.params[p])}`);
+      }
+      const rTy = fs.results.length === 1 ? coreValToErisTy(fs.results[0]) : "void";
+      const retInfo = fs.retptr ? ` (retArea: ${fs.resultLayout.size}B, align ${fs.resultLayout.align})` : "";
+      out += `// export function ${kebabToSnake(it.name)}(${pList.join(", ")}): ${rTy}; // WIT: ${it.name}${retInfo}\n`;
+    }
+  }
+
+  return out;
+}

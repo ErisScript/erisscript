@@ -4404,7 +4404,9 @@ export class Checker {
       this.checkCDeclaration(func);
       return;
     }
-    if (!name.name.startsWith("std$")) {
+    const lastDollar = name.name.lastIndexOf("$");
+    const tailName = lastDollar >= 0 ? name.name.slice(lastDollar + 1) : name.name;
+    if (!name.name.startsWith("std$") && !tailName.startsWith("wit_imp_")) {
       this.error(
         func.span,
         "`declare function` is reserved for the standard library's internal native bindings and cannot be used in user code",

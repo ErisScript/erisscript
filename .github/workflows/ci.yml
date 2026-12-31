@@ -33,6 +33,7 @@ jobs:
           ERIS_RUNTIME: ${{ github.workspace }}/selfhost/runtime/build/liberis_rt_self.a
           ERIS_STD_DIR: ${{ github.workspace }}/std
           ERIS_WASM_RUNTIME: ${{ github.workspace }}/selfhost/runtime/wasm/build/liberis_rt_wasm.a
+          ERIS_WASM_COMPONENT_RUNTIME: ${{ github.workspace }}/selfhost/runtime/wasm/build/liberis_rt_wasm_component.a
           ERIS_C_INCLUDE: ${{ github.workspace }}/selfhost:/usr/lib/llvm-18/include:/usr/include
         run: |
           set -x
@@ -48,10 +49,12 @@ jobs:
           ERIS_RUNTIME: ${{ github.workspace }}/selfhost/runtime/build/liberis_rt_self.a
           ERIS_STD_DIR: ${{ github.workspace }}/std
           ERIS_WASM_RUNTIME: ${{ github.workspace }}/selfhost/runtime/wasm/build/liberis_rt_wasm.a
+          ERIS_WASM_COMPONENT_RUNTIME: ${{ github.workspace }}/selfhost/runtime/wasm/build/liberis_rt_wasm_component.a
           ERIS_C_INCLUDE: ${{ github.workspace }}/selfhost:/usr/lib/llvm-18/include:/usr/include
         run: |
           bash scripts/verify_v120.sh
           bash tests/run_tests.sh --cases-only
+          bash scripts/verify_wit_component.sh
 
   windows-x64:
     runs-on: windows-latest

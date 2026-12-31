@@ -7,7 +7,7 @@
 //   eris cache <status|prune|clear>
 //   eris --version
 
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, removeSync, statSync, writeFileSync } from "std:fs";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileBytes, readFileSync, removeSync, statSync, writeFileBytes, writeFileSync } from "std:fs";
 import { writeStdout, writeStderr } from "std:io";
 import { platform, tmpDir } from "std:os";
 import { basename, canonicalize, dirname, join, normalize } from "std:path";
@@ -24,13 +24,17 @@ import { setExtraIncludeDirs } from "./cheader.ers";
 import { ERIS_VERSION, erisHome, detectInstallRoot, projectEntry, projectOutput, loadProjectManifest, collectDependencyBuildFlags, cmdPkg, cmdCache, cmdInstall, cmdSearch, cmdUpdate } from "./pkg.ers";
 import { cmdFmt } from "./fmt.ers";
 import { cmdLsp } from "./lsp.ers";
+import { parseWitPath, selectWorld } from "./wit_parser.ers";
+import { buildWitSymbolMaps, generateWitBindings } from "./wit_bindgen.ers";
+import { appendCoreCustomSection, decodeHexBytes, encodeComponentWithWit, encodeStandaloneComponent, encodeZedApiVersion } from "./wasm_component.ers";
 
 function usage(): void {
   writeStderr("usage:\n");
   writeStderr("  eris check [--lang <en|ja>] [--no-config] [<file.ers>]\n");
-  writeStderr("  eris build [<file.ers>] [-o <out>] [--release|--debug] [-O0..-O3] [--target <triple>] [--cpu <name>] [--emit-ir] [--dump-mir] [--timings] [--link <lib>] [-L <dir>] [-I <dir>] [--no-config]\n");
+  writeStderr("  eris build [<file.ers>] [-o <out>] [--release|--debug] [-O0..-O3] [--target <triple>] [--cpu <name>] [--wit <path>] [--world <name>] [--zed-api-version <ver>] [--wasm-custom-section <name=hex>] [--emit-ir] [--dump-mir] [--timings] [--link <lib>] [-L <dir>] [-I <dir>] [--no-config]\n");
   writeStderr("  eris run [<file.ers>] [--release|--debug] [--cpu <name>] [--link <lib>] [-L <dir>] [-I <dir>] [--no-config] [--] [args...]\n");
   writeStderr("  eris test [<file-or-dir>] [--filter <substr>] [--release] [--no-config]\n");
+  writeStderr("  eris wit <path> [--world <name>] [-o <out.ers>] [--check]\n");
   writeStderr("  eris install [-r [eris.toml]] [<pkg>[@ver] | <git-url> [--name <pkg>] [--rev <rev>]]\n");
   writeStderr("  eris search [<query>]\n");
   writeStderr("  eris update [@latest | vX.Y.Z | --check | --force | --dir <path>]\n");
@@ -78,6 +82,9 @@ function normalizeTarget(raw: string): string {
   if (raw === "wasm32" || raw === "wasm") {
     return "wasm32-unknown-unknown";
   }
+  if (raw === "wasm32-wasip2" || raw === "wasip2" || raw === "wasm32-wasi" || raw === "wasm32-component" || raw === "component") {
+    return "wasm32-wasip2";
+  }
   if (raw === "wasm64") {
     return "wasm64-unknown-unknown";
   }
@@ -86,6 +93,10 @@ function normalizeTarget(raw: string): string {
 
 function isWasmTarget(triple: string): bool {
   return triple.startsWith("wasm");
+}
+
+function isWasmComponentTarget(triple: string): bool {
+  return triple === "wasm32-wasip2";
 }
 
 function isHostTarget(triple: string): bool {
@@ -105,7 +116,7 @@ function isHostTarget(triple: string): bool {
   return false;
 }
 
-function buildCacheKey(inputPath: string, release: bool, optLevel: int, targetTriple: string, cpu: string, includeDirs: string[]): string {
+function buildCacheKey(inputPath: string, release: bool, optLevel: int, targetTriple: string, cpu: string, includeDirs: string[], witSig: string): string {
   const incRaw = env("ERIS_C_INCLUDE");
   const inc = incRaw !== null ? incRaw : "";
   const extraInc = includeDirs.join(":");
@@ -120,7 +131,7 @@ function buildCacheKey(inputPath: string, release: bool, optLevel: int, targetTr
       binSig = `${st.size}:${st.mtimeMs}`;
     }
   } catch (e) {}
-  const raw = `${ERIS_VERSION}|${binSig}|${platform()}|${tgt}|${cpu}|${release ? "rel" : "dbg"}|O${optLevel}|${extraInc}|${inc}|${normInput}`;
+  const raw = `${ERIS_VERSION}|${binSig}|${platform()}|${tgt}|${cpu}|${release ? "rel" : "dbg"}|O${optLevel}|${extraInc}|${inc}|${witSig}|${normInput}`;
   return hashStrPair(raw);
 }
 
@@ -237,16 +248,48 @@ function findWasmRuntimeLib(): string {
   return repoRt;
 }
 
-function linkWasmBinary(objPath: string, wasmRtLib: string, outWasm: string, release: bool): bool {
+function findWasmComponentRuntimeLib(): string {
+  const envWasmCompRt = env("ERIS_WASM_COMPONENT_RUNTIME");
+  if (envWasmCompRt !== null && envWasmCompRt.length > 0 && existsSync(envWasmCompRt)) {
+    return envWasmCompRt;
+  }
+  const repoRt = "selfhost/runtime/wasm/build/liberis_rt_wasm_component.a";
+  if (existsSync(repoRt)) {
+    return repoRt;
+  }
+  const homeRt = join(erisHome(), "lib", "liberis_rt_wasm_component.a");
+  if (existsSync(homeRt)) {
+    return homeRt;
+  }
+  const root = detectInstallRoot();
+  if (root !== null) {
+    const relRt = join(root, "lib", "liberis_rt_wasm_component.a");
+    if (existsSync(relRt)) {
+      return relRt;
+    }
+  }
+  return repoRt;
+}
+
+function linkWasmBinary(objPath: string, wasmRtLib: string, outWasm: string, release: bool, isComponent: bool, exportDynamic: bool): bool {
   const isWin = platform() === "win32";
   const lldArgs: string[] = [
     "-flavor",
     "wasm",
     "--no-entry",
-    "--export-dynamic",
-    "--export=main",
-    "--allow-undefined",
   ];
+  if (exportDynamic) {
+    lldArgs.push("--export-dynamic");
+  } else {
+    lldArgs.push("--gc-sections");
+  }
+  if (isComponent) {
+    lldArgs.push("--export=cabi_realloc");
+    lldArgs.push("--export-memory");
+  } else {
+    lldArgs.push("--export=main");
+  }
+  lldArgs.push("--allow-undefined");
   if (release) {
     lldArgs.push("-O2");
   }
@@ -279,21 +322,21 @@ function linkWasmBinary(objPath: string, wasmRtLib: string, outWasm: string, rel
   try {
     const resWasmLd = spawnSync(isWin ? "wasm-ld.exe" : "wasm-ld", wasmLdArgs);
     if (resWasmLd.status === 0) {
-      tryRunWasmOpt(outWasm, release, isWin);
+      if (!isComponent) { tryRunWasmOpt(outWasm, release, isWin); }
       return true;
     }
   } catch (e) {}
   try {
     const resLld = spawnSync(lldName, lldArgs);
     if (resLld.status === 0) {
-      tryRunWasmOpt(outWasm, release, isWin);
+      if (!isComponent) { tryRunWasmOpt(outWasm, release, isWin); }
       return true;
     }
   } catch (e) {}
   try {
     const resLld18 = spawnSync(isWin ? "lld-18.exe" : "lld-18", lldArgs);
     if (resLld18.status === 0) {
-      tryRunWasmOpt(outWasm, release, isWin);
+      if (!isComponent) { tryRunWasmOpt(outWasm, release, isWin); }
       return true;
     }
     writeStderr(`wasm link failed:\n${resLld18.stdout}${resLld18.stderr}\n`);
@@ -520,6 +563,46 @@ function runCheck(inputPath: string): bool {
   return true;
 }
 
+function emitWasmComponentFromCore(
+  corePath: string,
+  outPath: string,
+  witPath: string,
+  worldName: string,
+  zedApiVersion: string,
+  customSections: string[],
+): bool {
+  try {
+    let coreBytes = readFileBytes(corePath);
+    if (zedApiVersion.length > 0) {
+      coreBytes = appendCoreCustomSection(coreBytes, "zed:api-version", encodeZedApiVersion(zedApiVersion));
+    }
+    for (let i = 0; i < customSections.length; i++) {
+      const entry = customSections[i];
+      const eq = entry.indexOf("=");
+      if (eq <= 0) {
+        writeStderr(`error: invalid --wasm-custom-section '${entry}' (expected name=hex)\n`);
+        return false;
+      }
+      const sName = entry.slice(0, eq);
+      const sHex = entry.slice(eq + 1);
+      coreBytes = appendCoreCustomSection(coreBytes, sName, decodeHexBytes(sHex));
+    }
+    let compBytes: uint8[] = [];
+    if (witPath.length > 0) {
+      const pkg = parseWitPath(witPath);
+      const world = selectWorld(pkg, worldName);
+      compBytes = encodeComponentWithWit(coreBytes, pkg, world);
+    } else {
+      compBytes = encodeStandaloneComponent(coreBytes);
+    }
+    writeFileBytes(outPath, compBytes);
+    return true;
+  } catch (e) {
+    writeStderr(`wasm component encoding failed: ${e.message}\n`);
+    return false;
+  }
+}
+
 function runBuild(
   inputPath: string,
   outPath: string,
@@ -535,21 +618,36 @@ function runBuild(
   includeDirs: string[],
   cSources: string[],
   cFlags: string[],
+  witPath: string,
+  worldName: string,
+  zedApiVersion: string,
+  customSections: string[],
 ): bool {
   setExtraIncludeDirs(includeDirs);
   const useCache = !emitIr && !doDumpMir && env("ERIS_NO_CACHE") !== "1";
   const isWasm = isWasmTarget(targetTriple);
+  const isComp = isWasmComponentTarget(targetTriple);
   const isForeignObj = targetTriple.length > 0 && !isWasm && !isHostTarget(targetTriple);
+  const witSig = `${witPath}|${worldName}|${zedApiVersion}|${customSections.join(",")}`;
   const tStart = now();
   const cDir = buildCacheDir();
-  const cKey = buildCacheKey(inputPath, release, optLevel, targetTriple, cpu, includeDirs);
+  const cKey = buildCacheKey(inputPath, release, optLevel, targetTriple, cpu, includeDirs, witSig);
   const cManifest = join(cDir, `${cKey}.manifest`);
   const cObj = join(cDir, `${cKey}.obj`);
   if (useCache && checkBuildCache(cManifest, cObj)) {
     const tCache = now();
     let okCached = false;
-    if (isWasm) {
-      okCached = linkWasmBinary(cObj, findWasmRuntimeLib(), outPath, release);
+    if (isComp) {
+      const coreTmp = join(tmpDir(), `eris-core-${pid()}.wasm`);
+      okCached = linkWasmBinary(cObj, findWasmComponentRuntimeLib(), coreTmp, release, true, witPath.length === 0);
+      if (okCached) {
+        okCached = emitWasmComponentFromCore(coreTmp, outPath, witPath, worldName, zedApiVersion, customSections);
+      }
+      try {
+        if (existsSync(coreTmp)) { removeSync(coreTmp); }
+      } catch (e) {}
+    } else if (isWasm) {
+      okCached = linkWasmBinary(cObj, findWasmRuntimeLib(), outPath, release, false, true);
     } else if (isForeignObj) {
       copyFileSync(cObj, outPath);
       okCached = true;
@@ -602,6 +700,18 @@ function runBuild(
 
   const opts = new CompileOptions(!release, optLevel, targetTriple);
   opts.cpu = cpu;
+  if (isComp && witPath.length > 0) {
+    try {
+      const pkg = parseWitPath(witPath);
+      const world = selectWorld(pkg, worldName);
+      const maps = buildWitSymbolMaps(pkg, world);
+      opts.wasmImports = maps.imports;
+      opts.wasmExports = maps.exports;
+    } catch (e) {
+      writeStderr(`WIT error: ${e.message}\n`);
+      return false;
+    }
+  }
   if (emitIr) {
     try {
       writeStdout(compileToIr(mir, inputPath, opts));
@@ -625,8 +735,17 @@ function runBuild(
     mkdirSync(outDir);
   }
   let ok = false;
-  if (isWasm) {
-    ok = linkWasmBinary(objPath, findWasmRuntimeLib(), outPath, release);
+  if (isComp) {
+    const coreTmp = join(tmpDir(), `eris-core-${pid()}.wasm`);
+    ok = linkWasmBinary(objPath, findWasmComponentRuntimeLib(), coreTmp, release, true, witPath.length === 0);
+    if (ok) {
+      ok = emitWasmComponentFromCore(coreTmp, outPath, witPath, worldName, zedApiVersion, customSections);
+    }
+    try {
+      if (existsSync(coreTmp)) { removeSync(coreTmp); }
+    } catch (e) {}
+  } else if (isWasm) {
+    ok = linkWasmBinary(objPath, findWasmRuntimeLib(), outPath, release, false, true);
   } else if (isForeignObj) {
     copyFileSync(objPath, outPath);
     ok = true;
@@ -656,6 +775,61 @@ function runBuild(
     writeStderr(`[eris build] load=${tLinkMods - tStart}ms check=${tCheck - tLinkMods}ms mir=${tMir - tCheck}ms codegen=${tCodegen - tMir}ms link=${tLink - tCodegen}ms total=${tLink - tStart}ms (O${optLevel})\n`);
   }
   return ok;
+}
+
+function cmdWit(sub: string[]): int {
+  let witPath = "";
+  let worldName = "";
+  let outFile = "";
+  let checkOnly = false;
+  for (let i = 0; i < sub.length; i++) {
+    const a = sub[i];
+    if (a === "--world" && i + 1 < sub.length) {
+      i++;
+      worldName = sub[i];
+    } else if (a.startsWith("--world=")) {
+      worldName = a.slice(8);
+    } else if ((a === "-o" || a === "--out") && i + 1 < sub.length) {
+      i++;
+      outFile = sub[i];
+    } else if (a.startsWith("--out=")) {
+      outFile = a.slice(6);
+    } else if (a === "--check") {
+      checkOnly = true;
+    } else if (witPath.length === 0) {
+      witPath = a;
+    } else {
+      writeStderr(`error: unexpected argument '${a}' to 'eris wit'\n`);
+      return 1;
+    }
+  }
+  if (witPath.length === 0) {
+    writeStderr("usage: eris wit <path> [--world <name>] [-o <out.ers>] [--check]\n");
+    return 1;
+  }
+  try {
+    const pkg = parseWitPath(witPath);
+    const world = selectWorld(pkg, worldName);
+    if (checkOnly) {
+      writeStdout(`OK package=${pkg.fullPkgName()} world=${world.name} interfaces=${pkg.interfaces.length} items=${world.items.length}\n`);
+      return 0;
+    }
+    const generated = generateWitBindings(pkg, world);
+    if (outFile.length > 0) {
+      const outDir = dirname(outFile);
+      if (outDir.length > 0 && outDir !== "." && !existsSync(outDir)) {
+        mkdirSync(outDir);
+      }
+      writeFileSync(outFile, generated);
+      writeStdout(`Generated ${outFile} (package=${pkg.fullPkgName()}, world=${world.name})\n`);
+    } else {
+      writeStdout(generated);
+    }
+    return 0;
+  } catch (e) {
+    writeStderr(`error: ${e.message}\n`);
+    return 1;
+  }
 }
 
 function isAbsPath(p: string): bool {
@@ -731,6 +905,10 @@ function main(): void {
   let cliEmitIr = false;
   let cliDumpMir = false;
   let cliTimings = false;
+  let cliWit = "";
+  let cliWorld = "";
+  let cliZedApiVersion = "";
+  const cliCustomSections: string[] = [];
   let noConfig = false;
   let versionFlag = false;
   const cliLinks: string[] = [];
@@ -772,6 +950,26 @@ function main(): void {
       cliCpu = args[i];
     } else if (a.startsWith("--cpu=")) {
       cliCpu = a.slice(6);
+    } else if (a === "--wit" && i + 1 < args.length) {
+      i++;
+      cliWit = args[i];
+    } else if (a.startsWith("--wit=")) {
+      cliWit = a.slice(6);
+    } else if (a === "--world" && i + 1 < args.length) {
+      i++;
+      cliWorld = args[i];
+    } else if (a.startsWith("--world=")) {
+      cliWorld = a.slice(8);
+    } else if (a === "--zed-api-version" && i + 1 < args.length) {
+      i++;
+      cliZedApiVersion = args[i];
+    } else if (a.startsWith("--zed-api-version=")) {
+      cliZedApiVersion = a.slice(18);
+    } else if (a === "--wasm-custom-section" && i + 1 < args.length) {
+      i++;
+      cliCustomSections.push(args[i]);
+    } else if (a.startsWith("--wasm-custom-section=")) {
+      cliCustomSections.push(a.slice(22));
     } else if (a === "--filter" && i + 1 < args.length) {
       i++;
       cliFilter = args[i];
@@ -889,6 +1087,18 @@ function main(): void {
     exit(cmdLsp());
     return;
   }
+  if (cmd === "wit") {
+    const sub: string[] = [];
+    for (let i = 1; i < rest.length; i++) {
+      sub.push(rest[i]);
+    }
+    if (cliWorld.length > 0) {
+      sub.push("--world");
+      sub.push(cliWorld);
+    }
+    exit(cmdWit(sub));
+    return;
+  }
 
   if (cmd === "test") {
     let target = "";
@@ -948,7 +1158,7 @@ function main(): void {
       for (let j = 0; j < cliIncDirs.length; j++) { pushUnique(includeDirs, cliIncDirs[j]); }
       const t0 = now();
       const binPath = withExeExt(join(tmpDir(), `eris-test-${pid()}-${i}`));
-      const built = runBuild(f, binPath, release, optLevel, "", cpu, false, false, false, linkLibs, linkDirs, includeDirs, cSources, cFlags);
+      const built = runBuild(f, binPath, release, optLevel, "", cpu, false, false, false, linkLibs, linkDirs, includeDirs, cSources, cFlags, "", "", "", []);
       let ok = false;
       if (built) {
         const rc = runSync(binPath, []);
@@ -1042,6 +1252,9 @@ function main(): void {
     let cfgEmitIr = false;
     let cfgDumpMir = false;
     let cfgTimings = false;
+    let cfgWit = "";
+    let cfgWorld = "";
+    let cfgZedApiVersion = "";
     const linkLibs: string[] = [];
     const linkDirs: string[] = [];
     const includeDirs: string[] = [];
@@ -1059,6 +1272,11 @@ function main(): void {
         if (b.out.length > 0) {
           cfgOut = resolveFromRoot(root, b.out);
         }
+        if (b.wit.length > 0) {
+          cfgWit = resolveFromRoot(root, b.wit);
+        }
+        cfgWorld = b.world;
+        cfgZedApiVersion = b.zedApiVersion;
         cfgEmitIr = b.emitIr;
         cfgDumpMir = b.dumpMir;
         cfgTimings = b.timings;
@@ -1101,6 +1319,9 @@ function main(): void {
 
     const release = hasCliRelease ? cliRelease : (hasCfgRelease ? cfgRelease : false);
     const targetTriple = cliTarget.length > 0 ? cliTarget : cfgTarget;
+    const witPath = cliWit.length > 0 ? cliWit : cfgWit;
+    const worldName = cliWorld.length > 0 ? cliWorld : cfgWorld;
+    const zedApiVersion = cliZedApiVersion.length > 0 ? cliZedApiVersion : cfgZedApiVersion;
     const cpuEnv = env("ERIS_CPU");
     const cpu = cliCpu.length > 0 ? cliCpu : ((cpuEnv !== null && cpuEnv.length > 0) ? cpuEnv : cfgCpu);
     const emitIr = cliEmitIr || cfgEmitIr;
@@ -1125,7 +1346,7 @@ function main(): void {
       outPath = isWasm ? `${stripErsExt(file)}.wasm` : withExeExt(stripErsExt(file));
     }
 
-    exit(runBuild(file, outPath, release, optLevel, targetTriple, cpu, emitIr, doDumpMir, showTimings, linkLibs, linkDirs, includeDirs, cSources, cFlags) ? 0 : 1);
+    exit(runBuild(file, outPath, release, optLevel, targetTriple, cpu, emitIr, doDumpMir, showTimings, linkLibs, linkDirs, includeDirs, cSources, cFlags, witPath, worldName, zedApiVersion, cliCustomSections) ? 0 : 1);
     return;
   }
 
@@ -1200,7 +1421,7 @@ function main(): void {
     const showTimings = cliTimings || env("ERIS_TIMINGS") === "1" || cfgTimings;
     const optLevel = optOverride >= 0 ? optOverride : (cfgOpt >= 0 ? cfgOpt : (release ? 3 : 0));
     const binPath = withExeExt(join(tmpDir(), `eris-run-${pid()}`));
-    if (!runBuild(file, binPath, release, optLevel, "", cpu, false, false, showTimings, linkLibs, linkDirs, includeDirs, cSources, cFlags)) {
+    if (!runBuild(file, binPath, release, optLevel, "", cpu, false, false, showTimings, linkLibs, linkDirs, includeDirs, cSources, cFlags, "", "", "", [])) {
       exit(1);
       return;
     }

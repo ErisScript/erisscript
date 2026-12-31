@@ -82,6 +82,9 @@ jobs:
             cp dist/lib/liberis_rt_wasm.a "$PKG/lib/"
             cp selfhost/runtime/wasm/eris_wasm.js "$PKG/lib/"
           fi
+          if [ -f "dist/lib/liberis_rt_wasm_component.a" ]; then
+            cp dist/lib/liberis_rt_wasm_component.a "$PKG/lib/"
+          fi
           cp -r std "$PKG/"
           cp selfhost/runtime/*.h "$PKG/include/runtime/" 2>/dev/null || true
           cp selfhost/runtime/*.ers "$PKG/selfhost/runtime/" 2>/dev/null || true
@@ -198,6 +201,8 @@ jobs:
           if ("${{ matrix.build_compiler }}" -eq "true") {
             clang --target=wasm32-unknown-unknown -nostdlib -O2 -Wall -fno-builtin -c selfhost\runtime\wasm\rt_wasm.c -o rt_wasm.o
             llvm-ar rcs dist\lib\liberis_rt_wasm.a rt_wasm.o
+            clang --target=wasm32-unknown-unknown -nostdlib -O2 -Wall -fno-builtin -DERIS_WASM_COMPONENT=1 -c selfhost\runtime\wasm\rt_wasm.c -o rt_wasm_comp.o
+            llvm-ar rcs dist\lib\liberis_rt_wasm_component.a rt_wasm_comp.o
           }
 
       - name: Download ErisScript bootstrap (v1.2.1)
@@ -238,6 +243,9 @@ jobs:
           if (Test-Path "dist\lib\liberis_rt_wasm.a") {
             Copy-Item "dist\lib\liberis_rt_wasm.a" "$pkg\lib\" -Force
             Copy-Item "selfhost\runtime\wasm\eris_wasm.js" "$pkg\lib\" -Force
+          }
+          if (Test-Path "dist\lib\liberis_rt_wasm_component.a") {
+            Copy-Item "dist\lib\liberis_rt_wasm_component.a" "$pkg\lib\" -Force
           }
           Copy-Item -Recurse std "$pkg\std"
           Copy-Item "selfhost\runtime\*.h" "$pkg\include\runtime\" -Force

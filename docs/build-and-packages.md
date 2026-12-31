@@ -54,6 +54,22 @@ eris build --target x86_64-pc-windows-msvc app.ers -o app.obj   # COFF
 eris build --target aarch64-apple-darwin   app.ers -o app.o     # Mach-O
 eris build --target aarch64-unknown-linux-gnu app.ers -o app.o  # ELF
 eris build --target wasm32 app.ers --release -o app.wasm
+eris build --target wasm32-wasip2 app.ers --release -o app.wasm
+```
+
+### Wasm Component Model (WIT) & WASI Preview 2 (`v1.4.0`)
+
+```bash
+# Parse and validate a WIT file or package directory
+eris wit path/to/wit --world my-world --check
+
+# Generate ErisScript bindings and Canonical ABI helpers
+eris wit path/to/wit --world my-world -o src/wit_bindings.ers
+
+# Build a Wasm Component (optionally embedding a custom section such as zed:api-version)
+eris build src/lib.ers --target wasm32-wasip2 --wit path/to/wit --world my-world --release -o dist/ext.wasm
+eris build src/lib.ers --target wasm32-wasip2 --wit path/to/wit --world extension --zed-api-version 0.7.0 --release -o extension.wasm
+eris build src/lib.ers --target wasm32-wasip2 --wasm-custom-section my:sec=deadbeef --release -o app.wasm
 ```
 
 ---
@@ -79,7 +95,10 @@ main = "src/main.ers"          # Defaults to searching lib.ers / src/lib.ers / m
 [build]
 out = "dist/app"
 release = true
-# target = "wasm32"
+# target = "wasm32"            # or "wasm32-wasip2" for Wasm Components
+# wit = "wit"
+# world = "extension"
+# zed_api_version = "0.7.0"
 # cpu = "native"
 # opt_level = 3
 # link = ["wgpu_native"]
@@ -113,6 +132,7 @@ A working demo is available in `examples/pkg-demo/`.
 | `ERIS_NO_CACHE=1` | Disable the build cache |
 | `ERIS_C_INCLUDE` | Extra include path when importing `c:` headers |
 | `ERIS_RUNTIME` | Explicitly specify the runtime library to link |
+| `ERIS_WASM_COMPONENT_RUNTIME` | Explicitly specify `liberis_rt_wasm_component.a` for `--target wasm32-wasip2` |
 | `ERIS_TIMINGS=1` | Print timing for each compilation phase |
 | `ERIS_VERIFY_IR=1` | Enable LLVM IR verification |
 | `ERIS_LANG=ja` | Language for diagnostic messages |

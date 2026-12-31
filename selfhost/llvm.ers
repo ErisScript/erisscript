@@ -58,6 +58,7 @@ import {
   LLVMGetEnumAttributeKindForName,
   LLVMCreateEnumAttribute,
   LLVMAddAttributeAtIndex,
+  LLVMAddTargetDependentFunctionAttr,
   LLVMBuildRetVoid,
   LLVMBuildRet,
   LLVMBuildBr,
@@ -450,6 +451,11 @@ export class Llvm {
         const attr = LLVMCreateEnumAttribute(this.ctx, kind, 0);
         LLVMAddAttributeAtIndex(fn, 0, attr); // LLVMAttributeReturnIndex = 0
       }
+    }
+  }
+  addTargetDependentFnAttr(fn: ptr<void>, attrName: string, attrVal: string): void {
+    unsafe {
+      LLVMAddTargetDependentFunctionAttr(fn, attrName, attrVal);
     }
   }
 

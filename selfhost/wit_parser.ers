@@ -1,0 +1,941 @@
+// selfhost/wit_parser.ers — Pure ErisScript WIT (WebAssembly Interface Types) parser.
+// Supports single .wit files and multi-file WIT package directories (e.g. Zed's since_v0.6.0/).
+
+import { readFileSync, existsSync, readdirSync, statSync } from "std:fs";
+import { join } from "std:path";
+
+export class WTY {
+  static Bool: int = 0;
+  static U8: int = 1;
+  static U16: int = 2;
+  static U32: int = 3;
+  static U64: int = 4;
+  static S8: int = 5;
+  static S16: int = 6;
+  static S32: int = 7;
+  static S64: int = 8;
+  static F32: int = 9;
+  static F64: int = 10;
+  static Char: int = 11;
+  static String: int = 12;
+  static List: int = 13;
+  static Option: int = 14;
+  static Result: int = 15;
+  static Tuple: int = 16;
+  static Own: int = 17;
+  static Borrow: int = 18;
+  static Named: int = 19;
+}
+
+export class WitType {
+  kind: int = 0;
+  name: string = "";
+  inner: WitType? = null;
+  okTy: WitType? = null;
+  errTy: WitType? = null;
+  elems: WitType[] = [];
+
+  constructor(kind: int) {
+    this.kind = kind;
+  }
+
+  static prim(kind: int): WitType {
+    return new WitType(kind);
+  }
+
+  static named(name: string): WitType {
+    const t = new WitType(WTY.Named);
+    t.name = name;
+    return t;
+  }
+
+  static wrap(kind: int, inner: WitType): WitType {
+    const t = new WitType(kind);
+    t.inner = inner;
+    return t;
+  }
+
+  static result(okTy: WitType?, errTy: WitType?): WitType {
+    const t = new WitType(WTY.Result);
+    t.okTy = okTy;
+    t.errTy = errTy;
+    return t;
+  }
+
+  static tuple(elems: WitType[]): WitType {
+    const t = new WitType(WTY.Tuple);
+    t.elems = elems;
+    return t;
+  }
+}
+
+export class WitField {
+  name: string = "";
+  ty: WitType;
+
+  constructor(name: string, ty: WitType) {
+    this.name = name;
+    this.ty = ty;
+  }
+}
+
+export class WitCase {
+  name: string = "";
+  payload: WitType? = null;
+
+  constructor(name: string, payload: WitType?) {
+    this.name = name;
+    this.payload = payload;
+  }
+}
+
+export class WitParam {
+  name: string = "";
+  ty: WitType;
+
+  constructor(name: string, ty: WitType) {
+    this.name = name;
+    this.ty = ty;
+  }
+}
+
+export class WitFunc {
+  name: string = "";
+  kind: string = "func"; // "func" | "method" | "static" | "constructor"
+  resourceName: string = "";
+  params: WitParam[] = [];
+  result: WitType? = null;
+
+  constructor(name: string, kind: string) {
+    this.name = name;
+    this.kind = kind;
+  }
+}
+
+export class WitTypeDef {
+  name: string = "";
+  kind: string = ""; // "record" | "enum" | "flags" | "variant" | "alias" | "resource"
+  fields: WitField[] = [];
+  cases: WitCase[] = [];
+  flagNames: string[] = [];
+  aliasTy: WitType? = null;
+  methods: WitFunc[] = [];
+
+  constructor(name: string, kind: string) {
+    this.name = name;
+    this.kind = kind;
+  }
+}
+
+export class WitUseItem {
+  name: string = "";
+  aliasName: string = "";
+
+  constructor(name: string, aliasName: string) {
+    this.name = name;
+    this.aliasName = aliasName;
+  }
+}
+
+export class WitUse {
+  ifaceName: string = "";
+  pkgPath: string = ""; // optional full ns:pkg/iface[@ver]
+  items: WitUseItem[] = [];
+
+  constructor(ifaceName: string, pkgPath: string) {
+    this.ifaceName = ifaceName;
+    this.pkgPath = pkgPath;
+  }
+}
+
+export class WitInterface {
+  name: string = "";
+  uses: WitUse[] = [];
+  typeDefs: WitTypeDef[] = [];
+  funcs: WitFunc[] = [];
+
+  constructor(name: string) {
+    this.name = name;
+  }
+}
+
+export class WitWorldItem {
+  isExport: bool = false;
+  kind: string = "interface"; // "interface" | "func"
+  name: string = "";
+  ifacePath: string = "";
+  func: WitFunc? = null;
+
+  constructor(isExport: bool, kind: string, name: string) {
+    this.isExport = isExport;
+    this.kind = kind;
+    this.name = name;
+  }
+}
+
+export class WitWorld {
+  name: string = "";
+  uses: WitUse[] = [];
+  typeDefs: WitTypeDef[] = [];
+  items: WitWorldItem[] = [];
+
+  constructor(name: string) {
+    this.name = name;
+  }
+}
+
+export class WitPackage {
+  namespace: string = "";
+  name: string = "";
+  version: string = "";
+  interfaces: WitInterface[] = [];
+  worlds: WitWorld[] = [];
+
+  fullPkgName(): string {
+    if (this.namespace.length === 0) {
+      return this.name;
+    }
+    if (this.version.length > 0) {
+      return `${this.namespace}:${this.name}@${this.version}`;
+    }
+    return `${this.namespace}:${this.name}`;
+  }
+
+  ifaceFullName(ifaceName: string): string {
+    if (ifaceName.includes(":")) {
+      return ifaceName;
+    }
+    if (this.namespace.length === 0) {
+      return ifaceName;
+    }
+    if (this.version.length > 0) {
+      return `${this.namespace}:${this.name}/${ifaceName}@${this.version}`;
+    }
+    return `${this.namespace}:${this.name}/${ifaceName}`;
+  }
+
+  findInterface(name: string): WitInterface? {
+    for (let i = 0; i < this.interfaces.length; i++) {
+      if (this.interfaces[i].name === name) {
+        return this.interfaces[i];
+      }
+    }
+    return null;
+  }
+
+  findWorld(name: string): WitWorld? {
+    for (let i = 0; i < this.worlds.length; i++) {
+      if (this.worlds[i].name === name) {
+        return this.worlds[i];
+      }
+    }
+    return null;
+  }
+}
+
+export class WitResolvedType {
+  def: WitTypeDef;
+  ownerIface: WitInterface?;
+  ownerWorld: WitWorld?;
+
+  constructor(def: WitTypeDef, ownerIface: WitInterface?, ownerWorld: WitWorld?) {
+    this.def = def;
+    this.ownerIface = ownerIface;
+    this.ownerWorld = ownerWorld;
+  }
+}
+
+export function selectWorld(pkg: WitPackage, worldName: string): WitWorld {
+  if (worldName.length > 0) {
+    const found = pkg.findWorld(worldName);
+    if (found === null) {
+      throw new Error(`WIT world '${worldName}' not found in package '${pkg.fullPkgName()}'`);
+    }
+    return found;
+  }
+  if (pkg.worlds.length === 0) {
+    throw new Error(`no WIT world found in package '${pkg.fullPkgName()}'`);
+  }
+  return pkg.worlds[0];
+}
+
+function findTypeInList(list: WitTypeDef[], name: string): WitTypeDef? {
+  for (let i = 0; i < list.length; i++) {
+    if (list[i].name === name) {
+      return list[i];
+    }
+  }
+  return null;
+}
+
+function resolveTypeRefDepth(
+  pkg: WitPackage,
+  scopeIface: WitInterface?,
+  scopeWorld: WitWorld?,
+  name: string,
+  depth: int,
+): WitResolvedType? {
+  if (depth > 16) {
+    return null;
+  }
+  if (scopeIface !== null) {
+    const localDef = findTypeInList(scopeIface.typeDefs, name);
+    if (localDef !== null) {
+      return new WitResolvedType(localDef, scopeIface, null);
+    }
+    for (let i = 0; i < scopeIface.uses.length; i++) {
+      const u = scopeIface.uses[i];
+      for (let j = 0; j < u.items.length; j++) {
+        const it = u.items[j];
+        if (it.aliasName === name) {
+          const targetIface = pkg.findInterface(u.ifaceName);
+          if (targetIface !== null) {
+            return resolveTypeRefDepth(pkg, targetIface, null, it.name, depth + 1);
+          }
+        }
+      }
+    }
+  }
+  if (scopeWorld !== null) {
+    const wDef = findTypeInList(scopeWorld.typeDefs, name);
+    if (wDef !== null) {
+      return new WitResolvedType(wDef, null, scopeWorld);
+    }
+    for (let i = 0; i < scopeWorld.uses.length; i++) {
+      const u = scopeWorld.uses[i];
+      for (let j = 0; j < u.items.length; j++) {
+        const it = u.items[j];
+        if (it.aliasName === name) {
+          const targetIface = pkg.findInterface(u.ifaceName);
+          if (targetIface !== null) {
+            return resolveTypeRefDepth(pkg, targetIface, null, it.name, depth + 1);
+          }
+        }
+      }
+    }
+  }
+  return null;
+}
+
+export function resolveTypeRef(
+  pkg: WitPackage,
+  scopeIface: WitInterface?,
+  scopeWorld: WitWorld?,
+  name: string,
+): WitResolvedType? {
+  return resolveTypeRefDepth(pkg, scopeIface, scopeWorld, name, 0);
+}
+
+// ---- Lexer ----
+
+class WitToken {
+  kind: string = ""; // "ident" | "num" | "sym" | "eof"
+  text: string = "";
+  line: int = 1;
+
+  constructor(kind: string, text: string, line: int) {
+    this.kind = kind;
+    this.text = text;
+    this.line = line;
+  }
+}
+
+function isIdentStart(ch: string): bool {
+  if (ch.length === 0) { return false; }
+  const c = ch.codePointAt(0) ?? -1;
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+}
+
+function isIdentChar(ch: string): bool {
+  if (ch.length === 0) { return false; }
+  const c = ch.codePointAt(0) ?? -1;
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 45 || c === 95;
+}
+
+function isDigitChar(ch: string): bool {
+  if (ch.length === 0) { return false; }
+  const c = ch.codePointAt(0) ?? -1;
+  return c >= 48 && c <= 57;
+}
+
+function tokenizeWit(src: string): WitToken[] {
+  const tokens: WitToken[] = [];
+  const n = src.length;
+  let i = 0;
+  let line = 1;
+
+  while (i < n) {
+    const ch = src.slice(i, i + 1);
+    if (ch === " " || ch === "\t" || ch === "\r") {
+      i++;
+      continue;
+    }
+    if (ch === "\n") {
+      line++;
+      i++;
+      continue;
+    }
+    if (ch === "/" && i + 1 < n) {
+      const next = src.slice(i + 1, i + 2);
+      if (next === "/") {
+        i += 2;
+        while (i < n && src.slice(i, i + 1) !== "\n") {
+          i++;
+        }
+        continue;
+      }
+      if (next === "*") {
+        i += 2;
+        let depth = 1;
+        while (i < n && depth > 0) {
+          const c0 = src.slice(i, i + 1);
+          const c1 = i + 1 < n ? src.slice(i + 1, i + 2) : "";
+          if (c0 === "\n") { line++; i++; continue; }
+          if (c0 === "/" && c1 === "*") { depth++; i += 2; continue; }
+          if (c0 === "*" && c1 === "/") { depth--; i += 2; continue; }
+          i++;
+        }
+        continue;
+      }
+    }
+    if (ch === "-" && i + 1 < n && src.slice(i + 1, i + 2) === ">") {
+      tokens.push(new WitToken("sym", "->", line));
+      i += 2;
+      continue;
+    }
+    if (ch === "%" && i + 1 < n && isIdentStart(src.slice(i + 1, i + 2))) {
+      i++;
+      const start = i;
+      while (i < n && isIdentChar(src.slice(i, i + 1))) {
+        i++;
+      }
+      tokens.push(new WitToken("ident", src.slice(start, i), line));
+      continue;
+    }
+    if (isIdentStart(ch)) {
+      const start = i;
+      while (i < n && isIdentChar(src.slice(i, i + 1))) {
+        i++;
+      }
+      tokens.push(new WitToken("ident", src.slice(start, i), line));
+      continue;
+    }
+    if (isDigitChar(ch)) {
+      const start = i;
+      while (i < n && isDigitChar(src.slice(i, i + 1))) {
+        i++;
+      }
+      tokens.push(new WitToken("num", src.slice(start, i), line));
+      continue;
+    }
+    if (ch === "_" && (i + 1 >= n || !isIdentChar(src.slice(i + 1, i + 2)))) {
+      tokens.push(new WitToken("sym", "_", line));
+      i++;
+      continue;
+    }
+    tokens.push(new WitToken("sym", ch, line));
+    i++;
+  }
+  tokens.push(new WitToken("eof", "", line));
+  return tokens;
+}
+
+// ---- Recursive descent parser ----
+
+class WitParser {
+  tokens: WitToken[] = [];
+  pos: int = 0;
+  fileName: string = "";
+
+  constructor(tokens: WitToken[], fileName: string) {
+    this.tokens = tokens;
+    this.fileName = fileName;
+  }
+
+  peek(): WitToken {
+    if (this.pos < this.tokens.length) {
+      return this.tokens[this.pos];
+    }
+    return new WitToken("eof", "", 0);
+  }
+
+  peekAt(offset: int): WitToken {
+    const idx = this.pos + offset;
+    if (idx >= 0 && idx < this.tokens.length) {
+      return this.tokens[idx];
+    }
+    return new WitToken("eof", "", 0);
+  }
+
+  next(): WitToken {
+    const tok = this.peek();
+    if (this.pos < this.tokens.length) {
+      this.pos++;
+    }
+    return tok;
+  }
+
+  expectSym(s: string): void {
+    const tok = this.next();
+    if (tok.kind !== "sym" || tok.text !== s) {
+      throw new Error(`${this.fileName}:${tok.line}: expected '${s}', got '${tok.text}'`);
+    }
+  }
+
+  expectIdent(): string {
+    const tok = this.next();
+    if (tok.kind !== "ident") {
+      throw new Error(`${this.fileName}:${tok.line}: expected identifier, got '${tok.text}'`);
+    }
+    return tok.text;
+  }
+
+  eatSym(s: string): bool {
+    const tok = this.peek();
+    if (tok.kind === "sym" && tok.text === s) {
+      this.pos++;
+      return true;
+    }
+    return false;
+  }
+
+  eatIdent(s: string): bool {
+    const tok = this.peek();
+    if (tok.kind === "ident" && tok.text === s) {
+      this.pos++;
+      return true;
+    }
+    return false;
+  }
+
+  parseVersion(): string {
+    let v = "";
+    while (this.peek().kind === "num" || (this.peek().kind === "sym" && (this.peek().text === "." || this.peek().text === "-" || this.peek().text === "+")) || this.peek().kind === "ident") {
+      const t = this.peek();
+      if (t.kind === "ident" && !v.includes("-") && !v.includes("+")) {
+        break;
+      }
+      v += t.text;
+      this.pos++;
+    }
+    return v;
+  }
+
+  parseType(): WitType {
+    const tok = this.peek();
+    if (tok.kind === "ident") {
+      const nm = tok.text;
+      this.pos++;
+      if (nm === "bool") { return WitType.prim(WTY.Bool); }
+      if (nm === "u8") { return WitType.prim(WTY.U8); }
+      if (nm === "u16") { return WitType.prim(WTY.U16); }
+      if (nm === "u32") { return WitType.prim(WTY.U32); }
+      if (nm === "u64") { return WitType.prim(WTY.U64); }
+      if (nm === "s8") { return WitType.prim(WTY.S8); }
+      if (nm === "s16") { return WitType.prim(WTY.S16); }
+      if (nm === "s32") { return WitType.prim(WTY.S32); }
+      if (nm === "s64") { return WitType.prim(WTY.S64); }
+      if (nm === "f32") { return WitType.prim(WTY.F32); }
+      if (nm === "f64") { return WitType.prim(WTY.F64); }
+      if (nm === "char") { return WitType.prim(WTY.Char); }
+      if (nm === "string") { return WitType.prim(WTY.String); }
+      if (nm === "list") {
+        this.expectSym("<");
+        const inner = this.parseType();
+        this.expectSym(">");
+        return WitType.wrap(WTY.List, inner);
+      }
+      if (nm === "option") {
+        this.expectSym("<");
+        const inner = this.parseType();
+        this.expectSym(">");
+        return WitType.wrap(WTY.Option, inner);
+      }
+      if (nm === "own") {
+        this.expectSym("<");
+        const inner = this.parseType();
+        this.expectSym(">");
+        return WitType.wrap(WTY.Own, inner);
+      }
+      if (nm === "borrow") {
+        this.expectSym("<");
+        const inner = this.parseType();
+        this.expectSym(">");
+        return WitType.wrap(WTY.Borrow, inner);
+      }
+      if (nm === "tuple") {
+        this.expectSym("<");
+        const elems: WitType[] = [];
+        while (!(this.peek().kind === "sym" && this.peek().text === ">")) {
+          elems.push(this.parseType());
+          if (!this.eatSym(",")) {
+            break;
+          }
+        }
+        this.expectSym(">");
+        return WitType.tuple(elems);
+      }
+      if (nm === "result") {
+        let okTy: WitType? = null;
+        let errTy: WitType? = null;
+        if (this.eatSym("<")) {
+          if (this.eatSym("_")) {
+            okTy = null;
+          } else {
+            okTy = this.parseType();
+          }
+          if (this.eatSym(",")) {
+            if (this.eatSym("_")) {
+              errTy = null;
+            } else {
+              errTy = this.parseType();
+            }
+          }
+          this.expectSym(">");
+        }
+        return WitType.result(okTy, errTy);
+      }
+      return WitType.named(nm);
+    }
+    throw new Error(`${this.fileName}:${tok.line}: expected WIT type, got '${tok.text}'`);
+  }
+
+  parseParams(): WitParam[] {
+    const params: WitParam[] = [];
+    this.expectSym("(");
+    while (!(this.peek().kind === "sym" && this.peek().text === ")")) {
+      const pname = this.expectIdent();
+      this.expectSym(":");
+      const pty = this.parseType();
+      params.push(new WitParam(pname, pty));
+      if (!this.eatSym(",")) {
+        break;
+      }
+    }
+    this.expectSym(")");
+    return params;
+  }
+
+  parseFuncSig(name: string, kind: string): WitFunc {
+    const f = new WitFunc(name, kind);
+    f.params = this.parseParams();
+    if (this.eatSym("->")) {
+      f.result = this.parseType();
+    }
+    this.eatSym(";");
+    return f;
+  }
+
+  parseUse(): WitUse {
+    let ifaceName = this.expectIdent();
+    let pkgPath = "";
+    if (this.peek().kind === "sym" && this.peek().text === ":") {
+      this.pos++;
+      const pkgName = this.expectIdent();
+      this.expectSym("/");
+      const targetIface = this.expectIdent();
+      let ver = "";
+      if (this.eatSym("@")) {
+        ver = this.parseVersion();
+      }
+      pkgPath = ver.length > 0 ? `${ifaceName}:${pkgName}/${targetIface}@${ver}` : `${ifaceName}:${pkgName}/${targetIface}`;
+      ifaceName = targetIface;
+    }
+    const u = new WitUse(ifaceName, pkgPath);
+    if (this.eatSym(".")) {
+      this.expectSym("{");
+      while (!(this.peek().kind === "sym" && this.peek().text === "}")) {
+        const itName = this.expectIdent();
+        let aliasName = itName;
+        if (this.eatIdent("as")) {
+          aliasName = this.expectIdent();
+        }
+        u.items.push(new WitUseItem(itName, aliasName));
+        if (!this.eatSym(",")) {
+          break;
+        }
+      }
+      this.expectSym("}");
+    }
+    this.eatSym(";");
+    return u;
+  }
+
+  parseTypeDef(): WitTypeDef {
+    const kw = this.expectIdent();
+    if (kw === "record") {
+      const name = this.expectIdent();
+      const td = new WitTypeDef(name, "record");
+      this.expectSym("{");
+      while (!(this.peek().kind === "sym" && this.peek().text === "}")) {
+        const fname = this.expectIdent();
+        this.expectSym(":");
+        const fty = this.parseType();
+        td.fields.push(new WitField(fname, fty));
+        if (!this.eatSym(",")) {
+          break;
+        }
+      }
+      this.expectSym("}");
+      return td;
+    }
+    if (kw === "enum") {
+      const name = this.expectIdent();
+      const td = new WitTypeDef(name, "enum");
+      this.expectSym("{");
+      while (!(this.peek().kind === "sym" && this.peek().text === "}")) {
+        const cname = this.expectIdent();
+        td.cases.push(new WitCase(cname, null));
+        if (!this.eatSym(",")) {
+          break;
+        }
+      }
+      this.expectSym("}");
+      return td;
+    }
+    if (kw === "flags") {
+      const name = this.expectIdent();
+      const td = new WitTypeDef(name, "flags");
+      this.expectSym("{");
+      while (!(this.peek().kind === "sym" && this.peek().text === "}")) {
+        td.flagNames.push(this.expectIdent());
+        if (!this.eatSym(",")) {
+          break;
+        }
+      }
+      this.expectSym("}");
+      return td;
+    }
+    if (kw === "variant") {
+      const name = this.expectIdent();
+      const td = new WitTypeDef(name, "variant");
+      this.expectSym("{");
+      while (!(this.peek().kind === "sym" && this.peek().text === "}")) {
+        const cname = this.expectIdent();
+        let payload: WitType? = null;
+        if (this.eatSym("(")) {
+          payload = this.parseType();
+          this.expectSym(")");
+        }
+        td.cases.push(new WitCase(cname, payload));
+        if (!this.eatSym(",")) {
+          break;
+        }
+      }
+      this.expectSym("}");
+      return td;
+    }
+    if (kw === "type") {
+      const name = this.expectIdent();
+      const td = new WitTypeDef(name, "alias");
+      this.expectSym("=");
+      td.aliasTy = this.parseType();
+      this.eatSym(";");
+      return td;
+    }
+    if (kw === "resource") {
+      const name = this.expectIdent();
+      const td = new WitTypeDef(name, "resource");
+      if (this.eatSym(";")) {
+        return td;
+      }
+      this.expectSym("{");
+      while (!(this.peek().kind === "sym" && this.peek().text === "}")) {
+        const mTok = this.peek();
+        if (mTok.kind === "ident" && mTok.text === "constructor") {
+          this.pos++;
+          const ctor = this.parseFuncSig("constructor", "constructor");
+          ctor.resourceName = name;
+          ctor.result = WitType.wrap(WTY.Own, WitType.named(name));
+          td.methods.push(ctor);
+          continue;
+        }
+        const mName = this.expectIdent();
+        this.expectSym(":");
+        let fkind = "method";
+        if (this.eatIdent("static")) {
+          fkind = "static";
+        }
+        if (!this.eatIdent("func")) {
+          throw new Error(`${this.fileName}:${this.peek().line}: expected 'func' in resource '${name}'`);
+        }
+        const mf = this.parseFuncSig(mName, fkind);
+        mf.resourceName = name;
+        td.methods.push(mf);
+      }
+      this.expectSym("}");
+      return td;
+    }
+    throw new Error(`${this.fileName}:${this.peek().line}: unexpected WIT type keyword '${kw}'`);
+  }
+
+  parseInterface(): WitInterface {
+    const name = this.expectIdent();
+    const iface = new WitInterface(name);
+    this.expectSym("{");
+    while (!(this.peek().kind === "sym" && this.peek().text === "}")) {
+      const tok = this.peek();
+      if (tok.kind === "ident" && tok.text === "use") {
+        this.pos++;
+        iface.uses.push(this.parseUse());
+        continue;
+      }
+      if (tok.kind === "ident" && (tok.text === "record" || tok.text === "enum" || tok.text === "flags" || tok.text === "variant" || tok.text === "type" || tok.text === "resource")) {
+        iface.typeDefs.push(this.parseTypeDef());
+        continue;
+      }
+      if (tok.kind === "ident" && this.peekAt(1).kind === "sym" && this.peekAt(1).text === ":") {
+        const fnName = this.expectIdent();
+        this.expectSym(":");
+        this.expectIdent(); // "func"
+        iface.funcs.push(this.parseFuncSig(fnName, "func"));
+        continue;
+      }
+      throw new Error(`${this.fileName}:${tok.line}: unexpected token '${tok.text}' in interface '${name}'`);
+    }
+    this.expectSym("}");
+    return iface;
+  }
+
+  parseWorldItem(isExport: bool): WitWorldItem {
+    const first = this.expectIdent();
+    if (this.peek().kind === "sym" && this.peek().text === ":") {
+      // Either `ns:pkg/iface[@ver];` OR `fn-name: func(...)`
+      if (this.peekAt(1).kind === "ident" && this.peekAt(1).text === "func") {
+        this.expectSym(":");
+        this.expectIdent(); // "func"
+        const f = this.parseFuncSig(first, "func");
+        const item = new WitWorldItem(isExport, "func", first);
+        item.func = f;
+        return item;
+      }
+      this.expectSym(":");
+      const pkgName = this.expectIdent();
+      this.expectSym("/");
+      const ifaceName = this.expectIdent();
+      let ver = "";
+      if (this.eatSym("@")) {
+        ver = this.parseVersion();
+      }
+      this.eatSym(";");
+      const item = new WitWorldItem(isExport, "interface", ifaceName);
+      item.ifacePath = ver.length > 0 ? `${first}:${pkgName}/${ifaceName}@${ver}` : `${first}:${pkgName}/${ifaceName}`;
+      return item;
+    }
+    this.eatSym(";");
+    const item = new WitWorldItem(isExport, "interface", first);
+    item.ifacePath = first;
+    return item;
+  }
+
+  parseWorld(): WitWorld {
+    const name = this.expectIdent();
+    const w = new WitWorld(name);
+    this.expectSym("{");
+    while (!(this.peek().kind === "sym" && this.peek().text === "}")) {
+      const tok = this.peek();
+      if (tok.kind === "ident" && tok.text === "use") {
+        this.pos++;
+        w.uses.push(this.parseUse());
+        continue;
+      }
+      if (tok.kind === "ident" && tok.text === "import") {
+        this.pos++;
+        w.items.push(this.parseWorldItem(false));
+        continue;
+      }
+      if (tok.kind === "ident" && tok.text === "export") {
+        this.pos++;
+        w.items.push(this.parseWorldItem(true));
+        continue;
+      }
+      if (tok.kind === "ident" && (tok.text === "record" || tok.text === "enum" || tok.text === "flags" || tok.text === "variant" || tok.text === "type" || tok.text === "resource")) {
+        w.typeDefs.push(this.parseTypeDef());
+        continue;
+      }
+      throw new Error(`${this.fileName}:${tok.line}: unexpected token '${tok.text}' in world '${name}'`);
+    }
+    this.expectSym("}");
+    return w;
+  }
+
+  parseIntoPackage(pkg: WitPackage): void {
+    while (this.peek().kind !== "eof") {
+      const tok = this.peek();
+      if (tok.kind === "sym" && tok.text === "@") {
+        // Skip @since(...) / @unstable(...) feature gates cleanly.
+        this.pos++;
+        if (this.peek().kind === "ident") { this.pos++; }
+        if (this.eatSym("(")) {
+          let depth = 1;
+          while (this.peek().kind !== "eof" && depth > 0) {
+            const inner = this.next();
+            if (inner.kind === "sym" && inner.text === "(") { depth++; }
+            if (inner.kind === "sym" && inner.text === ")") { depth--; }
+          }
+        }
+        continue;
+      }
+      if (tok.kind === "ident" && tok.text === "package") {
+        this.pos++;
+        const ns = this.expectIdent();
+        this.expectSym(":");
+        const pName = this.expectIdent();
+        let ver = "";
+        if (this.eatSym("@")) {
+          ver = this.parseVersion();
+        }
+        this.eatSym(";");
+        pkg.namespace = ns;
+        pkg.name = pName;
+        pkg.version = ver;
+        continue;
+      }
+      if (tok.kind === "ident" && tok.text === "interface") {
+        this.pos++;
+        pkg.interfaces.push(this.parseInterface());
+        continue;
+      }
+      if (tok.kind === "ident" && tok.text === "world") {
+        this.pos++;
+        pkg.worlds.push(this.parseWorld());
+        continue;
+      }
+      throw new Error(`${this.fileName}:${tok.line}: unexpected top-level WIT token '${tok.text}'`);
+    }
+  }
+}
+
+export function parseWitText(src: string, fileName: string, pkg: WitPackage): void {
+  const tokens = tokenizeWit(src);
+  const parser = new WitParser(tokens, fileName);
+  parser.parseIntoPackage(pkg);
+}
+
+export function parseWitPath(path: string): WitPackage {
+  if (!existsSync(path)) {
+    throw new Error(`WIT path not found: ${path}`);
+  }
+  const pkg = new WitPackage();
+  const st = statSync(path);
+  if (st.isDirectory) {
+    const entries = readdirSync(path);
+    const witFiles: string[] = [];
+    for (let i = 0; i < entries.length; i++) {
+      if (entries[i].endsWith(".wit")) {
+        witFiles.push(entries[i]);
+      }
+    }
+    witFiles.sort();
+    if (witFiles.length === 0) {
+      throw new Error(`no .wit files found in directory: ${path}`);
+    }
+    for (let i = 0; i < witFiles.length; i++) {
+      const fp = join(path, witFiles[i]);
+      parseWitText(readFileSync(fp), fp, pkg);
+    }
+  } else {
+    parseWitText(readFileSync(path), path, pkg);
+  }
+  return pkg;
+}

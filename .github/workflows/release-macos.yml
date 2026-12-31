@@ -179,6 +179,9 @@ jobs:
           mkdir -p "$PKG/bin" "$PKG/lib" "$PKG/include/runtime" "$PKG/selfhost/runtime"
           cp dist/lib/liberis_rt_self.a "$PKG/lib/"
           cp dist/lib/liberis_rt_wasm.a "$PKG/lib/"
+          if [ -f "dist/lib/liberis_rt_wasm_component.a" ]; then
+            cp dist/lib/liberis_rt_wasm_component.a "$PKG/lib/"
+          fi
           cp selfhost/runtime/wasm/eris_wasm.js "$PKG/lib/"
           cp -r std "$PKG/"
           cp selfhost/runtime/*.h "$PKG/include/runtime/" 2>/dev/null || true

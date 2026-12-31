@@ -227,3 +227,28 @@ export class WasmInstance {
     }
   }
 }
+
+// ---- WebAssembly Component Model Canonical ABI helpers (for --target wasm32-wasip2) ----
+export declare function cabiRetArea(): int32;
+export declare function cabiAlloc(size: int32, align: int32): int32;
+export declare function cabiFree(ptr: int32): void;
+export declare function cabiLoadU8(addr: int32): int32;
+export declare function cabiLoadU16(addr: int32): int32;
+export declare function cabiLoadI32(addr: int32): int32;
+export declare function cabiLoadI64(addr: int32): int64;
+export declare function cabiLoadF32(addr: int32): float32;
+export declare function cabiLoadF64(addr: int32): float64;
+export declare function cabiStoreU8(addr: int32, v: int32): void;
+export declare function cabiStoreU16(addr: int32, v: int32): void;
+export declare function cabiStoreI32(addr: int32, v: int32): void;
+export declare function cabiStoreI64(addr: int32, v: int64): void;
+export declare function cabiStoreF32(addr: int32, v: float32): void;
+export declare function cabiStoreF64(addr: int32, v: float64): void;
+export declare function cabiReadString(ptr: int32, len: int32): string;
+export declare function cabiStringByteLen(s: string): int32;
+export declare function cabiCopyString(s: string): int32;
+export declare function cabiWriteString(s: string, ptrAddr: int32, lenAddr: int32): void;
+export declare function cabiReadBytes(ptr: int32, len: int32): uint8[];
+export declare function cabiBytesLen(arr: uint8[]): int32;
+export declare function cabiCopyBytes(arr: uint8[]): int32;
+

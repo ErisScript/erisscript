@@ -51,7 +51,7 @@ ErisScript is built for that.
 | Memory | Reference counting + adaptive cycle collection |
 | Concurrency | `async` / `await` running across multiple cores |
 | C interop | Direct `import` of C headers. Raw pointers and C calls allowed only inside `unsafe {}` |
-| Output | Native binary / WebAssembly (`--target wasm32`) |
+| Output | Native binary / WebAssembly (`--target wasm32` / `--target wasm32-wasip2` WIT Component) |
 
 Standard library: `std:fs` `std:path` `std:io` `std:os` `std:process` `std:time` `std:json` `std:test` `std:c` `std:encoding` `std:regex` `std:channel` `std:bytes` `std:crypto` `std:sync` `std:ui` `std:dom` `std:wasm` `std:net` `std:http` `std:sqlite`  
 See [std/README.md](std/README.md) for details.
@@ -149,11 +149,12 @@ Update an existing installation: `eris update @latest`
 | `eris run [<file.ers>] [args...]` | Build and run (temporary binary is automatically removed) |
 | `eris fmt [--write] <files...>` | Format code |
 | `eris lsp` | LSP 3.17 server (stdio) |
+| `eris wit <path> [--world <name>] [-o <out.ers>] [--check]` | Validate WIT and generate ErisScript bindings |
 | `eris search [query]` | Search the official package registry |
 | `eris install ...` | Fetch dependencies / install from the registry |
 | `eris update [@latest \| vX.Y.Z]` | Update the compiler itself |
 
-Common flags: `--release` / `--debug` / `-O0`–`-O3` / `--target <triple>` / `--link <lib>` / `-L` / `-I`
+Common flags: `--release` / `--debug` / `-O0`–`-O3` / `--target <triple>` / `--wit <path>` / `--world <name>` / `--zed-api-version <ver>` / `--link <lib>` / `-L` / `-I`
 
 See [docs/build-and-packages.md](docs/build-and-packages.md) for details.
 

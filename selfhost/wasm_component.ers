@@ -1,0 +1,1947 @@
+// selfhost/wasm_component.ers — Pure ErisScript WebAssembly Component Model binary encoder.
+// Emits spec-compliant WebAssembly Components (magic 00 61 73 6d, version 0d 00 01 00)
+// supporting standalone scalar exports and full WIT-described worlds with records,
+// variants, enums, flags, tuples, options, results, lists, resources, and the
+// 2-core-module shim + fixup pattern for memory-using lowered host imports.
+
+import { TextEncoder, TextDecoder } from "std:encoding";
+import { toU8 } from "std:bytes";
+import {
+  WTY,
+  WitType,
+  WitFunc,
+  WitTypeDef,
+  WitInterface,
+  WitWorld,
+  WitPackage,
+  resolveTypeRef,
+} from "./wit_parser.ers";
+import { computeCoreFuncSig } from "./wit_bindgen.ers";
+
+// Component Model section IDs
+const SEC_CUSTOM: int = 0;
+const SEC_CORE_MODULE: int = 1;
+const SEC_CORE_INSTANCE: int = 2;
+const SEC_CORE_TYPE: int = 3;
+const SEC_COMPONENT: int = 4;
+const SEC_INSTANCE: int = 5;
+const SEC_ALIAS: int = 6;
+const SEC_TYPE: int = 7;
+const SEC_CANON: int = 8;
+const SEC_START: int = 9;
+const SEC_IMPORT: int = 10;
+const SEC_EXPORT: int = 11;
+
+// Sort bytes
+const SORT_CORE: int = 0x00;
+const SORT_CORE_FUNC: int = 0x00;
+const SORT_CORE_TABLE: int = 0x01;
+const SORT_CORE_MEMORY: int = 0x02;
+const SORT_CORE_MODULE: int = 0x11;
+const SORT_CORE_INSTANCE: int = 0x12;
+const SORT_FUNC: int = 0x01;
+const SORT_TYPE: int = 0x03;
+const SORT_INSTANCE: int = 0x05;
+
+// Component primitive value types
+const PVT_BOOL: int = 0x7f;
+const PVT_S8: int = 0x7e;
+const PVT_U8: int = 0x7d;
+const PVT_S16: int = 0x7c;
+const PVT_U16: int = 0x7b;
+const PVT_S32: int = 0x7a;
+const PVT_U32: int = 0x79;
+const PVT_S64: int = 0x78;
+const PVT_U64: int = 0x77;
+const PVT_F32: int = 0x76;
+const PVT_F64: int = 0x75;
+const PVT_CHAR: int = 0x74;
+const PVT_STRING: int = 0x73;
+
+// ---- Byte buffer builder ----
+
+export class ByteBuf {
+  bytes: uint8[] = [];
+
+  pushByte(b: int): void {
+    this.bytes.push(toU8(b));
+  }
+
+  pushBytes(src: uint8[]): void {
+    for (let i = 0; i < src.length; i++) {
+      this.bytes.push(src[i]);
+    }
+  }
+
+  pushSlice(src: uint8[], start: int, end: int): void {
+    for (let i = start; i < end; i++) {
+      this.bytes.push(src[i]);
+    }
+  }
+
+  pushU32Leb(val: int): void {
+    let v = val;
+    if (v < 0) { v = 0; }
+    while (true) {
+      let b = v & 0x7f;
+      v = v >> 7;
+      if (v !== 0) {
+        b = b | 0x80;
+        this.pushByte(b);
+      } else {
+        this.pushByte(b);
+        break;
+      }
+    }
+  }
+
+  pushS32Leb(val: int): void {
+    let v = val;
+    while (true) {
+      let b = v & 0x7f;
+      v = v >> 7;
+      const done = (v === 0 && (b & 0x40) === 0) || (v === -1 && (b & 0x40) !== 0);
+      if (!done) {
+        b = b | 0x80;
+      }
+      this.pushByte(b);
+      if (done) { break; }
+    }
+  }
+
+  pushStr(s: string): void {
+    const enc = new TextEncoder();
+    const raw = enc.encode(s);
+    this.pushU32Leb(raw.length);
+    this.pushBytes(raw);
+  }
+
+  pushCompName(s: string): void {
+    this.pushByte(0x00);
+    this.pushStr(s);
+  }
+
+  pushSection(id: int, body: ByteBuf): void {
+    this.pushByte(id);
+    this.pushU32Leb(body.bytes.length);
+    this.pushBytes(body.bytes);
+  }
+}
+
+// ---- Core Wasm reader ----
+
+class LebRead {
+  val: int = 0;
+  pos: int = 0;
+  constructor(val: int, pos: int) {
+    this.val = val;
+    this.pos = pos;
+  }
+}
+
+function readU32Leb(data: uint8[], pos: int): LebRead {
+  let result = 0;
+  let shift = 0;
+  let p = pos;
+  while (p < data.length) {
+    const b = data[p] + 0;
+    p++;
+    result = result | ((b & 0x7f) << shift);
+    if ((b & 0x80) === 0) {
+      return new LebRead(result, p);
+    }
+    shift += 7;
+  }
+  return new LebRead(result, p);
+}
+
+function readUtf8(data: uint8[], pos: int, len: int): string {
+  const bytes: uint8[] = [];
+  for (let i = 0; i < len && (pos + i) < data.length; i++) {
+    bytes.push(data[pos + i]);
+  }
+  const dec = new TextDecoder();
+  return dec.decode(bytes);
+}
+
+export class CoreFuncType {
+  params: int[] = [];
+  results: int[] = [];
+}
+
+export class CoreImport {
+  mod: string = "";
+  name: string = "";
+  kind: int = 0; // 0 func, 1 table, 2 mem, 3 global
+  typeIdx: int = 0;
+
+  constructor(mod: string, name: string, kind: int, typeIdx: int) {
+    this.mod = mod;
+    this.name = name;
+    this.kind = kind;
+    this.typeIdx = typeIdx;
+  }
+}
+
+export class CoreExport {
+  name: string = "";
+  kind: int = 0; // 0 func, 1 table, 2 mem, 3 global
+  idx: int = 0;
+
+  constructor(name: string, kind: int, idx: int) {
+    this.name = name;
+    this.kind = kind;
+    this.idx = idx;
+  }
+}
+
+export class CoreWasmInfo {
+  types: CoreFuncType[] = [];
+  imports: CoreImport[] = [];
+  funcTypes: int[] = []; // typeIdx for defined funcs
+  exports: CoreExport[] = [];
+
+  funcTypeOfIdx(funcIdx: int): CoreFuncType? {
+    let importedFuncs = 0;
+    for (let i = 0; i < this.imports.length; i++) {
+      if (this.imports[i].kind === 0) {
+        if (importedFuncs === funcIdx) {
+          const ti = this.imports[i].typeIdx;
+          return (ti >= 0 && ti < this.types.length) ? this.types[ti] : null;
+        }
+        importedFuncs++;
+      }
+    }
+    const defIdx = funcIdx - importedFuncs;
+    if (defIdx >= 0 && defIdx < this.funcTypes.length) {
+      const ti = this.funcTypes[defIdx];
+      return (ti >= 0 && ti < this.types.length) ? this.types[ti] : null;
+    }
+    return null;
+  }
+
+  findExport(name: string, kind: int): CoreExport? {
+    for (let i = 0; i < this.exports.length; i++) {
+      if (this.exports[i].name === name && this.exports[i].kind === kind) {
+        return this.exports[i];
+      }
+    }
+    return null;
+  }
+}
+
+export function parseCoreWasm(data: uint8[]): CoreWasmInfo {
+  if (data.length < 8 || data[0] !== 0x00 || data[1] !== 0x61 || data[2] !== 0x73 || data[3] !== 0x6d) {
+    throw new Error("invalid core WebAssembly binary header");
+  }
+  const info = new CoreWasmInfo();
+  let pos = 8;
+  while (pos < data.length) {
+    const secId = data[pos] + 0;
+    pos++;
+    const szR = readU32Leb(data, pos);
+    pos = szR.pos;
+    const end = pos + szR.val;
+    if (secId === 1) {
+      // Type section
+      const cntR = readU32Leb(data, pos);
+      let p = cntR.pos;
+      for (let i = 0; i < cntR.val; i++) {
+        const ft = new CoreFuncType();
+        const form = data[p] + 0;
+        p++;
+        if (form === 0x60) {
+          const pcR = readU32Leb(data, p);
+          p = pcR.pos;
+          for (let j = 0; j < pcR.val; j++) {
+            ft.params.push(data[p] + 0);
+            p++;
+          }
+          const rcR = readU32Leb(data, p);
+          p = rcR.pos;
+          for (let j = 0; j < rcR.val; j++) {
+            ft.results.push(data[p] + 0);
+            p++;
+          }
+        }
+        info.types.push(ft);
+      }
+    } else if (secId === 2) {
+      // Import section
+      const cntR = readU32Leb(data, pos);
+      let p = cntR.pos;
+      for (let i = 0; i < cntR.val; i++) {
+        const mlR = readU32Leb(data, p);
+        p = mlR.pos;
+        const mod = readUtf8(data, p, mlR.val);
+        p += mlR.val;
+        const nlR = readU32Leb(data, p);
+        p = nlR.pos;
+        const nm = readUtf8(data, p, nlR.val);
+        p += nlR.val;
+        const kind = data[p] + 0;
+        p++;
+        let typeIdx = 0;
+        if (kind === 0) {
+          const tR = readU32Leb(data, p);
+          typeIdx = tR.val;
+          p = tR.pos;
+        } else if (kind === 1) {
+          p++; // elemtype
+          const fl = data[p] + 0;
+          p++;
+          const mnR = readU32Leb(data, p);
+          p = mnR.pos;
+          if ((fl & 1) !== 0) {
+            const mxR = readU32Leb(data, p);
+            p = mxR.pos;
+          }
+        } else if (kind === 2) {
+          const fl = data[p] + 0;
+          p++;
+          const mnR = readU32Leb(data, p);
+          p = mnR.pos;
+          if ((fl & 1) !== 0) {
+            const mxR = readU32Leb(data, p);
+            p = mxR.pos;
+          }
+        } else if (kind === 3) {
+          p += 2;
+        }
+        info.imports.push(new CoreImport(mod, nm, kind, typeIdx));
+      }
+    } else if (secId === 3) {
+      // Function section
+      const cntR = readU32Leb(data, pos);
+      let p = cntR.pos;
+      for (let i = 0; i < cntR.val; i++) {
+        const tR = readU32Leb(data, p);
+        info.funcTypes.push(tR.val);
+        p = tR.pos;
+      }
+    } else if (secId === 7) {
+      // Export section
+      const cntR = readU32Leb(data, pos);
+      let p = cntR.pos;
+      for (let i = 0; i < cntR.val; i++) {
+        const nlR = readU32Leb(data, p);
+        p = nlR.pos;
+        const nm = readUtf8(data, p, nlR.val);
+        p += nlR.val;
+        const kind = data[p] + 0;
+        p++;
+        const idxR = readU32Leb(data, p);
+        p = idxR.pos;
+        info.exports.push(new CoreExport(nm, kind, idxR.val));
+      }
+    }
+    pos = end;
+  }
+  return info;
+}
+
+export function appendCoreCustomSection(coreBytes: uint8[], secName: string, payload: uint8[]): uint8[] {
+  const out = new ByteBuf();
+  out.pushBytes(coreBytes);
+  const body = new ByteBuf();
+  body.pushStr(secName);
+  body.pushBytes(payload);
+  out.pushSection(SEC_CUSTOM, body);
+  return out.bytes;
+}
+
+export function encodeZedApiVersion(ver: string): uint8[] {
+  const parts = ver.split(".");
+  let major = 0;
+  let minor = 0;
+  let patch = 0;
+  if (parts.length >= 1) { major = parseInt(parts[0]) ?? 0; }
+  if (parts.length >= 2) { minor = parseInt(parts[1]) ?? 0; }
+  if (parts.length >= 3) { patch = parseInt(parts[2]) ?? 0; }
+  return [
+    toU8(major >> 8),
+    toU8(major),
+    toU8(minor >> 8),
+    toU8(minor),
+    toU8(patch >> 8),
+    toU8(patch),
+  ];
+}
+
+function hexVal(ch: string): int {
+  const c = ch.codePointAt(0) ?? -1;
+  if (c >= 48 && c <= 57) { return c - 48; }
+  if (c >= 97 && c <= 102) { return c - 87; }
+  if (c >= 65 && c <= 70) { return c - 55; }
+  return -1;
+}
+
+export function decodeHexBytes(hex: string): uint8[] {
+  const clean = hex.replaceAll(" ", "").replaceAll(":", "").replaceAll("-", "");
+  const out: uint8[] = [];
+  let i = 0;
+  while (i + 1 < clean.length) {
+    const hi = hexVal(clean.slice(i, i + 1));
+    const lo = hexVal(clean.slice(i + 1, i + 2));
+    if (hi < 0 || lo < 0) {
+      throw new Error(`invalid hex byte in custom section payload: '${clean.slice(i, i + 2)}'`);
+    }
+    out.push(toU8((hi << 4) | lo));
+    i += 2;
+  }
+  return out;
+}
+
+// ---- Component Model valtype helpers ----
+
+function coreValToCompPrim(cv: int): int {
+  if (cv === 0x7f) { return PVT_S32; }
+  if (cv === 0x7e) { return PVT_S64; }
+  if (cv === 0x7d) { return PVT_F32; }
+  if (cv === 0x7c) { return PVT_F64; }
+  return -1;
+}
+
+function witPrimOpcode(kind: int): int {
+  if (kind === WTY.Bool) { return PVT_BOOL; }
+  if (kind === WTY.S8) { return PVT_S8; }
+  if (kind === WTY.U8) { return PVT_U8; }
+  if (kind === WTY.S16) { return PVT_S16; }
+  if (kind === WTY.U16) { return PVT_U16; }
+  if (kind === WTY.S32) { return PVT_S32; }
+  if (kind === WTY.U32) { return PVT_U32; }
+  if (kind === WTY.S64) { return PVT_S64; }
+  if (kind === WTY.U64) { return PVT_U64; }
+  if (kind === WTY.F32) { return PVT_F32; }
+  if (kind === WTY.F64) { return PVT_F64; }
+  if (kind === WTY.Char) { return PVT_CHAR; }
+  if (kind === WTY.String) { return PVT_STRING; }
+  return -1;
+}
+
+// ---- Shim & Fixup core module generators ----
+
+function buildCoreShimModule(funcTypes: CoreFuncType[]): uint8[] {
+  const mod = new ByteBuf();
+  mod.pushBytes([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+
+  const n = funcTypes.length;
+  // Section 1: Type
+  const secType = new ByteBuf();
+  secType.pushU32Leb(n);
+  for (let i = 0; i < n; i++) {
+    const ft = funcTypes[i];
+    secType.pushByte(0x60);
+    secType.pushU32Leb(ft.params.length);
+    for (let j = 0; j < ft.params.length; j++) {
+      secType.pushByte(ft.params[j]);
+    }
+    secType.pushU32Leb(ft.results.length);
+    for (let j = 0; j < ft.results.length; j++) {
+      secType.pushByte(ft.results[j]);
+    }
+  }
+  mod.pushSection(1, secType);
+
+  // Section 3: Function
+  const secFn = new ByteBuf();
+  secFn.pushU32Leb(n);
+  for (let i = 0; i < n; i++) {
+    secFn.pushU32Leb(i);
+  }
+  mod.pushSection(3, secFn);
+
+  // Section 4: Table (1 funcref table, min=N, max=N)
+  const secTbl = new ByteBuf();
+  secTbl.pushU32Leb(1);
+  secTbl.pushByte(0x70); // funcref
+  secTbl.pushByte(0x01); // has max
+  secTbl.pushU32Leb(n);
+  secTbl.pushU32Leb(n);
+  mod.pushSection(4, secTbl);
+
+  // Section 7: Export ("0".."N-1" + "$imports")
+  const secExp = new ByteBuf();
+  secExp.pushU32Leb(n + 1);
+  for (let i = 0; i < n; i++) {
+    secExp.pushStr(`${i}`);
+    secExp.pushByte(0x00); // func
+    secExp.pushU32Leb(i);
+  }
+  secExp.pushStr("$imports");
+  secExp.pushByte(0x01); // table
+  secExp.pushU32Leb(0);
+  mod.pushSection(7, secExp);
+
+  // Section 10: Code
+  const secCode = new ByteBuf();
+  secCode.pushU32Leb(n);
+  for (let i = 0; i < n; i++) {
+    const ft = funcTypes[i];
+    const body = new ByteBuf();
+    body.pushU32Leb(0); // 0 local decls
+    for (let p = 0; p < ft.params.length; p++) {
+      body.pushByte(0x20); // local.get
+      body.pushU32Leb(p);
+    }
+    body.pushByte(0x41); // i32.const
+    body.pushS32Leb(i);
+    body.pushByte(0x11); // call_indirect
+    body.pushU32Leb(i);
+    body.pushByte(0x00); // table 0
+    body.pushByte(0x0b); // end
+    secCode.pushU32Leb(body.bytes.length);
+    secCode.pushBytes(body.bytes);
+  }
+  mod.pushSection(10, secCode);
+  return mod.bytes;
+}
+
+function buildCoreFixupModule(funcTypes: CoreFuncType[]): uint8[] {
+  const mod = new ByteBuf();
+  mod.pushBytes([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+  const n = funcTypes.length;
+
+  // Section 1: Type
+  const secType = new ByteBuf();
+  secType.pushU32Leb(n);
+  for (let i = 0; i < n; i++) {
+    const ft = funcTypes[i];
+    secType.pushByte(0x60);
+    secType.pushU32Leb(ft.params.length);
+    for (let j = 0; j < ft.params.length; j++) {
+      secType.pushByte(ft.params[j]);
+    }
+    secType.pushU32Leb(ft.results.length);
+    for (let j = 0; j < ft.results.length; j++) {
+      secType.pushByte(ft.results[j]);
+    }
+  }
+  mod.pushSection(1, secType);
+
+  // Section 2: Import (""."$imports" table + "actual"."0".."N-1" funcs)
+  const secImp = new ByteBuf();
+  secImp.pushU32Leb(n + 1);
+  secImp.pushStr("");
+  secImp.pushStr("$imports");
+  secImp.pushByte(0x01); // table
+  secImp.pushByte(0x70); // funcref
+  secImp.pushByte(0x01); // has max
+  secImp.pushU32Leb(n);
+  secImp.pushU32Leb(n);
+  for (let i = 0; i < n; i++) {
+    secImp.pushStr("actual");
+    secImp.pushStr(`${i}`);
+    secImp.pushByte(0x00); // func
+    secImp.pushU32Leb(i);
+  }
+  mod.pushSection(2, secImp);
+
+  // Section 9: Element (active segment filling table 0 at offset 0 with funcs 0..N-1)
+  const secElem = new ByteBuf();
+  secElem.pushU32Leb(1);
+  secElem.pushByte(0x00); // active, table 0, func indices
+  secElem.pushByte(0x41); // i32.const 0
+  secElem.pushS32Leb(0);
+  secElem.pushByte(0x0b); // end
+  secElem.pushU32Leb(n);
+  for (let i = 0; i < n; i++) {
+    secElem.pushU32Leb(i);
+  }
+  mod.pushSection(9, secElem);
+  return mod.bytes;
+}
+
+// ---- Standalone Component Mode (no --wit) ----
+
+export function encodeStandaloneComponent(coreBytes: uint8[]): uint8[] {
+  const info = parseCoreWasm(coreBytes);
+  const comp = new ByteBuf();
+  comp.pushBytes([0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00]);
+
+  // Reject browser "env" imports if any
+  for (let i = 0; i < info.imports.length; i++) {
+    const imp = info.imports[i];
+    throw new Error(`standalone wasm32-wasip2 component cannot have unresolved core import '${imp.mod}.${imp.name}'; pass --wit <path> if importing host interfaces`);
+  }
+
+  // Embed Core Module 0
+  const secMod = new ByteBuf();
+  secMod.pushBytes(coreBytes);
+  comp.pushSection(SEC_CORE_MODULE, secMod);
+
+  // Instantiate Core Module 0 (0 args)
+  const secInst = new ByteBuf();
+  secInst.pushU32Leb(1);
+  secInst.pushByte(0x00); // instantiate
+  secInst.pushU32Leb(0); // module 0
+  secInst.pushU32Leb(0); // 0 args
+  comp.pushSection(SEC_CORE_INSTANCE, secInst);
+
+  let nextCompTy = 0;
+  let nextCoreFn = 0;
+  let nextCompFn = 0;
+
+  for (let i = 0; i < info.exports.length; i++) {
+    const exp = info.exports[i];
+    if (exp.kind !== 0) { continue; }
+    if (exp.name === "cabi_realloc" || exp.name.startsWith("eris_") || exp.name.startsWith("cabi_post_") || exp.name.startsWith("__")) {
+      continue;
+    }
+    const expCompName = exp.name.replaceAll("_", "-");
+    const ft = info.funcTypeOfIdx(exp.idx);
+    if (ft === null || ft.results.length > 1) { continue; }
+    let ok = true;
+    const cp: int[] = [];
+    for (let p = 0; p < ft.params.length; p++) {
+      const pv = coreValToCompPrim(ft.params[p]);
+      if (pv < 0) { ok = false; break; }
+      cp.push(pv);
+    }
+    let cr = -1;
+    if (ft.results.length === 1) {
+      cr = coreValToCompPrim(ft.results[0]);
+      if (cr < 0) { ok = false; }
+    }
+    if (!ok) { continue; }
+
+    // Component func type
+    const secTy = new ByteBuf();
+    secTy.pushU32Leb(1);
+    secTy.pushByte(0x40);
+    secTy.pushU32Leb(cp.length);
+    for (let p = 0; p < cp.length; p++) {
+      secTy.pushStr(`p${p}`);
+      secTy.pushByte(cp[p]);
+    }
+    if (cr >= 0) {
+      secTy.pushByte(0x00);
+      secTy.pushByte(cr);
+    } else {
+      secTy.pushByte(0x01);
+      secTy.pushByte(0x00);
+    }
+    comp.pushSection(SEC_TYPE, secTy);
+    const fnTyIdx = nextCompTy;
+    nextCompTy++;
+
+    // Alias core export func
+    const secAl = new ByteBuf();
+    secAl.pushU32Leb(1);
+    secAl.pushByte(SORT_CORE);
+    secAl.pushByte(SORT_CORE_FUNC);
+    secAl.pushByte(0x01); // CoreInstanceExport
+    secAl.pushU32Leb(0); // mainInst
+    secAl.pushStr(exp.name);
+    comp.pushSection(SEC_ALIAS, secAl);
+    const coreFnIdx = nextCoreFn;
+    nextCoreFn++;
+
+    // canon lift
+    const secCan = new ByteBuf();
+    secCan.pushU32Leb(1);
+    secCan.pushByte(0x00); // lift
+    secCan.pushByte(0x00);
+    secCan.pushU32Leb(coreFnIdx);
+    secCan.pushU32Leb(0); // 0 options
+    secCan.pushU32Leb(fnTyIdx);
+    comp.pushSection(SEC_CANON, secCan);
+    const compFnIdx = nextCompFn;
+    nextCompFn++;
+
+    // component export
+    const secExp = new ByteBuf();
+    secExp.pushU32Leb(1);
+    secExp.pushCompName(expCompName);
+    secExp.pushByte(SORT_FUNC);
+    secExp.pushU32Leb(compFnIdx);
+    secExp.pushByte(0x00); // no type ascription
+    comp.pushSection(SEC_EXPORT, secExp);
+  }
+
+  return comp.bytes;
+}
+
+// ---- Full WIT-driven Component Encoder ----
+
+class CompTypeEmitter {
+  out: ByteBuf;
+  nextTy: int = 0;
+  isInnerInstance: bool = false;
+  typeCount: int = 0;
+  entryCount: int = 0;
+  // Maps "ifaceName::typeName" or "world::typeName" -> local type index
+  typeMap: Map<string, int> = new Map<string, int>();
+
+  constructor(out: ByteBuf, isInnerInstance: bool) {
+    this.out = out;
+    this.isInnerInstance = isInnerInstance;
+  }
+
+  typeKey(iface: WitInterface?, name: string): string {
+    if (iface !== null) {
+      return `${iface.name}::${name}`;
+    }
+    return `world::${name}`;
+  }
+
+  lookupType(pkg: WitPackage, scopeIface: WitInterface?, scopeWorld: WitWorld?, name: string): int {
+    const k = this.typeKey(scopeIface, name);
+    const direct = this.typeMap.get(k);
+    if (direct !== null) { return direct; }
+    // Check world-level or use-resolved
+    if (scopeIface !== null) {
+      for (let i = 0; i < scopeIface.uses.length; i++) {
+        const u = scopeIface.uses[i];
+        for (let j = 0; j < u.items.length; j++) {
+          const it = u.items[j];
+          if (it.aliasName === name) {
+            const target = pkg.findInterface(u.ifaceName);
+            if (target !== null) {
+              const tk = `${target.name}::${it.name}`;
+              const found = this.typeMap.get(tk);
+              if (found !== null) { return found; }
+            }
+          }
+        }
+      }
+    }
+    if (scopeWorld !== null) {
+      const wk = `world::${name}`;
+      const wf = this.typeMap.get(wk);
+      if (wf !== null) { return wf; }
+      for (let i = 0; i < scopeWorld.uses.length; i++) {
+        const u = scopeWorld.uses[i];
+        for (let j = 0; j < u.items.length; j++) {
+          const it = u.items[j];
+          if (it.aliasName === name) {
+            const target = pkg.findInterface(u.ifaceName);
+            if (target !== null) {
+              const tk = `${target.name}::${it.name}`;
+              const found = this.typeMap.get(tk);
+              if (found !== null) { return found; }
+            }
+          }
+        }
+      }
+    }
+    return -1;
+  }
+
+  // Emit inline type expressions (for compound anonymous types like list<string>, option<T>, etc.)
+  // Returns either negative primitive opcode (-0x7f..-0x73) or non-negative type index.
+  encodeValType(buf: ByteBuf, ty: WitType, pkg: WitPackage, scopeIface: WitInterface?, scopeWorld: WitWorld?): void {
+    const p = witPrimOpcode(ty.kind);
+    if (p >= 0) {
+      buf.pushByte(p);
+      return;
+    }
+    if (ty.kind === WTY.Named) {
+      // Check if it's an alias to a primitive or already registered
+      const idx = this.lookupType(pkg, scopeIface, scopeWorld, ty.name);
+      if (idx >= 0) {
+        buf.pushS32Leb(idx);
+        return;
+      }
+      const res = resolveTypeRef(pkg, scopeIface, scopeWorld, ty.name);
+      if (res !== null && res.def.kind === "alias") {
+        const at = res.def.aliasTy;
+        if (at !== null) {
+          this.encodeValType(buf, at, pkg, res.ownerIface, res.ownerWorld);
+          return;
+        }
+      }
+      throw new Error(`WIT component encoder: unresolved type '${ty.name}'`);
+    }
+    // Compound anonymous type must be defined as a type entry first!
+    const defIdx = this.ensureCompoundType(ty, pkg, scopeIface, scopeWorld);
+    buf.pushS32Leb(defIdx);
+  }
+
+  emitDefRaw(bodyBytes: uint8[]): int {
+    if (this.isInnerInstance) {
+      this.out.pushByte(0x01); // ComponentTypeDecl::Type
+      this.out.pushBytes(bodyBytes);
+      const idx = this.typeCount;
+      this.typeCount++;
+      this.entryCount++;
+      return idx;
+    } else {
+      const sec = new ByteBuf();
+      sec.pushU32Leb(1);
+      sec.pushBytes(bodyBytes);
+      this.out.pushSection(SEC_TYPE, sec);
+      const idx = this.nextTy;
+      this.nextTy++;
+      return idx;
+    }
+  }
+
+  ensureCompoundType(ty: WitType, pkg: WitPackage, scopeIface: WitInterface?, scopeWorld: WitWorld?): int {
+    const p = witPrimOpcode(ty.kind);
+    if (p >= 0) { return p; }
+    const b = new ByteBuf();
+    if (ty.kind === WTY.List) {
+      const inner = ty.inner;
+      if (inner === null) { throw new Error("WIT list missing element type"); }
+      // Make sure any nested compound type is emitted before defining list
+      const innerBuf = new ByteBuf();
+      this.encodeValType(innerBuf, inner, pkg, scopeIface, scopeWorld);
+      b.pushByte(0x70);
+      b.pushBytes(innerBuf.bytes);
+      return this.emitDefRaw(b.bytes);
+    }
+    if (ty.kind === WTY.Option) {
+      const inner = ty.inner;
+      if (inner === null) { throw new Error("WIT option missing inner type"); }
+      const innerBuf = new ByteBuf();
+      this.encodeValType(innerBuf, inner, pkg, scopeIface, scopeWorld);
+      b.pushByte(0x6b);
+      b.pushBytes(innerBuf.bytes);
+      return this.emitDefRaw(b.bytes);
+    }
+    if (ty.kind === WTY.Tuple) {
+      const elemBufs: uint8[] = [];
+      for (let i = 0; i < ty.elems.length; i++) {
+        const eb = new ByteBuf();
+        this.encodeValType(eb, ty.elems[i], pkg, scopeIface, scopeWorld);
+        for (let k = 0; k < eb.bytes.length; k++) { elemBufs.push(eb.bytes[k]); }
+      }
+      b.pushByte(0x6f);
+      b.pushU32Leb(ty.elems.length);
+      b.pushBytes(elemBufs);
+      return this.emitDefRaw(b.bytes);
+    }
+    if (ty.kind === WTY.Result) {
+      const okRaw = ty.okTy;
+      const errRaw = ty.errTy;
+      const okBuf = new ByteBuf();
+      if (okRaw !== null) {
+        okBuf.pushByte(0x01);
+        this.encodeValType(okBuf, okRaw, pkg, scopeIface, scopeWorld);
+      } else {
+        okBuf.pushByte(0x00);
+      }
+      const errBuf = new ByteBuf();
+      if (errRaw !== null) {
+        errBuf.pushByte(0x01);
+        this.encodeValType(errBuf, errRaw, pkg, scopeIface, scopeWorld);
+      } else {
+        errBuf.pushByte(0x00);
+      }
+      b.pushByte(0x6a);
+      b.pushBytes(okBuf.bytes);
+      b.pushBytes(errBuf.bytes);
+      return this.emitDefRaw(b.bytes);
+    }
+    if (ty.kind === WTY.Own || ty.kind === WTY.Borrow) {
+      const inner = ty.inner;
+      if (inner === null || inner.kind !== WTY.Named) {
+        throw new Error("WIT own/borrow expects named resource");
+      }
+      const rIdx = this.lookupType(pkg, scopeIface, scopeWorld, inner.name);
+      if (rIdx < 0) {
+        throw new Error(`WIT resource '${inner.name}' not found`);
+      }
+      b.pushByte(ty.kind === WTY.Own ? 0x69 : 0x68);
+      b.pushU32Leb(rIdx);
+      return this.emitDefRaw(b.bytes);
+    }
+    throw new Error(`unsupported compound WIT type kind=${ty.kind}`);
+  }
+
+  encodeTypeDefBody(td: WitTypeDef, pkg: WitPackage, scopeIface: WitInterface?, scopeWorld: WitWorld?): uint8[] {
+    const b = new ByteBuf();
+    if (td.kind === "record") {
+      const fBuf = new ByteBuf();
+      for (let i = 0; i < td.fields.length; i++) {
+        fBuf.pushStr(td.fields[i].name);
+        this.encodeValType(fBuf, td.fields[i].ty, pkg, scopeIface, scopeWorld);
+      }
+      b.pushByte(0x72);
+      b.pushU32Leb(td.fields.length);
+      b.pushBytes(fBuf.bytes);
+      return b.bytes;
+    }
+    if (td.kind === "enum") {
+      b.pushByte(0x6d);
+      b.pushU32Leb(td.cases.length);
+      for (let i = 0; i < td.cases.length; i++) {
+        b.pushStr(td.cases[i].name);
+      }
+      return b.bytes;
+    }
+    if (td.kind === "flags") {
+      b.pushByte(0x6e);
+      b.pushU32Leb(td.flagNames.length);
+      for (let i = 0; i < td.flagNames.length; i++) {
+        b.pushStr(td.flagNames[i]);
+      }
+      return b.bytes;
+    }
+    if (td.kind === "variant") {
+      const cBuf = new ByteBuf();
+      for (let i = 0; i < td.cases.length; i++) {
+        const c = td.cases[i];
+        cBuf.pushStr(c.name);
+        const cp = c.payload;
+        if (cp !== null) {
+          cBuf.pushByte(0x01);
+          this.encodeValType(cBuf, cp, pkg, scopeIface, scopeWorld);
+        } else {
+          cBuf.pushByte(0x00);
+        }
+        cBuf.pushByte(0x00); // refines: None
+      }
+      b.pushByte(0x71);
+      b.pushU32Leb(td.cases.length);
+      b.pushBytes(cBuf.bytes);
+      return b.bytes;
+    }
+    if (td.kind === "alias") {
+      const at = td.aliasTy;
+      if (at === null) {
+        throw new Error(`WIT type alias '${td.name}' missing target`);
+      }
+      this.encodeValType(b, at, pkg, scopeIface, scopeWorld);
+      return b.bytes;
+    }
+    throw new Error(`unexpected WIT typedef kind '${td.kind}'`);
+  }
+
+  emitTypeDef(td: WitTypeDef, pkg: WitPackage, scopeIface: WitInterface?, scopeWorld: WitWorld?): int {
+    if (td.kind === "alias") {
+      const at = td.aliasTy;
+      if (at === null) {
+        throw new Error(`WIT type alias '${td.name}' missing target`);
+      }
+      const primOp = witPrimOpcode(at.kind);
+      if (primOp >= 0) {
+        const pb = new ByteBuf();
+        pb.pushByte(primOp);
+        return this.emitDefRaw(pb.bytes);
+      }
+      if (at.kind === WTY.Named) {
+        const idx = this.lookupType(pkg, scopeIface, scopeWorld, at.name);
+        if (idx >= 0) {
+          return idx;
+        }
+        const res = resolveTypeRef(pkg, scopeIface, scopeWorld, at.name);
+        if (res !== null && res.def.kind === "alias") {
+          const innerAlias = res.def.aliasTy;
+          if (innerAlias !== null) {
+            const innerPrim = witPrimOpcode(innerAlias.kind);
+            if (innerPrim >= 0) {
+              const pb = new ByteBuf();
+              pb.pushByte(innerPrim);
+              return this.emitDefRaw(pb.bytes);
+            }
+            return this.ensureCompoundType(innerAlias, pkg, res.ownerIface, res.ownerWorld);
+          }
+        }
+        throw new Error(`WIT component encoder: unresolved alias target '${at.name}'`);
+      }
+      return this.ensureCompoundType(at, pkg, scopeIface, scopeWorld);
+    }
+    const defBody = this.encodeTypeDefBody(td, pkg, scopeIface, scopeWorld);
+    return this.emitDefRaw(defBody);
+  }
+
+  encodeFuncTypeBody(fn: WitFunc, pkg: WitPackage, scopeIface: WitInterface?, scopeWorld: WitWorld?): uint8[] {
+    const pBuf = new ByteBuf();
+    let paramCount = fn.params.length;
+    if (fn.kind === "method" && fn.resourceName.length > 0) {
+      pBuf.pushStr("self");
+      const selfTy = WitType.wrap(WTY.Borrow, WitType.named(fn.resourceName));
+      this.encodeValType(pBuf, selfTy, pkg, scopeIface, scopeWorld);
+      paramCount++;
+    }
+    for (let i = 0; i < fn.params.length; i++) {
+      pBuf.pushStr(fn.params[i].name);
+      this.encodeValType(pBuf, fn.params[i].ty, pkg, scopeIface, scopeWorld);
+    }
+    const rBuf = new ByteBuf();
+    const resRaw = fn.result;
+    if (resRaw !== null) {
+      rBuf.pushByte(0x00);
+      this.encodeValType(rBuf, resRaw, pkg, scopeIface, scopeWorld);
+    } else {
+      rBuf.pushByte(0x01);
+      rBuf.pushByte(0x00);
+    }
+    const b = new ByteBuf();
+    b.pushByte(0x40);
+    b.pushU32Leb(paramCount);
+    b.pushBytes(pBuf.bytes);
+    b.pushBytes(rBuf.bytes);
+    return b.bytes;
+  }
+}
+
+function collectTypeDeps(ty: WitType, out: string[]): void {
+  if (ty.kind === WTY.Named) {
+    for (let i = 0; i < out.length; i++) {
+      if (out[i] === ty.name) { return; }
+    }
+    out.push(ty.name);
+    return;
+  }
+  const tInner = ty.inner;
+  if (tInner !== null) { collectTypeDeps(tInner, out); }
+  const tOk = ty.okTy;
+  if (tOk !== null) { collectTypeDeps(tOk, out); }
+  const tErr = ty.errTy;
+  if (tErr !== null) { collectTypeDeps(tErr, out); }
+  for (let i = 0; i < ty.elems.length; i++) {
+    collectTypeDeps(ty.elems[i], out);
+  }
+}
+
+function findLocalTypeDef(defs: WitTypeDef[], name: string): WitTypeDef? {
+  for (let i = 0; i < defs.length; i++) {
+    if (defs[i].name === name) { return defs[i]; }
+  }
+  return null;
+}
+
+function visitTypeDef(
+  td: WitTypeDef,
+  defs: WitTypeDef[],
+  done: Map<string, bool>,
+  visiting: Map<string, bool>,
+  ordered: WitTypeDef[],
+): void {
+  if (done.get(td.name) === true || visiting.get(td.name) === true) { return; }
+  visiting.set(td.name, true);
+  const deps: string[] = [];
+  if (td.kind === "record") {
+    for (let i = 0; i < td.fields.length; i++) { collectTypeDeps(td.fields[i].ty, deps); }
+  } else if (td.kind === "variant") {
+    for (let i = 0; i < td.cases.length; i++) {
+      const p = td.cases[i].payload;
+      if (p !== null) { collectTypeDeps(p, deps); }
+    }
+  } else if (td.kind === "alias") {
+    const at = td.aliasTy;
+    if (at !== null) { collectTypeDeps(at, deps); }
+  }
+  for (let i = 0; i < deps.length; i++) {
+    const dt = findLocalTypeDef(defs, deps[i]);
+    if (dt !== null) { visitTypeDef(dt, defs, done, visiting, ordered); }
+  }
+  visiting.set(td.name, false);
+  done.set(td.name, true);
+  ordered.push(td);
+}
+
+function topoSortTypeDefs(defs: WitTypeDef[]): WitTypeDef[] {
+  const ordered: WitTypeDef[] = [];
+  const done: Map<string, bool> = new Map<string, bool>();
+  const visiting: Map<string, bool> = new Map<string, bool>();
+  for (let i = 0; i < defs.length; i++) {
+    visitTypeDef(defs[i], defs, done, visiting, ordered);
+  }
+  return ordered;
+}
+
+function visitIface(
+  name: string,
+  pkg: WitPackage,
+  done: Map<string, bool>,
+  visiting: Map<string, bool>,
+  ordered: WitInterface[],
+): void {
+  if (done.get(name) === true || visiting.get(name) === true) { return; }
+  const iface = pkg.findInterface(name);
+  if (iface === null) { return; }
+  visiting.set(name, true);
+  for (let i = 0; i < iface.uses.length; i++) {
+    visitIface(iface.uses[i].ifaceName, pkg, done, visiting, ordered);
+  }
+  visiting.set(name, false);
+  done.set(name, true);
+  ordered.push(iface);
+}
+
+function topoSortInterfaces(pkg: WitPackage, needed: string[]): WitInterface[] {
+  const ordered: WitInterface[] = [];
+  const done: Map<string, bool> = new Map<string, bool>();
+  const visiting: Map<string, bool> = new Map<string, bool>();
+  for (let i = 0; i < needed.length; i++) {
+    visitIface(needed[i], pkg, done, visiting, ordered);
+  }
+  return ordered;
+}
+
+function parseResourceCoreName(coreName: string): string[] {
+  // Returns [kind, resName, methodName] where kind is "drop" | "method" | "static" | "ctor" | "func"
+  if (coreName.startsWith("[resource-drop]")) {
+    return ["drop", coreName.slice(15), ""];
+  }
+  if (coreName.startsWith("[method]")) {
+    const rest = coreName.slice(8);
+    const dot = rest.indexOf(".");
+    if (dot >= 0) {
+      return ["method", rest.slice(0, dot), rest.slice(dot + 1)];
+    }
+  }
+  if (coreName.startsWith("[static]")) {
+    const rest = coreName.slice(8);
+    const dot = rest.indexOf(".");
+    if (dot >= 0) {
+      return ["static", rest.slice(0, dot), rest.slice(dot + 1)];
+    }
+  }
+  if (coreName.startsWith("[constructor]")) {
+    return ["ctor", coreName.slice(13), "constructor"];
+  }
+  return ["func", "", coreName];
+}
+
+function findWitFuncForCoreImport(
+  pkg: WitPackage,
+  world: WitWorld,
+  mod: string,
+  coreName: string,
+): [WitFunc?, WitInterface?] {
+  const parsed = parseResourceCoreName(coreName);
+  const kind = parsed[0];
+  const rName = parsed[1];
+  const mName = parsed[2];
+
+  if (mod === "$root") {
+    if (kind === "func") {
+      for (let i = 0; i < world.items.length; i++) {
+        const it = world.items[i];
+        if (!it.isExport && it.kind === "func" && it.name === mName) {
+          return [it.func, null];
+        }
+      }
+    } else {
+      for (let i = 0; i < world.typeDefs.length; i++) {
+        const td = world.typeDefs[i];
+        if (td.kind === "resource" && td.name === rName) {
+          for (let m = 0; m < td.methods.length; m++) {
+            const mf = td.methods[m];
+            if (mf.name === mName) {
+              return [mf, null];
+            }
+          }
+        }
+      }
+    }
+    return [null, null];
+  }
+
+  // Interface import module: "ns:pkg/iface[@ver]"
+  let shortName = mod;
+  const slash = mod.indexOf("/");
+  if (slash >= 0) {
+    shortName = mod.slice(slash + 1);
+  }
+  const at = shortName.indexOf("@");
+  if (at >= 0) {
+    shortName = shortName.slice(0, at);
+  }
+  const iface = pkg.findInterface(shortName);
+  if (iface === null) { return [null, null]; }
+  if (kind === "func") {
+    for (let i = 0; i < iface.funcs.length; i++) {
+      if (iface.funcs[i].name === mName) {
+        return [iface.funcs[i], iface];
+      }
+    }
+  } else {
+    for (let i = 0; i < iface.typeDefs.length; i++) {
+      const td = iface.typeDefs[i];
+      if (td.kind === "resource" && td.name === rName) {
+        for (let m = 0; m < td.methods.length; m++) {
+          if (td.methods[m].name === mName) {
+            return [td.methods[m], iface];
+          }
+        }
+      }
+    }
+  }
+  return [null, iface];
+}
+
+export function encodeComponentWithWit(coreBytes: uint8[], pkg: WitPackage, world: WitWorld): uint8[] {
+  const info = parseCoreWasm(coreBytes);
+  const comp = new ByteBuf();
+  comp.pushBytes([0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00]);
+
+  const topTe = new CompTypeEmitter(comp, false);
+
+  let nextCompInst = 0;
+  let nextCompFunc = 0;
+  let nextCoreMod = 0;
+  let nextCoreInst = 0;
+  let nextCoreFunc = 0;
+  let nextCoreMem = 0;
+  let nextCoreTable = 0;
+
+  const importedIfaceIdx: Map<string, int> = new Map<string, int>(); // short iface name -> comp instance idx
+  const importedRootFuncIdx: Map<string, int> = new Map<string, int>(); // coreName -> comp func idx
+
+  // 1. Collect all needed interfaces (referenced by world uses, world items, or core imports)
+  const neededIfaces: string[] = [];
+  const pushIface = (name: string): void => {
+    if (pkg.findInterface(name) === null) { return; }
+    for (let i = 0; i < neededIfaces.length; i++) {
+      if (neededIfaces[i] === name) { return; }
+    }
+    neededIfaces.push(name);
+  };
+  for (let i = 0; i < world.uses.length; i++) {
+    pushIface(world.uses[i].ifaceName);
+  }
+  for (let i = 0; i < world.items.length; i++) {
+    if (!world.items[i].isExport && world.items[i].kind === "interface") {
+      pushIface(world.items[i].name);
+    }
+  }
+  for (let i = 0; i < info.imports.length; i++) {
+    const mod = info.imports[i].mod;
+    if (mod !== "$root") {
+      let sn = mod;
+      const sl = sn.indexOf("/");
+      if (sl >= 0) { sn = sn.slice(sl + 1); }
+      const at = sn.indexOf("@");
+      if (at >= 0) { sn = sn.slice(0, at); }
+      pushIface(sn);
+    }
+  }
+
+  // Only import interfaces that are actually used via `use` (for types) OR imported by core module 0.
+  const coreUsedIfaces: Map<string, bool> = new Map<string, bool>();
+  for (let i = 0; i < info.imports.length; i++) {
+    const mod = info.imports[i].mod;
+    if (mod !== "$root") {
+      let sn = mod;
+      const sl = sn.indexOf("/");
+      if (sl >= 0) { sn = sn.slice(sl + 1); }
+      const at = sn.indexOf("@");
+      if (at >= 0) { sn = sn.slice(0, at); }
+      coreUsedIfaces.set(sn, true);
+    }
+  }
+  const typeNeededIfaces: string[] = [];
+  for (let i = 0; i < world.uses.length; i++) {
+    typeNeededIfaces.push(world.uses[i].ifaceName);
+  }
+  for (let i = 0; i < neededIfaces.length; i++) {
+    if (coreUsedIfaces.get(neededIfaces[i]) === true) {
+      typeNeededIfaces.push(neededIfaces[i]);
+    }
+  }
+  const sortedIfaces = topoSortInterfaces(pkg, typeNeededIfaces);
+
+  // 2. Import each needed interface instance (with its types & funcs) and alias types into top level
+  for (let i = 0; i < sortedIfaces.length; i++) {
+    const iface = sortedIfaces[i];
+    const fullMod = pkg.ifaceFullName(iface.name);
+    const itBuf = new ByteBuf();
+    const ite = new CompTypeEmitter(itBuf, true);
+
+    // Track which types are exported by this interface instance
+    const exportedTypeNames: string[] = [];
+
+    // Alias types imported via `use` from previously imported interfaces
+    for (let uIdx = 0; uIdx < iface.uses.length; uIdx++) {
+      const u = iface.uses[uIdx];
+      const srcIface = pkg.findInterface(u.ifaceName);
+      if (srcIface === null) { continue; }
+      for (let itIdx = 0; itIdx < u.items.length; itIdx++) {
+        const uit = u.items[itIdx];
+        const outerIdx = topTe.typeMap.get(`${srcIface.name}::${uit.name}`);
+        if (outerIdx === null) { continue; }
+        // Alias Outer depth=1 type
+        itBuf.pushByte(0x02); // Alias
+        itBuf.pushByte(SORT_TYPE);
+        itBuf.pushByte(0x02); // Outer
+        itBuf.pushU32Leb(1); // count=1 (enclosing component)
+        itBuf.pushU32Leb(outerIdx);
+        const aliasedIdx = ite.typeCount;
+        ite.typeCount++;
+        ite.entryCount++;
+        // Re-export eq inside instance type
+        itBuf.pushByte(0x04); // Export
+        itBuf.pushCompName(uit.aliasName);
+        itBuf.pushByte(SORT_TYPE);
+        itBuf.pushByte(0x00); // Eq
+        itBuf.pushU32Leb(aliasedIdx);
+        const expTyIdx = ite.typeCount;
+        ite.typeCount++;
+        ite.entryCount++;
+        ite.typeMap.set(`${iface.name}::${uit.aliasName}`, expTyIdx);
+        exportedTypeNames.push(uit.aliasName);
+      }
+    }
+
+    // Define and export all local typedefs in topological order
+    const sortedDefs = topoSortTypeDefs(iface.typeDefs);
+    for (let dIdx = 0; dIdx < sortedDefs.length; dIdx++) {
+      const td = sortedDefs[dIdx];
+      if (td.kind === "resource") {
+        itBuf.pushByte(0x04); // Export
+        itBuf.pushCompName(td.name);
+        itBuf.pushByte(SORT_TYPE);
+        itBuf.pushByte(0x01); // SubResource
+        const rIdx = ite.typeCount;
+        ite.typeCount++;
+        ite.entryCount++;
+        ite.typeMap.set(`${iface.name}::${td.name}`, rIdx);
+        exportedTypeNames.push(td.name);
+      } else {
+        const rawIdx = ite.emitTypeDef(td, pkg, iface, null);
+        itBuf.pushByte(0x04); // Export
+        itBuf.pushCompName(td.name);
+        itBuf.pushByte(SORT_TYPE);
+        itBuf.pushByte(0x00); // Eq
+        itBuf.pushU32Leb(rawIdx);
+        const eqIdx = ite.typeCount;
+        ite.typeCount++;
+        ite.entryCount++;
+        ite.typeMap.set(`${iface.name}::${td.name}`, eqIdx);
+        exportedTypeNames.push(td.name);
+      }
+    }
+
+    // Define and export functions in this interface ONLY if core module 0 imports them
+    for (let fIdx = 0; fIdx < iface.funcs.length; fIdx++) {
+      const fn = iface.funcs[fIdx];
+      let used = false;
+      for (let ci = 0; ci < info.imports.length; ci++) {
+        if (info.imports[ci].mod === fullMod && info.imports[ci].name === fn.name) {
+          used = true;
+          break;
+        }
+      }
+      if (!used) { continue; }
+      const fBody = ite.encodeFuncTypeBody(fn, pkg, iface, null);
+      const ftIdx = ite.emitDefRaw(fBody);
+      itBuf.pushByte(0x04); // Export
+      itBuf.pushCompName(fn.name);
+      itBuf.pushByte(SORT_FUNC);
+      itBuf.pushU32Leb(ftIdx);
+      ite.entryCount++;
+    }
+
+    // Resource methods imported by core module 0
+    for (let dIdx = 0; dIdx < sortedDefs.length; dIdx++) {
+      const td = sortedDefs[dIdx];
+      if (td.kind !== "resource") { continue; }
+      for (let m = 0; m < td.methods.length; m++) {
+        const mf = td.methods[m];
+        const cname = mf.kind === "method" ? `[method]${td.name}.${mf.name}` :
+                      (mf.kind === "static" ? `[static]${td.name}.${mf.name}` : `[constructor]${td.name}`);
+        let used = false;
+        for (let ci = 0; ci < info.imports.length; ci++) {
+          if (info.imports[ci].mod === fullMod && info.imports[ci].name === cname) {
+            used = true;
+            break;
+          }
+        }
+        if (!used) { continue; }
+        const fBody = ite.encodeFuncTypeBody(mf, pkg, iface, null);
+        const ftIdx = ite.emitDefRaw(fBody);
+        itBuf.pushByte(0x04);
+        itBuf.pushCompName(cname);
+        itBuf.pushByte(SORT_FUNC);
+        itBuf.pushU32Leb(ftIdx);
+        ite.entryCount++;
+      }
+    }
+
+    // Emit the InstanceType in top-level Type section
+    const instTySec = new ByteBuf();
+    instTySec.pushU32Leb(1);
+    instTySec.pushByte(0x42); // InstanceType
+    instTySec.pushU32Leb(ite.entryCount);
+    instTySec.pushBytes(itBuf.bytes);
+    comp.pushSection(SEC_TYPE, instTySec);
+    const instTyIdx = topTe.nextTy;
+    topTe.nextTy++;
+
+    // Import the interface instance
+    const impSec = new ByteBuf();
+    impSec.pushU32Leb(1);
+    impSec.pushCompName(fullMod);
+    impSec.pushByte(SORT_INSTANCE);
+    impSec.pushU32Leb(instTyIdx);
+    comp.pushSection(SEC_IMPORT, impSec);
+    const instIdx = nextCompInst;
+    nextCompInst++;
+    importedIfaceIdx.set(iface.name, instIdx);
+
+    // Alias exported types from this imported instance into the component top level
+    for (let eIdx = 0; eIdx < exportedTypeNames.length; eIdx++) {
+      const tname = exportedTypeNames[eIdx];
+      const alSec = new ByteBuf();
+      alSec.pushU32Leb(1);
+      alSec.pushByte(SORT_TYPE);
+      alSec.pushByte(0x00); // InstanceExport
+      alSec.pushU32Leb(instIdx);
+      alSec.pushStr(tname);
+      comp.pushSection(SEC_ALIAS, alSec);
+      const topIdx = topTe.nextTy;
+      topTe.nextTy++;
+      topTe.typeMap.set(`${iface.name}::${tname}`, topIdx);
+    }
+  }
+
+  // 3. Emit world-level `use` type eq-imports
+  for (let uIdx = 0; uIdx < world.uses.length; uIdx++) {
+    const u = world.uses[uIdx];
+    const srcIface = pkg.findInterface(u.ifaceName);
+    if (srcIface === null) { continue; }
+    for (let itIdx = 0; itIdx < u.items.length; itIdx++) {
+      const uit = u.items[itIdx];
+      const aliasedIdx = topTe.typeMap.get(`${srcIface.name}::${uit.name}`);
+      if (aliasedIdx === null) { continue; }
+      const impSec = new ByteBuf();
+      impSec.pushU32Leb(1);
+      impSec.pushCompName(uit.aliasName);
+      impSec.pushByte(SORT_TYPE);
+      impSec.pushByte(0x00); // Eq
+      impSec.pushU32Leb(aliasedIdx);
+      comp.pushSection(SEC_IMPORT, impSec);
+      const topIdx = topTe.nextTy;
+      topTe.nextTy++;
+      topTe.typeMap.set(`world::${uit.aliasName}`, topIdx);
+    }
+  }
+
+  // 4. Emit world-level typedefs (resources as SubResource imports, others as type def + Eq import)
+  const sortedWorldDefs = topoSortTypeDefs(world.typeDefs);
+  for (let i = 0; i < sortedWorldDefs.length; i++) {
+    const td = sortedWorldDefs[i];
+    if (td.kind === "resource") {
+      const impSec = new ByteBuf();
+      impSec.pushU32Leb(1);
+      impSec.pushCompName(td.name);
+      impSec.pushByte(SORT_TYPE);
+      impSec.pushByte(0x01); // SubResource
+      comp.pushSection(SEC_IMPORT, impSec);
+      const rIdx = topTe.nextTy;
+      topTe.nextTy++;
+      topTe.typeMap.set(`world::${td.name}`, rIdx);
+    } else {
+      const rawIdx = topTe.emitTypeDef(td, pkg, null, world);
+      const impSec = new ByteBuf();
+      impSec.pushU32Leb(1);
+      impSec.pushCompName(td.name);
+      impSec.pushByte(SORT_TYPE);
+      impSec.pushByte(0x00); // Eq
+      impSec.pushU32Leb(rawIdx);
+      comp.pushSection(SEC_IMPORT, impSec);
+      const eqIdx = topTe.nextTy;
+      topTe.nextTy++;
+      topTe.typeMap.set(`world::${td.name}`, eqIdx);
+    }
+  }
+
+  // 5. Import $root functions & resource methods that core module 0 actually imports (excluding resource-drop)
+  for (let i = 0; i < info.imports.length; i++) {
+    const imp = info.imports[i];
+    if (imp.mod !== "$root") { continue; }
+    if (imp.name.startsWith("[resource-drop]")) { continue; }
+    const [fnOpt, _io] = findWitFuncForCoreImport(pkg, world, "$root", imp.name);
+    if (fnOpt === null) {
+      throw new Error(`core import '$root.${imp.name}' not found in WIT world '${world.name}'`);
+    }
+    const fBody = topTe.encodeFuncTypeBody(fnOpt, pkg, null, world);
+    const ftIdx = topTe.emitDefRaw(fBody);
+    const impSec = new ByteBuf();
+    impSec.pushU32Leb(1);
+    impSec.pushCompName(imp.name);
+    impSec.pushByte(SORT_FUNC);
+    impSec.pushU32Leb(ftIdx);
+    comp.pushSection(SEC_IMPORT, impSec);
+    importedRootFuncIdx.set(imp.name, nextCompFunc);
+    nextCompFunc++;
+  }
+
+  // 6. Embed Core Module 0
+  const mod0Sec = new ByteBuf();
+  mod0Sec.pushBytes(coreBytes);
+  comp.pushSection(SEC_CORE_MODULE, mod0Sec);
+  const coreMod0 = nextCoreMod;
+  nextCoreMod++;
+
+  // 7. Partition core module 0 imports into direct vs deferred (shim+fixup)
+  const directIdxByKey: Map<string, int> = new Map<string, int>();
+  const deferredList: CoreImport[] = [];
+  const deferredTypes: CoreFuncType[] = [];
+
+  for (let i = 0; i < info.imports.length; i++) {
+    const imp = info.imports[i];
+    if (imp.kind !== 0) {
+      throw new Error(`unsupported non-func core import '${imp.mod}.${imp.name}'`);
+    }
+    if (imp.name.startsWith("[resource-drop]")) {
+      const rName = imp.name.slice(15);
+      let rTyIdx = -1;
+      if (imp.mod === "$root") {
+        rTyIdx = topTe.typeMap.get(`world::${rName}`) ?? -1;
+      } else {
+        let sn = imp.mod;
+        const sl = sn.indexOf("/");
+        if (sl >= 0) { sn = sn.slice(sl + 1); }
+        const at = sn.indexOf("@");
+        if (at >= 0) { sn = sn.slice(0, at); }
+        rTyIdx = topTe.typeMap.get(`${sn}::${rName}`) ?? -1;
+      }
+      if (rTyIdx < 0) {
+        throw new Error(`resource type '${rName}' not found for drop '${imp.mod}.${imp.name}'`);
+      }
+      const canSec = new ByteBuf();
+      canSec.pushU32Leb(1);
+      canSec.pushByte(0x03); // canon resource.drop
+      canSec.pushU32Leb(rTyIdx);
+      comp.pushSection(SEC_CANON, canSec);
+      directIdxByKey.set(`${imp.mod}\t${imp.name}`, nextCoreFunc);
+      nextCoreFunc++;
+      continue;
+    }
+
+    const [fnOpt, ifaceOpt] = findWitFuncForCoreImport(pkg, world, imp.mod, imp.name);
+    if (fnOpt === null) {
+      throw new Error(`core import '${imp.mod}.${imp.name}' not found in WIT world '${world.name}'`);
+    }
+    const sig = computeCoreFuncSig(fnOpt, false, pkg, ifaceOpt, ifaceOpt === null ? world : null);
+    if (sig.requiresMemory || sig.requiresRealloc) {
+      deferredList.push(imp);
+      const ft = (imp.typeIdx >= 0 && imp.typeIdx < info.types.length) ? info.types[imp.typeIdx] : new CoreFuncType();
+      deferredTypes.push(ft);
+    } else {
+      // Lower directly (0 options)
+      let compFn = -1;
+      if (imp.mod === "$root") {
+        compFn = importedRootFuncIdx.get(imp.name) ?? -1;
+      } else {
+        let sn = imp.mod;
+        const sl = sn.indexOf("/");
+        if (sl >= 0) { sn = sn.slice(sl + 1); }
+        const at = sn.indexOf("@");
+        if (at >= 0) { sn = sn.slice(0, at); }
+        const ii = importedIfaceIdx.get(sn) ?? -1;
+        const alSec = new ByteBuf();
+        alSec.pushU32Leb(1);
+        alSec.pushByte(SORT_FUNC);
+        alSec.pushByte(0x00); // InstanceExport
+        alSec.pushU32Leb(ii);
+        alSec.pushStr(imp.name);
+        comp.pushSection(SEC_ALIAS, alSec);
+        compFn = nextCompFunc;
+        nextCompFunc++;
+      }
+      const canSec = new ByteBuf();
+      canSec.pushU32Leb(1);
+      canSec.pushByte(0x01); // canon lower
+      canSec.pushByte(0x00);
+      canSec.pushU32Leb(compFn);
+      canSec.pushU32Leb(0); // 0 options
+      comp.pushSection(SEC_CANON, canSec);
+      directIdxByKey.set(`${imp.mod}\t${imp.name}`, nextCoreFunc);
+      nextCoreFunc++;
+    }
+  }
+
+  // 8. If any deferred imports need memory/realloc, emit shim core module and instantiate it
+  let shimTableIdx = -1;
+  const deferredShimFnIdx: Map<string, int> = new Map<string, int>();
+  if (deferredList.length > 0) {
+    const shimBytes = buildCoreShimModule(deferredTypes);
+    const sModSec = new ByteBuf();
+    sModSec.pushBytes(shimBytes);
+    comp.pushSection(SEC_CORE_MODULE, sModSec);
+    const shimMod = nextCoreMod;
+    nextCoreMod++;
+
+    const sInstSec = new ByteBuf();
+    sInstSec.pushU32Leb(1);
+    sInstSec.pushByte(0x00);
+    sInstSec.pushU32Leb(shimMod);
+    sInstSec.pushU32Leb(0);
+    comp.pushSection(SEC_CORE_INSTANCE, sInstSec);
+    const shimInst = nextCoreInst;
+    nextCoreInst++;
+
+    // Alias $imports table
+    const alTbl = new ByteBuf();
+    alTbl.pushU32Leb(1);
+    alTbl.pushByte(SORT_CORE);
+    alTbl.pushByte(SORT_CORE_TABLE);
+    alTbl.pushByte(0x01);
+    alTbl.pushU32Leb(shimInst);
+    alTbl.pushStr("$imports");
+    comp.pushSection(SEC_ALIAS, alTbl);
+    shimTableIdx = nextCoreTable;
+    nextCoreTable++;
+
+    for (let k = 0; k < deferredList.length; k++) {
+      const alFn = new ByteBuf();
+      alFn.pushU32Leb(1);
+      alFn.pushByte(SORT_CORE);
+      alFn.pushByte(SORT_CORE_FUNC);
+      alFn.pushByte(0x01);
+      alFn.pushU32Leb(shimInst);
+      alFn.pushStr(`${k}`);
+      comp.pushSection(SEC_ALIAS, alFn);
+      deferredShimFnIdx.set(`${deferredList[k].mod}\t${deferredList[k].name}`, nextCoreFunc);
+      nextCoreFunc++;
+    }
+  }
+
+  // 9. Build synthetic core instances per import module & instantiate Core Module 0
+  const modNames: string[] = [];
+  for (let i = 0; i < info.imports.length; i++) {
+    const m = info.imports[i].mod;
+    let seen = false;
+    for (let j = 0; j < modNames.length; j++) {
+      if (modNames[j] === m) { seen = true; break; }
+    }
+    if (!seen) { modNames.push(m); }
+  }
+
+  const coreInstArgs: int[] = [];
+  for (let i = 0; i < modNames.length; i++) {
+    const m = modNames[i];
+    const items: CoreImport[] = [];
+    for (let j = 0; j < info.imports.length; j++) {
+      if (info.imports[j].mod === m) {
+        items.push(info.imports[j]);
+      }
+    }
+    const instSec = new ByteBuf();
+    instSec.pushU32Leb(1);
+    instSec.pushByte(0x01); // export_items
+    instSec.pushU32Leb(items.length);
+    for (let j = 0; j < items.length; j++) {
+      const key = `${items[j].mod}\t${items[j].name}`;
+      const dIdx = directIdxByKey.get(key);
+      const fnIdx = dIdx !== null ? dIdx : (deferredShimFnIdx.get(key) ?? 0);
+      instSec.pushStr(items[j].name);
+      instSec.pushByte(SORT_CORE_FUNC);
+      instSec.pushU32Leb(fnIdx);
+    }
+    comp.pushSection(SEC_CORE_INSTANCE, instSec);
+    coreInstArgs.push(nextCoreInst);
+    nextCoreInst++;
+  }
+
+  const mainInstSec = new ByteBuf();
+  mainInstSec.pushU32Leb(1);
+  mainInstSec.pushByte(0x00); // instantiate
+  mainInstSec.pushU32Leb(coreMod0);
+  mainInstSec.pushU32Leb(modNames.length);
+  for (let i = 0; i < modNames.length; i++) {
+    mainInstSec.pushStr(modNames[i]);
+    mainInstSec.pushByte(SORT_CORE_INSTANCE);
+    mainInstSec.pushU32Leb(coreInstArgs[i]);
+  }
+  comp.pushSection(SEC_CORE_INSTANCE, mainInstSec);
+  const mainInst = nextCoreInst;
+  nextCoreInst++;
+
+  // Alias memory & cabi_realloc from mainInst
+  let memIdx = -1;
+  if (info.findExport("memory", 2) !== null) {
+    const alMem = new ByteBuf();
+    alMem.pushU32Leb(1);
+    alMem.pushByte(SORT_CORE);
+    alMem.pushByte(SORT_CORE_MEMORY);
+    alMem.pushByte(0x01);
+    alMem.pushU32Leb(mainInst);
+    alMem.pushStr("memory");
+    comp.pushSection(SEC_ALIAS, alMem);
+    memIdx = nextCoreMem;
+    nextCoreMem++;
+  }
+  let reallocIdx = -1;
+  if (info.findExport("cabi_realloc", 0) !== null) {
+    const alRealloc = new ByteBuf();
+    alRealloc.pushU32Leb(1);
+    alRealloc.pushByte(SORT_CORE);
+    alRealloc.pushByte(SORT_CORE_FUNC);
+    alRealloc.pushByte(0x01);
+    alRealloc.pushU32Leb(mainInst);
+    alRealloc.pushStr("cabi_realloc");
+    comp.pushSection(SEC_ALIAS, alRealloc);
+    reallocIdx = nextCoreFunc;
+    nextCoreFunc++;
+  }
+
+  // 10. Lower deferred imports with (utf8, memory, realloc) and run fixup module
+  if (deferredList.length > 0) {
+    const realLowered: int[] = [];
+    for (let k = 0; k < deferredList.length; k++) {
+      const imp = deferredList[k];
+      let compFn = -1;
+      if (imp.mod === "$root") {
+        compFn = importedRootFuncIdx.get(imp.name) ?? -1;
+      } else {
+        let sn = imp.mod;
+        const sl = sn.indexOf("/");
+        if (sl >= 0) { sn = sn.slice(sl + 1); }
+        const at = sn.indexOf("@");
+        if (at >= 0) { sn = sn.slice(0, at); }
+        const ii = importedIfaceIdx.get(sn) ?? -1;
+        const alSec = new ByteBuf();
+        alSec.pushU32Leb(1);
+        alSec.pushByte(SORT_FUNC);
+        alSec.pushByte(0x00);
+        alSec.pushU32Leb(ii);
+        alSec.pushStr(imp.name);
+        comp.pushSection(SEC_ALIAS, alSec);
+        compFn = nextCompFunc;
+        nextCompFunc++;
+      }
+      const [fnOpt, ifaceOpt] = findWitFuncForCoreImport(pkg, world, imp.mod, imp.name);
+      const sig = fnOpt !== null ? computeCoreFuncSig(fnOpt, false, pkg, ifaceOpt, ifaceOpt === null ? world : null) : null;
+      const optBuf = new ByteBuf();
+      let optCnt = 0;
+      if (sig !== null && sig.hasString) {
+        optBuf.pushByte(0x00); // utf8
+        optCnt++;
+      }
+      if (memIdx >= 0) {
+        optBuf.pushByte(0x03); // memory
+        optBuf.pushU32Leb(memIdx);
+        optCnt++;
+      }
+      if (sig !== null && sig.requiresRealloc && reallocIdx >= 0) {
+        optBuf.pushByte(0x04); // realloc
+        optBuf.pushU32Leb(reallocIdx);
+        optCnt++;
+      }
+      const canSec = new ByteBuf();
+      canSec.pushU32Leb(1);
+      canSec.pushByte(0x01); // canon lower
+      canSec.pushByte(0x00);
+      canSec.pushU32Leb(compFn);
+      canSec.pushU32Leb(optCnt);
+      canSec.pushBytes(optBuf.bytes);
+      comp.pushSection(SEC_CANON, canSec);
+      realLowered.push(nextCoreFunc);
+      nextCoreFunc++;
+    }
+
+    const fixBytes = buildCoreFixupModule(deferredTypes);
+    const fModSec = new ByteBuf();
+    fModSec.pushBytes(fixBytes);
+    comp.pushSection(SEC_CORE_MODULE, fModSec);
+    const fixMod = nextCoreMod;
+    nextCoreMod++;
+
+    // Core instance "" exporting $imports table
+    const tblInstSec = new ByteBuf();
+    tblInstSec.pushU32Leb(1);
+    tblInstSec.pushByte(0x01);
+    tblInstSec.pushU32Leb(1);
+    tblInstSec.pushStr("$imports");
+    tblInstSec.pushByte(SORT_CORE_TABLE);
+    tblInstSec.pushU32Leb(shimTableIdx);
+    comp.pushSection(SEC_CORE_INSTANCE, tblInstSec);
+    const tblInst = nextCoreInst;
+    nextCoreInst++;
+
+    // Core instance "actual" exporting "0".."N-1"
+    const actInstSec = new ByteBuf();
+    actInstSec.pushU32Leb(1);
+    actInstSec.pushByte(0x01);
+    actInstSec.pushU32Leb(realLowered.length);
+    for (let k = 0; k < realLowered.length; k++) {
+      actInstSec.pushStr(`${k}`);
+      actInstSec.pushByte(SORT_CORE_FUNC);
+      actInstSec.pushU32Leb(realLowered[k]);
+    }
+    comp.pushSection(SEC_CORE_INSTANCE, actInstSec);
+    const actInst = nextCoreInst;
+    nextCoreInst++;
+
+    // Instantiate fixup module
+    const fixInstSec = new ByteBuf();
+    fixInstSec.pushU32Leb(1);
+    fixInstSec.pushByte(0x00);
+    fixInstSec.pushU32Leb(fixMod);
+    fixInstSec.pushU32Leb(2);
+    fixInstSec.pushStr("");
+    fixInstSec.pushByte(SORT_CORE_INSTANCE);
+    fixInstSec.pushU32Leb(tblInst);
+    fixInstSec.pushStr("actual");
+    fixInstSec.pushByte(SORT_CORE_INSTANCE);
+    fixInstSec.pushU32Leb(actInst);
+    comp.pushSection(SEC_CORE_INSTANCE, fixInstSec);
+    nextCoreInst++;
+  }
+
+  // 11. Lift & export world functions
+  for (let i = 0; i < world.items.length; i++) {
+    const it = world.items[i];
+    if (!it.isExport) { continue; }
+    const expFn = it.func;
+    if (it.kind === "func" && expFn !== null) {
+      if (info.findExport(it.name, 0) === null) {
+        throw new Error(`missing core Wasm export '${it.name}' required by WIT world '${world.name}'`);
+      }
+      const fBody = topTe.encodeFuncTypeBody(expFn, pkg, null, world);
+      const ftIdx = topTe.emitDefRaw(fBody);
+
+      const alFn = new ByteBuf();
+      alFn.pushU32Leb(1);
+      alFn.pushByte(SORT_CORE);
+      alFn.pushByte(SORT_CORE_FUNC);
+      alFn.pushByte(0x01);
+      alFn.pushU32Leb(mainInst);
+      alFn.pushStr(it.name);
+      comp.pushSection(SEC_ALIAS, alFn);
+      const coreFnIdx = nextCoreFunc;
+      nextCoreFunc++;
+
+      let postIdx = -1;
+      const postName = `cabi_post_${it.name}`;
+      if (info.findExport(postName, 0) !== null) {
+        const alPost = new ByteBuf();
+        alPost.pushU32Leb(1);
+        alPost.pushByte(SORT_CORE);
+        alPost.pushByte(SORT_CORE_FUNC);
+        alPost.pushByte(0x01);
+        alPost.pushU32Leb(mainInst);
+        alPost.pushStr(postName);
+        comp.pushSection(SEC_ALIAS, alPost);
+        postIdx = nextCoreFunc;
+        nextCoreFunc++;
+      }
+
+      const sig = computeCoreFuncSig(expFn, true, pkg, null, world);
+      const optBuf = new ByteBuf();
+      let optCnt = 0;
+      if (sig.hasString) {
+        optBuf.pushByte(0x00); // utf8
+        optCnt++;
+      }
+      if (sig.requiresMemory && memIdx >= 0) {
+        optBuf.pushByte(0x03); // memory
+        optBuf.pushU32Leb(memIdx);
+        optCnt++;
+      }
+      if (sig.requiresRealloc && reallocIdx >= 0) {
+        optBuf.pushByte(0x04); // realloc
+        optBuf.pushU32Leb(reallocIdx);
+        optCnt++;
+      }
+      if (postIdx >= 0) {
+        optBuf.pushByte(0x05); // post-return
+        optBuf.pushU32Leb(postIdx);
+        optCnt++;
+      }
+
+      const canSec = new ByteBuf();
+      canSec.pushU32Leb(1);
+      canSec.pushByte(0x00); // canon lift
+      canSec.pushByte(0x00);
+      canSec.pushU32Leb(coreFnIdx);
+      canSec.pushU32Leb(optCnt);
+      canSec.pushBytes(optBuf.bytes);
+      canSec.pushU32Leb(ftIdx);
+      comp.pushSection(SEC_CANON, canSec);
+      const liftedIdx = nextCompFunc;
+      nextCompFunc++;
+
+      const expSec = new ByteBuf();
+      expSec.pushU32Leb(1);
+      expSec.pushCompName(it.name);
+      expSec.pushByte(SORT_FUNC);
+      expSec.pushU32Leb(liftedIdx);
+      expSec.pushByte(0x00);
+      comp.pushSection(SEC_EXPORT, expSec);
+    } else if (it.kind === "interface") {
+      const ifaceRaw = pkg.findInterface(it.name);
+      if (ifaceRaw === null) { continue; }
+      const fullMod = it.ifacePath.includes(":") ? it.ifacePath : pkg.ifaceFullName(ifaceRaw.name);
+      const liftedNames: string[] = [];
+      const liftedIdxs: int[] = [];
+      for (let f = 0; f < ifaceRaw.funcs.length; f++) {
+        const fn = ifaceRaw.funcs[f];
+        const coreExpName = `${fullMod}#${fn.name}`;
+        if (info.findExport(coreExpName, 0) === null) {
+          throw new Error(`missing core Wasm export '${coreExpName}' required by WIT interface '${fullMod}'`);
+        }
+        const fBody = topTe.encodeFuncTypeBody(fn, pkg, ifaceRaw, null);
+        const ftIdx = topTe.emitDefRaw(fBody);
+        const alFn = new ByteBuf();
+        alFn.pushU32Leb(1);
+        alFn.pushByte(SORT_CORE);
+        alFn.pushByte(SORT_CORE_FUNC);
+        alFn.pushByte(0x01);
+        alFn.pushU32Leb(mainInst);
+        alFn.pushStr(coreExpName);
+        comp.pushSection(SEC_ALIAS, alFn);
+        const coreFnIdx = nextCoreFunc;
+        nextCoreFunc++;
+
+        let postIdx = -1;
+        const postName = `cabi_post_${coreExpName}`;
+        if (info.findExport(postName, 0) !== null) {
+          const alPost = new ByteBuf();
+          alPost.pushU32Leb(1);
+          alPost.pushByte(SORT_CORE);
+          alPost.pushByte(SORT_CORE_FUNC);
+          alPost.pushByte(0x01);
+          alPost.pushU32Leb(mainInst);
+          alPost.pushStr(postName);
+          comp.pushSection(SEC_ALIAS, alPost);
+          postIdx = nextCoreFunc;
+          nextCoreFunc++;
+        }
+
+        const sig = computeCoreFuncSig(fn, true, pkg, ifaceRaw, null);
+        const optBuf = new ByteBuf();
+        let optCnt = 0;
+        if (sig.hasString) { optBuf.pushByte(0x00); optCnt++; }
+        if (sig.requiresMemory && memIdx >= 0) { optBuf.pushByte(0x03); optBuf.pushU32Leb(memIdx); optCnt++; }
+        if (sig.requiresRealloc && reallocIdx >= 0) { optBuf.pushByte(0x04); optBuf.pushU32Leb(reallocIdx); optCnt++; }
+        if (postIdx >= 0) { optBuf.pushByte(0x05); optBuf.pushU32Leb(postIdx); optCnt++; }
+
+        const canSec = new ByteBuf();
+        canSec.pushU32Leb(1);
+        canSec.pushByte(0x00);
+        canSec.pushByte(0x00);
+        canSec.pushU32Leb(coreFnIdx);
+        canSec.pushU32Leb(optCnt);
+        canSec.pushBytes(optBuf.bytes);
+        canSec.pushU32Leb(ftIdx);
+        comp.pushSection(SEC_CANON, canSec);
+        liftedNames.push(fn.name);
+        liftedIdxs.push(nextCompFunc);
+        nextCompFunc++;
+      }
+
+      const instSec = new ByteBuf();
+      instSec.pushU32Leb(1);
+      instSec.pushByte(0x01); // FromExports
+      instSec.pushU32Leb(liftedNames.length);
+      for (let f = 0; f < liftedNames.length; f++) {
+        instSec.pushCompName(liftedNames[f]);
+        instSec.pushByte(SORT_FUNC);
+        instSec.pushU32Leb(liftedIdxs[f]);
+      }
+      comp.pushSection(SEC_INSTANCE, instSec);
+      const expInstIdx = nextCompInst;
+      nextCompInst++;
+
+      const expSec = new ByteBuf();
+      expSec.pushU32Leb(1);
+      expSec.pushCompName(fullMod);
+      expSec.pushByte(SORT_INSTANCE);
+      expSec.pushU32Leb(expInstIdx);
+      expSec.pushByte(0x00);
+      comp.pushSection(SEC_EXPORT, expSec);
+    }
+  }
+
+  return comp.bytes;
+}
