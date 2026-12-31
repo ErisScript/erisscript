@@ -10,7 +10,7 @@
 // Build & run (uses the bundled eris-wgpu package; no C compiler or -I/-L flags needed):
 //   eris install eris-wgpu
 //   (run eris-wgpu's scripts/fetch-prebuilt.sh | fetch-prebuilt.ps1 once to fetch wgpu-native)
-//   eris run examples/wgpu_ui_app.ers [out.png]
+//   build, then run the exe: no args = window app, `<exe> out.png` = headless PNG
 //
 import {
   UiNode, LayoutRect,
@@ -20,7 +20,11 @@ import {
 import { writeFileBytes } from "std:fs";
 import { toU8 } from "std:bytes";
 import { args } from "std:process";
-import { Surface, newSurface, wgpuAdapterInfo, wgpuFlush, wgpuShutdown } from "eris-wgpu";
+import {
+  Surface, newSurface, wgpuAdapterInfo, wgpuFlush, wgpuShutdown,
+  wgpuWindowOpen, wgpuWindowPoll, wgpuWindowPresent, wgpuWindowIsOpen, wgpuWindowClose,
+  wgpuWindowEventCount, wgpuWindowEventType, wgpuWindowEventA, WGPU_EVENT_KEY_DOWN,
+} from "eris-wgpu";
 
 const CANVAS_W: int = 960;
 const CANVAS_H: int = 600;
@@ -502,7 +506,10 @@ function writePngFromGpu(path: string, w: int, h: int): void {
 }
 
 function main(): int {
-  const outPath = args.length > 0 ? args[0] : "docs/images/wgpu_ui_demo.png";
+  // No argument  -> open an interactive window (close it or press Esc to quit).
+  // With <out.png> -> render one frame headless and write a PNG.
+  const windowMode = args.length === 0;
+  const outPath = args.length > 0 ? args[0] : "";
 
   const jsxTree = buildJsxDashboard();
   const chainedTree = buildChainedDashboard();
@@ -520,6 +527,28 @@ function main(): int {
   console.log("layout_rects:", rects.length);
 
   console.log("adapter:", wgpuAdapterInfo());
+  if (windowMode) {
+    if (!wgpuWindowOpen("ErisScript  //  std:ui + wgpu-native", CANVAS_W, CANVAS_H, false)) {
+      console.error("failed to open window");
+      return 1;
+    }
+    while (wgpuWindowPoll() && wgpuWindowIsOpen()) {
+      const n = wgpuWindowEventCount();
+      let quit = false;
+      for (let i = 0; i < n; i++) {
+        if (wgpuWindowEventType(i) === WGPU_EVENT_KEY_DOWN && wgpuWindowEventA(i) === 27) { quit = true; }
+      }
+      if (quit) { break; }
+      gSurf.clear(0.0, 0.0, 0.0, 1.0);
+      emitLayoutToGpu(rects);
+      wgpuFlush();
+      wgpuWindowPresent(gSurf.id);
+    }
+    wgpuWindowClose();
+    gSurf.dispose();
+    wgpuShutdown();
+    return 0;
+  }
   gSurf.clear(0.0, 0.0, 0.0, 0.0);
   emitLayoutToGpu(rects);
   wgpuFlush();
