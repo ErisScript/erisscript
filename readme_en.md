@@ -227,4 +227,6 @@ In particular, the `fib` number does not mean "function calls are many times fas
 
 ## License
 
-Apache License, Version 2.0
+- **Source code & documentation**: [Apache License, Version 2.0](LICENSE)
+- **Official ErisScript image assets** (`docs/images/erisscript-icon.svg`, `docs/images/erisscript-icon.png`, `docs/images/wgpu_ui_demo.png`): [MIT License](docs/images/LICENSE) (the MIT license notice is also embedded inside each image file's header/metadata)
+  - *Note*: Contributor images (avatars/cards) under `docs/images/contributors/` are excluded and remain the property of their respective owners.

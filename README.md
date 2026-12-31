@@ -227,4 +227,6 @@ eris build                # 引数なしで eris.toml を参照してビルド
 
 ## ライセンス
 
-Apache License, Version 2.0
+- **ソースコード・ドキュメント**: [Apache License, Version 2.0](LICENSE)
+- **ErisScript 公式画像アセット**（`docs/images/erisscript-icon.svg`, `docs/images/erisscript-icon.png`, `docs/images/wgpu_ui_demo.png`）: [MIT License](docs/images/LICENSE)（各画像ファイル内のヘッダ／メタデータにも MIT ライセンスを記載しています）
+  - ※ `docs/images/contributors/` 配下のコントリビュータ画像（アバター・カード）は対象外であり、それぞれの権利者に帰属します。
