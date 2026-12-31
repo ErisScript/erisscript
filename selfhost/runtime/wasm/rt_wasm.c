@@ -1276,3 +1276,662 @@ int32_t eris_cabi_bytes_copy(const void *arr) {
     return (int32_t)(uintptr_t)buf;
 }
 
+/* =====================================================================
+ * Extended freestanding runtime for browser WebAssembly apps (eris-wgpu,
+ * eriten, eris-phaser, wgpui-kit, std:fs/time/process/encoding/c).
+ * Zero additional "env" imports — safe for ERIS_WASM_COMPONENT mode.
+ * ===================================================================== */
+
+#define ERR_SIZE_WASM 64
+
+/* ---- Error & Exception primitives ---- */
+void *eris_error_new(const uint8_t *msg, int64_t len) {
+    void *obj = rt_alloc_obj(ERR_SIZE_WASM, TAG_ERROR);
+    wr_ptr(obj, ERR_MSG, eris_str_new(msg, len));
+    wr_ptr(obj, ERR_STACK, eris_str_new(NULL, 0));
+    return obj;
+}
+
+void *eris_error_new_at(const uint8_t *msg, int64_t len, const uint8_t *stk, int64_t slen) {
+    void *obj = rt_alloc_obj(ERR_SIZE_WASM, TAG_ERROR);
+    wr_ptr(obj, ERR_MSG, eris_str_new(msg, len));
+    wr_ptr(obj, ERR_STACK, eris_str_new(stk, slen));
+    return obj;
+}
+
+void eris_throw(void *err) {
+    if (err) {
+        void *m = rd_ptr(err, ERR_MSG);
+        if (m) {
+            host_panic((const uint8_t *)m + STR_BYTES, (int32_t)rd_i64(m, STR_LEN));
+            __builtin_trap();
+        }
+    }
+    static const uint8_t msg[] = "uncaught error";
+    host_panic(msg, (int32_t)(sizeof(msg) - 1));
+    __builtin_trap();
+}
+
+void eris_throw_error(const uint8_t *msg, int64_t len) {
+    eris_throw(eris_error_new(msg, len));
+}
+
+void eris_exc_push(void *buf, void **slot) { (void)buf; (void)slot; }
+void eris_exc_pop(void) {}
+int32_t setjmp(void *buf) { (void)buf; return 0; }
+
+/* ---- Single-threaded lock & CC no-ops ---- */
+void eris_op_lock(void *obj) { (void)obj; }
+void eris_op_unlock(void) {}
+void eris_cc_buffer_root(void *obj) { (void)obj; }
+
+/* ---- UTF-8 & String helpers ---- */
+static int64_t wasm_utf8_decode_one(const uint8_t *s, int64_t len, int64_t pos, int64_t *step_out) {
+    if (!s || pos < 0 || pos >= len) {
+        if (step_out) *step_out = 0;
+        return -1;
+    }
+    uint8_t b0 = s[pos];
+    if (b0 < 0x80) {
+        if (step_out) *step_out = 1;
+        return (int64_t)b0;
+    }
+    if ((b0 & 0xE0) == 0xC0 && pos + 1 < len) {
+        if (step_out) *step_out = 2;
+        return ((int64_t)(b0 & 0x1F) << 6) | (int64_t)(s[pos + 1] & 0x3F);
+    }
+    if ((b0 & 0xF0) == 0xE0 && pos + 2 < len) {
+        if (step_out) *step_out = 3;
+        return ((int64_t)(b0 & 0x0F) << 12) | ((int64_t)(s[pos + 1] & 0x3F) << 6) |
+               (int64_t)(s[pos + 2] & 0x3F);
+    }
+    if ((b0 & 0xF8) == 0xF0 && pos + 3 < len) {
+        if (step_out) *step_out = 4;
+        return ((int64_t)(b0 & 0x07) << 18) | ((int64_t)(s[pos + 1] & 0x3F) << 12) |
+               ((int64_t)(s[pos + 2] & 0x3F) << 6) | (int64_t)(s[pos + 3] & 0x3F);
+    }
+    if (step_out) *step_out = 1;
+    return 0xFFFD;
+}
+
+int64_t eris_str_len_chars(const uint8_t *s, int64_t len) {
+    return wasm_utf8_char_count(s, len);
+}
+
+void eris_str_slice(const uint8_t *ptr, int64_t len, int64_t start, uint8_t has_start,
+                    int64_t end, uint8_t has_end, const uint8_t **out_p, int64_t *out_l) {
+    if (!ptr || len <= 0) {
+        *out_p = ptr;
+        *out_l = 0;
+        return;
+    }
+    if (has_start && has_end && start >= 0 && end >= start) {
+        int64_t bs = 0, be = len, c = 0, i = 0;
+        for (; i < len && c < start; i++) {
+            if ((ptr[i] & 0xC0) != 0x80) c++;
+        }
+        while (i < len && (ptr[i] & 0xC0) == 0x80) i++;
+        bs = i;
+        if (c < start) { *out_p = ptr + len; *out_l = 0; return; }
+        for (; i < len && c < end; i++) {
+            if ((ptr[i] & 0xC0) != 0x80) c++;
+        }
+        while (i < len && (ptr[i] & 0xC0) == 0x80) i++;
+        be = i;
+        *out_p = ptr + bs;
+        *out_l = be - bs;
+        return;
+    }
+    int64_t clen = wasm_utf8_char_count(ptr, len);
+    int64_t s = has_start ? start : 0;
+    int64_t e = has_end ? end : clen;
+    if (s < 0) s = clen + s;
+    if (e < 0) e = clen + e;
+    if (s < 0) s = 0;
+    if (s > clen) s = clen;
+    if (e < s) e = s;
+    if (e > clen) e = clen;
+    int64_t bs = wasm_utf8_char_to_byte(ptr, len, s);
+    int64_t be = bs + wasm_utf8_char_to_byte(ptr + bs, len - bs, e - s);
+    *out_p = ptr + bs;
+    *out_l = be - bs;
+}
+
+int64_t eris_str_index_of(const uint8_t *s, int64_t slen, const uint8_t *n, int64_t nlen) {
+    if (nlen <= 0) return 0;
+    if (!s || !n || nlen > slen) return -1;
+    int64_t limit = slen - nlen;
+    uint8_t first = n[0];
+    for (int64_t i = 0; i <= limit; i++) {
+        if (s[i] == first && (nlen == 1 || memcmp(s + i + 1, n + 1, (size_t)(nlen - 1)) == 0)) {
+            return wasm_utf8_byte_to_char(s, i);
+        }
+    }
+    return -1;
+}
+
+uint8_t eris_str_includes(const uint8_t *s, int64_t slen, const uint8_t *n, int64_t nlen) {
+    return eris_str_index_of(s, slen, n, nlen) >= 0 ? 1 : 0;
+}
+
+uint8_t eris_str_starts_with(const uint8_t *s, int64_t slen, const uint8_t *p, int64_t plen) {
+    if (plen > slen) return 0;
+    return plen <= 0 || (s && p && memcmp(s, p, (size_t)plen) == 0) ? 1 : 0;
+}
+
+uint8_t eris_str_ends_with(const uint8_t *s, int64_t slen, const uint8_t *p, int64_t plen) {
+    if (plen > slen) return 0;
+    return plen <= 0 || (s && p && memcmp(s + slen - plen, p, (size_t)plen) == 0) ? 1 : 0;
+}
+
+void *eris_str_trim(const uint8_t *s, int64_t len) {
+    if (!s || len <= 0) return eris_str_new(NULL, 0);
+    int64_t a = 0, b = len;
+    while (a < b && wasm_isspace(s[a])) a++;
+    while (b > a && wasm_isspace(s[b - 1])) b--;
+    return eris_str_new(s + a, b - a);
+}
+
+void *eris_str_char_at(const uint8_t *s, int64_t len, int64_t idx) {
+    if (!s || idx < 0) return eris_str_new(NULL, 0);
+    int64_t clen = wasm_utf8_char_count(s, len);
+    if (idx >= clen) return eris_str_new(NULL, 0);
+    int64_t bs = wasm_utf8_char_to_byte(s, len, idx);
+    int64_t step = 1;
+    (void)wasm_utf8_decode_one(s, len, bs, &step);
+    return eris_str_new(s + bs, step);
+}
+
+int64_t eris_str_code_point_at(const uint8_t *s, int64_t len, int64_t idx) {
+    if (!s || idx < 0) return -1;
+    int64_t clen = wasm_utf8_char_count(s, len);
+    if (idx >= clen) return -1;
+    int64_t bs = wasm_utf8_char_to_byte(s, len, idx);
+    return wasm_utf8_decode_one(s, len, bs, NULL);
+}
+
+void *eris_str_from_code_point(int64_t cp) {
+    if (cp < 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+        static const uint8_t err[] = "String.fromCodePoint: invalid Unicode code point";
+        eris_throw_error(err, (int64_t)(sizeof(err) - 1));
+    }
+    uint8_t buf[4];
+    int64_t n = 0;
+    if (cp <= 0x7F) {
+        buf[0] = (uint8_t)cp; n = 1;
+    } else if (cp <= 0x7FF) {
+        buf[0] = (uint8_t)(0xC0 | (cp >> 6));
+        buf[1] = (uint8_t)(0x80 | (cp & 0x3F)); n = 2;
+    } else if (cp <= 0xFFFF) {
+        buf[0] = (uint8_t)(0xE0 | (cp >> 12));
+        buf[1] = (uint8_t)(0x80 | ((cp >> 6) & 0x3F));
+        buf[2] = (uint8_t)(0x80 | (cp & 0x3F)); n = 3;
+    } else {
+        buf[0] = (uint8_t)(0xF0 | (cp >> 18));
+        buf[1] = (uint8_t)(0x80 | ((cp >> 12) & 0x3F));
+        buf[2] = (uint8_t)(0x80 | ((cp >> 6) & 0x3F));
+        buf[3] = (uint8_t)(0x80 | (cp & 0x3F)); n = 4;
+    }
+    return eris_str_new(buf, n);
+}
+
+char *eris_string_to_cstr(const uint8_t *ptr, int64_t len) {
+    if (len < 0) len = 0;
+    char *buf = (char *)malloc((size_t)len + 1U);
+    if (!buf) return NULL;
+    if (ptr && len > 0) memcpy(buf, ptr, (size_t)len);
+    buf[len] = '\0';
+    return buf;
+}
+
+char *eris_std_c_to_cstr(void *str_obj) {
+    if (!str_obj) return eris_string_to_cstr(NULL, 0);
+    return eris_string_to_cstr((const uint8_t *)str_obj + STR_BYTES, rd_i64(str_obj, STR_LEN));
+}
+
+void eris_free_cstr(char *p) {
+    free(p);
+}
+
+/* ---- std:encoding UTF-8 bridge ---- */
+void *eris_std_encoding_encode(void *str_obj) {
+    int64_t len = str_obj ? rd_i64(str_obj, STR_LEN) : 0;
+    const uint8_t *src = str_obj ? ((const uint8_t *)str_obj + STR_BYTES) : NULL;
+    void *arr = eris_array_new(1, EK_U8);
+    if (len > 0 && src) {
+        uint8_t *buf = (uint8_t *)malloc((size_t)len);
+        if (!buf) {
+            static const uint8_t oom[] = "panic: wasm out of memory";
+            host_panic(oom, (int32_t)(sizeof(oom) - 1));
+            __builtin_trap();
+        }
+        memcpy(buf, src, (size_t)len);
+        wr_ptr(arr, ARR_DATA, buf);
+        wr_i64(arr, ARR_LEN, len);
+        wr_i64(arr, ARR_CAP, len);
+    }
+    return arr;
+}
+
+void *eris_std_encoding_decode(void *arr_obj) {
+    if (!arr_obj) return eris_str_new(NULL, 0);
+    int64_t len = rd_i64(arr_obj, ARR_LEN);
+    const uint8_t *src = (const uint8_t *)rd_ptr(arr_obj, ARR_DATA);
+    return eris_str_new(src, len);
+}
+
+/* ---- Map delete ---- */
+uint8_t eris_map_delete(void *obj, const uint8_t *key) {
+    if (!obj) return 0;
+    int64_t idx = wasm_map_find(obj, key);
+    if (idx < 0) return 0;
+    int64_t len = rd_i64(obj, MAP_LEN);
+    uint64_t kk = (uint64_t)rd_i64(obj, MAP_KEY_KIND);
+    uint64_t ks = (uint64_t)rd_i64(obj, MAP_KEY_SIZE);
+    uint64_t vk = (uint64_t)rd_i64(obj, MAP_VAL_KIND);
+    uint64_t vs = (uint64_t)rd_i64(obj, MAP_VAL_SIZE);
+    uint64_t stride = ks + vs;
+    uint8_t *entries = (uint8_t *)rd_ptr(obj, MAP_ENTRIES);
+    uint8_t *slot = entries + (size_t)idx * stride;
+    if (ks > 0) wasm_slot_release(kk, slot);
+    if (vs > 0) wasm_slot_release(vk, slot + ks);
+    if (idx + 1 < len) {
+        memmove(slot, slot + stride, (size_t)(len - idx - 1) * stride);
+    }
+    wr_i64(obj, MAP_LEN, len - 1);
+    return 1;
+}
+
+/* ---- Compiler builtin: 128-bit multiply (__multi3) ---- */
+void __multi3(uint64_t *out, uint64_t a_lo, uint64_t a_hi, uint64_t b_lo, uint64_t b_hi) {
+    uint64_t a0 = a_lo & 0xFFFFFFFFULL;
+    uint64_t a1 = a_lo >> 32;
+    uint64_t b0 = b_lo & 0xFFFFFFFFULL;
+    uint64_t b1 = b_lo >> 32;
+    uint64_t p00 = a0 * b0;
+    uint64_t p01 = a0 * b1;
+    uint64_t p10 = a1 * b0;
+    uint64_t p11 = a1 * b1;
+    uint64_t mid = (p00 >> 32) + (p01 & 0xFFFFFFFFULL) + (p10 & 0xFFFFFFFFULL);
+    uint64_t lo = (p00 & 0xFFFFFFFFULL) | (mid << 32);
+    uint64_t hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32) + a_lo * b_hi + a_hi * b_lo;
+    out[0] = lo;
+    out[1] = hi;
+}
+
+/* ---- Pure-C freestanding math library ---- */
+static const double WASM_PI      = 3.14159265358979323846;
+static const double WASM_HALF_PI = 1.57079632679489661923;
+static const double WASM_TWO_PI  = 6.28318530717958647692;
+static const double WASM_LN2     = 0.69314718055994530942;
+static const double WASM_NAN     = 0.0 / 0.0;
+static const double WASM_INF     = 1.0 / 0.0;
+
+double fabs(double x)  { return __builtin_fabs(x); }
+double sqrt(double x)  { return __builtin_sqrt(x); }
+double floor(double x) { return __builtin_floor(x); }
+double ceil(double x)  { return __builtin_ceil(x); }
+double trunc(double x) { return __builtin_trunc(x); }
+
+double fmod(double a, double b) {
+    if (b == 0.0 || a != a || b != b) return WASM_NAN;
+    return a - __builtin_trunc(a / b) * b;
+}
+
+static double wasm_sin_reduced(double x) {
+    double x2 = x * x;
+    double term = x;
+    double sum = x;
+    for (int i = 1; i <= 11; i++) {
+        term *= -x2 / (double)((2 * i) * (2 * i + 1));
+        sum += term;
+    }
+    return sum;
+}
+
+static double wasm_cos_reduced(double x) {
+    double x2 = x * x;
+    double term = 1.0;
+    double sum = 1.0;
+    for (int i = 1; i <= 11; i++) {
+        term *= -x2 / (double)((2 * i - 1) * (2 * i));
+        sum += term;
+    }
+    return sum;
+}
+
+double sin(double x) {
+    if (x != x || x == WASM_INF || x == -WASM_INF) return WASM_NAN;
+    double k = __builtin_floor(x / WASM_TWO_PI + 0.5);
+    double r = x - k * WASM_TWO_PI;
+    if (r > WASM_HALF_PI) {
+        r = WASM_PI - r;
+    } else if (r < -WASM_HALF_PI) {
+        r = -WASM_PI - r;
+    }
+    return wasm_sin_reduced(r);
+}
+
+double cos(double x) {
+    if (x != x || x == WASM_INF || x == -WASM_INF) return WASM_NAN;
+    double k = __builtin_floor(x / WASM_TWO_PI + 0.5);
+    double r = x - k * WASM_TWO_PI;
+    double sgn = 1.0;
+    if (r > WASM_HALF_PI) {
+        r = WASM_PI - r;
+        sgn = -1.0;
+    } else if (r < -WASM_HALF_PI) {
+        r = -WASM_PI - r;
+        sgn = -1.0;
+    }
+    return sgn * wasm_cos_reduced(r);
+}
+
+double tan(double x) {
+    double c = cos(x);
+    if (c == 0.0) return WASM_NAN;
+    return sin(x) / c;
+}
+
+double atan(double x) {
+    if (x != x) return WASM_NAN;
+    int neg = 0;
+    if (x < 0.0) { neg = 1; x = -x; }
+    int recip = 0;
+    if (x > 1.0) { recip = 1; x = 1.0 / x; }
+    /* Reduce further to |x| <= tan(pi/12) for rapid convergence */
+    int shifted = 0;
+    if (x > 0.2679491924311227) {
+        const double sq3 = 1.7320508075688772;
+        x = (sq3 * x - 1.0) / (sq3 + x);
+        shifted = 1;
+    }
+    double x2 = x * x;
+    double term = x;
+    double sum = x;
+    for (int i = 1; i <= 16; i++) {
+        term *= -x2;
+        sum += term / (double)(2 * i + 1);
+    }
+    if (shifted) sum += WASM_PI / 6.0;
+    if (recip) sum = WASM_HALF_PI - sum;
+    return neg ? -sum : sum;
+}
+
+double atan2(double y, double x) {
+    if (x != x || y != y) return WASM_NAN;
+    if (x > 0.0) return atan(y / x);
+    if (x < 0.0) return (y >= 0.0) ? (atan(y / x) + WASM_PI) : (atan(y / x) - WASM_PI);
+    if (y > 0.0) return WASM_HALF_PI;
+    if (y < 0.0) return -WASM_HALF_PI;
+    return 0.0;
+}
+
+double exp(double x) {
+    if (x != x) return WASM_NAN;
+    if (x > 709.0) return WASM_INF;
+    if (x < -745.0) return 0.0;
+    double k_f = __builtin_floor(x / WASM_LN2 + 0.5);
+    int k = (int)k_f;
+    double r = x - k_f * WASM_LN2;
+    double term = 1.0;
+    double sum = 1.0;
+    for (int i = 1; i <= 20; i++) {
+        term *= r / (double)i;
+        sum += term;
+    }
+    double scale = 1.0;
+    if (k > 0) {
+        double base = 2.0;
+        int e = k;
+        while (e > 0) {
+            if (e & 1) scale *= base;
+            base *= base;
+            e >>= 1;
+        }
+    } else if (k < 0) {
+        double base = 0.5;
+        int e = -k;
+        while (e > 0) {
+            if (e & 1) scale *= base;
+            base *= base;
+            e >>= 1;
+        }
+    }
+    return sum * scale;
+}
+
+double log(double x) {
+    if (x != x || x < 0.0) return WASM_NAN;
+    if (x == 0.0) return -WASM_INF;
+    if (x == WASM_INF) return WASM_INF;
+    int e = 0;
+    while (x >= 2.0) { x *= 0.5; e++; }
+    while (x < 0.5)  { x *= 2.0; e--; }
+    /* Now 0.5 <= x < 2.0; use atanh series: ln(x) = 2 * sum t^(2k+1)/(2k+1) */
+    double t = (x - 1.0) / (x + 1.0);
+    double t2 = t * t;
+    double term = t;
+    double sum = t;
+    for (int i = 1; i <= 18; i++) {
+        term *= t2;
+        sum += term / (double)(2 * i + 1);
+    }
+    return 2.0 * sum + (double)e * WASM_LN2;
+}
+
+double pow(double base, double ex) {
+    if (ex == 0.0) return 1.0;
+    if (base != base || ex != ex) return WASM_NAN;
+    if (base == 1.0) return 1.0;
+    if (base == 0.0) return ex > 0.0 ? 0.0 : WASM_INF;
+    double ex_trunc = __builtin_trunc(ex);
+    int is_int = (ex == ex_trunc);
+    if (is_int && __builtin_fabs(ex) <= 64.0) {
+        int n = (int)ex_trunc;
+        int neg = 0;
+        if (n < 0) { neg = 1; n = -n; }
+        double r = 1.0;
+        double b = base;
+        while (n > 0) {
+            if (n & 1) r *= b;
+            b *= b;
+            n >>= 1;
+        }
+        return neg ? (1.0 / r) : r;
+    }
+    if (base < 0.0) {
+        if (!is_int) return WASM_NAN;
+        double odd = (fmod(__builtin_fabs(ex_trunc), 2.0) != 0.0) ? -1.0 : 1.0;
+        return odd * exp(ex * log(-base));
+    }
+    return exp(ex * log(base));
+}
+
+double eris_pow_f64(double a, double b) { return pow(a, b); }
+
+/* ---- In-memory Virtual File System (VFS) ---- */
+#define WASM_VFS_MAX_FILES 128
+
+typedef struct {
+    int in_use;
+    char *path;
+    uint8_t *data;
+    size_t len;
+} WasmVfsEntry;
+
+static WasmVfsEntry g_vfs[WASM_VFS_MAX_FILES];
+
+static int wasm_vfs_find_cstr(const char *path) {
+    if (!path) return -1;
+    size_t pl = strlen(path);
+    for (int i = 0; i < WASM_VFS_MAX_FILES; i++) {
+        if (g_vfs[i].in_use && g_vfs[i].path &&
+            strlen(g_vfs[i].path) == pl &&
+            memcmp(g_vfs[i].path, path, pl) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static int wasm_vfs_put(const char *path, size_t path_len, const uint8_t *data, size_t data_len) {
+    if (!path || path_len == 0) return -1;
+    char *kbuf = (char *)malloc(path_len + 1U);
+    if (!kbuf) return -1;
+    memcpy(kbuf, path, path_len);
+    kbuf[path_len] = '\0';
+    int idx = wasm_vfs_find_cstr(kbuf);
+    if (idx >= 0) {
+        free(kbuf);
+        free(g_vfs[idx].data);
+        g_vfs[idx].data = NULL;
+        g_vfs[idx].len = 0;
+    } else {
+        for (int i = 0; i < WASM_VFS_MAX_FILES; i++) {
+            if (!g_vfs[i].in_use) { idx = i; break; }
+        }
+        if (idx < 0) { free(kbuf); return -1; }
+        g_vfs[idx].in_use = 1;
+        g_vfs[idx].path = kbuf;
+    }
+    if (data_len > 0) {
+        uint8_t *dbuf = (uint8_t *)malloc(data_len);
+        if (!dbuf) return -1;
+        if (data) memcpy(dbuf, data, data_len);
+        else memset(dbuf, 0, data_len);
+        g_vfs[idx].data = dbuf;
+        g_vfs[idx].len = data_len;
+    }
+    return 0;
+}
+
+WASM_EXPORT("eris_vfs_write")
+int32_t eris_vfs_write(const char *path, int32_t path_len, const uint8_t *data, int32_t data_len) {
+    if (!path || path_len <= 0 || data_len < 0) return -1;
+    return wasm_vfs_put(path, (size_t)path_len, data, (size_t)data_len);
+}
+
+WASM_EXPORT("eris_vfs_read_len")
+int32_t eris_vfs_read_len(const char *path, int32_t path_len) {
+    if (!path || path_len <= 0) return -1;
+    char *kbuf = (char *)malloc((size_t)path_len + 1U);
+    if (!kbuf) return -1;
+    memcpy(kbuf, path, (size_t)path_len);
+    kbuf[path_len] = '\0';
+    int idx = wasm_vfs_find_cstr(kbuf);
+    free(kbuf);
+    return idx >= 0 ? (int32_t)g_vfs[idx].len : -1;
+}
+
+WASM_EXPORT("eris_vfs_read_ptr")
+int32_t eris_vfs_read_ptr(const char *path, int32_t path_len) {
+    if (!path || path_len <= 0) return 0;
+    char *kbuf = (char *)malloc((size_t)path_len + 1U);
+    if (!kbuf) return 0;
+    memcpy(kbuf, path, (size_t)path_len);
+    kbuf[path_len] = '\0';
+    int idx = wasm_vfs_find_cstr(kbuf);
+    free(kbuf);
+    return (idx >= 0 && g_vfs[idx].data) ? (int32_t)(uintptr_t)g_vfs[idx].data : 0;
+}
+
+WASM_EXPORT("eris_vfs_clear")
+void eris_vfs_clear(void) {
+    for (int i = 0; i < WASM_VFS_MAX_FILES; i++) {
+        if (g_vfs[i].in_use) {
+            free(g_vfs[i].path);
+            free(g_vfs[i].data);
+            g_vfs[i].in_use = 0;
+            g_vfs[i].path = NULL;
+            g_vfs[i].data = NULL;
+            g_vfs[i].len = 0;
+        }
+    }
+}
+
+/* ---- OS / Time / Process / FS stubs backed by VFS ---- */
+void eris_os_free_c(void *p) { free(p); }
+int64_t eris_os_time_now_ms_c(void) { return (int64_t)host_now_ms(); }
+void eris_os_time_sleep_c(int64_t ms) { (void)ms; }
+const char *eris_os_platform_c(void) { return "web"; }
+const char *eris_os_arch_c(void) { return "wasm32"; }
+int32_t eris_os_cpus_c(void) { return 1; }
+char *eris_os_getenv_c(const char *name) { (void)name; return NULL; }
+char *eris_os_getcwd_c(void) { return eris_string_to_cstr((const uint8_t *)"/", 1); }
+int32_t eris_os_pid_c(void) { return 1; }
+
+void eris_os_exit_c(int32_t code) {
+    if (code != 0) {
+        static const uint8_t msg[] = "process exited with non-zero status";
+        host_panic(msg, (int32_t)(sizeof(msg) - 1));
+        __builtin_trap();
+    }
+}
+
+int32_t eris_os_process_argc_c(void) { return 0; }
+const char *eris_os_process_argv_c(int32_t idx) { (void)idx; return NULL; }
+
+int32_t eris_os_fs_exists_c(const char *path) {
+    return wasm_vfs_find_cstr(path) >= 0 ? 1 : 0;
+}
+
+int32_t eris_os_fs_mkdir_c(const char *path) {
+    (void)path;
+    return 0;
+}
+
+int32_t eris_os_fs_remove_c(const char *path) {
+    int idx = wasm_vfs_find_cstr(path);
+    if (idx < 0) return -1;
+    free(g_vfs[idx].path);
+    free(g_vfs[idx].data);
+    g_vfs[idx].in_use = 0;
+    g_vfs[idx].path = NULL;
+    g_vfs[idx].data = NULL;
+    g_vfs[idx].len = 0;
+    return 0;
+}
+
+int32_t eris_os_fs_rmdir_c(const char *path) { (void)path; return -1; }
+int32_t eris_os_fs_rename_c(const char *src, const char *dst) { (void)src; (void)dst; return -1; }
+char *eris_os_fs_readdir_c(const char *path) { (void)path; return NULL; }
+int32_t eris_os_fs_stat_c(const char *path, int64_t *out_size, int64_t *out_mtime, int32_t *out_kind) {
+    int idx = wasm_vfs_find_cstr(path);
+    if (idx < 0) return -1;
+    if (out_size) *out_size = (int64_t)g_vfs[idx].len;
+    if (out_mtime) *out_mtime = 0;
+    if (out_kind) *out_kind = 1;
+    return 0;
+}
+
+int64_t eris_os_fs_write_bytes_c(const char *path, const uint8_t *data, int64_t len) {
+    if (!path || len < 0) return -1;
+    if (wasm_vfs_put(path, strlen(path), data, (size_t)len) != 0) return -1;
+    return len;
+}
+
+uint8_t *eris_os_fs_read_bytes_c(const char *path, int64_t *out_len) {
+    int idx = wasm_vfs_find_cstr(path);
+    if (idx < 0) return NULL;
+    size_t n = g_vfs[idx].len;
+    uint8_t *copy = (uint8_t *)malloc(n > 0 ? n : 1U);
+    if (!copy) return NULL;
+    if (n > 0 && g_vfs[idx].data) memcpy(copy, g_vfs[idx].data, n);
+    if (out_len) *out_len = (int64_t)n;
+    return copy;
+}
+
+char *eris_os_path_canonicalize_c(const char *path) {
+    if (!path) return NULL;
+    return eris_string_to_cstr((const uint8_t *)path, (int64_t)strlen(path));
+}
+
+int64_t eris_os_io_write_c(int32_t fd, const uint8_t *buf, int64_t len) {
+    if (!buf || len <= 0) return 0;
+    if (fd == 2) host_err(buf, (int32_t)len);
+    else host_log(buf, (int32_t)len);
+    return len;
+}
+
+

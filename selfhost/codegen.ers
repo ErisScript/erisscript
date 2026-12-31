@@ -3368,7 +3368,12 @@ class Codegen {
 
     this.ll.positionAtEnd(fastBB);
     const dst = this.gepDyn(dataBase, oldLen);
-    this.callRuntime("memcpy", pt, [pt, pt, i64t], [dst, rb[0], rb[1]]);
+    if (this.isWasmTarget) {
+      const len32 = this.ll.buildTrunc(rb[1], this.ll.i32Ty(), "sa.len32");
+      this.callRuntime("memcpy", pt, [pt, pt, this.ll.i32Ty()], [dst, rb[0], len32]);
+    } else {
+      this.callRuntime("memcpy", pt, [pt, pt, i64t], [dst, rb[0], rb[1]]);
+    }
     const lenSt = this.ll.buildStore(newLen, this.gepBytes(old.v0, STR_LEN_OFF, "sa.lp"));
     this.ll.setTbaaArrHdr(lenSt);
     this.ll.buildStore(this.ll.constInt(i8t, 0, false), this.gepDyn(dataBase, newLen));
@@ -3526,7 +3531,11 @@ class Codegen {
       }
       const frame = this.callRuntime("eris_task_frame_new", pt, [pt, i64t], [pollFn, this.ll.constInt(i64t, frameSize, false)]);
       // Zero-initialize frame locals area
-      this.callRuntime("memset", pt, [pt, i32t, i64t], [this.gepBytes(frame, FRAME_LOCALS_OFF, "fl.z"), this.ll.constInt(i32t, 0, false), this.ll.constInt(i64t, frameSize - FRAME_LOCALS_OFF, false)]);
+      if (this.isWasmTarget) {
+        this.callRuntime("memset", pt, [pt, i32t, i32t], [this.gepBytes(frame, FRAME_LOCALS_OFF, "fl.z"), this.ll.constInt(i32t, 0, false), this.ll.constInt(i32t, frameSize - FRAME_LOCALS_OFF, false)]);
+      } else {
+        this.callRuntime("memset", pt, [pt, i32t, i64t], [this.gepBytes(frame, FRAME_LOCALS_OFF, "fl.z"), this.ll.constInt(i32t, 0, false), this.ll.constInt(i64t, frameSize - FRAME_LOCALS_OFF, false)]);
+      }
       // Allocate cells only for params/this (other cells are allocated at DeclareLocal).
       const wFirstParam = body.prefix === BP.Env ? body.captureCount : (body.prefix === BP.This ? 1 : 0);
       const wThisId = body.prefix === BP.This ? (body.thisLocal >= 0 ? body.thisLocal : 0) : -1;

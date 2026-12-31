@@ -150,6 +150,7 @@ export async function loadErisWasm(source, options = {}) {
     eris_dom_clear(id) {
       dom.clear(id);
     },
+    ...(options.env || {}),
   };
 
   let bytes;
@@ -163,11 +164,55 @@ export async function loadErisWasm(source, options = {}) {
 
   const { instance } = await WebAssembly.instantiate(bytes, { env });
   memory = instance.exports.memory;
+  if (typeof options.onMemory === "function") {
+    options.onMemory(memory);
+  }
+
+  const encoder = new TextEncoder();
+  const withCBytes = (data, fn) => {
+    const alloc = instance.exports.eris_wasm_alloc;
+    const freeFn = instance.exports.eris_wasm_free;
+    const bytesU8 = data instanceof Uint8Array ? data : new Uint8Array(data);
+    if (bytesU8.length === 0) return fn(0, 0);
+    const ptr = alloc(bytesU8.length);
+    new Uint8Array(memory.buffer, ptr >>> 0, bytesU8.length).set(bytesU8);
+    try {
+      return fn(ptr, bytesU8.length);
+    } finally {
+      freeFn(ptr);
+    }
+  };
+
+  const vfs = {
+    writeFile(path, data) {
+      const pBytes = encoder.encode(path);
+      const dBytes = typeof data === "string" ? encoder.encode(data) : (data instanceof Uint8Array ? data : new Uint8Array(data));
+      return withCBytes(pBytes, (pPtr, pLen) =>
+        withCBytes(dBytes, (dPtr, dLen) =>
+          instance.exports.eris_vfs_write(pPtr, pLen, dPtr, dLen)
+        )
+      );
+    },
+    readFile(path) {
+      const pBytes = encoder.encode(path);
+      return withCBytes(pBytes, (pPtr, pLen) => {
+        const len = instance.exports.eris_vfs_read_len(pPtr, pLen);
+        if (len < 0) return null;
+        if (len === 0) return new Uint8Array(0);
+        const ptr = instance.exports.eris_vfs_read_ptr(pPtr, pLen);
+        return new Uint8Array(memory.buffer, ptr >>> 0, len >>> 0).slice();
+      });
+    },
+    clear() {
+      instance.exports.eris_vfs_clear?.();
+    },
+  };
 
   return {
     instance,
     exports: instance.exports,
     dom,
+    vfs,
     run() {
       const fn = instance.exports.main;
       const rc = typeof fn === "function" ? fn() : 0;
