@@ -26,6 +26,8 @@ import { readFileSync } from "std:fs";
 | `std:time` | エポックミリ秒・スリープ・UTC カレンダー要素・ISO 8601 |
 | `std:json` | 型付き JSON パース／シリアライズ・妥当性検査 |
 | `std:test` | 簡易テストヘルパー |
+| `std:log` | 構造化ログ：レベル、テキスト/JSON 行を stderr へ |
+| `std:trace` | W3C / OpenTelemetry 互換のトレース・スパン ID とスパン計測 |
 | `std:c` | C 文字列境界ヘルパー（`CString` / `toCString` / `fromCString`） |
 | `std:encoding` | 厳格な UTF-8 `TextEncoder` / `TextDecoder` |
 | `std:regex` | 正規表現（フラグなし・先読み/後方参照なし） |
@@ -106,6 +108,19 @@ import { readFileSync } from "std:fs";
 - `assertEqual` — `!==` で比較（プリミティブは値比較、オブジェクト／配列は同一性比較）
 - `assertTrue` / `assertThrows`
 - `finish(): int` — サマリを表示し、失敗件数を返す
+
+### `std:log` — 構造化ログ
+
+- レベル `TRACE` / `DEBUG` / `INFO` / `WARN` / `ERROR` / `OFF` と `levelName(level)` / `parseLevel(name)`
+- `setLevel(level)` / `setLevelByName(name)` — 出力する最小レベル（既定は `INFO`）。`enabled(level)` で出力可否を判定できる
+- `log(level, msg)` / `logFields(level, msg, fields)` と `trace` / `debug` / `info` / `warn` / `error`（および `…Fields`）ヘルパー。出力先は stderr
+- `setJsonMode(true)` で JSON 行に切替。`formatText(level, msg, tsMs, fields)` / `formatJson(...)` は時刻を明示して行をレンダリングする（出力はしない）
+
+### `std:trace` — スパンとトレースコンテキスト
+
+- `newTraceId()`（小文字 hex 32 文字）/ `newSpanId()`（hex 16 文字）を OS CSPRNG から生成 — W3C Trace Context / OpenTelemetry の ID 形式
+- `startSpan(name)` でルート `Span` を開始、`span.child(name)` で同じトレースの子スパンを継続、`span.end(): int` が所要ミリ秒を返す
+- `traceparent(ctx)` は `00-<traceId>-<spanId>-01` を生成。`parseTraceparent(header)` で受信ヘッダを `SpanContext` に変換し、`startSpanWithContext(name, ctx)` で継続する
 
 ### `std:c` — C 境界ヘルパー
 
