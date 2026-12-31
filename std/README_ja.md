@@ -36,7 +36,7 @@ import { readFileSync } from "std:fs";
 | `std:ui` | 外部レンダラ非依存のゼロ VDOM `Signal` と JSX 対応 `UiNode` |
 | `std:wasm` | fuel・メモリ上限および文字列マーシャリング付き `.wasm` サンドボックス実行 |
 | `std:net` | クロスプラットフォーム TCP/UDP ソケット（POSIX + Win32） |
-| `std:http` | `std:net` 上の軽量 HTTP/1.1 クライアント・サーバー |
+| `std:http` | `std:net` 上の軽量 HTTP/1.1 クライアント・サーバーと HTTPS クライアント |
 | `std:sqlite` | `c:sqlite3.h` 直接バインディングの SQLite ラッパー（`--link sqlite3`） |
 
 ## 各モジュール詳細
@@ -182,7 +182,9 @@ Linux/macOS/Android では POSIX ソケット、Windows では Winsock2（`selfh
 - `HttpRequest`, `HttpResponse`（`text`, `json`, `notFound`）
 - `parseHttpRequest(raw)`, `formatHttpResponse(res)`
 - `HttpServer`（`bind`, `localPort`, `serveOnce`, `serve`, `close`）
-- `httpRequest(host, port, method, path, body)`, `httpGet(host, port, path)`
+- `httpRequest(host, port, method, path, body)`, `httpGet(host, port, path)`, `httpPost(host, port, path, body)`
+- `HttpBytesResponse`, `httpRequestBytes`, `httpGetBytes`, `httpPostBytes` — バイナリ本文と追加ヘッダーに対応（HTTP は `std:net` の TCP を直接使用）
+- `httpsRequest(host, port, method, path, body, headers?)`, `httpsGet`, `httpsPost`, `httpsRequestBytes`, `httpsGetBytes` — HTTPS クライアント。TLS はシステムの `curl` コマンドに委譲し、`headers` は `Name: Value` の `Map<string, string>`
 
 ### `std:sqlite` — SQLite バインディング（`--link sqlite3`）
 

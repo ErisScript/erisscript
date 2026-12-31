@@ -18,8 +18,8 @@
       "url": "https://about.last2014.com",
       "platform": "Misskey",
       "badge": "Special Thanks",
-      "role_ja": "開発体験の改善・バグ修正",
-      "role_en": "Dev Enhance & Bug Fix",
+      "role_ja": "機能追加・改善・バグ修正",
+      "role_en": "Add Feat & Enhance & Bug Fix",
       "accent": "#86b300",
       "avatar": "docs/images/contributors/last2014-avatar.webp",
       "avatar_url": "https://about.last2014.com/avatar.png"

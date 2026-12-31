@@ -1,0 +1,660 @@
+// scripts/update_contributors.ers
+// Generates theme-aware SVG contributor cards (GitHub API + external contributors.json)
+// and updates the CONTRIBUTORS block in README.md and readme_en.md.
+
+import {
+  readFileSync, readFileBytes, writeFileSync, existsSync,
+  mkdirSync, readdirSync, removeSync,
+} from "std:fs";
+import { join, extname, isAbsolute } from "std:path";
+import { env, spawnSync, cwd, exit } from "std:process";
+import { toBase64 } from "std:bytes";
+import { httpsGet, httpsGetBytes, httpGetBytes } from "std:http";
+
+const START_MARKER = "<!-- CONTRIBUTORS:START -->";
+const END_MARKER = "<!-- CONTRIBUTORS:END -->";
+
+const CARD_W = 380;
+const CARD_H = 100;
+
+interface ContributorOverride {
+  name: string?;
+  badge: string?;
+  role_ja: string?;
+  role_en: string?;
+  accent: string?;
+  avatar: string?;
+}
+
+interface ExternalConfig {
+  id: string?;
+  name: string;
+  handle: string;
+  url: string;
+  platform: string?;
+  badge: string?;
+  role_ja: string?;
+  role_en: string?;
+  accent: string?;
+  avatar: string?;
+  avatar_url: string?;
+}
+
+interface ContributorConfig {
+  repository: string;
+  exclude_github_logins: string[]?;
+  github_overrides: Map<string, ContributorOverride>?;
+  external: ExternalConfig[]?;
+}
+
+interface GhUser {
+  login: string?;
+  type: string?;
+  avatar_url: string?;
+  html_url: string?;
+}
+
+class Theme {
+  bg: string;
+  border: string;
+  primary: string;
+  muted: string;
+  sub: string;
+  badgeBgAlpha: string;
+  badgeBorderAlpha: string;
+  avatarBgAlpha: string;
+
+  constructor(
+    bg: string,
+    border: string,
+    primary: string,
+    muted: string,
+    sub: string,
+    badgeBgAlpha: string,
+    badgeBorderAlpha: string,
+    avatarBgAlpha: string,
+  ) {
+    this.bg = bg;
+    this.border = border;
+    this.primary = primary;
+    this.muted = muted;
+    this.sub = sub;
+    this.badgeBgAlpha = badgeBgAlpha;
+    this.badgeBorderAlpha = badgeBorderAlpha;
+    this.avatarBgAlpha = avatarBgAlpha;
+  }
+}
+
+function themeByName(themeName: string): Theme {
+  if (themeName === "dark") {
+    return new Theme("#161b22", "#30363d", "#e6edf3", "#8b949e", "#b1bac4", "0.18", "0.42", "0.20");
+  }
+  return new Theme("#ffffff", "#d0d7de", "#1f2328", "#59636e", "#424a53", "0.12", "0.35", "0.14");
+}
+
+class Entry {
+  id: string;
+  slug: string;
+  name: string;
+  handle: string;
+  url: string;
+  platform: string;
+  badge: string;
+  role_ja: string;
+  role_en: string;
+  accent: string;
+  localAvatar: string?;
+  avatarUrl: string?;
+  avatarDataUri: string?;
+
+  constructor(
+    id: string,
+    slug: string,
+    name: string,
+    handle: string,
+    url: string,
+    platform: string,
+    badge: string,
+    role_ja: string,
+    role_en: string,
+    accent: string,
+    localAvatar: string?,
+    avatarUrl: string?,
+    avatarDataUri: string?,
+  ) {
+    this.id = id;
+    this.slug = slug;
+    this.name = name;
+    this.handle = handle;
+    this.url = url;
+    this.platform = platform;
+    this.badge = badge;
+    this.role_ja = role_ja;
+    this.role_en = role_en;
+    this.accent = accent;
+    this.localAvatar = localAvatar;
+    this.avatarUrl = avatarUrl;
+    this.avatarDataUri = avatarDataUri;
+  }
+}
+
+function escapeXml(str: string): string {
+  let out = "";
+  for (const ch of str) {
+    const cp = ch.codePoint();
+    if (cp === 38) {
+      out = out + "&amp;";
+    } else if (cp === 60) {
+      out = out + "&lt;";
+    } else if (cp === 62) {
+      out = out + "&gt;";
+    } else if (cp === 34) {
+      out = out + "&quot;";
+    } else if (cp === 39) {
+      out = out + "&apos;";
+    } else {
+      out = out + String.fromCodePoint(cp);
+    }
+  }
+  return out;
+}
+
+function escapeAttr(str: string): string {
+  return escapeXml(str);
+}
+
+function sanitizeSlug(raw: string): string {
+  const lower = raw.toLowerCase();
+  let out = "";
+  let pendingDash = false;
+  for (const ch of lower) {
+    const cp = ch.codePoint();
+    const allowed = (cp >= 97 && cp <= 122)
+    || (cp >= 48 && cp <= 57)
+    || cp === 95
+    || cp === 45;
+    if (allowed) {
+      if (pendingDash && out.length > 0) {
+        out = out + "-";
+      }
+      pendingDash = false;
+      out = out + String.fromCodePoint(cp);
+    } else {
+      pendingDash = true;
+    }
+  }
+  let start = 0;
+  let end = out.length;
+  while (start < end && out.charAt(start) === "-") {
+    start = start + 1;
+  }
+  while (end > start && out.charAt(end - 1) === "-") {
+    end = end - 1;
+  }
+  const trimmed = out.slice(start, end);
+  return trimmed.length > 0 ? trimmed : "contributor";
+}
+
+function hexNibble(cp: int): int {
+  if (cp >= 48 && cp <= 57) {
+    return cp - 48;
+  }
+  if (cp >= 97 && cp <= 102) {
+    return cp - 87;
+  }
+  if (cp >= 65 && cp <= 70) {
+    return cp - 55;
+  }
+  return -1;
+}
+
+function parseHexByte(hex: string, offset: int): int {
+  const hi = hexNibble(hex.codePointAt(offset) ?? -1);
+  const lo = hexNibble(hex.codePointAt(offset + 1) ?? -1);
+  if (hi < 0 || lo < 0) {
+    return -1;
+  }
+  return hi * 16 + lo;
+}
+
+function hexToRgba(hex: string, alpha: string): string {
+  const h = hex.startsWith("#") ? hex.slice(1, hex.length) : hex;
+  if (h.length !== 6) {
+    return `rgba(100,116,139,${alpha})`;
+  }
+  const r = parseHexByte(h, 0);
+  const g = parseHexByte(h, 2);
+  const b = parseHexByte(h, 4);
+  if (r < 0 || g < 0 || b < 0) {
+    return `rgba(100,116,139,${alpha})`;
+  }
+  return `rgba(${r},${g},${b},${alpha})`;
+}
+
+function estimateTextWidth(text: string, fontSize: number): number {
+  let units = 0.0;
+  for (const ch of text) {
+    const cp = ch.codePoint();
+    if (cp > 0xff && cp !== 0xb7 && cp !== 0x2014) {
+      units = units + 1.05;
+    } else if (
+      cp === 105 || cp === 108 || cp === 106 || cp === 46 || cp === 44
+      || cp === 58 || cp === 59 || cp === 39 || cp === 124 || cp === 33
+      || cp === 32
+    ) {
+      units = units + 0.34;
+    } else if (cp === 109 || cp === 119 || cp === 77 || cp === 87) {
+      units = units + 0.82;
+    } else if (cp >= 65 && cp <= 90) {
+      units = units + 0.66;
+    } else {
+      units = units + 0.56;
+    }
+  }
+  return Math.ceil(units * fontSize);
+}
+
+function guessMime(filePath: string, headerType: string): string {
+  if (headerType.startsWith("image/")) {
+    const semi = headerType.indexOf(";");
+    const base = semi >= 0 ? headerType.slice(0, semi) : headerType;
+    return base.trim();
+  }
+  const ext = extname(filePath).toLowerCase();
+  if (ext === ".png") {
+    return "image/png";
+  }
+  if (ext === ".jpg" || ext === ".jpeg") {
+    return "image/jpeg";
+  }
+  if (ext === ".webp") {
+    return "image/webp";
+  }
+  if (ext === ".gif") {
+    return "image/gif";
+  }
+  if (ext === ".svg") {
+    return "image/svg+xml";
+  }
+  return "image/png";
+}
+
+function fetchJsonWithFallback(repo: string): GhUser[] {
+  const apiPath = `/repos/${repo}/contributors?per_page=100`;
+  const headers = new Map<string, string>();
+  headers.set("Accept", "application/vnd.github+json");
+  headers.set("User-Agent", "erisscript-contributor-cards");
+  const token = env("GITHUB_TOKEN");
+  if (token !== null) {
+    headers.set("Authorization", `Bearer ${token}`);
+  }
+  try {
+    const res = httpsGet("api.github.com", 443, apiPath, headers);
+    if (res.status >= 200 && res.status < 300) {
+      try {
+        return JSON.parse<GhUser[]>(res.body);
+      } catch (e) {
+        console.warn(`GitHub API returned invalid JSON (${e.message}), attempting gh CLI fallback...`);
+      }
+    } else {
+      console.warn(`GitHub API HTTP ${res.status}, attempting gh CLI fallback...`);
+    }
+  } catch (e) {
+    console.warn(`GitHub API fetch failed (${e.message}), attempting gh CLI fallback...`);
+  }
+  try {
+    const out = spawnSync("gh", ["api", `repos/${repo}/contributors?per_page=100`]);
+    if (out.status !== 0) {
+      console.warn(`gh CLI fallback failed (exit ${out.status}); continuing with external contributors only.`);
+      return [];
+    }
+    try {
+      return JSON.parse<GhUser[]>(out.stdout);
+    } catch (e) {
+      console.warn(`gh CLI returned invalid JSON (${e.message}); continuing with external contributors only.`);
+      return [];
+    }
+  } catch (e) {
+    console.warn(`gh CLI fallback failed (${e.message}); continuing with external contributors only.`);
+    return [];
+  }
+}
+
+class ParsedUrl {
+  scheme: string;
+  host: string;
+  port: int;
+  path: string;
+
+  constructor(scheme: string, host: string, port: int, path: string) {
+    this.scheme = scheme;
+    this.host = host;
+    this.port = port;
+    this.path = path;
+  }
+}
+
+// Parse an http:// or https:// URL into a ParsedUrl.
+function parseHttpUrl(raw: string): ParsedUrl? {
+  const lower = raw.toLowerCase();
+  let scheme = "";
+  let rest = "";
+  if (lower.startsWith("https://")) {
+    scheme = "https";
+    rest = raw.slice(8, raw.length);
+  } else if (lower.startsWith("http://")) {
+    scheme = "http";
+    rest = raw.slice(7, raw.length);
+  } else {
+    return null;
+  }
+  const slash = rest.indexOf("/");
+  let authority = slash >= 0 ? rest.slice(0, slash) : rest;
+  let urlPath = slash >= 0 ? rest.slice(slash, rest.length) : "/";
+  if (urlPath.length === 0) {
+    urlPath = "/";
+  }
+  const at = authority.indexOf("@");
+  if (at >= 0) {
+    authority = authority.slice(at + 1, authority.length);
+  }
+  let host = authority;
+  let port = scheme === "https" ? 443 : 80;
+  if (authority.startsWith("[")) {
+    const rb = authority.indexOf("]");
+    if (rb >= 0) {
+      host = authority.slice(0, rb + 1);
+      if (rb + 1 < authority.length && authority.charAt(rb + 1) === ":") {
+        port = parseInt(authority.slice(rb + 2, authority.length)) ?? port;
+      }
+    }
+  } else {
+    const colon = authority.indexOf(":");
+    if (colon >= 0) {
+      host = authority.slice(0, colon);
+      port = parseInt(authority.slice(colon + 1, authority.length)) ?? port;
+    }
+  }
+  const hash = urlPath.indexOf("#");
+  if (hash >= 0) {
+    urlPath = urlPath.slice(0, hash);
+  }
+  return new ParsedUrl(scheme, host, port, urlPath);
+}
+
+function resolvePath(root: string, p: string): string {
+  if (isAbsolute(p)) {
+    return p;
+  }
+  return join(root, p);
+}
+
+function loadAvatarDataUri(entry: Entry, root: string): string? {
+  const local = entry.localAvatar;
+  if (local !== null) {
+    const abs = resolvePath(root, local);
+    if (existsSync(abs)) {
+      const bytes = readFileBytes(abs);
+      const mime = guessMime(abs, "");
+      return `data:${mime};base64,${toBase64(bytes)}`;
+    }
+    console.warn(`Local avatar not found: ${local}`);
+  }
+  const remote = entry.avatarUrl;
+  if (remote !== null) {
+    let url = remote;
+    if (
+      url.includes("avatars.githubusercontent.com")
+      && url.indexOf("?s=") < 0
+      && url.indexOf("&s=") < 0
+    ) {
+      const sep = url.includes("?") ? "&" : "?";
+      url = `${url}${sep}s=128`;
+    }
+    try {
+      const parsed = parseHttpUrl(url);
+      if (parsed === null) {
+        console.warn(`Avatar fetch failed for ${entry.id} (unsupported URL); using monogram fallback.`);
+      } else {
+        const emptyHeaders = new Map<string, string>();
+        const res = parsed.scheme === "https"
+        ? httpsGetBytes(parsed.host, parsed.port, parsed.path, emptyHeaders)
+        : httpGetBytes(parsed.host, parsed.port, parsed.path, emptyHeaders);
+        if (res.status >= 200 && res.status < 300) {
+          const mime = guessMime(url, res.contentType);
+          return `data:${mime};base64,${toBase64(res.body)}`;
+        }
+        console.warn(`Avatar fetch HTTP ${res.status} for ${entry.id}; using monogram fallback.`);
+      }
+    } catch (e) {
+      console.warn(`Avatar fetch failed for ${entry.id} (${e.message}); using monogram fallback.`);
+    }
+  }
+  return null;
+}
+
+function renderCardSvg(entry: Entry, lang: string, themeName: string): string {
+  const t = themeByName(themeName);
+  const accent = entry.accent;
+  const badgeText = entry.badge;
+  const roleText = lang === "ja" ? entry.role_ja : entry.role_en;
+  const clipAvatarId = `av-${entry.slug}-${lang}-${themeName}`;
+  const clipNameId = `nm-${entry.slug}-${lang}-${themeName}`;
+  const clipRoleId = `rl-${entry.slug}-${lang}-${themeName}`;
+
+  const badgeFontSize: number = 10;
+  const badgeW = Math.min(186, Math.max(66, estimateTextWidth(badgeText, badgeFontSize) + 18));
+  const badgeX = CARD_W - 16 - badgeW;
+  const badgeY = 18;
+  const badgeH = 20;
+  const nameMaxW = Math.max(80, badgeX - 84 - 8);
+
+  const badgeBg = hexToRgba(accent, t.badgeBgAlpha);
+  const badgeBorder = hexToRgba(accent, t.badgeBorderAlpha);
+  const avatarBg = hexToRgba(accent, t.avatarBgAlpha);
+  const ringStroke = hexToRgba(accent, themeName === "dark" ? "0.75" : "0.60");
+
+  let initial = "?";
+  for (const ch of entry.name) {
+    initial = String.fromCodePoint(ch).toUpperCase();
+    break;
+  }
+
+  const fontStack = "-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans JP','Hiragino Kaku Gothic ProN',Helvetica,Arial,sans-serif";
+  const monoStack = "ui-monospace,SFMono-Regular,'SF Mono',Menlo,Consolas,monospace";
+
+  const avatarDataUri = entry.avatarDataUri;
+  const avatarMarkup = avatarDataUri !== null
+  ? `<image href="${avatarDataUri}" x="18" y="24" width="52" height="52" preserveAspectRatio="xMidYMid slice" clip-path="url(#${clipAvatarId})" />`
+  : `<circle cx="44" cy="50" r="26" fill="${avatarBg}" />
+  <text x="44" y="58" text-anchor="middle" font-family="${fontStack}" font-size="22" font-weight="700" fill="${accent}">${escapeXml(initial)}</text>`;
+
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${CARD_W}" height="${CARD_H}" viewBox="0 0 ${CARD_W} ${CARD_H}" role="img" aria-label="${escapeAttr(entry.name)} (${escapeAttr(entry.handle)})">
+  <defs>
+    <clipPath id="${clipAvatarId}">
+      <circle cx="44" cy="50" r="26" />
+    </clipPath>
+    <clipPath id="${clipNameId}">
+      <rect x="84" y="14" width="${nameMaxW}" height="28" />
+    </clipPath>
+    <clipPath id="${clipRoleId}">
+      <rect x="84" y="60" width="280" height="24" />
+    </clipPath>
+  </defs>
+  <rect x="0.5" y="0.5" width="${CARD_W - 1}" height="${CARD_H - 1}" rx="12" fill="${t.bg}" stroke="${t.border}" />
+  ${avatarMarkup}
+  <circle cx="44" cy="50" r="26" fill="none" stroke="${ringStroke}" stroke-width="1.5" />
+  <text x="84" y="33" font-family="${fontStack}" font-size="15" font-weight="700" fill="${t.primary}" clip-path="url(#${clipNameId})">${escapeXml(entry.name)}</text>
+  <rect x="${badgeX}" y="${badgeY}" width="${badgeW}" height="${badgeH}" rx="10" fill="${badgeBg}" stroke="${badgeBorder}" stroke-width="1" />
+  <text x="${badgeX + badgeW / 2}" y="${badgeY + 13.5}" text-anchor="middle" font-family="${fontStack}" font-size="${badgeFontSize}" font-weight="600" fill="${accent}">${escapeXml(badgeText)}</text>
+  <text x="84" y="54" font-family="${monoStack}" font-size="11.5" fill="${t.muted}">${escapeXml(entry.handle)}</text>
+  <text x="84" y="76" font-family="${fontStack}" font-size="11.5" fill="${t.sub}" clip-path="url(#${clipRoleId})">${escapeXml(roleText)}</text>
+</svg>
+`;
+}
+
+function buildReadmeBlock(entries: Entry[], lang: string): string {
+  const lines: string[] = [START_MARKER, "<p>"];
+  for (const e of entries) {
+    const alt = lang === "ja"
+    ? `${e.name} (${e.handle}) — ${e.role_ja}`
+    : `${e.name} (${e.handle}) — ${e.role_en}`;
+    const darkPath = `docs/images/contributors/${e.slug}-${lang}-dark.svg`;
+    const lightPath = `docs/images/contributors/${e.slug}-${lang}-light.svg`;
+    lines.push(
+      `  <a href="${escapeAttr(e.url)}"><picture><source media="(prefers-color-scheme: dark)" srcset="${darkPath}" /><img src="${lightPath}" width="${CARD_W}" alt="${escapeAttr(alt)}" /></picture></a>`,
+    );
+  }
+  lines.push("</p>");
+  lines.push(END_MARKER);
+  return lines.join("\n");
+}
+
+function replaceMarkerSection(filePath: string, newBlock: string): void {
+  if (!existsSync(filePath)) {
+    throw new Error(`README not found: ${filePath}`);
+  }
+  const content = readFileSync(filePath);
+  const startIdx = content.indexOf(START_MARKER);
+  const endIdx = content.indexOf(END_MARKER);
+  if (startIdx < 0 || endIdx < 0 || endIdx < startIdx) {
+    throw new Error(`Markers ${START_MARKER} / ${END_MARKER} not found in ${filePath}`);
+  }
+  const updated = content.slice(0, startIdx) + newBlock + content.slice(endIdx + END_MARKER.length);
+  if (updated !== content) {
+    writeFileSync(filePath, updated);
+  }
+}
+
+function main(): void {
+  const root = cwd();
+  const configPath = join(root, "contributors.json");
+  const outDir = join(root, "docs", "images", "contributors");
+  const readmeJa = join(root, "README.md");
+  const readmeEn = join(root, "readme_en.md");
+
+  const config = JSON.parse<ContributorConfig>(readFileSync(configPath));
+  const repo = config.repository;
+  const excludes = new Set<string>();
+  const noLogins: string[] = [];
+  const excluded: string[] = config.exclude_github_logins ?? noLogins;
+  for (const login of excluded) {
+    excludes.add(login.toLowerCase());
+  }
+  const overrides = config.github_overrides ?? new Map<string, ContributorOverride>();
+
+  const externalEntries: Entry[] = [];
+  const usedSlugs = new Set<string>();
+
+  const noExternals: ExternalConfig[] = [];
+  const externals: ExternalConfig[] = config.external ?? noExternals;
+  for (const ext of externals) {
+    let slug = sanitizeSlug(ext.id ?? ext.name);
+    while (usedSlugs.has(slug)) {
+      slug = slug + "-x";
+    }
+    usedSlugs.add(slug);
+    const avatar = ext.avatar;
+    const extAvatarIsRemote = avatar !== null
+    && (avatar.toLowerCase().startsWith("http://") || avatar.toLowerCase().startsWith("https://"));
+    const platform = ext.platform ?? "External";
+    const localAvatar: string? = avatar !== null && !extAvatarIsRemote ? avatar : null;
+    const remoteAvatar: string? = ext.avatar_url ?? (extAvatarIsRemote ? avatar : null);
+    externalEntries.push(new Entry(
+        ext.id ?? slug,
+        slug,
+        ext.name,
+        ext.handle,
+        ext.url,
+        platform,
+        ext.badge ?? `Special Thanks · ${platform}`,
+        ext.role_ja ?? "コントリビューター",
+        ext.role_en ?? "Contributor",
+        ext.accent ?? "#86b300",
+        localAvatar,
+        remoteAvatar,
+        null,
+    ));
+  }
+
+  const ghRaw = fetchJsonWithFallback(repo);
+  const ghEntries: Entry[] = [];
+  for (const u of ghRaw) {
+    const login = u.login;
+    if (login === null || login.length === 0) {
+      continue;
+    }
+    if (u.type === "Bot") {
+      continue;
+    }
+    if (excludes.has(login.toLowerCase())) {
+      continue;
+    }
+    const ov = overrides.get(login);
+    let slug = sanitizeSlug(`gh-${login}`);
+    while (usedSlugs.has(slug)) {
+      slug = slug + "-x";
+    }
+    usedSlugs.add(slug);
+    ghEntries.push(new Entry(
+        login,
+        slug,
+        ov?.name ?? login,
+        `@${login}`,
+        u.html_url ?? `https://github.com/${login}`,
+        "GitHub",
+        ov?.badge ?? "GitHub",
+        ov?.role_ja ?? "コントリビューター（GitHub）",
+        ov?.role_en ?? "Contributor (GitHub)",
+        ov?.accent ?? "#0969da",
+        ov?.avatar ?? null,
+        u.avatar_url ?? null,
+        null,
+    ));
+  }
+
+  const allEntries: Entry[] = [];
+  for (const e of externalEntries) {
+    allEntries.push(e);
+  }
+  for (const e of ghEntries) {
+    allEntries.push(e);
+  }
+  for (const entry of allEntries) {
+    entry.avatarDataUri = loadAvatarDataUri(entry, root);
+  }
+
+  mkdirSync(outDir);
+  const generatedFiles = new Set<string>();
+  const langs: string[] = ["ja", "en"];
+  const themes: string[] = ["light", "dark"];
+
+  for (const entry of allEntries) {
+    for (const lang of langs) {
+      for (const theme of themes) {
+        const fileName = `${entry.slug}-${lang}-${theme}.svg`;
+        const filePath = join(outDir, fileName);
+        writeFileSync(filePath, renderCardSvg(entry, lang, theme));
+        generatedFiles.add(fileName);
+      }
+    }
+  }
+
+  for (const existing of readdirSync(outDir)) {
+    if (existing.endsWith(".svg") && !generatedFiles.has(existing)) {
+      removeSync(join(outDir, existing));
+    }
+  }
+
+  replaceMarkerSection(readmeJa, buildReadmeBlock(allEntries, "ja"));
+  replaceMarkerSection(readmeEn, buildReadmeBlock(allEntries, "en"));
+
+  console.log(`Updated ${allEntries.length} contributor(s) (${generatedFiles.size} SVG files).`);
+}
+
+try {
+  main();
+} catch (e) {
+  console.error(e.message);
+  exit(1);
+}

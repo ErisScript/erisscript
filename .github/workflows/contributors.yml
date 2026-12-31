@@ -19,13 +19,18 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
+      - name: Install ErisScript
+        run: |
+          ERIS_TMP="${RUNNER_TEMP}/erisscript"
+          mkdir -p "$ERIS_TMP"
+          curl -fSL "https://github.com/ErisScript/erisscript/releases/download/v1.3.3/erisscript-linux-x64.tar.gz" -o "$ERIS_TMP/eris.tar.gz"
+          tar -xzf "$ERIS_TMP/eris.tar.gz" -C "$ERIS_TMP"
+          echo "$ERIS_TMP/erisscript-linux-x64/bin" >> "$GITHUB_PATH"
       - name: Generate contributor cards and update READMEs
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: node scripts/update_contributors.mjs
+          ERIS_STD_DIR: ${{ github.workspace }}/std
+        run: eris run scripts/update_contributors.ers
       - name: Commit and push updates if changed
         run: |
           if [ -n "$(git status --porcelain)" ]; then
