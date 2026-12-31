@@ -394,7 +394,6 @@ export class MatchPattern {
   props: MatchProp[] = [];
   // Array payload; a null element is a hole (matches, binds nothing).
   elements: (MatchPattern?)[] = [];
-  hasRest: bool = false;
   // Or payload.
   alternatives: MatchPattern[] = [];
   constructor(kind: int, span: Span) {

@@ -1,12 +1,12 @@
-// mir_lower.ers — Phase 11 Stage 4b: the MIR lowerer, ported from
+// mir_lower.ers -- Phase 11 Stage 4b: the MIR lowerer, ported from
 // compiler/crates/eris-mir/src/lower.rs. Input: the ported parser's
 // Program plus the ported checker's CheckOutput. Output: MirProgram
-// (the raw lowerer output — the async transform and the rc_opt pass
+// (the raw lowerer output -- the async transform and the rc_opt pass
 // are Stages 4d/4c and are NOT applied here, matching Rust's
 // `lower_program_raw`).
 //
 // Error flow mirrors the parser port: Rust's Result<T, MirError> /
-// `?` becomes a sentinel — `fail` stores the MirError in `pending`
+// `?` becomes a sentinel -- `fail` stores the MirError in `pending`
 // and throws the Lowerer's unique sentinel Error; the entry point
 // and the `.ok()` attempt sites catch it by identity.
 //
@@ -3610,7 +3610,7 @@ class Lowerer {
       for (let j = 0; j < alts.length; j++) {
         const altFailBb = j + 1 < alts.length ? b.newBlock() : failBb;
         const binds: MatchBindReq[] = [];
-        this.genMatchTests(b, alts[j], discLocal, discTy, altFailBb, binds);
+        this.genMatchTests(b, alts[j], discLocal, discTy, altFailBb, binds, armLocals);
         this.genMatchBinds(b, binds, armLocals);
         b.goto(afterBindBb, span);
         if (j + 1 < alts.length) {
@@ -3620,7 +3620,7 @@ class Lowerer {
       b.switchTo(afterBindBb);
     } else {
       const binds: MatchBindReq[] = [];
-      this.genMatchTests(b, pattern, discLocal, discTy, failBb, binds);
+      this.genMatchTests(b, pattern, discLocal, discTy, failBb, binds, armLocals);
       this.genMatchBinds(b, binds, armLocals);
     }
     // Guard (bindings are in scope here), then the body.
@@ -3664,7 +3664,13 @@ class Lowerer {
   // `srcLocal`. Entered in the current block; on success control
   // falls through in the (new) current block, on failure it
   // branches to `failBb`. Bindings are collected into `binds`,
-  // not yet materialized.
+  // not yet materialized -- with one exception: an or-pattern
+  // materializes each alternative's bindings at the end of that
+  // alternative's own segment (via `armLocals`), because a bind
+  // request copied after the alternatives' join would read the
+  // piece local of an alternative whose tests never ran on this
+  // path, overwriting the matched alternative's value with an
+  // uninitialized slot.
   genMatchTests(
     b: BodyB,
     pattern: MatchPattern,
@@ -3672,6 +3678,7 @@ class Lowerer {
     srcTy: Ty,
     failBb: int,
     binds: MatchBindReq[],
+    armLocals: Map<string, int>,
   ): void {
     const span = pattern.span;
     switch (pattern.kind) {
@@ -3696,10 +3703,16 @@ class Lowerer {
         for (let j = 0; j < alts.length; j++) {
           const altFailBb = j + 1 < alts.length ? b.newBlock() : failBb;
           const sub: MatchBindReq[] = [];
-          this.genMatchTests(b, alts[j], srcLocal, srcTy, altFailBb, sub);
-          for (const req of sub) {
-            binds.push(req);
-          }
+          this.genMatchTests(b, alts[j], srcLocal, srcTy, altFailBb, sub, armLocals);
+          // Materialize THIS alternative's bindings here, at the
+          // end of its own test segment -- the same discipline
+          // genMatchArm applies to a top-level or-pattern. They
+          // must not be deferred past the join: a later
+          // alternative's request names a piece local that the
+          // path taken never stored, and copying it after the
+          // join would overwrite the matched alternative's
+          // binding with an uninitialized slot.
+          this.genMatchBinds(b, sub, armLocals);
           b.goto(joinBb, span);
           if (j + 1 < alts.length) {
             b.switchTo(altFailBb);
@@ -3718,7 +3731,7 @@ class Lowerer {
           );
           const pieceLocal = b.newLocal(null, pieceTy, LOK.Slot);
           b.storePlain(pieceLocal, piece, span);
-          this.genMatchTests(b, prop.pattern, pieceLocal, pieceTy, failBb, binds);
+          this.genMatchTests(b, prop.pattern, pieceLocal, pieceTy, failBb, binds, armLocals);
         }
         return;
       }
@@ -3744,7 +3757,7 @@ class Lowerer {
               continue;
             }
             const pieceLocal = this.genMatchArrayElem(b, arrLocal, arrTy, i, elemTy, span);
-            this.genMatchTests(b, elem, pieceLocal, elemTy, failBb, binds);
+            this.genMatchTests(b, elem, pieceLocal, elemTy, failBb, binds, armLocals);
           }
           return;
         }
@@ -3759,7 +3772,7 @@ class Lowerer {
             const piece = b.produceReg(itemTy, opLoadTupleField(srcVal, i), span, false);
             const pieceLocal = b.newLocal(null, itemTy, LOK.Slot);
             b.storePlain(pieceLocal, piece, span);
-            this.genMatchTests(b, elem, pieceLocal, itemTy, failBb, binds);
+            this.genMatchTests(b, elem, pieceLocal, itemTy, failBb, binds, armLocals);
           }
           return;
         }
