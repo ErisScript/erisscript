@@ -2438,8 +2438,8 @@ class Codegen {
     let traceName = name;
     let witImportSpec: string? = null;
     let witExportName: string? = null;
-    const lastDollar = name.lastIndexOf("$");
-    const tailName = lastDollar >= 0 ? name.slice(lastDollar + 1) : name;
+    const nameParts = name.split("$");
+    const tailName = nameParts[nameParts.length - 1];
     if (decl.isNative) {
       let imp = this.wasmImports.get(name);
       if (imp === null) {
