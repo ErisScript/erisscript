@@ -146,10 +146,13 @@ async function loadAvatarDataUri(entry) {
   }
   if (entry.avatarUrl) {
     try {
-      const sep = entry.avatarUrl.includes("?") ? "&" : "?";
-      const url = `${entry.avatarUrl}${sep}s=128`;
+      let url = entry.avatarUrl;
+      if (url.includes("avatars.githubusercontent.com") && !/[?&]s=/.test(url)) {
+        const sep = url.includes("?") ? "&" : "?";
+        url = `${url}${sep}s=128`;
+      }
       const res = await fetch(url, {
-        headers: { "User-Agent": "erisscript-contributor-cards" },
+        headers: { "User-Agent": "Mozilla/5.0 (erisscript-contributor-cards)" },
       });
       if (res.ok) {
         const mime = guessMime(url, res.headers.get("content-type"));
@@ -265,6 +268,7 @@ async function main() {
     let slug = sanitizeSlug(ext.id || ext.name);
     while (usedSlugs.has(slug)) slug = `${slug}-x`;
     usedSlugs.add(slug);
+    const extAvatarIsRemote = typeof ext.avatar === "string" && /^https?:\/\//i.test(ext.avatar);
     externalEntries.push({
       id: ext.id || slug,
       slug,
@@ -276,8 +280,8 @@ async function main() {
       role_ja: ext.role_ja || "コントリビューター",
       role_en: ext.role_en || "Contributor",
       accent: ext.accent || "#86b300",
-      localAvatar: ext.avatar || null,
-      avatarUrl: null,
+      localAvatar: extAvatarIsRemote ? null : (ext.avatar || null),
+      avatarUrl: ext.avatar_url || (extAvatarIsRemote ? ext.avatar : null),
       avatarDataUri: null,
     });
   }
