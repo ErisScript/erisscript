@@ -26,6 +26,7 @@ The compiler locates this directory in the following order:
 | `std:time` | Epoch milliseconds, sleep, UTC calendar parts, ISO 8601 |
 | `std:json` | Typed JSON parsing/stringification and validation |
 | `std:test` | Minimal in-program test helper |
+| `std:cli` | Type-safe CLI builder: options, subcommands, help, shell completions |
 | `std:c` | C string boundary helpers (`CString`, `toCString`, `fromCString`) |
 | `std:encoding` | Strict UTF-8 `TextEncoder` / `TextDecoder` |
 | `std:regex` | Regular expressions (no flags, no look-around/backreferences) |
@@ -106,6 +107,13 @@ Minimal test helper usable from any program:
 - `assertEqual` — compares with `!==` (value equality for primitives, identity for objects/arrays)
 - `assertTrue` / `assertThrows`
 - `finish(): int` — prints a summary and returns the failure count
+
+### `std:cli` — Command-Line Interface Builder
+
+- `new Cli(prog, description)`, `.option(spec)`, `.command(name, description)` declare the interface once; specs come from `flagOption(...)` / `valueOption(...)` / `optionSpec(...)`
+- `parse(args)` — long/short options, `--name=value`, grouped short flags, `--` terminator, defaults and required checks; unknown options/commands throw a user-facing `Error`
+- `helpText()` / `commandHelpText(name)` — aligned usage text; `dispatch(args)` routes to handlers registered with `on(name, handler)` / `onRoot(handler)` and handles `--help` / `--version`
+- `completions("bash" | "zsh" | "fish" | "powershell")` — completion scripts generated from the same declarations
 
 ### `std:c` — C Boundary Helpers
 

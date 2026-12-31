@@ -26,6 +26,7 @@ import { readFileSync } from "std:fs";
 | `std:time` | エポックミリ秒・スリープ・UTC カレンダー要素・ISO 8601 |
 | `std:json` | 型付き JSON パース／シリアライズ・妥当性検査 |
 | `std:test` | 簡易テストヘルパー |
+| `std:cli` | 型安全な CLI ビルダー：オプション、サブコマンド、ヘルプ、シェル補完 |
 | `std:c` | C 文字列境界ヘルパー（`CString` / `toCString` / `fromCString`） |
 | `std:encoding` | 厳格な UTF-8 `TextEncoder` / `TextDecoder` |
 | `std:regex` | 正規表現（フラグなし・先読み/後方参照なし） |
@@ -106,6 +107,13 @@ import { readFileSync } from "std:fs";
 - `assertEqual` — `!==` で比較（プリミティブは値比較、オブジェクト／配列は同一性比較）
 - `assertTrue` / `assertThrows`
 - `finish(): int` — サマリを表示し、失敗件数を返す
+
+### `std:cli` — コマンドラインインターフェースビルダー
+
+- `new Cli(prog, description)` と `.option(spec)` / `.command(name, description)` でインターフェースを一度だけ宣言する。スペックは `flagOption(...)` / `valueOption(...)` / `optionSpec(...)` で作る
+- `parse(args)` — 長短オプション、`--name=value`、短縮フラグのグループ化、`--` ターミネータ、デフォルト値と必須チェック。未知のオプション／コマンドはそのまま表示できる `Error` を投げる
+- `helpText()` / `commandHelpText(name)` — 揃った usage テキスト。`dispatch(args)` は `on(name, handler)` / `onRoot(handler)` で登録したハンドラへ振り分け、`--help` / `--version` も処理する
+- `completions("bash" | "zsh" | "fish" | "powershell")` — 同じ宣言から補完スクリプトを生成する
 
 ### `std:c` — C 境界ヘルパー
 
