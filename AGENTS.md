@@ -44,6 +44,9 @@ ErisScript is a statically typed language with JavaScript syntax that AOT-compil
 - The PR body states what changed, why, and how it was verified (the commands run and their results).
 - When a change is user-visible, update `CHANGELOG.md` in the same PR.
 
+## Agent identification
+- When an AI agent writes on the owner's behalf — a PR body, an issue body, a comment, or a reply — the text opens by identifying the writer as the owner's agent (e.g. 「sofia-grosのagentです」), so readers can tell an agent wrote it, not the owner personally.
+
 ## Writing
 - Commit messages follow the repo's conventional-commit subjects — `feat:`, `fix:`, `docs:`, `perf:`, `chore:`, with an optional scope (`feat(wasm32): ...`). One logical change per commit.
 - Release notes and repo-facing documents are written in Japanese. `README.md` is the Japanese main text; `README.en.md` mirrors it.
