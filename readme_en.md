@@ -213,4 +213,4 @@ In particular, the `fib` number does not mean "function calls are many times fas
 
 ## License
 
-Apache-2.0
+Apache License, Version 2.0
