@@ -24,6 +24,23 @@ function rotr32(x: int, n: int): int {
   return ((v >> n) | (v << (32 - n))) & 0xffffffff;
 }
 
+// h * 1099511628211 (the FNV-1a 64 prime, 0x100000001b3) with
+// explicit mod-2^64 wraparound, in the same explicit-reduction
+// style as u32() above: the multiply is computed in 32-bit halves
+// (prime = 0x100 * 2^32 + 0x1b3) so that no intermediate overflows
+// the checked int64 arithmetic.
+function mulFnvPrime(h: int): int {
+  const lo = h & 0xffffffff;
+  const hi = (h >> 32) & 0xffffffff;
+  const lowProd = lo * 435;
+  const mid = (lo * 256 + hi * 435 + (lowProd >> 32)) & 0xffffffff;
+  const low = lowProd & 0xffffffff;
+  if (mid >= 2147483648) {
+    return (mid - 4294967296) * 4294967296 + low;
+  }
+  return mid * 4294967296 + low;
+}
+
 export function sha256(data: uint8[]): uint8[] {
   const msg: uint8[] = [];
   for (let i = 0; i < data.length; i++) {
@@ -169,10 +186,9 @@ export function crc32(data: uint8[]): int {
 
 export function fnv1a64(data: uint8[]): int {
   let h: int = -3750763034362895579;
-  const prime: int = 1099511628211;
   for (let i = 0; i < data.length; i++) {
     h = h ^ (data[i] + 0);
-    h = h * prime;
+    h = mulFnvPrime(h);
   }
   return h;
 }
