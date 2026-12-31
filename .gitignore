@@ -14,4 +14,4 @@ internal-docs/
 *.patch
 *.obj
 *.pdb
-
+*.wasm
