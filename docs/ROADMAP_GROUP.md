@@ -127,10 +127,10 @@
 - **内容**: `--pgo-gen` / `--pgo-use` および `--lto=thin` フラグを追加し、コンパイラ自身と大規模アプリの実行性能を底上げする。
 - **完了条件**: セルフホストコンパイル速度または実行ベンチで再現可能な 5〜15% 改善。
 
-### #18 Wasm Component Model (WIT) & WASI Preview 2 出力
-- **対象**: `ErisScript/erisscript` | **フェーズ**: Phase 3 (`v1.8.0`) | **優先度**: P1
-- **内容**: `--target wasm32-wasip2` と WIT バインディング生成を実装し、Zed 拡張機能を含め Rust シムなしの純 ErisScript 化を実現する。
-- **完了条件**: `ErisScript/eris-editors/zed` のホストシムを純 ErisScript ビルドへ置換可能。
+### #18 [x] Wasm Component Model (WIT) & WASI Preview 2 出力（完了：`v1.4.0` 先行対応）
+- **対象**: `ErisScript/erisscript` | **フェーズ**: Phase 1 (`v1.4.0` 完了 / 当初予定 Phase 3 `v1.8.0`) | **優先度**: P1
+- **内容**: `--target wasm32-wasip2`、`--wit`、`--world`、`--zed-api-version`、`--wasm-custom-section`、`eris wit`（WIT パーサ＆Canonical ABI バインディング生成）、`liberis_rt_wasm_component.a`（`env` import ゼロ）を純 ErisScript セルフホスト実装。
+- **完了条件**: `wasmparser` / `wit_component::decode()` で検証済みの Component バイナリを純 ErisScript コンパイラで生成可能（`zed:extension` `since_v0.6.0` / `zed:api-version = 0.7.0` 互換確認済み）。
 
 ### #19 Work-stealing マルチスレッドランタイム & 構造化並行性
 - **対象**: `ErisScript/erisscript` | **フェーズ**: Phase 2 (`v1.6.0`) | **優先度**: P1
