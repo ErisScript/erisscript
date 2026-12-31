@@ -191,7 +191,7 @@ eris build                # 引数なしで eris.toml を参照してビルド
 | [BENCH_ja.md](BENCH_ja.md) | ベンチマーク結果と計測条件・技術的注記 |
 | [std/README_ja.md](std/README_ja.md) | 標準ライブラリ仕様 |
 | [docs/build-and-packages_ja.md](docs/build-and-packages_ja.md) | ビルドモード・リンカ・クロスコンパイル・パッケージ管理 |
-| `examples/` | wgpu UI / SDL / Wasm / C 相互運用 / パッケージデモ など |
+| [examples/](examples/) | wgpu UI / SDL / Wasm / C 相互運用 / パッケージデモ など |
 
 ---
 

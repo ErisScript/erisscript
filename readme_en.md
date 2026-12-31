@@ -191,7 +191,7 @@ eris build                # Build using eris.toml without specifying a file argu
 | [BENCH.md](BENCH.md) | Benchmark results, methodology, and technical notes |
 | [std/README.md](std/README.md) | Standard library specification |
 | [docs/build-and-packages.md](docs/build-and-packages.md) | Build modes, linking, cross-compilation, and package management |
-| `examples/` | wgpu UI / SDL / Wasm / C interop / package demos, etc. |
+| [examples/](examples/) | wgpu UI / SDL / Wasm / C interop / package demos, etc. |
 
 ---
 
