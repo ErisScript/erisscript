@@ -7,16 +7,11 @@
 //   5. Reading back RGBA8 pixels from the GPU and writing docs/images/wgpu_ui_demo.png
 //      with a pure ErisScript PNG encoder (CRC32 + Adler32 + zlib stored blocks)
 //
-// Build & run (with wgpu-native extracted at /tmp/wgpu-native):
-//   gcc -O2 -I /tmp/wgpu-native/include -c examples/wgpu_ui_bridge.c -o /tmp/wgpu_ui_bridge.o
-//   ar rcs /tmp/libwgpu_ui_bridge.a /tmp/wgpu_ui_bridge.o
-//   eris build examples/wgpu_ui_app.ers --release \
-//     -I /tmp/wgpu-native/include -I examples \
-//     -L /tmp/wgpu-native/lib -L /tmp \
-//     --link wgpu_ui_bridge --link wgpu_native \
-//     -o /tmp/wgpu_ui_app
-//   LD_LIBRARY_PATH=/tmp/wgpu-native/lib /tmp/wgpu_ui_app docs/images/wgpu_ui_demo.png
-
+// Build & run (uses the bundled eris-wgpu package; no C compiler or -I/-L flags needed):
+//   eris install eris-wgpu
+//   (run eris-wgpu's scripts/fetch-prebuilt.sh | fetch-prebuilt.ps1 once to fetch wgpu-native)
+//   eris run examples/wgpu_ui_app.ers [out.png]
+//
 import {
   UiNode, LayoutRect,
   Window, VStack, HStack, Card, Badge, Progress, Button, Text, fragment,
@@ -25,17 +20,7 @@ import {
 import { writeFileBytes } from "std:fs";
 import { toU8 } from "std:bytes";
 import { args } from "std:process";
-import { wgpuGetVersion } from "c:webgpu/wgpu.h";
-import {
-  wgpu_ui_init,
-  wgpu_ui_print_adapter,
-  wgpu_ui_clear_commands,
-  wgpu_ui_add_rect,
-  wgpu_ui_add_text,
-  wgpu_ui_render_and_read,
-  wgpu_ui_read_u8,
-  wgpu_ui_shutdown,
-} from "c:wgpu_ui_bridge.h";
+import { Surface, newSurface, wgpuAdapterInfo, wgpuFlush, wgpuShutdown } from "eris-wgpu";
 
 const CANVAS_W: int = 960;
 const CANVAS_H: int = 600;
@@ -274,6 +259,35 @@ function parseHexColor(hex: string): [float64, float64, float64] {
   return [r / 255.0, g / 255.0, b / 255.0];
 }
 
+// --- Thin adapter over eris-wgpu's Surface (replaces the former C bridge) ---
+let gSurf: Surface = newSurface(CANVAS_W, CANVAS_H);
+let gPixels: uint8[] = [];
+
+// Original bridge signature kept so emitLayoutToGpu() is unchanged.
+// kind: 0 solid, 1 gradient (approximated by averaging fill and fill2), 2 dot.
+// shadow_blur is not supported by eris-wgpu and is ignored.
+function wgpu_ui_add_rect(
+  x: float64, y: float64, w: float64, h: float64,
+  r: float64, g: float64, b: float64, a: float64,
+  r2: float64, g2: float64, b2: float64, a2: float64,
+  br: float64, bg: float64, bb: float64, ba: float64,
+  radius: float64, borderW: float64, kind: float64, shadow: float64
+): void {
+  let fr = r; let fg = g; let fb = b; let fa = a;
+  if (kind === 1.0) {
+    fr = (r + r2) * 0.5; fg = (g + g2) * 0.5; fb = (b + b2) * 0.5; fa = (a + a2) * 0.5;
+  }
+  gSurf.drawRect(x, y, w, h, fr, fg, fb, fa, radius, borderW, br, bg, bb, ba);
+}
+
+function wgpu_ui_add_text(x: float64, y: float64, text: string, scale: float64, r: float64, g: float64, b: float64, a: float64): void {
+  gSurf.drawText(x, y, text, scale, r, g, b, a);
+}
+
+function wgpu_ui_read_u8(idx: int): int {
+  return gPixels[idx];
+}
+
 // --- Emit LayoutRect[] into wgpu-native WGSL draw commands ---
 function emitLayoutToGpu(rects: LayoutRect[]): void {
   for (let i = 0; i < rects.length; i++) {
@@ -505,27 +519,19 @@ function main(): int {
   const rects = computeLayout(jsxTree, 0.0, 0.0, 960.0, 600.0);
   console.log("layout_rects:", rects.length);
 
-  unsafe {
-    const ver = wgpuGetVersion();
-    console.log("wgpu_version:", ver);
-    const rc = wgpu_ui_init(CANVAS_W, CANVAS_H);
-    if (rc !== 0) {
-      console.error("wgpu_ui_init failed:", rc);
-      return 1;
-    }
-    wgpu_ui_print_adapter();
-    wgpu_ui_clear_commands();
-    emitLayoutToGpu(rects);
-
-    const rrc = wgpu_ui_render_and_read();
-    if (rrc !== 0) {
-      console.error("wgpu_ui_render_and_read failed:", rrc);
-      wgpu_ui_shutdown();
-      return 1;
-    }
-    writePngFromGpu(outPath, CANVAS_W, CANVAS_H);
-    wgpu_ui_shutdown();
+  console.log("adapter:", wgpuAdapterInfo());
+  gSurf.clear(0.0, 0.0, 0.0, 0.0);
+  emitLayoutToGpu(rects);
+  wgpuFlush();
+  gPixels = gSurf.readRgba();
+  if (gPixels.length < CANVAS_W * CANVAS_H * 4) {
+    console.error("readRgba failed: got", gPixels.length, "bytes");
+    wgpuShutdown();
+    return 1;
   }
+  writePngFromGpu(outPath, CANVAS_W, CANVAS_H);
+  gSurf.dispose();
+  wgpuShutdown();
   console.log("wrote_png:", outPath);
   return 0;
 }
