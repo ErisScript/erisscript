@@ -21,3 +21,8 @@ Then in Zed:
 1. Open Extensions (`zed: extensions`).
 2. Click **Install Dev Extension** and select `editors/zed`.
 3. Ensure `eris` is on your `PATH` so `eris lsp` can start automatically when opening `.ers` files.
+
+## Known limitation
+
+The extension Wasm is currently a core Wasm module, not a Wasm Component, so Zed cannot load it (`extension erisscript has no zed:api-version section`).  
+The language definition (file association and syntax highlighting) works, but the `eris-lsp` integration is **not active** until Wasm Component Model (WIT) output is implemented — see `docs/ROADMAP_GROUP.md` item #18 (planned for v1.8.0).

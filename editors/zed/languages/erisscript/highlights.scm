@@ -31,8 +31,8 @@
   "extends"
   "implements"
   "new"
-  "this"
-  "super"
+  (this)
+  (super)
   "static"
   "import"
   "export"
@@ -52,9 +52,9 @@
     "void" "ptr" "cstr"))
 
 [
-  "true"
-  "false"
-  "null"
+  (true)
+  (false)
+  (null)
 ] @constant.builtin
 
 (function_declaration name: (identifier) @function)

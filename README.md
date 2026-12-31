@@ -226,4 +226,4 @@ eris build                # 引数なしで eris.toml を参照してビルド
 
 ## ライセンス
 
-Apatch2.0
+Apache License, Version 2.0
