@@ -657,6 +657,8 @@ export function encodeStandaloneComponent(coreBytes: uint8[]): uint8[] {
     secExp.pushU32Leb(compFnIdx);
     secExp.pushByte(0x00); // no type ascription
     comp.pushSection(SEC_EXPORT, secExp);
+    // An exported function also occupies a new component func index.
+    nextCompFn++;
   }
 
   return comp.bytes;
@@ -1891,6 +1893,8 @@ export function encodeComponentWithWit(coreBytes: uint8[], pkg: WitPackage, worl
       expSec.pushU32Leb(liftedIdx);
       expSec.pushByte(0x00);
       comp.pushSection(SEC_EXPORT, expSec);
+      // An exported function also occupies a new component func index.
+      nextCompFunc++;
     } else if (it.kind === "interface") {
       const ifaceRaw = pkg.findInterface(it.name);
       if (ifaceRaw === null) { continue; }
@@ -1973,6 +1977,8 @@ export function encodeComponentWithWit(coreBytes: uint8[], pkg: WitPackage, worl
       expSec.pushU32Leb(expInstIdx);
       expSec.pushByte(0x00);
       comp.pushSection(SEC_EXPORT, expSec);
+      // An exported instance also occupies a new component instance index.
+      nextCompInst++;
     }
   }
 
