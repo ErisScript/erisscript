@@ -5,7 +5,7 @@ import { readFileSync, readFileBytes, writeFileSync, existsSync, mkdirSync, read
 import { writeStdout, writeStderr } from "std:io";
 import { homeDir, tmpDir, platform } from "std:os";
 import { join, dirname, canonicalize, basename } from "std:path";
-import { args, env, pid, spawnSync } from "std:process";
+import { args, cwd, env, pid, spawnSync } from "std:process";
 import { sha256 } from "std:crypto";
 import { rtProcessArgv0, rtProcessSelfExe } from "./runtime/std_glue.ers";
 
@@ -1626,4 +1626,323 @@ export function cmdCache(subArgs: string[]): int {
   }
   writeStderr("usage: eris cache <status|prune|clear>\n");
   return 1;
+}
+
+
+// ---- eris new / eris init: project scaffolding (roadmap #43) ----
+//
+// `eris new <name> [--template <t>]` creates a fresh project in a
+// new directory; `eris init [--template <t>]` scaffolds into the
+// current directory (which must not already hold an eris.toml).
+// Templates: cli (default), lib, wasm, http, wgpui, eriten. Every
+// generated project carries an eris.toml, a tests/ suite and a
+// GitHub Actions workflow, and builds/tests green right away:
+//   eris build && eris test
+// (wgpui / eriten projects run `eris install` first to fetch the
+// toolkit package from the registry.)
+
+const NEW_TEMPLATES: string[] = ["cli", "lib", "wasm", "http", "wgpui", "eriten"];
+
+function scaffoldCi(): string {
+  return `name: CI
+on: [push, pull_request]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ErisScript
+        run: |
+          curl -fSL https://github.com/ErisScript/erisscript/releases/latest/download/erisscript-linux-x64.tar.gz -o eris.tar.gz
+          tar -xzf eris.tar.gz
+          echo "$PWD/erisscript-linux-x64/bin" >> "$GITHUB_PATH"
+      - run: eris build
+      - run: eris test
+`;
+}
+
+function scaffoldToml(name: string, template: string): string {
+  let entry = "src/main.ers";
+  if (template === "lib") {
+    entry = "src/lib.ers";
+  }
+  let out = `[package]
+name = "${name}"
+version = "0.1.0"
+eris = "1.4"
+entry = "${entry}"
+description = ""
+license = "Apache-2.0"
+`;
+  if (template === "wasm") {
+    out += `
+[build]
+target = "wasm32"
+`;
+  }
+  if (template === "wgpui") {
+    out += `
+[dependencies]
+wgpui-kit = "0.2.0"
+`;
+  }
+  if (template === "eriten") {
+    out += `
+[dependencies]
+eriten = "0.3.0"
+`;
+  }
+  return out;
+}
+
+function scaffoldMain(name: string, template: string): string {
+  if (template === "cli") {
+    return `import { greet } from "./greet.ers";
+import { args } from "std:process";
+
+const who = args.length > 1 ? args[1] : "world";
+console.log(greet(who));
+`;
+  }
+  if (template === "wasm") {
+    return `// ${name} — a WebAssembly application (built with --target wasm32,
+// which the [build] section of eris.toml already selects).
+// The module runs under the ErisScript browser/Node loader.
+
+const who = "world";
+console.log("hello, " + who + " (from wasm)");
+`;
+  }
+  if (template === "http") {
+    return `import { HttpServer, HttpResponse } from "std:http";
+
+const server = HttpServer.bind("127.0.0.1", 8080);
+console.log("listening on http://127.0.0.1:8080");
+server.serve((req) => {
+  if (req.path === "/") {
+    return HttpResponse.text("hello from ${name}");
+  }
+  return HttpResponse.notFound();
+});
+`;
+  }
+  if (template === "wgpui") {
+    return `// ${name} — a wgpui-kit application.
+// wgpui-kit is a GPU UI toolkit built on eris-wgpu. This starter
+// verifies the dependency wiring headlessly; for a full window
+// application see examples/showcase_app.ers in the wgpui-kit
+// repository.
+import { WGPUI_KIT_VERSION } from "wgpui-kit";
+
+console.log("wgpui-kit " + WGPUI_KIT_VERSION);
+`;
+  }
+  if (template === "eriten") {
+    return `// ${name} — an eriten game.
+// eriten is an Ebiten-inspired 2D game engine on eris-wgpu. This
+// starter verifies the dependency wiring headlessly; for a full
+// game loop see examples/arcade_demo.ers in the eriten repository.
+import { ERITEN_VERSION } from "eriten";
+
+console.log("eriten " + ERITEN_VERSION);
+`;
+  }
+  return "";
+}
+
+function scaffoldFiles(name: string, template: string): string[][] {
+  const files: string[][] = [];
+  files.push(["eris.toml", scaffoldToml(name, template)]);
+  files.push([".gitignore", "*.exe\n/" + name + "\n"]);
+  files.push([".github/workflows/ci.yml", scaffoldCi()]);
+  if (template === "lib") {
+    files.push(["src/lib.ers", `export function greet(name: string): string {
+  return "hello, " + name + "!";
+}
+
+export function add(a: int, b: int): int {
+  return a + b;
+}
+`]);
+    files.push(["tests/lib_test.ers", `import { test, assertEqual, finish } from "std:test";
+import { exit } from "std:process";
+import { greet, add } from "../src/lib.ers";
+
+test("greet", () => {
+  assertEqual(greet("eris"), "hello, eris!");
+});
+
+test("add", () => {
+  assertEqual(add(2, 3), 5);
+});
+
+exit(finish() === 0 ? 0 : 1);
+`]);
+  } else {
+    if (template === "cli") {
+      files.push(["src/greet.ers", `export function greet(name: string): string {
+  return "hello, " + name + "!";
+}
+`]);
+      files.push(["tests/greet_test.ers", `import { test, assertEqual, finish } from "std:test";
+import { exit } from "std:process";
+import { greet } from "../src/greet.ers";
+
+test("greet", () => {
+  assertEqual(greet("eris"), "hello, eris!");
+});
+
+exit(finish() === 0 ? 0 : 1);
+`]);
+    }
+    files.push(["src/main.ers", scaffoldMain(name, template)]);
+    if (template === "http") {
+      files.push(["tests/http_test.ers", `import { test, assertEqual, assertTrue, finish } from "std:test";
+import { exit } from "std:process";
+import { parseHttpRequest, formatHttpResponse, HttpResponse } from "std:http";
+
+test("parse request line", () => {
+  const req = parseHttpRequest("GET /hello HTTP/1.1\\r\\nHost: example\\r\\n\\r\\n");
+  assertEqual(req.method, "GET");
+  assertEqual(req.path, "/hello");
+});
+
+test("format response", () => {
+  const out = formatHttpResponse(HttpResponse.text("hi"));
+  assertTrue(out.startsWith("HTTP/1.1 200"));
+});
+
+exit(finish() === 0 ? 0 : 1);
+`]);
+    } else if (template === "wgpui") {
+      files.push(["tests/wgpui_test.ers", `import { test, assertTrue, finish } from "std:test";
+import { exit } from "std:process";
+import { WGPUI_KIT_VERSION } from "wgpui-kit";
+
+test("wgpui-kit resolves", () => {
+  assertTrue(WGPUI_KIT_VERSION.length > 0);
+});
+
+exit(finish() === 0 ? 0 : 1);
+`]);
+    } else if (template === "eriten") {
+      files.push(["tests/eriten_test.ers", `import { test, assertTrue, finish } from "std:test";
+import { exit } from "std:process";
+import { ERITEN_VERSION } from "eriten";
+
+test("eriten resolves", () => {
+  assertTrue(ERITEN_VERSION.length > 0);
+});
+
+exit(finish() === 0 ? 0 : 1);
+`]);
+    } else if (template === "wasm") {
+      files.push(["tests/main_test.ers", `import { test, assertEqual, finish } from "std:test";
+import { exit } from "std:process";
+
+test("sanity", () => {
+  assertEqual(1 + 1, 2);
+});
+
+exit(finish() === 0 ? 0 : 1);
+`]);
+    }
+  }
+  let readme = "# " + name + "\n\nAn ErisScript project (template: " + template + ").\n\n## Build and test\n\n```sh\neris build\neris test\n```\n";
+  if (template === "wasm") {
+    readme = "# " + name + "\n\nAn ErisScript WebAssembly project. The `[build]` section of\neris.toml selects the wasm32 target.\n\n## Build and test\n\n```sh\neris build\neris test\n```\n";
+  }
+  if (template === "wgpui" || template === "eriten") {
+    readme = "# " + name + "\n\nAn ErisScript project (template: " + template + ").\n\n## Build and test\n\n```sh\neris install\n```\n\nThe toolkit packages are built on eris-wgpu, whose native\nprebuilt bundle is fetched once per machine:\n\n```sh\n# Windows (PowerShell) / Linux (bash): run the script inside the\n# installed eris-wgpu package and note the link flags it prints:\n~/.eris/store/registry/eris-wgpu-0.4.0/scripts/fetch-prebuilt.ps1\n# ~/.eris/store/registry/eris-wgpu-0.4.0/scripts/fetch-prebuilt.sh\n```\n\nThen build and test with the printed flags (the prebuilt\ndirectory must also be on PATH so the runtime DLL is found):\n\n```sh\neris build -L \"<prebuilt dir>\" --link eris_wgpu --link wgpu_native\neris test -L \"<prebuilt dir>\" --link eris_wgpu --link wgpu_native\n```\n";
+  }
+  files.push(["README.md", readme]);
+  return files;
+}
+
+function validPackageName(name: string): bool {
+  if (name.length === 0) {
+    return false;
+  }
+  for (const ch of name) {
+    const cp = ch.codePoint();
+    const ok =
+      (cp >= 97 && cp <= 122) || (cp >= 65 && cp <= 90) ||
+      (cp >= 48 && cp <= 57) || cp === 45 || cp === 95;
+    if (!ok) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function writeScaffoldFile(dir: string, rel: string, content: string): void {
+  const path = join(dir, rel);
+  const parent = dirname(path);
+  if (parent.length > 0 && !existsSync(parent)) {
+    mkdirSync(parent);
+  }
+  writeFileSync(path, content);
+}
+
+export function cmdNew(subArgs: string[], initMode: bool): int {
+  let name = "";
+  let template = "cli";
+  for (let i = 0; i < subArgs.length; i++) {
+    const a = subArgs[i];
+    if (a === "--template" && i + 1 < subArgs.length) {
+      i++;
+      template = subArgs[i];
+    } else if (a.startsWith("--template=")) {
+      template = a.slice(11);
+    } else if (a.startsWith("-")) {
+      writeStderr(`error: unknown option ${a}\n`);
+      return 1;
+    } else if (name.length === 0) {
+      name = a;
+    } else {
+      writeStderr(`error: unexpected argument ${a}\n`);
+      return 1;
+    }
+  }
+  if (!NEW_TEMPLATES.includes(template)) {
+    writeStderr(`error: unknown template '${template}' (expected one of: ${NEW_TEMPLATES.join(", ")})\n`);
+    return 1;
+  }
+  let dir = "";
+  if (initMode) {
+    dir = cwd();
+    name = basename(dir);
+    if (existsSync(join(dir, "eris.toml"))) {
+      writeStderr("error: eris.toml already exists in this directory\n");
+      return 1;
+    }
+  } else {
+    if (name.length === 0) {
+      writeStderr("usage: eris new <name> [--template <cli|lib|wasm|http|wgpui|eriten>]\n");
+      return 1;
+    }
+    if (!validPackageName(name)) {
+      writeStderr(`error: invalid project name '${name}' (letters, digits, '-' and '_' only)\n`);
+      return 1;
+    }
+    dir = join(cwd(), name);
+    if (existsSync(dir)) {
+      writeStderr(`error: directory '${name}' already exists\n`);
+      return 1;
+    }
+  }
+  const files = scaffoldFiles(name, template);
+  for (const [rel, content] of files) {
+    writeScaffoldFile(dir, rel, content);
+  }
+  writeStdout(`created ${template} project '${name}' in ${dir}\n`);
+  for (const [rel, _content] of files) {
+    writeStdout(`  ${rel}\n`);
+  }
+  if (initMode) {
+    writeStdout("next: eris build && eris test\n");
+  } else {
+    writeStdout(`next: cd ${name} && eris build && eris test\n`);
+  }
+  return 0;
 }
