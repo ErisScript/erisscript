@@ -33,7 +33,7 @@ function usage(): void {
   writeStderr("  eris check [--lang <en|ja>] [--no-config] [<file.ers>]\n");
   writeStderr("  eris build [<file.ers>] [-o <out>] [--release|--debug] [-O0..-O3] [--target <triple>] [--cpu <name>] [--wit <path>] [--world <name>] [--zed-api-version <ver>] [--wasm-custom-section <name=hex>] [--emit-ir] [--dump-mir] [--timings] [--link <lib>] [-L <dir>] [-I <dir>] [--no-config]\n");
   writeStderr("  eris run [<file.ers>] [--release|--debug] [--cpu <name>] [--link <lib>] [-L <dir>] [-I <dir>] [--no-config] [--] [args...]\n");
-  writeStderr("  eris test [<file-or-dir>] [--filter <substr>] [--release] [--no-config]\n");
+  writeStderr("  eris test [<file-or-dir>] [--filter <substr>] [--bench] [--update-snapshots] [--release] [--no-config]\n");
   writeStderr("  eris wit <path> [--world <name>] [-o <out.ers>] [--check]\n");
   writeStderr("  eris install [-r [eris.toml]] [<pkg>[@ver] | <git-url> [--name <pkg>] [--rev <rev>]]\n");
   writeStderr("  eris search [<query>]\n");
@@ -902,6 +902,8 @@ function main(): void {
   let cliTarget = "";
   let cliCpu = "";
   let cliFilter = "";
+  let cliBench = false;
+  let cliUpdateSnapshots = false;
   let cliEmitIr = false;
   let cliDumpMir = false;
   let cliTimings = false;
@@ -975,6 +977,10 @@ function main(): void {
       cliFilter = args[i];
     } else if (a.startsWith("--filter=")) {
       cliFilter = a.slice(9);
+    } else if (a === "--bench") {
+      cliBench = true;
+    } else if (a === "--update-snapshots") {
+      cliUpdateSnapshots = true;
     } else if (a === "--emit-ir" || a === "--ir") {
       cliEmitIr = true;
     } else if (a === "--dump-mir") {
@@ -1161,7 +1167,15 @@ function main(): void {
       const built = runBuild(f, binPath, release, optLevel, "", cpu, false, false, false, linkLibs, linkDirs, includeDirs, cSources, cFlags, "", "", "", []);
       let ok = false;
       if (built) {
-        const rc = runSync(binPath, []);
+        const testEnv: string[] = [];
+        testEnv.push("ERIS_SNAPSHOT_DIR=" + join(dirname(f), "snapshots"));
+        if (cliBench) {
+          testEnv.push("ERIS_BENCH=1");
+        }
+        if (cliUpdateSnapshots) {
+          testEnv.push("ERIS_UPDATE_SNAPSHOTS=1");
+        }
+        const rc = runSync(binPath, [], "", testEnv);
         ok = rc === 0;
         try {
           if (existsSync(binPath)) {
