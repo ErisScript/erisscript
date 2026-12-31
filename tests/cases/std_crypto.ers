@@ -34,10 +34,10 @@ console.log(crc32(enc.encode("123456789")));
 console.log(crc32(enc.encode("")));
 console.log(crc32(enc.encode("The quick brown fox jumps over the lazy dog")));
 
-// FNV-1a 64 (offset basis for empty input). Non-empty inputs
-// currently panic with integer overflow in checked builds --
-// tracked in issue #74; those assertions return once it is fixed.
+// FNV-1a 64 (published vectors; empty input is the offset basis)
 console.log(fnv1a64(enc.encode("")));
+console.log(fnv1a64(enc.encode("a")));
+console.log(fnv1a64(enc.encode("foobar")));
 
 // constant-time compare
 console.log(constantTimeEqual(fromHex("0102"), fromHex("0102")));
