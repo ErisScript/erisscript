@@ -2462,6 +2462,10 @@ class Codegen {
       if (exp === null && !name.includes("$")) {
         exp = this.wasmExports.get(tailName);
       }
+      // Library-provided frame hook for the unified main loop (see eris-wgpu `eris_web_frame`).
+      if (exp === null && tailName === "eris_web_frame") {
+        exp = "eris_web_frame";
+      }
       if (exp !== null) {
         witExportName = exp;
       }
