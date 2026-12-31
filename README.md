@@ -7,6 +7,7 @@
 **JavaScript の書き味を捨てずに、ネイティブの性能と予測可能性を手に入れる。**
 
 静的型付け・AOT コンパイル・完全セルフホスト
+JavaScript(Node, Deno, Bun)より高速 (Node資産使用不可)
 
 [English](readme_en.md) | 日本語
 
@@ -16,7 +17,6 @@
 
 JavaScript / TypeScript の構文と書き味は捨てたくない。  
 しかし最終的には、VM や JIT のオーバーヘッドなしでネイティブバイナリが欲しい。
-JavaScript(Node, Deno, Bun)より高速
 
 ErisScript はそのための言語です。
 
