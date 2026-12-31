@@ -1,0 +1,77 @@
+// Match with struct patterns over a discriminated union and a
+// value struct, nested patterns, guards and a block arm
+// (roadmap #01).
+type Shape =
+  | { kind: "circle", radius: int }
+  | { kind: "rect", w: int, h: int };
+
+struct Point { x: int; y: int; }
+
+function measure(s: Shape): int {
+  return match (s) {
+    { kind: "circle", radius: r } => r,
+    { kind: "rect", w, h } => w * h
+  };
+}
+
+function measureOpt(s: Shape?): int {
+  return match (s) {
+    null => 0,
+    { kind: "circle", radius: r } => r,
+    { kind: "rect", w, h } => w * h
+  };
+}
+
+function classify(s: Shape): string {
+  return match (s) {
+    { kind: "circle", radius: r } if r > 10 => "big circle",
+    { kind: "circle", radius: r } => "circle",
+    { kind: "rect", w, h } if w === h => "square",
+    { kind: "rect", w, h } => "rect"
+  };
+}
+
+function describe(s: Shape): string {
+  return match (s) {
+    { kind: "circle", radius: r } => "circle",
+    { kind: "rect", w, h } => {
+      const area = w * h;
+      return "rect " + area.toString();
+    }
+  };
+}
+
+function quadrant(p: Point): string {
+  return match (p) {
+    { x, y } if x > 0 && y > 0 => "first",
+    { x, y } if x < 0 => "left",
+    _ => "other"
+  };
+}
+
+type Envelope = { shape: Shape, label: string };
+
+function envelopeMeasure(e: Envelope): int {
+  return match (e) {
+    { shape: { kind: "circle", radius: r }, label } => r,
+    { shape: { kind: "rect", w, h }, label } => w * h,
+    _ => -1
+  };
+}
+
+console.log(measure({ kind: "circle", radius: 3 }));
+console.log(measure({ kind: "rect", w: 2, h: 5 }));
+console.log(measureOpt(null));
+console.log(measureOpt({ kind: "circle", radius: 5 }));
+console.log(measureOpt({ kind: "rect", w: 2, h: 4 }));
+console.log(classify({ kind: "circle", radius: 20 }));
+console.log(classify({ kind: "circle", radius: 2 }));
+console.log(classify({ kind: "rect", w: 4, h: 4 }));
+console.log(classify({ kind: "rect", w: 4, h: 2 }));
+console.log(describe({ kind: "circle", radius: 1 }));
+console.log(describe({ kind: "rect", w: 3, h: 3 }));
+console.log(quadrant({ x: 1, y: 2 }));
+console.log(quadrant({ x: -1, y: 2 }));
+console.log(quadrant({ x: 1, y: -2 }));
+console.log(envelopeMeasure({ shape: { kind: "circle", radius: 7 }, label: "a" }));
+console.log(envelopeMeasure({ shape: { kind: "rect", w: 3, h: 6 }, label: "b" }));

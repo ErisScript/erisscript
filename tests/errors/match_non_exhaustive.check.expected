@@ -1,0 +1,3 @@
+match_non_exhaustive.check.ers:5:17: error [E3000]: non-exhaustive match: missing "rect"
+  return match (s) {
+                ^

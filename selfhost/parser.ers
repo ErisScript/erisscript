@@ -65,6 +65,7 @@ export class EK {
   static Call: int = 17;
   static Member: int = 18;
   static New: int = 19;
+  static Match: int = 20;
 }
 
 // StmtKind.
@@ -121,6 +122,18 @@ export class PEK {
 export class PPK {
   static Field: int = 0;
   static Rest: int = 1;
+}
+
+// MatchPattern variants (match-expression patterns; distinct from
+// the destructuring `Pattern` above: match patterns also test
+// literals and alternatives, not just bind).
+export class MPK {
+  static Literal: int = 0;
+  static Wildcard: int = 1;
+  static Binding: int = 2;
+  static Object: int = 3;
+  static Array: int = 4;
+  static Or: int = 5;
 }
 
 // Literal variants.
@@ -369,6 +382,53 @@ export class SwitchCase {
   }
 }
 
+// One pattern in a `match` expression arm. `kind` is an MPK code.
+export class MatchPattern {
+  kind: int;
+  span: Span;
+  // Literal payload.
+  literal: Literal? = null;
+  // Binding payload (also the array-rest binding name).
+  ident: Ident? = null;
+  // Object payload.
+  props: MatchProp[] = [];
+  // Array payload; a null element is a hole (matches, binds nothing).
+  elements: (MatchPattern?)[] = [];
+  hasRest: bool = false;
+  // Or payload.
+  alternatives: MatchPattern[] = [];
+  constructor(kind: int, span: Span) {
+    this.kind = kind;
+    this.span = span;
+  }
+}
+
+export class MatchProp {
+  key: string = "";
+  keySpan: Span;
+  pattern: MatchPattern;
+  constructor(keySpan: Span, pattern: MatchPattern) {
+    this.keySpan = keySpan;
+    this.pattern = pattern;
+  }
+}
+
+// One arm of a `match` expression: `pattern (if guard)? => body`.
+// The body is an expression, or a statement block when `isBlock`
+// (block arms have type `void`).
+export class MatchArm {
+  pattern: MatchPattern;
+  guard: Expr? = null;
+  bodyExpr: Expr? = null;
+  bodyStmts: Stmt[] = [];
+  isBlock: bool = false;
+  span: Span;
+  constructor(pattern: MatchPattern, span: Span) {
+    this.pattern = pattern;
+    this.span = span;
+  }
+}
+
 export class ClassDecl {
   name: Ident;
   typeParams: Ident[] = [];
@@ -554,6 +614,9 @@ export class Expr {
   callee: Expr? = null;
   typeArgs: TypeExpr[] = [];
   args: CallArgument[] = [];
+  // Match payload: discriminant and arms.
+  matchDisc: Expr? = null;
+  matchArms: MatchArm[] = [];
   // New: whether an argument list was present at all.
   hasArgs: bool = false;
   // Call / Member optional flag.
@@ -1713,6 +1776,234 @@ export class Parser {
     return stmt;
   }
 
+  // `match` is a contextual keyword: it starts a match expression
+  // only when followed by a parenthesized discriminant and a `{`
+  // arm body. A variable or function named `match` keeps working
+  // everywhere else — `match(x)` not followed by `{` is a call.
+  isMatchAhead(): bool {
+    if (!this.peekKindIs(1, K.LParen)) {
+      return false;
+    }
+    let depth = 0;
+    let i = this.pos + 1;
+    while (i < this.tokens.length) {
+      const kind = this.tokens[i].kind;
+      if (kind === K.LParen || kind === K.LBracket || kind === K.LBrace) {
+        depth += 1;
+      } else if (kind === K.RParen || kind === K.RBracket || kind === K.RBrace) {
+        depth -= 1;
+        if (depth === 0) {
+          return kind === K.RParen
+            && i + 1 < this.tokens.length
+            && this.tokens[i + 1].kind === K.LBrace;
+        }
+        if (depth < 0) {
+          return false;
+        }
+      } else if (kind === K.Eof) {
+        return false;
+      }
+      i += 1;
+    }
+    return false;
+  }
+
+  // `match (disc) { pattern (if guard)? => body, ... }` — arms are
+  // comma-separated; the comma is optional after a block arm. An
+  // arm body starting with `{` is a statement block (type `void`);
+  // parenthesize an object literal used as an arm body.
+  parseMatchExpr(): Expr {
+    const start = this.bump().span;
+    this.expect(K.LParen, "`(` after `match`");
+    const discriminant = this.parseExpression();
+    this.expect(K.RParen, "`)` after match discriminant");
+    this.expect(K.LBrace, "`{` before match arms");
+    const arms: MatchArm[] = [];
+    while (!this.at(K.RBrace)) {
+      if (this.at(K.Eof)) {
+        this.fail(this.errorHere("unterminated match body; expected `}`"));
+      }
+      const armStart = this.currentSpan();
+      const pattern = this.parseMatchPattern();
+      let guard: Expr? = null;
+      if (this.eat(K.If)) {
+        // Parse the guard without arrow-function detection, so a
+        // bare identifier guard is not read as `ident => body`.
+        guard = this.parseConditional(false);
+      }
+      this.expect(K.Arrow, "`=>` after match pattern");
+      const arm = new MatchArm(pattern, armStart);
+      arm.guard = guard;
+      if (this.at(K.LBrace)) {
+        const block = this.parseBlockStatements();
+        arm.isBlock = true;
+        arm.bodyStmts = block[0];
+        arm.span = spanJoin(armStart, block[1]);
+      } else {
+        const body = this.parseExpression();
+        arm.bodyExpr = body;
+        arm.span = spanJoin(armStart, body.span);
+      }
+      arms.push(arm);
+      if (!this.eat(K.Comma) && !arm.isBlock && !this.at(K.RBrace)) {
+        this.fail(this.errorHere("expected `,` between match arms"));
+      }
+    }
+    const end = this.bump().span;
+    const expr = new Expr(EK.Match, spanJoin(start, end));
+    expr.matchDisc = discriminant;
+    expr.matchArms = arms;
+    return expr;
+  }
+
+  // Or-patterns: `alt | alt | ...`. A single `|` token separates
+  // alternatives (`||` is not a pattern operator).
+  parseMatchPattern(): MatchPattern {
+    const first = this.parseMatchAlt();
+    if (!this.at(K.Pipe)) {
+      return first;
+    }
+    const alternatives: MatchPattern[] = [first];
+    while (this.eat(K.Pipe)) {
+      alternatives.push(this.parseMatchAlt());
+    }
+    const last = alternatives[alternatives.length - 1];
+    const pattern = new MatchPattern(MPK.Or, spanJoin(first.span, last.span));
+    pattern.alternatives = alternatives;
+    return pattern;
+  }
+
+  parseMatchAlt(): MatchPattern {
+    const token = this.current();
+    const start = token.span;
+    const kind = token.kind;
+    if (kind === K.IntLit || kind === K.FloatLit || kind === K.StringLit) {
+      this.bump();
+      const litKind = kind === K.IntLit ? LK.Int : (kind === K.FloatLit ? LK.Float : LK.String);
+      const pattern = new MatchPattern(MPK.Literal, start);
+      pattern.literal = new Literal(litKind, token.text, false);
+      return pattern;
+    }
+    if (kind === K.Minus) {
+      this.bump();
+      const num = this.current();
+      if (num.kind === K.IntLit || num.kind === K.FloatLit) {
+        this.bump();
+        const pattern = new MatchPattern(MPK.Literal, spanJoin(start, num.span));
+        pattern.literal = new Literal(
+          num.kind === K.IntLit ? LK.Int : LK.Float, "-" + num.text, false,
+        );
+        return pattern;
+      }
+      this.fail(this.errorHere("expected a numeric literal after `-` in a match pattern"));
+    }
+    if (kind === K.True || kind === K.False) {
+      this.bump();
+      const pattern = new MatchPattern(MPK.Literal, start);
+      pattern.literal = new Literal(LK.Bool, "", kind === K.True);
+      return pattern;
+    }
+    if (kind === K.Null) {
+      this.bump();
+      const pattern = new MatchPattern(MPK.Literal, start);
+      pattern.literal = new Literal(LK.Null, "", false);
+      return pattern;
+    }
+    if (kind === K.Ident) {
+      if (token.text === "_") {
+        this.bump();
+        return new MatchPattern(MPK.Wildcard, start);
+      }
+      const ident = this.parseIdent();
+      const pattern = new MatchPattern(MPK.Binding, ident.span);
+      pattern.ident = ident;
+      return pattern;
+    }
+    if (kind === K.LBrace) {
+      return this.parseMatchObjectPattern();
+    }
+    if (kind === K.LBracket) {
+      return this.parseMatchArrayPattern();
+    }
+    if (kind === K.LParen) {
+      this.bump();
+      const inner = this.parseMatchPattern();
+      this.expect(K.RParen, "`)` after match pattern");
+      return inner;
+    }
+    this.fail(this.errorHere("expected a match pattern"));
+    return new MatchPattern(MPK.Wildcard, start);
+  }
+
+  parseMatchObjectPattern(): MatchPattern {
+    const start = this.expect(K.LBrace, "`{`").span;
+    const props: MatchProp[] = [];
+    while (!this.at(K.RBrace)) {
+      if (this.at(K.Eof)) {
+        this.fail(this.errorHere("unterminated object pattern in match; expected `}`"));
+      }
+      if (this.at(K.Spread)) {
+        this.fail(this.errorHere("rest patterns (`...`) in `match` are not supported yet"));
+      }
+      let key = "";
+      let keySpan = this.currentSpan();
+      const tokenKind = this.currentKind();
+      if (tokenKind === K.Ident) {
+        key = this.current().text;
+        keySpan = this.currentSpan();
+        this.bump();
+      } else if (tokenKind === K.StringLit) {
+        key = this.current().text;
+        keySpan = this.currentSpan();
+        this.bump();
+      } else {
+        this.fail(this.errorHere("expected a property name in match object pattern"));
+      }
+      let inner: MatchPattern;
+      if (this.eat(K.Colon)) {
+        inner = this.parseMatchPattern();
+      } else {
+        inner = new MatchPattern(MPK.Binding, keySpan);
+        inner.ident = new Ident(key, keySpan);
+      }
+      const prop = new MatchProp(keySpan, inner);
+      prop.key = key;
+      props.push(prop);
+      if (!this.eat(K.Comma)) {
+        break;
+      }
+    }
+    const end = this.expect(K.RBrace, "`}` after match object pattern").span;
+    const pattern = new MatchPattern(MPK.Object, spanJoin(start, end));
+    pattern.props = props;
+    return pattern;
+  }
+
+  parseMatchArrayPattern(): MatchPattern {
+    const start = this.expect(K.LBracket, "`[`").span;
+    const elements: (MatchPattern?)[] = [];
+    while (!this.at(K.RBracket)) {
+      if (this.at(K.Eof)) {
+        this.fail(this.errorHere("unterminated array pattern in match; expected `]`"));
+      }
+      if (this.eat(K.Comma)) {
+        elements.push(null);
+        continue;
+      }
+      if (this.at(K.Spread)) {
+        this.fail(this.errorHere("rest patterns (`...`) in `match` are not supported yet"));
+      }
+      elements.push(this.parseMatchPattern());
+      if (!this.eat(K.Comma)) {
+        break;
+      }
+    }
+    const end = this.expect(K.RBracket, "`]` after match array pattern").span;
+    const pattern = new MatchPattern(MPK.Array, spanJoin(start, end));
+    pattern.elements = elements;
+    return pattern;
+  }
+
   parseFor(): Stmt {
     const start = this.expect(K.For, "`for`").span;
     this.expect(K.LParen, "`(` after `for`");
@@ -2644,6 +2935,9 @@ export class Parser {
     if (kind === K.This) {
       this.bump();
       return new Expr(EK.This, start);
+    }
+    if (kind === K.Ident && token.text === "match" && this.isMatchAhead()) {
+      return this.parseMatchExpr();
     }
     if (kind === K.Ident) {
       const ident = this.parseIdent();
