@@ -5436,6 +5436,29 @@ class Codegen {
     }
     if (obj.ty.kind === TY.Named && obj.ty.name === "Channel") {
       if (name === "send") {
+        // std:channel contract: sending on a closed channel throws.
+        // The check is emitted here, at the call site, so the throw
+        // travels the language-level throw path (eris_throw in sync
+        // bodies, emitAsyncThrow in async poll bodies): a C-level
+        // throw from inside eris_channel_send cannot reach the MIR
+        // landing pads of an async try/catch (Setjmp terminators are
+        // lowered away in async bodies), so it would escape try/catch
+        // there. The runtime call keeps its own closed check as a
+        // backstop for the check/act race.
+        const closedRes = this.callRuntime("eris_channel_is_closed", i8t, [pt], [obj.v0]);
+        const chOpen = this.ll.buildICmp(ICMP_EQ, closedRes, this.ll.constInt(i8t, 0, false), "ch.open");
+        this.panicUnless(chOpen, () => {
+          const [mp, ml] = this.stringLiteralBytes("send on closed channel");
+          const loc = `at ${this.currentFnName} (${this.sourceName}:${span.line})`;
+          const [sp, sl] = this.stringLiteralBytes(loc);
+          const errObj = this.callRuntime("eris_error_new_at", pt, [pt, i64t, pt, i64t], [mp, ml, sp, sl]);
+          if (this.wPollFrame !== null && !this.inSplice) {
+            this.emitAsyncThrow(errObj);
+          } else {
+            this.callRuntime("eris_throw", null, [pt], [errObj]);
+            this.ll.buildUnreachable();
+          }
+        });
         const v = this.loadRawSlot(this.wLocals[args[0].local]);
         const elemTy = obj.ty.args.length > 0 ? obj.ty.args[0] : v.ty;
         const payloadTy = elemTy.kind === TY.Nullable ? elemTy : tyInner(TY.Nullable, elemTy);
