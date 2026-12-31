@@ -1,74 +1,133 @@
-# Building ErisScript Programs & Packages
+# Build and Package Management
 
 English | [日本語](build-and-packages_ja.md)
 
 ## Build Modes
 
-`eris build` compiles in **debug mode** by default and in **release mode** with `--release`:
+`eris build` compiles in **debug mode** by default, and in **release mode** when `--release` is specified.
 
-| Behavior | debug (default) | release (`--release`) |
+| Item | debug (default) | release (`--release`) |
 | --- | --- | --- |
-| Integer / shift overflow | **checked** — panics at runtime | **wrapping** (two's complement) |
-| Division by zero | panics | panics (both modes) |
-| `int` MIN / -1 | panics | wraps (`/` gives MIN, `%` gives 0) |
-| Shift amounts | checked — panics if `>=` bit width | masked to bit width |
-| LLVM optimization | `-O0` pipeline | `default<O3>` pipeline |
+| Integer / shift overflow | **Checked** (panics at runtime) | **Wraps** (two's complement) |
+| Division by zero | Panics | Panics (both modes) |
+| `int` min / -1 | Panics | Wraps |
+| Shift amount | Checked (panics if >= bit width) | Masked to bit width |
+| LLVM optimization | `-O0` | `default<O3>` |
 
-`-O0`–`-O3` override **only the optimization level** and never change arithmetic overflow semantics. `--debug` selects debug mode explicitly (the last of `--release` / `--debug` wins). `eris run` accepts the same flags.
+`-O0`–`-O3` override **only the optimization level**; they do not change integer overflow behavior.  
+If both `--debug` and `--release` are passed, the last one wins.
+
+`eris run` accepts the same flags.
+
+---
 
 ## Linking
 
-### Self-hosted CLI (Windows)
+### Windows
 
-On Windows, the bundled installer ships `bin/lld-link.exe`, `lib/winlibs/eris_win_entry.obj`, and MinGW-w64 import libraries (`libucrt.a`, `libkernel32.a`, `libuser32.a`, `libadvapi32.a`, `libshell32.a`, `libws2_32.a`, `libbcrypt.a`), so no external C toolchain or MSVC installation is required for standalone builds. If the bundled linker is absent, it falls back to `clang`.
+Distribution packages bundle the following so you can build standalone without an external C toolchain or MSVC:
+
+- `bin/lld-link.exe`
+- `lib/winlibs/eris_win_entry.obj`
+- MinGW-w64 import libraries (`libucrt.a`, etc.)
+
+If the bundled linker is not found, it falls back to `clang`.
 
 ### Linux / macOS
 
-On Unix-like platforms, `eris build` invokes `cc` (or `ld.lld` when available in the toolchain) with `-lm -lpthread -ldl`.
+Uses `cc` (or `ld.lld` in the toolchain) and links `-lm -lpthread -ldl`.
 
-External C libraries imported via `c:` headers are linked explicitly with `--link <lib>` and optional `-L <dir>` search paths:
+Specify external C libraries explicitly with `--link <lib>` and, when needed, `-L <dir>`.
 
 ```bash
 eris build examples/sdl_window.ers --release --link SDL2 -o sdl_window
 ```
 
-## Cross-compiling
+---
 
-Passing `--target <triple>` (when targeting a foreign platform) emits an **object file** instead of a linked binary because linking requires that platform's SDK and C runtime files:
+## Cross-Compilation
 
-```sh
+When `--target <triple>` is specified, the target platform's SDK and C runtime are not bundled, so compilation stops at outputting an **object file**.
+
+```bash
 eris build --target x86_64-pc-windows-msvc app.ers -o app.obj   # COFF
 eris build --target aarch64-apple-darwin   app.ers -o app.o     # Mach-O
 eris build --target aarch64-unknown-linux-gnu app.ers -o app.o  # ELF
+eris build --target wasm32 app.ers --release -o app.wasm
 ```
 
-## Packages & Shared Store
+---
 
-One machine-wide Eris home (`$ERIS_HOME`, default `~/.eris`) serves every project:
+## Packages and Shared Store
+
+A single Eris home (`$ERIS_HOME`, default `~/.eris`) is shared across the entire machine.
 
 ```text
-~/.eris/store/<name>/<version>/   dependency sources (one copy per name+version)
-~/.eris/build-cache/              compiled object cache (overridden via ERIS_BUILD_CACHE)
+~/.eris/store/<name>/<version>/   # Dependency source (1 copy per name+version)
+~/.eris/build-cache/              # Object cache (configurable via ERIS_BUILD_CACHE)
 ```
 
-A project is a directory containing an `eris.toml`:
+### Example `eris.toml`
 
 ```toml
 [package]
 name = "app-a"
 version = "0.1.0"
-eris = "1.0"                   # optional; compiler compatibility notice
-main = "src/main.ers"          # optional; probes lib.ers / src/lib.ers / main.ers / src/main.ers
+eris = "1.0"                   # Optional (for compatibility notices)
+main = "src/main.ers"          # Defaults to searching lib.ers / src/lib.ers / main.ers / src/main.ers
+
+[build]
+out = "dist/app"
+release = true
+# target = "wasm32"
+# cpu = "native"
+# opt_level = 3
+# link = ["wgpu_native"]
+# link_dirs = ["/path/to/lib"]
+# include_dirs = ["/path/to/include"]
+# timings = true
 
 [dependencies]
 greeter = { version = "0.1.0", path = "../greeter" }
 widget  = { version = "1.2.0", git = "https://example.com/widget.git", rev = "v1.2.0" }
 ```
 
-- `import { greet } from "greeter"` resolves to the shared store copy — projects never duplicate dependency sources.
-- `eris pkg resolve` populates the store (`path` dependencies refresh when contents change; `git` dependencies clone once) and writes `eris.lock`.
-- Running bare `eris build` inside a project directory resolves dependencies and builds the entry point to `<project>/<package name>`.
-- `eris cache status | prune | clear` inspects and manages the cache (capped via `ERIS_CACHE_MAX_MB` / `ERIS_CACHE_MAX_BYTES`).
-- Set `ERIS_NO_CACHE=1` to bypass the build cache (for example, when measuring cold compile times).
+### Key Behavior
 
-A runnable demonstration lives in `examples/pkg-demo/` (two apps sharing one `greeter` package); `scripts/verify_pkg.sh` verifies sharing end to end.
+- `import { greet } from "greeter"` references the copy in the shared store (dependency source is not duplicated per project)
+- `eris pkg resolve` fetches dependencies into the store and generates `eris.lock`
+- Running `eris build` with no arguments inside a project directory resolves dependencies and builds
+- `eris cache status | prune | clear` inspects, prunes, or clears the cache
+- Use `ERIS_NO_CACHE=1` when measuring cold builds
+
+A working demo is available in `examples/pkg-demo/`.
+
+---
+
+## Key Environment Variables
+
+| Variable | Description |
+| --- | --- |
+| `ERIS_HOME` | ErisScript home directory (default `~/.eris`) |
+| `ERIS_BUILD_CACHE` | Build cache storage directory |
+| `ERIS_NO_CACHE=1` | Disable the build cache |
+| `ERIS_C_INCLUDE` | Extra include path when importing `c:` headers |
+| `ERIS_RUNTIME` | Explicitly specify the runtime library to link |
+| `ERIS_TIMINGS=1` | Print timing for each compilation phase |
+| `ERIS_VERIFY_IR=1` | Enable LLVM IR verification |
+| `ERIS_LANG=ja` | Language for diagnostic messages |
+
+---
+
+## Related Commands
+
+| Command | Description |
+| --- | --- |
+| `eris pkg resolve [<dir>]` | Resolve dependencies into the shared store and generate `eris.lock` |
+| `eris cache status` | Check cache status |
+| `eris cache prune` | Prune old cache entries |
+| `eris cache clear` | Delete all cached files |
+| `eris install -r [eris.toml]` | Batch-install dependencies from `eris.toml` |
+| `eris install <pkg>[@ver]` | Install an individual package from the registry |
+| `eris search [query]` | Search the official registry |
+| `eris update [@latest \| vX.Y.Z]` | Update the compiler itself |
