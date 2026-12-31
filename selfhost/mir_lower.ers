@@ -2652,9 +2652,20 @@ class Lowerer {
 
   // Bind an owned value to a destructuring pattern's variables.
   bindPattern(b: BodyB, pattern: Pattern, value: int, span: Span): void {
+    this.bindPatternMode(b, pattern, value, span, false);
+  }
+
+  // bindPattern, or — with assign=true — the destructuring
+  // assignment form: pieces are stored into existing variables
+  // instead of declaring new ones.
+  bindPatternMode(b: BodyB, pattern: Pattern, value: int, span: Span, assign: bool): void {
     if (pattern.kind === PK.Identifier) {
       const ident = pattern.ident;
       if (ident === null) {
+        return;
+      }
+      if (assign) {
+        this.assignPatternLeaf(b, ident.name, value, span);
         return;
       }
       const ty = b.localTy(value);
@@ -2684,7 +2695,7 @@ class Lowerer {
               opArrayRest(value, i, elem),
               span,
             );
-            this.bindPattern(b, inner, rest, span);
+            this.bindPatternMode(b, inner, rest, span, assign);
             continue;
           }
           // Pattern element with an optional default.
@@ -2717,7 +2728,7 @@ class Lowerer {
             b.emit(stmtOp(opBoundsCheck(value, idx)), span);
             piece = b.produce(elem, opLoadElement(value, idx, elem, true), span);
           }
-          this.bindPatternPiece(b, inner, piece, element.def, span);
+          this.bindPatternPiece(b, inner, piece, element.def, span, assign);
         }
       } else if (sourceTy.kind === TY.Tuple) {
         const items = sourceTy.items;
@@ -2738,11 +2749,11 @@ class Lowerer {
             }
             const restTy = tyItems(TY.Tuple, restItems);
             const rest = b.produce(restTy, opTupleRest(value, fromIdx, restTy), span);
-            this.bindPattern(b, inner, rest, span);
+            this.bindPatternMode(b, inner, rest, span, assign);
             continue;
           }
           const piece = b.produce(items[i], opLoadTupleField(value, i), span);
-          this.bindPatternPiece(b, inner, piece, element.def, span);
+          this.bindPatternPiece(b, inner, piece, element.def, span, assign);
         }
       } else {
         this.fail(span, "cannot destructure a value of type `" + typeToString(sourceTy) + "`");
@@ -2763,9 +2774,20 @@ class Lowerer {
           continue;
         }
         const ft = fieldTyOf(sourceTy, property.key);
-        const pieceTy = ft === null ? tySimple(TY.Never) : ft;
-        const piece = b.produce(pieceTy, opLoadNamedField(value, property.key), span);
-        this.bindPatternPiece(b, inner, piece, property.def, span);
+        if (ft === null) {
+          // The field is absent from the source shape: only a
+          // default can produce the piece (the checker has already
+          // rejected the no-default case).
+          const def = property.def;
+          if (def === null) {
+            continue;
+          }
+          const [dv] = this.expr(b, def);
+          this.bindPatternMode(b, inner, dv, span, assign);
+          continue;
+        }
+        const piece = b.produce(ft, opLoadNamedField(value, property.key), span);
+        this.bindPatternPiece(b, inner, piece, property.def, span, assign);
       } else {
         // Rest.
         if (sourceTy.kind !== TY.Object) {
@@ -2782,8 +2804,12 @@ class Lowerer {
         const rest = b.produce(restTy, opObjectRest(value, restTy), span);
         const ident = property.ident;
         if (ident !== null) {
-          const local = b.declareVar(ident.name, restTy, span);
-          this.storeLocal(b, local, rest, span);
+          if (assign) {
+            this.assignPatternLeaf(b, ident.name, rest, span);
+          } else {
+            const local = b.declareVar(ident.name, restTy, span);
+            this.storeLocal(b, local, rest, span);
+          }
         }
       }
     }
@@ -2791,14 +2817,14 @@ class Lowerer {
     b.emit(stmtRelease(value), span);
   }
 
-  bindPatternPiece(b: BodyB, pattern: Pattern, piece: int, def: Expr?, span: Span): void {
+  bindPatternPiece(b: BodyB, pattern: Pattern, piece: int, def: Expr?, span: Span, assign: bool): void {
     if (def === null) {
-      this.bindPattern(b, pattern, piece, span);
+      this.bindPatternMode(b, pattern, piece, span, assign);
       return;
     }
     const pieceTy = b.localTy(piece);
     if (pieceTy.kind !== TY.Nullable) {
-      this.bindPattern(b, pattern, piece, span);
+      this.bindPatternMode(b, pattern, piece, span, assign);
       return;
     }
     const innerTy = unwrapType(pieceTy);
@@ -2819,7 +2845,38 @@ class Lowerer {
     b.goto(endBb, span);
     b.switchTo(endBb);
     const value = this.loadResult(b, result, span, false);
-    this.bindPattern(b, pattern, value, span);
+    this.bindPatternMode(b, pattern, value, span, assign);
+  }
+
+  // The leaf of a destructuring assignment: store the piece into
+  // an existing variable — a local when one is in scope, otherwise
+  // a global. The checker has already verified the name exists and
+  // is mutable.
+  assignPatternLeaf(b: BodyB, name: string, value: int, span: Span): void {
+    const varId = b.lookupVar(name);
+    if (varId !== -1) {
+      this.storeLocal(b, varId, value, span);
+      return;
+    }
+    const g = this.findGlobal(name);
+    if (g !== null) {
+      this.storeGlobal(b, name, g.ty, value, span);
+      return;
+    }
+    this.fail(span, "unknown variable `" + name + "`");
+  }
+
+  // `[a, b] = rhs` / `({x} = rhs)`: evaluate the RHS once, keep a
+  // copy as the expression's value, then store the pieces into the
+  // pattern's existing variables.
+  genPatternAssignment(b: BodyB, pattern: Pattern, value: Expr, span: Span): [int, Ty] {
+    // Take the discard flag before evaluating anything (as in
+    // genAssignment); the value is produced regardless.
+    b.discardResult = false;
+    const [v, vTy] = this.expr(b, value);
+    const result = b.produce(vTy, opCopy(v), span);
+    this.bindPatternMode(b, pattern, v, span, true);
+    return [result, vTy];
   }
 
   // ------------------------------------------------------------------
@@ -3522,6 +3579,15 @@ class Lowerer {
       const varId = b.declareVar(CTRL1 + "foreach", declared, span);
       return [true, varId, pattern];
     }
+    // Expression head with a destructuring pattern: iterate into a
+    // hidden slot; the pieces are assigned each round (see
+    // bindLoopPattern with assign=true).
+    const headPattern = head.pattern;
+    if (headPattern !== null) {
+      b.pushScope();
+      const varId = b.declareVar(CTRL1 + "foreach", elemTy, span);
+      return [true, varId, headPattern];
+    }
     // Expression head.
     const target = head.expr;
     if (target !== null && target.kind === EK.Identifier) {
@@ -3546,11 +3612,11 @@ class Lowerer {
     }
   }
 
-  bindLoopPattern(b: BodyB, pattern: Pattern?, varId: int, span: Span): void {
+  bindLoopPattern(b: BodyB, pattern: Pattern?, varId: int, span: Span, assign: bool): void {
     if (pattern !== null) {
       const ty = b.localTy(varId);
       const value = b.produce(ty, opCopy(varId), span);
-      this.bindPattern(b, pattern, value, span);
+      this.bindPatternMode(b, pattern, value, span, assign);
     }
   }
 
@@ -3588,7 +3654,7 @@ class Lowerer {
     const idxV2 = b.produceReg(tySimple(TY.Int64), opCopy(idx), span, false);
     const elem = b.produceReg(elemTy, opLoadElement(arr, idxV2, elemTy, true), span, false);
     this.storeLocal(b, varId, elem, span);
-    this.bindLoopPattern(b, pattern, varId, span);
+    this.bindLoopPattern(b, pattern, varId, span, head.kind === 1);
     b.loops.push(new LoopB(endBb, incrBb, b.scopes.length, b.temps.length, false));
     try {
       this.stmt(b, body);
@@ -3624,7 +3690,7 @@ class Lowerer {
     this.rebindEachVar(b, pushed, varId, pattern, span);
     const idxV2 = b.produceReg(tySimple(TY.Int64), opCopy(idx), span, false);
     this.storeLocal(b, varId, idxV2, span);
-    this.bindLoopPattern(b, pattern, varId, span);
+    this.bindLoopPattern(b, pattern, varId, span, head.kind === 1);
     b.loops.push(new LoopB(endBb, incrBb, b.scopes.length, b.temps.length, false));
     try {
       this.stmt(b, body);
@@ -3663,7 +3729,7 @@ class Lowerer {
     this.rebindEachVar(b, pushed, varId, pattern, span);
     const cpV = b.produceReg(tySimple(TY.Char32), opCopy(cp), span, false);
     this.storeLocal(b, varId, cpV, span);
-    this.bindLoopPattern(b, pattern, varId, span);
+    this.bindLoopPattern(b, pattern, varId, span, head.kind === 1);
     b.loops.push(new LoopB(endBb, condBb, b.scopes.length, b.temps.length, false));
     try {
       this.stmt(b, body);
@@ -3703,7 +3769,7 @@ class Lowerer {
     const idxV2 = b.produceReg(tySimple(TY.Int64), opCopy(idx), span, false);
     const item = b.produceReg(itemTy, opForEachMapNext(map, idxV2, keyTy, valTy, keysOnly), span, false);
     this.storeLocal(b, varId, item, span);
-    this.bindLoopPattern(b, pattern, varId, span);
+    this.bindLoopPattern(b, pattern, varId, span, head.kind === 1);
     b.loops.push(new LoopB(endBb, incrBb, b.scopes.length, b.temps.length, false));
     try {
       this.stmt(b, body);
@@ -3885,6 +3951,10 @@ class Lowerer {
       const target = e.target;
       const value = e.value;
       if (target !== null && value !== null) {
+        const pattern = e.pattern;
+        if (e.op === AOP.Assign && pattern !== null) {
+          return this.genPatternAssignment(b, pattern, value, e.span);
+        }
         return this.genAssignment(b, e.op, target, value, e.span);
       }
       return [-1, tySimple(TY.Never)];

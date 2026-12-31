@@ -548,6 +548,10 @@ export class Expr {
   right: Expr? = null;
   target: Expr? = null;
   value: Expr? = null;
+  // Assignment only: the destructuring pattern converted from an
+  // array/object literal target (see exprToPattern); null for
+  // ordinary assignment targets.
+  pattern: Pattern? = null;
   condition: Expr? = null;
   consequent: Expr? = null;
   alternate: Expr? = null;
@@ -1800,6 +1804,9 @@ export class Parser {
       const body = this.parseStatement();
       const head = new ForEachHead(1);
       head.expr = initial;
+      if (initial.kind === EK.Array || initial.kind === EK.Object) {
+        head.pattern = this.exprToPattern(initial);
+      }
       const stmt = new Stmt(SK.ForEach, spanJoin(start, body.span));
       stmt.eachKind = eachKind2;
       stmt.head = head;
@@ -1889,6 +1896,110 @@ export class Parser {
 
   // Parse a binding pattern: an identifier, an array pattern or an
   // object pattern (with defaults and rest elements).
+  // Convert an array/object literal expression used as an assignment
+  // target into a destructuring Pattern (the cover grammar for
+  // `[a, {b}] = value` and `({x} = value)`). Elements that cannot be
+  // pattern leaves (calls, member access, methods, computed keys)
+  // are parse errors, as in JS. A nested `=` inside the literal
+  // becomes the element's default value.
+  exprToPattern(expr: Expr): Pattern {
+    if (expr.kind === EK.Identifier) {
+      const pattern = new Pattern(PK.Identifier);
+      pattern.ident = expr.ident;
+      return pattern;
+    }
+    if (expr.kind === EK.Array) {
+      const pattern = new Pattern(PK.Array);
+      for (const element of expr.elements) {
+        if (element.kind === 1) {
+          const elem = new PatternElem(PEK.Rest);
+          elem.pattern = this.exprToPattern(element.expr);
+          pattern.elements.push(elem);
+          continue;
+        }
+        let inner = element.expr;
+        let def: Expr? = null;
+        if (inner.kind === EK.Assignment && inner.op === AOP.Assign) {
+          def = inner.value;
+          const t = inner.target;
+          if (t === null) {
+            this.fail(this.errorHere("invalid destructuring assignment target"));
+          } else {
+            inner = t;
+          }
+        }
+        const elem = new PatternElem(PEK.Pattern);
+        elem.pattern = this.exprToPattern(inner);
+        elem.def = def;
+        pattern.elements.push(elem);
+      }
+      return pattern;
+    }
+    if (expr.kind === EK.Object) {
+      const pattern = new Pattern(PK.Object);
+      for (const property of expr.properties) {
+        if (property.kind === 2) {
+          const v = property.value;
+          const vIdent = v === null ? null : v.ident;
+          if (v === null || v.kind !== EK.Identifier || vIdent === null) {
+            this.fail(this.errorHere("an object rest target must be a plain identifier"));
+            continue;
+          }
+          const restProp = new PatternProp(PPK.Rest, v.span);
+          restProp.ident = vIdent;
+          pattern.props.push(restProp);
+          continue;
+        }
+        if (property.kind === 1) {
+          const ident = property.ident;
+          if (ident === null) {
+            this.fail(this.errorHere("invalid destructuring assignment target"));
+            continue;
+          }
+          const prop = new PatternProp(PPK.Field, ident.span);
+          prop.key = ident.name;
+          const inner = new Pattern(PK.Identifier);
+          inner.ident = ident;
+          prop.pattern = inner;
+          pattern.props.push(prop);
+          continue;
+        }
+        if (property.kind !== 0) {
+          this.fail(this.errorHere("methods cannot be destructuring targets"));
+          continue;
+        }
+        const key = property.key;
+        if (key === null || key.kind === 2 || key.kind === 3) {
+          this.fail(this.errorHere("only identifier and string keys can be destructuring targets"));
+          continue;
+        }
+        let inner = property.value;
+        if (inner === null) {
+          this.fail(this.errorHere("invalid destructuring assignment target"));
+          continue;
+        }
+        let def: Expr? = null;
+        if (inner.kind === EK.Assignment && inner.op === AOP.Assign) {
+          def = inner.value;
+          const t = inner.target;
+          if (t === null) {
+            this.fail(this.errorHere("invalid destructuring assignment target"));
+            continue;
+          }
+          inner = t;
+        }
+        const prop = new PatternProp(PPK.Field, key.span);
+        prop.key = key.name;
+        prop.pattern = this.exprToPattern(inner);
+        prop.def = def;
+        pattern.props.push(prop);
+      }
+      return pattern;
+    }
+    this.fail(this.errorHere("invalid destructuring assignment target; use a variable, an array pattern, or an object pattern"));
+    return new Pattern(PK.Identifier);
+  }
+
   parsePattern(): Pattern {
     const kind = this.currentKind();
     if (kind === K.LBracket) {
@@ -2155,6 +2266,9 @@ export class Parser {
       expr.op = operator;
       expr.target = left;
       expr.value = value;
+      if (operator === AOP.Assign && (left.kind === EK.Array || left.kind === EK.Object)) {
+        expr.pattern = this.exprToPattern(left);
+      }
       return expr;
     }
     return left;
