@@ -34,12 +34,15 @@ ErisScript is a statically typed language with JavaScript syntax that AOT-compil
 - If a package's recorded ErisScript version differs from the compiler's, resolution prints a compatibility notice; it does not block.
 
 ## Branches
-- Always cut a working branch from `main` before making any change. Never commit directly to `main`.
+- `main` is the production branch. Releases are built from `main` by GitHub Actions; nothing lands on `main` except through `dev`.
+- `dev` is the integration branch in front of `main`. Finished work collects in `dev` first and is verified there.
+- Always cut a working branch from `dev` before making any change. Never commit directly to `dev` or `main`.
 - Name the branch by kind: `feat/<slug>`, `fix/<slug>`, `docs/<slug>`, `enhance/<slug>`, `chore/<slug>` (contributors already work this way, e.g. `enhance/readme`).
-- One branch per topic. Keep the branch current with `main` while the work is in progress.
+- One branch per topic. Keep the branch current with `dev` while the work is in progress.
 
 ## Pull requests
-- Merge into `main` only through a pull request. Use the repository's PR template and issue forms.
+- Open pull requests against `dev`, not `main`. Use the repository's PR template and issue forms.
+- `dev` is merged into `main` only after `dev` has been verified problem-free. That merge is what runs Actions and produces a release.
 - Title the PR like a commit subject in the repo's conventional style: `feat: ...`, `fix: ...`, `docs: ...`.
 - The PR body states what changed, why, and how it was verified (the commands run and their results).
 - When a change is user-visible, update `CHANGELOG.md` in the same PR.
