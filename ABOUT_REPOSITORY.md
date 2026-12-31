@@ -45,3 +45,8 @@ git branch -d last2014-main
 
 ### コミット`244013a8c51f6c2c3deda22e11931595913fefee`
 - このファイルにマージ方法を追加
+
+### コミット``
+- Zedの拡張機能でハイライトが効くように
+  - 再ビルドは不要です
+  - AIによるとLSPはRustじゃないとできないらしい(editors/zed/README.mdに記載済み)
