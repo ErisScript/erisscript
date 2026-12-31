@@ -1,0 +1,39 @@
+name: Update Contributors
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "docs/images/contributors/**"
+      - "README.md"
+      - "readme_en.md"
+  schedule:
+    - cron: "0 0 * * 0"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  update-contributors:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Generate contributor cards and update READMEs
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node scripts/update_contributors.mjs
+      - name: Commit and push updates if changed
+        run: |
+          if [ -n "$(git status --porcelain)" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add docs/images/contributors README.md readme_en.md
+            git commit -m "chore(contributors): update contributor cards [skip ci]"
+            git push
+          else
+            echo "No contributor card changes."
+          fi

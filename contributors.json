@@ -1,0 +1,26 @@
+{
+  "repository": "ErisScript/erisscript",
+  "exclude_github_logins": ["web-flow", "github-actions[bot]", "dependabot[bot]"],
+  "github_overrides": {
+    "sofia-gros": {
+      "name": "sofia-gros",
+      "badge": "Maintainer",
+      "role_ja": "ErisScript 開発者・メンテナー",
+      "role_en": "Creator & Maintainer",
+      "accent": "#f43f5e"
+    }
+  },
+  "external": [
+    {
+      "id": "last2014",
+      "name": "Last2014",
+      "handle": "@last2014@misskey.systems",
+      "url": "https://misskey.systems/@last2014",
+      "platform": "Misskey",
+      "badge": "Special Thanks · Misskey",
+      "role_ja": ".gitignore (*.wasm) 追加・ライセンス表記改善",
+      "role_en": "Added *.wasm to .gitignore & improved license",
+      "accent": "#86b300"
+    }
+  ]
+}

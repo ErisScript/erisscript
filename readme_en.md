@@ -211,6 +211,19 @@ In particular, the `fib` number does not mean "function calls are many times fas
 
 ---
 
+## Contributors / Special Thanks
+
+<!-- CONTRIBUTORS:START -->
+<p>
+  <a href="https://misskey.systems/@last2014"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/contributors/last2014-en-dark.svg" /><img src="docs/images/contributors/last2014-en-light.svg" width="380" alt="Last2014 (@last2014@misskey.systems) — Added *.wasm to .gitignore &amp; improved license" /></picture></a>
+  <a href="https://github.com/sofia-gros"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/contributors/gh-sofia-gros-en-dark.svg" /><img src="docs/images/contributors/gh-sofia-gros-en-light.svg" width="380" alt="sofia-gros (@sofia-gros) — Creator &amp; Maintainer" /></picture></a>
+</p>
+<!-- CONTRIBUTORS:END -->
+
+<sub>GitHub contributors are synced automatically via GitHub Actions. Non-GitHub contributors (Misskey / Forgejo, etc.) are registered in <a href="contributors.json"><code>contributors.json</code></a> and rendered in the same card format.</sub>
+
+---
+
 ## License
 
 Apache-2.0
