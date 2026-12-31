@@ -23,6 +23,7 @@ int64_t eris_os_io_write_c(int32_t fd, const uint8_t *data, int64_t len);
 char *eris_os_io_read_line_c(void);
 char *eris_os_io_read_all_c(void);
 int64_t eris_os_io_read_exact_c(uint8_t *buf, int64_t len);
+void eris_os_io_binary_mode_c(void);
 int64_t eris_os_time_now_ms_c(void);
 void eris_os_time_sleep_c(int64_t ms);
 char *eris_os_path_canonicalize_c(const char *path);
