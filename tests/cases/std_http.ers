@@ -1,0 +1,76 @@
+// std:http regression suite: request parsing, response
+// formatting, query parsing and the router as pure functions,
+// plus one loopback round trip through HttpServer.serveOnce
+// (the raw client connects first; the handshake completes
+// through the listen backlog, so a single task suffices).
+import { HttpServer, HttpRequest, HttpResponse, HttpRouter, parseHttpRequest, formatHttpResponse, parseQuery } from "std:http";
+import { TcpStream } from "std:net";
+import { TextDecoder } from "std:encoding";
+
+const dec = new TextDecoder();
+
+// --- request parsing ---
+const req = parseHttpRequest("POST /submit?a=1 HTTP/1.1\r\nHost: example.test\r\nContent-Length: 4\r\nX-Test: yes\r\n\r\nbody");
+console.log(req.method);
+console.log(req.path);
+console.log(req.version);
+console.log(req.header("host") ?? "");
+console.log(req.header("X-TEST") ?? "");
+console.log(req.header("missing") === null);
+console.log(req.body);
+
+const bare = parseHttpRequest("GET /only");
+console.log(bare.method);
+console.log(bare.path);
+console.log(bare.version);
+console.log(bare.body === "");
+
+// --- response formatting ---
+const wire = formatHttpResponse(HttpResponse.text("hello"));
+console.log(wire.startsWith("HTTP/1.1 200 OK\r\n"));
+console.log(wire.includes("Content-Type: text/plain; charset=utf-8\r\n"));
+console.log(wire.includes("Content-Length: 5\r\n"));
+console.log(wire.endsWith("\r\n\r\nhello"));
+const wireJson = formatHttpResponse(HttpResponse.json("{}"));
+console.log(wireJson.includes("Content-Type: application/json; charset=utf-8\r\n"));
+console.log(wireJson.includes("Content-Length: 2\r\n"));
+
+// --- response factories ---
+console.log(HttpResponse.notFound().status);
+console.log(HttpResponse.badRequest("bad").status);
+console.log(HttpResponse.badRequest("bad").body);
+console.log(HttpResponse.internalError("oops").status);
+
+// --- query parsing ---
+const q = parseQuery("/items?tag=a&page=2&flag");
+console.log(q.get("tag") ?? "");
+console.log(q.get("page") ?? "");
+console.log(q.get("flag") === "");
+console.log(q.get("nope") === null);
+console.log(parseQuery("/plain").size);
+
+// --- router ---
+const router = new HttpRouter();
+router.get("/a", (r: HttpRequest): HttpResponse => HttpResponse.text("A"));
+router.post("/a", (r: HttpRequest): HttpResponse => HttpResponse.text("A-post"));
+const r1 = router.handle(new HttpRequest("GET", "/a?x=1", "HTTP/1.1", [], [], ""));
+console.log(r1.status);
+console.log(r1.body);
+const r2 = router.handle(new HttpRequest("POST", "/a", "HTTP/1.1", [], [], ""));
+console.log(r2.body);
+const r3 = router.handle(new HttpRequest("GET", "/missing", "HTTP/1.1", [], [], ""));
+console.log(r3.status);
+console.log(r3.body);
+
+// --- serveOnce loopback ---
+const server = HttpServer.bind("127.0.0.1", 0);
+const sport = server.localPort();
+console.log(sport > 0);
+const raw = TcpStream.connect("127.0.0.1", sport);
+raw.writeString("GET /hello HTTP/1.1\r\nHost: local\r\n\r\n");
+server.serveOnce((r: HttpRequest): HttpResponse => HttpResponse.text("hi-" + r.path));
+const respText = dec.decode(raw.readAll());
+console.log(respText.startsWith("HTTP/1.1 200 OK"));
+console.log(respText.includes("hi-/hello"));
+raw.close();
+server.close();

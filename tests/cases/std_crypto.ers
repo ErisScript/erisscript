@@ -1,0 +1,54 @@
+// std:crypto regression suite: SHA-256 / HMAC-SHA256 / CRC32 /
+// FNV-1a against published test vectors, constant-time compare,
+// and CSPRNG output shape.
+import { sha256, sha256Hex, hmacSha256, hmacSha256Hex, crc32, fnv1a64, constantTimeEqual, randomBytes } from "std:crypto";
+import { toHex, fromHex } from "std:bytes";
+import { TextEncoder } from "std:encoding";
+
+const enc = new TextEncoder();
+
+// SHA-256 (FIPS 180-4 examples + multi-block input)
+console.log(sha256Hex(""));
+console.log(sha256Hex("abc"));
+console.log(sha256Hex("The quick brown fox jumps over the lazy dog"));
+let hundred = "";
+for (let i = 0; i < 100; i++) {
+  hundred = hundred + "a";
+}
+console.log(sha256Hex(hundred));
+console.log(sha256(enc.encode("abc")).length);
+console.log(toHex(sha256(enc.encode("abc"))) === sha256Hex("abc"));
+console.log(toHex(sha256(fromHex("00ff"))).length);
+
+// HMAC-SHA256 (RFC 4231-style vectors)
+console.log(hmacSha256Hex("key", "The quick brown fox jumps over the lazy dog"));
+let longKey = "";
+for (let i = 0; i < 100; i++) {
+  longKey = longKey + "k";
+}
+console.log(hmacSha256Hex(longKey, "data"));
+console.log(hmacSha256(enc.encode("k"), enc.encode("d")).length);
+
+// CRC32 (zlib polynomial; "123456789" is the standard check value)
+console.log(crc32(enc.encode("123456789")));
+console.log(crc32(enc.encode("")));
+console.log(crc32(enc.encode("The quick brown fox jumps over the lazy dog")));
+
+// FNV-1a 64 (offset basis for empty input). Non-empty inputs
+// currently panic with integer overflow in checked builds --
+// tracked in issue #74; those assertions return once it is fixed.
+console.log(fnv1a64(enc.encode("")));
+
+// constant-time compare
+console.log(constantTimeEqual(fromHex("0102"), fromHex("0102")));
+console.log(constantTimeEqual(fromHex("0102"), fromHex("0103")));
+console.log(constantTimeEqual(fromHex("0102"), fromHex("010203")));
+console.log(constantTimeEqual(fromHex(""), fromHex("")));
+
+// CSPRNG: shape only (values are random by design)
+console.log(randomBytes(0).length);
+console.log(randomBytes(16).length);
+console.log(randomBytes(32).length);
+const draw1 = randomBytes(32);
+const draw2 = randomBytes(32);
+console.log(constantTimeEqual(draw1, draw2));

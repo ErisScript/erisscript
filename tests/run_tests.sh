@@ -43,7 +43,16 @@ for src in tests/cases/*.ers; do
     [ -e "$src" ] || continue
     count=$((count + 1))
     expected="${src%.ers}.expected"
-    if out="$("$ERIS_ABS" run "$src" 2>"$TMP_DIR/err.txt")" && [ "$out" = "$(cat "$expected")" ]; then
+    # Optional per-case link manifest: a sibling <name>.link file lists
+    # extra native libraries (one per line) the case needs at link time,
+    # e.g. std_sqlite.link contains "sqlite3" for std:sqlite.
+    link_args=()
+    if [ -f "${src%.ers}.link" ]; then
+        while IFS= read -r lib; do
+            [ -n "$lib" ] && link_args+=("--link" "$lib")
+        done < "${src%.ers}.link"
+    fi
+    if out="$("$ERIS_ABS" run "$src" "${link_args[@]}" 2>"$TMP_DIR/err.txt")" && [ "$out" = "$(cat "$expected")" ]; then
         passed=$((passed + 1))
         echo "PASS $src"
     else
