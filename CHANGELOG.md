@@ -1,3 +1,8 @@
+# Unreleased
+
+## General
+- Feat: モバイルパッケージング基盤を追加（`eris build --target android-apk` / `ios-ipa`）。Android は NativeActivity 方式で署名済み APK を生成（arm64-v8a + x86_64、要 Android SDK/NDK）。iOS は Xcode プロジェクトを生成し、macOS では未署名 IPA までビルド（署名はオーナーの Apple Developer アカウントで実施）。詳細は docs/mobile-packaging_ja.md
+
 # v1.4.3
 
 ## General

@@ -89,6 +89,7 @@ jobs:
           cp selfhost/runtime/*.h "$PKG/include/runtime/" 2>/dev/null || true
           cp selfhost/runtime/*.ers "$PKG/selfhost/runtime/" 2>/dev/null || true
           cp selfhost/runtime/*.h "$PKG/selfhost/runtime/" 2>/dev/null || true
+          cp -r selfhost/mobile "$PKG/selfhost/" 2>/dev/null || true
           cp scripts/install.sh "$PKG/install.sh"
           chmod +x "$PKG/install.sh"
 
@@ -251,6 +252,7 @@ jobs:
           Copy-Item "selfhost\runtime\*.h" "$pkg\include\runtime\" -Force
           Copy-Item "selfhost\runtime\*.ers" "$pkg\selfhost\runtime\" -Force
           Copy-Item "selfhost\runtime\*.h" "$pkg\selfhost\runtime\" -Force
+            Copy-Item "selfhost\mobile" "$pkg\selfhost\" -Recurse -Force
           Copy-Item scripts\install.ps1 "$pkg\install.ps1"
 
           if ("${{ matrix.build_compiler }}" -eq "true" -and (Test-Path "dist\bin\eris.exe")) {
@@ -381,6 +383,7 @@ jobs:
           cp selfhost/runtime/*.h "$PKG/include/runtime/" 2>/dev/null || true
           cp selfhost/runtime/*.ers "$PKG/selfhost/runtime/" 2>/dev/null || true
           cp selfhost/runtime/*.h "$PKG/selfhost/runtime/" 2>/dev/null || true
+          cp -r selfhost/mobile "$PKG/selfhost/" 2>/dev/null || true
           cp -r std "$PKG/"
           cp scripts/install.sh "$PKG/install.sh"
           chmod +x "$PKG/install.sh"
