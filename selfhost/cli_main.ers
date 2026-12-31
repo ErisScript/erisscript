@@ -13,8 +13,9 @@ import { platform, tmpDir } from "std:os";
 import { basename, canonicalize, dirname, join, normalize } from "std:path";
 import { args, env, exit, pid, spawnSync, runSync } from "std:process";
 import { now } from "std:time";
-import { linkModules, linkModulesWithDeps } from "./module_link.ers";
-import { checkWithOutput } from "./checker.ers";
+import { linkModules, linkModulesWithDeps, linkedModuleFiles } from "./module_link.ers";
+import { checkWithOutput, CheckError } from "./checker.ers";
+import { Span, diagLang, setDiagLang, messageFor, helpFor, renderRich, renderOneline, spanMatchesSource } from "./diag.ers";
 import { dumpProgram } from "./mir.ers";
 import { lowerProgramRaw } from "./mir_lower.ers";
 import { markShared, transformProgram } from "./mir_async_lower.ers";
@@ -545,6 +546,30 @@ function linkBinary(objPath: string, rtLib: string, outBin: string, release: boo
   return true;
 }
 
+// Report checker errors in the rich SPEC \u00a77.5 format (diag.ers),
+// in the language selected with --lang / ERIS_LANG. The error's
+// module is recovered from its rebased span (module index =
+// span.start / 1000000, see module_link.ers); when the span does
+// not match that module's source, fall back to the one-line format.
+function reportCheckErrors(fallbackPath: string, errors: CheckError[]): void {
+  const lang = diagLang();
+  const files = linkedModuleFiles();
+  for (const e of errors) {
+    const message = messageFor(e.code, e.args, lang) ?? e.message;
+    const help = helpFor(e.code, e.args, lang) ?? e.help;
+    let rendered = renderOneline(fallbackPath, e.span, e.code, message, help);
+    const idx = (e.span.start - (e.span.start % 1000000)) / 1000000;
+    if (idx >= 0 && idx < files.length) {
+      const pair = files[idx];
+      const local = new Span(e.span.start - idx * 1000000, e.span.end - idx * 1000000, e.span.line, e.span.col);
+      if (spanMatchesSource(pair[1], local)) {
+        rendered = renderRich(pair[0], pair[1], local, e.code, message, help, e.note);
+      }
+    }
+    writeStderr(rendered);
+  }
+}
+
 function runCheck(inputPath: string): bool {
   const [program, linkErrs] = linkModules(inputPath);
   if (linkErrs.length > 0 || program === null) {
@@ -555,9 +580,7 @@ function runCheck(inputPath: string): bool {
   }
   const checkOut = checkWithOutput(program);
   if (checkOut.errors.length > 0) {
-    for (const e of checkOut.errors) {
-      writeStderr(`${inputPath}:${e.span.line}:${e.span.col}: ${e.code}: ${e.message}\n`);
-    }
+    reportCheckErrors(inputPath, checkOut.errors);
     return false;
   }
   return true;
@@ -676,9 +699,7 @@ function runBuild(
   const checkOut = checkWithOutput(program);
   const tCheck = now();
   if (checkOut.errors.length > 0) {
-    for (const e of checkOut.errors) {
-      writeStderr(`${inputPath}:${e.span.line}:${e.span.col}: ${e.code}: ${e.message}\n`);
-    }
+    reportCheckErrors(inputPath, checkOut.errors);
     return false;
   }
   const [mir, mirErrs] = lowerProgramRaw(program, checkOut);
@@ -902,6 +923,7 @@ function main(): void {
   let cliTarget = "";
   let cliCpu = "";
   let cliFilter = "";
+  let cliLang = "";
   let cliEmitIr = false;
   let cliDumpMir = false;
   let cliTimings = false;
@@ -1000,16 +1022,16 @@ function main(): void {
       cliIncDirs.push(a.slice(2));
     } else if (a === "--lang" && i + 1 < args.length) {
       i++;
-      const _lang = args[i];
-      if (_lang !== "en" && _lang !== "ja") {
-        writeStderr(`error: unsupported --lang value '${_lang}' (expected en or ja)\n`);
+      cliLang = args[i];
+      if (cliLang !== "en" && cliLang !== "ja") {
+        writeStderr(`error: unsupported --lang value '${cliLang}' (expected en or ja)\n`);
         exit(1);
         return;
       }
     } else if (a.startsWith("--lang=")) {
-      const _lang = a.slice(7);
-      if (_lang !== "en" && _lang !== "ja") {
-        writeStderr(`error: unsupported --lang value '${_lang}' (expected en or ja)\n`);
+      cliLang = a.slice(7);
+      if (cliLang !== "en" && cliLang !== "ja") {
+        writeStderr(`error: unsupported --lang value '${cliLang}' (expected en or ja)\n`);
         exit(1);
         return;
       }
@@ -1017,6 +1039,8 @@ function main(): void {
       rest.push(a);
     }
   }
+
+  setDiagLang(cliLang.length > 0 ? cliLang : (env("ERIS_LANG") ?? "en"));
 
   if (versionFlag) {
     writeStdout(`eris ${ERIS_VERSION}\n`);
