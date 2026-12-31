@@ -285,7 +285,7 @@ function wgpu_ui_add_text(x: float64, y: float64, text: string, scale: float64, 
 }
 
 function wgpu_ui_read_u8(idx: int): int {
-  return gPixels[idx];
+  return gPixels[idx] + 0;
 }
 
 // --- Emit LayoutRect[] into wgpu-native WGSL draw commands ---
