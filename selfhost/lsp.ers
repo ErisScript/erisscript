@@ -935,6 +935,58 @@ function isSemSkipped(kind: int): bool {
     kind === K.TemplateSubEnd || kind === K.Eof;
 }
 
+function inferLiteralTypeHint(text: string, tokens: Token[], eqIdx: int): string {
+  if (eqIdx + 1 >= tokens.length) {
+    return "";
+  }
+  const next = tokens[eqIdx + 1];
+  if (next.kind === K.IntLit) {
+    return ": int";
+  }
+  if (next.kind === K.FloatLit) {
+    return ": float";
+  }
+  if (next.kind === K.StringLit || next.kind === K.TemplateHead) {
+    return ": string";
+  }
+  if (next.kind === K.True || next.kind === K.False) {
+    return ": bool";
+  }
+  if (next.kind === K.New && eqIdx + 2 < tokens.length && tokens[eqIdx + 2].kind === K.Ident) {
+    return ": " + text.slice(tokens[eqIdx + 2].span.start, tokens[eqIdx + 2].span.end);
+  }
+  return "";
+}
+
+function handleInlayHints(text: string): string {
+  const lexed = tokenize(text);
+  const tokens: Token[] = lexed[0];
+  const hints: string[] = [];
+  for (let i = 0; i + 3 < tokens.length; i++) {
+    const kw = tokens[i];
+    if (kw.kind !== K.Let && kw.kind !== K.Const) {
+      continue;
+    }
+    const nameTok = tokens[i + 1];
+    const opTok = tokens[i + 2];
+    if (nameTok.kind !== K.Ident || opTok.kind !== K.Eq) {
+      continue;
+    }
+    const hint = inferLiteralTypeHint(text, tokens, i + 2);
+    if (hint.length === 0) {
+      continue;
+    }
+    const line0 = nameTok.span.line - 1;
+    const endCol = (nameTok.span.col - 1) + (nameTok.span.end - nameTok.span.start);
+    hints.push(`{"position":{"line":${line0},"character":${endCol}},"label":${jsonStr(hint)},"kind":1}`);
+  }
+  return `[${hints.join(",")}]`;
+}
+
+function handleCodeAction(): string {
+  return "[]";
+}
+
 function handleSemanticTokens(text: string): string {
   const lexed = tokenize(text);
   const tokens: Token[] = lexed[0];
@@ -1021,7 +1073,7 @@ export function cmdLsp(): int {
 
     if (method === "initialize") {
       if (idRawOpt !== null) {
-        const caps = `{"capabilities":{"textDocumentSync":1,"hoverProvider":true,"definitionProvider":true,"referencesProvider":true,"renameProvider":true,"documentFormattingProvider":true,"semanticTokensProvider":{"legend":{"tokenTypes":["keyword","string","number","operator","variable","function","method","property","class","struct","interface"],"tokenModifiers":["declaration"]},"full":true},"completionProvider":{"triggerCharacters":[".","<","\\\"",":"," "]}},"serverInfo":{"name":"eris-lsp","version":"0.1.0"}}`;
+        const caps = `{"capabilities":{"textDocumentSync":1,"hoverProvider":true,"definitionProvider":true,"referencesProvider":true,"renameProvider":true,"inlayHintProvider":true,"codeActionProvider":true,"documentFormattingProvider":true,"semanticTokensProvider":{"legend":{"tokenTypes":["keyword","string","number","operator","variable","function","method","property","class","struct","interface"],"tokenModifiers":["declaration"]},"full":true},"completionProvider":{"triggerCharacters":[".","<","\\\"",":"," "]}},"serverInfo":{"name":"eris-lsp","version":"0.1.0"}}`;
         sendResponse(idRawOpt, caps);
       }
       continue;
@@ -1232,6 +1284,30 @@ export function cmdLsp(): int {
           }
         }
         sendResponse(idRawOpt, res);
+      }
+      continue;
+    }
+
+    if (method === "textDocument/inlayHint") {
+      if (idRawOpt !== null) {
+        const td = jsonGetObj(params, "textDocument");
+        let res = "[]";
+        if (td !== null) {
+          const uri = jsonGetString(td, "uri");
+          if (uri !== null) {
+            const txt = docs.get(uri);
+            if (txt !== null) {
+              res = handleInlayHints(txt);
+            }
+          }
+        }
+        sendResponse(idRawOpt, res);
+      }
+      continue;
+    }
+    if (method === "textDocument/codeAction") {
+      if (idRawOpt !== null) {
+        sendResponse(idRawOpt, handleCodeAction());
       }
       continue;
     }
