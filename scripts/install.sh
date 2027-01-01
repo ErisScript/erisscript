@@ -215,6 +215,35 @@ if ! curl -fsSL "$URL" -o "$TMP_DIR/$ARCHIVE"; then
   exit 1
 fi
 
+# Verify the archive against the release's SHA256SUMS when one is published.
+# Releases cut before SHA256SUMS existed cannot be verified; warn in that
+# case, but an archive that fails a published checksum is never installed.
+SUMS_URL="$RELEASES_URL/download/$TAG/SHA256SUMS"
+if curl -fsSL "$SUMS_URL" -o "$TMP_DIR/SHA256SUMS"; then
+  expected="$(awk -v f="$ARCHIVE" '{ name = $2; sub(/^\*/, "", name); if (name == f) { print $1; exit } }' "$TMP_DIR/SHA256SUMS")"
+  if [ -z "$expected" ]; then
+    echo "error: SHA256SUMS for $TAG does not list $ARCHIVE" >&2
+    exit 1
+  fi
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual="$(sha256sum "$TMP_DIR/$ARCHIVE" | awk '{print $1}')"
+  elif command -v shasum >/dev/null 2>&1; then
+    actual="$(shasum -a 256 "$TMP_DIR/$ARCHIVE" | awk '{print $1}')"
+  else
+    echo "error: sha256sum or shasum is required to verify the download" >&2
+    exit 1
+  fi
+  if [ "$actual" != "$expected" ]; then
+    echo "error: checksum mismatch for $ARCHIVE" >&2
+    echo "  expected: $expected" >&2
+    echo "  actual:   $actual" >&2
+    exit 1
+  fi
+  echo "Verified $ARCHIVE against SHA256SUMS."
+else
+  echo "warning: $TAG does not publish SHA256SUMS; the archive cannot be verified." >&2
+fi
+
 tar -xzf "$TMP_DIR/$ARCHIVE" -C "$TMP_DIR"
 SRC="$TMP_DIR/erisscript-$PLATFORM"
 if [ ! -d "$SRC" ]; then
