@@ -15,7 +15,7 @@
   <circle cx="44" cy="50" r="26" fill="none" stroke="rgba(245,158,11,0.75)" stroke-width="1.5" />
   <text x="84" y="33" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans JP','Hiragino Kaku Gothic ProN',Helvetica,Arial,sans-serif" font-size="15" font-weight="700" fill="#e6edf3" clip-path="url(#nm-gh-alexfrih-ja-dark)">Alexandre FRIH</text>
   <rect x="298" y="18" width="66" height="20" rx="10" fill="rgba(245,158,11,0.18)" stroke="rgba(245,158,11,0.42)" stroke-width="1" />
-  <text x="331.0" y="31.5" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans JP','Hiragino Kaku Gothic ProN',Helvetica,Arial,sans-serif" font-size="10" font-weight="600" fill="#f59e0b">Sponsor</text>
+  <text x="331" y="31.5" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans JP','Hiragino Kaku Gothic ProN',Helvetica,Arial,sans-serif" font-size="10" font-weight="600" fill="#f59e0b">Sponsor</text>
   <text x="84" y="54" font-family="ui-monospace,SFMono-Regular,'SF Mono',Menlo,Consolas,monospace" font-size="11.5" fill="#8b949e">@alexfrih</text>
   <text x="84" y="76" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans JP','Hiragino Kaku Gothic ProN',Helvetica,Arial,sans-serif" font-size="11.5" fill="#b1bac4" clip-path="url(#rl-gh-alexfrih-ja-dark)">スポンサー（Buy Me a Coffee）</text>
 </svg>
