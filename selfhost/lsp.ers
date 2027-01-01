@@ -6,6 +6,7 @@ import { pid } from "std:process";
 import { TextEncoder, TextDecoder } from "std:encoding";
 import { rtIoReadExact, rtIoSetBinaryMode } from "./runtime/std_glue.ers";
 import { Program, SK, parse } from "./parser.ers";
+import { K, Token, tokenize } from "./lexer.ers";
 import { linkModules } from "./module_link.ers";
 import { checkWithOutput } from "./checker.ers";
 import { formatSource } from "./fmt.ers";
@@ -418,7 +419,15 @@ function collectSymbolsFromAst(prog: Program): LspSymbol[] {
         syms.push(new LspSymbol(cd.name.name, cd.isValue ? 22 : 7, `${kindTag} ${cd.name.name}`, clampZero(cd.name.span.line - 1), clampZero(cd.name.span.col - 1)));
         for (let mi = 0; mi < cd.members.length; mi++) {
           const m = cd.members[mi];
-          const mn = m.name;
+          let mn = m.name;
+          if (mn === null) {
+            // Method members carry their name on the Function, not on
+            // the member itself (parser sets member.func only).
+            const mfunc = m.func;
+            if (mfunc !== null) {
+              mn = mfunc.name;
+            }
+          }
           if (mn !== null) {
             if (m.kind === 1) {
               syms.push(new LspSymbol(mn.name, 2, `${cd.name.name}.${mn.name}(...)`, clampZero(mn.span.line - 1), clampZero(mn.span.col - 1)));
@@ -814,6 +823,101 @@ function handleFormatting(text: string): string {
   return `[{"range":{"start":{"line":0,"character":0},"end":{"line":${lastLine},"character":${lastCol}}},"newText":${jsonStr(formatted)}}]`;
 }
 
+// ---- Semantic tokens (textDocument/semanticTokens/full) ----
+// Legend advertised in the initialize capabilities. Token type indices:
+// 0 keyword, 1 string, 2 number, 3 operator, 4 variable, 5 function,
+// 6 method, 7 property, 8 class, 9 struct, 10 interface.
+// Modifier bit 0 (value 1) = declaration site.
+const ST_KEYWORD: int = 0;
+const ST_STRING: int = 1;
+const ST_NUMBER: int = 2;
+const ST_OPERATOR: int = 3;
+const ST_VARIABLE: int = 4;
+const ST_FUNCTION: int = 5;
+const ST_METHOD: int = 6;
+const ST_PROPERTY: int = 7;
+const ST_CLASS: int = 8;
+const ST_STRUCT: int = 9;
+const ST_INTERFACE: int = 10;
+const ST_MOD_DECLARATION: int = 1;
+
+function semTypeForSymbolKind(kind: int): int {
+  if (kind === 3) { return ST_FUNCTION; }
+  if (kind === 2) { return ST_METHOD; }
+  if (kind === 5) { return ST_PROPERTY; }
+  if (kind === 7) { return ST_CLASS; }
+  if (kind === 22) { return ST_STRUCT; }
+  if (kind === 8) { return ST_INTERFACE; }
+  return ST_VARIABLE;
+}
+
+function isSemSkipped(kind: int): bool {
+  return kind === K.LParen || kind === K.RParen || kind === K.LBrace ||
+    kind === K.RBrace || kind === K.LBracket || kind === K.RBracket ||
+    kind === K.Semicolon || kind === K.Comma || kind === K.Dot ||
+    kind === K.Colon || kind === K.TemplateSubStart ||
+    kind === K.TemplateSubEnd || kind === K.Eof;
+}
+
+function handleSemanticTokens(text: string): string {
+  const lexed = tokenize(text);
+  const tokens: Token[] = lexed[0];
+  const syms = collectSymbols(text);
+  const declType = new Map<string, int>();
+  for (let i = 0; i < syms.length; i++) {
+    const s = syms[i];
+    declType.set(`${s.line}:${s.col}`, semTypeForSymbolKind(s.kind));
+  }
+  const data: int[] = [];
+  let prevLine = 0;
+  let prevCol = 0;
+  for (let ti = 0; ti < tokens.length; ti++) {
+    const tok = tokens[ti];
+    if (isSemSkipped(tok.kind)) {
+      continue;
+    }
+    let semType = ST_OPERATOR;
+    let mods = 0;
+    if (tok.kind === K.Ident) {
+      const key = `${tok.span.line - 1}:${tok.span.col - 1}`;
+      const dt = declType.get(key);
+      if (dt !== null) {
+        semType = dt;
+        mods = ST_MOD_DECLARATION;
+      } else {
+        semType = ST_VARIABLE;
+      }
+    } else if (tok.kind >= K.Let && tok.kind <= K.Null) {
+      semType = ST_KEYWORD;
+    } else if (tok.kind === K.IntLit || tok.kind === K.FloatLit) {
+      semType = ST_NUMBER;
+    } else if (tok.kind === K.StringLit || tok.kind === K.TemplateHead ||
+      tok.kind === K.TemplateMiddle || tok.kind === K.TemplateTail) {
+      semType = ST_STRING;
+    }
+    const line0 = tok.span.line - 1;
+    const col0 = tok.span.col - 1;
+    const len = tok.span.end - tok.span.start;
+    if (len <= 0) {
+      continue;
+    }
+    const dLine = line0 - prevLine;
+    const dCol = dLine === 0 ? col0 - prevCol : col0;
+    data.push(dLine);
+    data.push(dCol);
+    data.push(len);
+    data.push(semType);
+    data.push(mods);
+    prevLine = line0;
+    prevCol = col0;
+  }
+  const parts: string[] = [];
+  for (let i = 0; i < data.length; i++) {
+    parts.push(`${data[i]}`);
+  }
+  return `{"data":[${parts.join(",")}]}`;
+}
+
 // ---- Main LSP loop ----
 
 export function cmdLsp(): int {
@@ -841,7 +945,7 @@ export function cmdLsp(): int {
 
     if (method === "initialize") {
       if (idRawOpt !== null) {
-        const caps = `{"capabilities":{"textDocumentSync":1,"hoverProvider":true,"definitionProvider":true,"documentFormattingProvider":true,"completionProvider":{"triggerCharacters":[".","<","\\\"",":"," "]}},"serverInfo":{"name":"eris-lsp","version":"0.1.0"}}`;
+        const caps = `{"capabilities":{"textDocumentSync":1,"hoverProvider":true,"definitionProvider":true,"documentFormattingProvider":true,"semanticTokensProvider":{"legend":{"tokenTypes":["keyword","string","number","operator","variable","function","method","property","class","struct","interface"],"tokenModifiers":["declaration"]},"full":true},"completionProvider":{"triggerCharacters":[".","<","\\\"",":"," "]}},"serverInfo":{"name":"eris-lsp","version":"0.1.0"}}`;
         sendResponse(idRawOpt, caps);
       }
       continue;
@@ -989,6 +1093,24 @@ export function cmdLsp(): int {
             const txt = docs.get(uri);
             if (txt !== null) {
               res = handleFormatting(txt);
+            }
+          }
+        }
+        sendResponse(idRawOpt, res);
+      }
+      continue;
+    }
+
+    if (method === "textDocument/semanticTokens/full") {
+      if (idRawOpt !== null) {
+        const td = jsonGetObj(params, "textDocument");
+        let res = `{"data":[]}`;
+        if (td !== null) {
+          const uri = jsonGetString(td, "uri");
+          if (uri !== null) {
+            const txt = docs.get(uri);
+            if (txt !== null) {
+              res = handleSemanticTokens(txt);
             }
           }
         }
