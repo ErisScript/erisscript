@@ -1454,7 +1454,7 @@ class Codegen {
     if (fl.length === tl.length && val.kind === VK.Heap && isHeapType(target)) {
       return tvHeap(target, val.v0);
     }
-    throw failCG(span, `Stage 5a convert unsupported: ${typeToString(val.ty)} -> ${typeToString(target)} (fn=${this.currentFnName}, hs=${this.wHasTypeSubst}, ret=${typeToString(this.retTy)}, tkind=${target.kind})`);
+    throw failCG(span, `Stage 5a convert unsupported: ${typeToString(val.ty)} -> ${typeToString(target)}`);
   }
 
   // ---- Arithmetic & comparisons ----
@@ -6297,12 +6297,14 @@ class Codegen {
       }
       case OP.UnwrapNullable: {
         const src = this.loadRawSlot(this.wLocals[op.a]);
-        const inner = op.ty ?? dstTy;
+        const rawInner = op.ty ?? dstTy;
+        const inner = this.wHasTypeSubst ? substTypeMap(rawInner, this.wTypeSubst) : rawInner;
         return this.unwrapNullable(src, inner);
       }
       case OP.UnwrapLiteralUnion: {
         const src = this.loadRawSlot(this.wLocals[op.a]);
-        const target = op.ty ?? dstTy;
+        const rawTarget = op.ty ?? dstTy;
+        const target = this.wHasTypeSubst ? substTypeMap(rawTarget, this.wTypeSubst) : rawTarget;
         return this.convert(src, target, span);
       }
       case OP.Binary: {
@@ -6374,7 +6376,8 @@ class Codegen {
           default: throw failCG(span, `Stage 5a compound op unsupported: ${op.op2}`);
         }
         const res = this.emitBinary(binop, l, r, span);
-        const target = op.ty ?? dstTy;
+        const rawTarget = op.ty ?? dstTy;
+        const target = this.wHasTypeSubst ? substTypeMap(rawTarget, this.wTypeSubst) : rawTarget;
         return this.convert(res, target, span);
       }
       case OP.ValuesEqual: {
