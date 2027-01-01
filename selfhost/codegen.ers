@@ -1314,7 +1314,8 @@ class Codegen {
     return tvPair(target, this.ll.constInt(this.ll.i8Ty(), 1, false), val.v0);
   }
 
-  convert(val: TVal, target: Ty, span: Span): TVal {
+  convert(val: TVal, rawTarget: Ty, span: Span): TVal {
+    const target = this.wHasTypeSubst ? substTypeMap(rawTarget, this.wTypeSubst) : rawTarget;
     if (typeEquals(val.ty, target)) {
       return val;
     }
