@@ -1009,11 +1009,15 @@ function resolveDepList(
   return "";
 }
 
-export function resolveManifestFile(manifestPath: string): [ResolvedDep[], string] {
+function resolveManifestFileMode(manifestPath: string, frozen: bool): [ResolvedDep[], string] {
   if (!existsSync(manifestPath)) {
     return [[], `manifest not found: ${manifestPath}`];
   }
   const root = dirname(manifestPath).length > 0 ? dirname(manifestPath) : ".";
+  const lockPath = join(root, "eris.lock");
+  if (frozen && !existsSync(lockPath)) {
+    return [[], `eris.lock not found in ${root} (required with --frozen)`];
+  }
   const manifest = parseManifest(readFileSync(manifestPath));
   const resolved: ResolvedDep[] = [];
   const visited = new Map<string, bool>();
@@ -1022,9 +1026,20 @@ export function resolveManifestFile(manifestPath: string): [ResolvedDep[], strin
   if (err.length > 0) {
     return [[], err];
   }
-  const lockPath = join(root, "eris.lock");
-  writeFileSync(lockPath, lockChunks.join(""));
+  const renderedLock = lockChunks.join("");
+  if (frozen) {
+    const existingLock = readFileSync(lockPath);
+    if (renderedLock !== existingLock) {
+      return [[], `eris.lock is out of date in ${root} (re-run eris install without --frozen)`];
+    }
+    return [resolved, ""];
+  }
+  writeFileSync(lockPath, renderedLock);
   return [resolved, ""];
+}
+
+export function resolveManifestFile(manifestPath: string): [ResolvedDep[], string] {
+  return resolveManifestFileMode(manifestPath, false);
 }
 
 export function resolveProject(dir: string): [ResolvedDep[], string] {
@@ -1235,13 +1250,22 @@ function ensureLocalManifest(dir: string): string {
 }
 
 export function cmdInstall(subArgs: string[]): int {
-  if (subArgs.length === 0) {
+  let frozen = false;
+  const args: string[] = [];
+  for (let i = 0; i < subArgs.length; i++) {
+    if (subArgs[i] === "--frozen") {
+      frozen = true;
+    } else {
+      args.push(subArgs[i]);
+    }
+  }
+  if (args.length === 0) {
     const root = findProjectRoot(".");
     if (root === null) {
       writeStderr("error: no eris.toml found in current directory or parents\n");
       return 1;
     }
-    const [deps, err] = resolveManifestFile(join(root, "eris.toml"));
+    const [deps, err] = resolveManifestFileMode(join(root, "eris.toml"), frozen);
     if (err.length > 0) {
       writeStderr(`error: ${err}\n`);
       return 1;
@@ -1249,12 +1273,16 @@ export function cmdInstall(subArgs: string[]): int {
     for (const dep of deps) {
       writeStdout(`installed ${dep.name} ${dep.version} -> ${dep.storeDir}\n`);
     }
-    writeStdout(`installed ${deps.length} package(s); wrote ${join(root, "eris.lock")}\n`);
+    if (frozen) {
+      writeStdout(`verified ${deps.length} package(s) against ${join(root, "eris.lock")}\n`);
+    } else {
+      writeStdout(`installed ${deps.length} package(s); wrote ${join(root, "eris.lock")}\n`);
+    }
     return 0;
   }
 
-  if (subArgs[0] === "-r" || subArgs[0] === "--requirements") {
-    let target = subArgs.length > 1 ? subArgs[1] : "eris.toml";
+  if (args[0] === "-r" || args[0] === "--requirements") {
+    let target = args.length > 1 ? args[1] : "eris.toml";
     if (existsSync(target)) {
       try {
         if (statSync(target).isDirectory) {
@@ -1262,7 +1290,7 @@ export function cmdInstall(subArgs: string[]): int {
         }
       } catch (e) {}
     }
-    const [deps, err] = resolveManifestFile(target);
+    const [deps, err] = resolveManifestFileMode(target, frozen);
     if (err.length > 0) {
       writeStderr(`error: ${err}\n`);
       return 1;
