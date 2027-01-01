@@ -87,10 +87,29 @@ Current code generation quality on small microbenchmarks is published in [BENCH.
 
 <sub>GitHub contributors are synced automatically via GitHub Actions. Non-GitHub contributors (Misskey / Forgejo, etc.) are registered in <a href="contributors.json"><code>contributors.json</code></a> and rendered in the same card format.</sub>
 
+## Sponsors
+
+<!-- SPONSORS:START -->
+<p>
+  <a href="https://github.com/alexfrih"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/sponsors/gh-alexfrih-en-dark.svg" /><img src="docs/images/sponsors/gh-alexfrih-en-light.svg" width="380" alt="Alexandre FRIH (@alexfrih) — Sponsor (Buy Me a Coffee)" /></picture></a>
+</p>
+<!-- SPONSORS:END -->
+
+<sub>Sponsors are managed in <a href="sponsors.json"><code>sponsors.json</code></a>. When a GitHub link is provided, GitHub Actions automatically fetches the profile and renders the sponsor card in the same format as contributors.</sub>
+
 ## License
 
 > [!WARNING]
-> Contributor images under `docs/images/contributors/` belong to their respective rights holders.
+> Contributor and sponsor images under `docs/images/contributors/` and `docs/images/sponsors/` belong to their respective rights holders.
 
 - **Source code and documentation**: [Apache License, Version 2.0](LICENSE)
 - **ErisScript official image assets** (`docs/images/erisscript-icon.svg`, `docs/images/erisscript-icon.png`, `docs/images/wgpu_ui_demo.png`): [MIT License](docs/images/LICENSE) (MIT license is also noted in the header / metadata of each image file)
+
+<div align="center">
+  <a href="https://buymeacoffee.com/sofiagros">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="docs/images/sponsors/buymeacoffee-en-dark.svg" />
+      <img src="docs/images/sponsors/buymeacoffee-en-light.svg" width="760" alt="Become a Sponsor — Support ErisScript on Buy Me a Coffee" />
+    </picture>
+  </a>
+</div>
