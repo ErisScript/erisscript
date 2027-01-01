@@ -198,6 +198,9 @@ function rebaseFn(fn: Function, off: int): void {
   const nm = fn.name;
   if (nm !== null) { rebaseSpan(nm.span, off); }
   for (const tp of fn.typeParams) { rebaseSpan(tp.span, off); }
+  for (const b of fn.typeParamBounds) {
+    if (b !== null) { rebaseTypeExpr(b, off); }
+  }
   for (const p of fn.params) { rebaseParam(p, off); }
   const rt = fn.returnType;
   if (rt !== null) { rebaseTypeExpr(rt, off); }
@@ -328,6 +331,9 @@ function rebaseStmt(st: Stmt, off: int): void {
     rebaseSpan(cl.span, off);
     rebaseSpan(cl.name.span, off);
     for (const tp of cl.typeParams) { rebaseSpan(tp.span, off); }
+    for (const b of cl.typeParamBounds) {
+      if (b !== null) { rebaseTypeExpr(b, off); }
+    }
     const et = cl.extendsTy;
     if (et !== null) { rebaseTypeExpr(et, off); }
     for (const im of cl.implements) { rebaseTypeExpr(im, off); }
@@ -348,6 +354,9 @@ function rebaseStmt(st: Stmt, off: int): void {
     rebaseSpan(inf.span, off);
     rebaseSpan(inf.name.span, off);
     for (const tp of inf.typeParams) { rebaseSpan(tp.span, off); }
+    for (const b of inf.typeParamBounds) {
+      if (b !== null) { rebaseTypeExpr(b, off); }
+    }
     for (const et of inf.extendsTy) { rebaseTypeExpr(et, off); }
     for (const m of inf.members) {
       rebaseSpan(m.span, off);
@@ -358,6 +367,8 @@ function rebaseStmt(st: Stmt, off: int): void {
       for (const mp of m.params) { rebaseParam(mp, off); }
       const mrt = m.returnType;
       if (mrt !== null) { rebaseTypeExpr(mrt, off); }
+      const df = m.defaultFn;
+      if (df !== null) { rebaseFn(df, off); }
     }
   }
   const ta = st.aliasDecl;
@@ -365,6 +376,9 @@ function rebaseStmt(st: Stmt, off: int): void {
     rebaseSpan(ta.span, off);
     rebaseSpan(ta.name.span, off);
     for (const tp of ta.typeParams) { rebaseSpan(tp.span, off); }
+    for (const b of ta.typeParamBounds) {
+      if (b !== null) { rebaseTypeExpr(b, off); }
+    }
     rebaseTypeExpr(ta.target, off);
   }
   for (const c of st.cases) {
@@ -572,6 +586,9 @@ class Renamer {
       if (mapped !== null) { nmObj.name = mapped; }
     }
     this.pushTypeParams(fn.typeParams);
+    for (const b of fn.typeParamBounds) {
+      if (b !== null) { this.renameTypeExpr(b); }
+    }
     this.pushScope();
     if (!renameName && nm !== null) {
       this.bind(nm.name);
@@ -651,6 +668,9 @@ class Renamer {
           if (mapped !== null) { cl.name.name = mapped; }
         }
         this.pushTypeParams(cl.typeParams);
+        for (const b of cl.typeParamBounds) {
+          if (b !== null) { this.renameTypeExpr(b); }
+        }
         const et = cl.extendsTy;
         if (et !== null) { this.renameTypeExpr(et); }
         for (const im of cl.implements) { this.renameTypeExpr(im); }
@@ -674,6 +694,9 @@ class Renamer {
           if (mapped !== null) { inf.name.name = mapped; }
         }
         this.pushTypeParams(inf.typeParams);
+        for (const b of inf.typeParamBounds) {
+          if (b !== null) { this.renameTypeExpr(b); }
+        }
         for (const et of inf.extendsTy) { this.renameTypeExpr(et); }
         for (const m of inf.members) {
           const mt = m.ty;
@@ -686,6 +709,8 @@ class Renamer {
           }
           const mrt = m.returnType;
           if (mrt !== null) { this.renameTypeExpr(mrt); }
+          const df = m.defaultFn;
+          if (df !== null) { this.renameFn(df, false); }
         }
         this.popTypeParams();
       }
@@ -699,6 +724,9 @@ class Renamer {
           if (mapped !== null) { ta.name.name = mapped; }
         }
         this.pushTypeParams(ta.typeParams);
+        for (const b of ta.typeParamBounds) {
+          if (b !== null) { this.renameTypeExpr(b); }
+        }
         this.renameTypeExpr(ta.target);
         this.popTypeParams();
       }

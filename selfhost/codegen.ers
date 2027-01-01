@@ -609,9 +609,20 @@ class Codegen {
           p = this.gepBytes(p, off, "pl.vf");
         } else if (curTy.kind === TY.Named || curTy.kind === TY.Object) {
           const objPtr = this.ll.buildLoad(this.ll.ptrTy(), p, "pl.op");
-          const fl = this.fieldLayoutForTy(curTy, st.name, span);
-          curTy = fl.ty;
-          p = this.gepBytes(objPtr, fl.offset, "pl.cf");
+          // Issue #88: a field step through an interface-typed
+          // value selects the concrete class's offset.
+          const dispatched = curTy.kind === TY.Named
+            ? this.ifaceFieldPtr(objPtr, curTy, st.name, span)
+            : null;
+          if (dispatched !== null) {
+            const dispatchedNN: [ptr<void>, Ty] = dispatched;
+            p = dispatchedNN[0];
+            curTy = dispatchedNN[1];
+          } else {
+            const fl = this.fieldLayoutForTy(curTy, st.name, span);
+            curTy = fl.ty;
+            p = this.gepBytes(objPtr, fl.offset, "pl.cf");
+          }
           inArrElem = false;
         } else {
           throw failCG(span, `Stage 5a place field on ${typeToString(curTy)}.${st.name}`);
@@ -2337,6 +2348,168 @@ class Codegen {
       }
     }
     throw failCG(span, `class ${className} has no field ${fieldName}`);
+  }
+
+  // ---- Interface field access (issues #88 / #6) ----
+  // A value whose static type is an interface is physically a
+  // concrete class instance; the interface's own field layout
+  // does not describe it. Field access through such a value
+  // dispatches on the runtime class id, like method dispatch.
+
+  isInterfaceTyName(name: string): bool {
+    for (const mi of this.mir.interfaces) {
+      if (mi.name.name === name) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // Candidate classes for the dispatch: every class whose own
+  // layout provides the field with exactly the interface
+  // field's type. (Conformance is structural, so candidates
+  // are not limited to declared `implements`.)
+  ifaceFieldCandidates(fieldName: string, wantTy: Ty, span: Span): [ClassLayout, ClassFieldLayout][] {
+    const out: [ClassLayout, ClassFieldLayout][] = [];
+    for (const mc of this.mir.classes) {
+      const cl = this.ensureClassLayout(mc.name, span);
+      for (const f of cl.fields) {
+        if (f.name === fieldName && typeEquals(f.ty, wantTy)) {
+          out.push([cl, f]);
+          break;
+        }
+      }
+    }
+    return out;
+  }
+
+  loadFieldAt(obj: TVal, fl: ClassFieldLayout): TVal {
+    const p = this.gepBytes(obj.v0, fl.offset, "fld");
+    const lts = this.leafTypes(fl.ty);
+    if (lts.length === 2) {
+      const v0 = this.ll.buildLoad(lts[0], p, "fval0");
+      const v1 = this.ll.buildLoad(lts[1], this.gepBytes(obj.v0, fl.offset + 8, "fld1"), "fval1");
+      const res = fl.ty.kind === TY.StringView ? tvStr(fl.ty, v0, v1) : tvPair(fl.ty, v0, v1);
+      this.retainVal(res);
+      return res;
+    }
+    const val = this.ll.buildLoad(lts[0], p, "fval");
+    const res = isHeapOrNullableHeap(fl.ty) ? tvHeap(fl.ty, val) : tvScalar(fl.ty, val);
+    this.retainVal(res);
+    return res;
+  }
+
+  storeFieldAt(obj: TVal, val: TVal, fl: ClassFieldLayout, span: Span): void {
+    const p = this.gepBytes(obj.v0, fl.offset, "fld");
+    const conv = this.convert(val, fl.ty, span);
+    if (isHeapOwning(fl.ty) || (fl.ty.kind === TY.Nullable && isHeapOwning(innerOf(fl.ty)))) {
+      if (conv.kind === VK.Heap && (val.kind !== VK.Heap || conv.v0 !== val.v0)) { this.releaseVal(val); }
+      const old = this.ll.buildLoad(this.ll.ptrTy(), p, "old");
+      this.ll.buildStore(conv.v0, p);
+      this.callRelease(old);
+    } else {
+      const lvs = valLeaves(conv);
+      if (lvs.length >= 1) {
+        this.ll.buildStore(lvs[0], p);
+      }
+      if (lvs.length >= 2) {
+        this.ll.buildStore(lvs[1], this.gepBytes(obj.v0, fl.offset + 8, "fld1"));
+      }
+    }
+  }
+
+  // Load `fieldName` from an interface-typed value, or null
+  // when the receiver is not interface-typed (or no class
+  // provides the field, keeping the legacy path).
+  loadNamedFieldDispatched(obj: TVal, fieldName: string, span: Span): TVal? {
+    if (obj.ty.kind !== TY.Named || !this.isInterfaceTyName(obj.ty.name)) {
+      return null;
+    }
+    const ifaceFl = this.fieldLayoutForTy(obj.ty, fieldName, span);
+    const cands = this.ifaceFieldCandidates(fieldName, ifaceFl.ty, span);
+    if (cands.length === 0) {
+      return null;
+    }
+    const i64t = this.ll.i64Ty();
+    const pt = this.ll.ptrTy();
+    const resSlot = this.makeVarSlots(ifaceFl.ty, `ifld${this.tmpCounter++}`, null);
+    this.storeRawSlot(resSlot, this.zeroVal(ifaceFl.ty));
+    const cid = this.callRuntime("eris_struct_class_id", i64t, [pt], [obj.v0]);
+    const endBB = this.ll.appendBB(this.currentFn, `ifld.e${this.bbCounter++}`);
+    for (const cand of cands) {
+      const cl = cand[0];
+      const fl = cand[1];
+      const hitBB = this.ll.appendBB(this.currentFn, `ifld.h${this.bbCounter++}`);
+      const nextBB = this.ll.appendBB(this.currentFn, `ifld.n${this.bbCounter++}`);
+      const eq = this.ll.buildICmp(ICMP_EQ, cid, this.ll.constInt(i64t, cl.classId, false), "ifld.eq");
+      this.ll.buildCondBr(eq, hitBB, nextBB);
+      this.ll.positionAtEnd(hitBB);
+      const fv = this.loadFieldAt(obj, fl);
+      const conv = this.convert(fv, ifaceFl.ty, span);
+      this.storeRawSlot(resSlot, conv);
+      this.ll.buildBr(endBB);
+      this.ll.positionAtEnd(nextBB);
+    }
+    this.ll.buildBr(endBB);
+    this.ll.positionAtEnd(endBB);
+    return this.loadRawSlot(resSlot);
+  }
+
+  // Store through an interface-typed value; false when the
+  // receiver is not interface-typed (legacy path applies).
+  storeNamedFieldDispatched(obj: TVal, val: TVal, fieldName: string, span: Span): bool {
+    if (obj.ty.kind !== TY.Named || !this.isInterfaceTyName(obj.ty.name)) {
+      return false;
+    }
+    const ifaceFl = this.fieldLayoutForTy(obj.ty, fieldName, span);
+    const cands = this.ifaceFieldCandidates(fieldName, ifaceFl.ty, span);
+    if (cands.length === 0) {
+      return false;
+    }
+    const i64t = this.ll.i64Ty();
+    const pt = this.ll.ptrTy();
+    const cid = this.callRuntime("eris_struct_class_id", i64t, [pt], [obj.v0]);
+    const endBB = this.ll.appendBB(this.currentFn, `ifst.e${this.bbCounter++}`);
+    for (const cand of cands) {
+      const cl = cand[0];
+      const fl = cand[1];
+      const hitBB = this.ll.appendBB(this.currentFn, `ifst.h${this.bbCounter++}`);
+      const nextBB = this.ll.appendBB(this.currentFn, `ifst.n${this.bbCounter++}`);
+      const eq = this.ll.buildICmp(ICMP_EQ, cid, this.ll.constInt(i64t, cl.classId, false), "ifst.eq");
+      this.ll.buildCondBr(eq, hitBB, nextBB);
+      this.ll.positionAtEnd(hitBB);
+      this.storeFieldAt(obj, val, fl, span);
+      this.ll.buildBr(endBB);
+      this.ll.positionAtEnd(nextBB);
+    }
+    this.ll.buildBr(endBB);
+    this.ll.positionAtEnd(endBB);
+    return true;
+  }
+
+  // The address of a field reached through an interface-typed
+  // value (place paths): a select chain over the candidate
+  // classes' offsets. Returns [pointer, field type], or null
+  // when not applicable.
+  ifaceFieldPtr(objPtr: ptr<void>, ifaceTy: Ty, fieldName: string, span: Span): [ptr<void>, Ty]? {
+    if (!this.isInterfaceTyName(ifaceTy.name)) {
+      return null;
+    }
+    const ifaceFl = this.fieldLayoutForTy(ifaceTy, fieldName, span);
+    const cands = this.ifaceFieldCandidates(fieldName, ifaceFl.ty, span);
+    if (cands.length === 0) {
+      return null;
+    }
+    const i64t = this.ll.i64Ty();
+    const pt = this.ll.ptrTy();
+    const cid = this.callRuntime("eris_struct_class_id", i64t, [pt], [objPtr]);
+    let chosen = this.gepBytes(objPtr, ifaceFl.offset, "ifp.def");
+    for (const cand of cands) {
+      const eq = this.ll.buildICmp(ICMP_EQ, cid, this.ll.constInt(i64t, cand[0].classId, false), "ifp.eq");
+      const candPtr = this.gepBytes(objPtr, cand[1].offset, "ifp.c");
+      chosen = this.ll.buildSelect(eq, candPtr, chosen, "ifp.sel");
+    }
+    return [chosen, ifaceFl.ty];
   }
 
   ensureObjectLayout(objTy: Ty, span: Span): ClassLayout {
@@ -7138,59 +7311,32 @@ class Codegen {
           return this.convert(fv, dstTy, span);
         }
         if (obj.ty.kind === TY.Named || obj.ty.kind === TY.Object) {
-          const fl = this.fieldLayoutForTy(obj.ty, prop.name, span);
-          const p = this.gepBytes(obj.v0, fl.offset, "fld");
-          const lts = this.leafTypes(fl.ty);
-          if (lts.length === 2) {
-            const v0 = this.ll.buildLoad(lts[0], p, "fval0");
-            const v1 = this.ll.buildLoad(lts[1], this.gepBytes(obj.v0, fl.offset + 8, "fld1"), "fval1");
-            const res = fl.ty.kind === TY.StringView ? tvStr(fl.ty, v0, v1) : tvPair(fl.ty, v0, v1);
-            this.retainVal(res);
-            return res;
+          if (obj.ty.kind === TY.Named) {
+            const dispatched = this.loadNamedFieldDispatched(obj, prop.name, span);
+            if (dispatched !== null) {
+              return dispatched;
+            }
           }
-          const val = this.ll.buildLoad(lts[0], p, "fval");
-          const res = isHeapOrNullableHeap(fl.ty) ? tvHeap(fl.ty, val) : tvScalar(fl.ty, val);
-          this.retainVal(res);
-          return res;
+          const fl = this.fieldLayoutForTy(obj.ty, prop.name, span);
+          return this.loadFieldAt(obj, fl);
         }
         throw failCG(span, `Stage 5a member_get unsupported for ${typeToString(obj.ty)}.${prop.name}`);
       }
       case OP.LoadNamedField: {
         const obj = this.loadRawSlot(this.wLocals[op.a]);
-        const fl = this.fieldLayoutForTy(obj.ty, op.s1, span);
-        const p = this.gepBytes(obj.v0, fl.offset, "fld");
-        const lts = this.leafTypes(fl.ty);
-        if (lts.length === 2) {
-          const v0 = this.ll.buildLoad(lts[0], p, "fval0");
-          const v1 = this.ll.buildLoad(lts[1], this.gepBytes(obj.v0, fl.offset + 8, "fld1"), "fval1");
-          const res = fl.ty.kind === TY.StringView ? tvStr(fl.ty, v0, v1) : tvPair(fl.ty, v0, v1);
-          this.retainVal(res);
-          return res;
+        const dispatched = this.loadNamedFieldDispatched(obj, op.s1, span);
+        if (dispatched !== null) {
+          return dispatched;
         }
-        const val = this.ll.buildLoad(lts[0], p, "fval");
-        const res = isHeapOrNullableHeap(fl.ty) ? tvHeap(fl.ty, val) : tvScalar(fl.ty, val);
-        this.retainVal(res);
-        return res;
+        const fl = this.fieldLayoutForTy(obj.ty, op.s1, span);
+        return this.loadFieldAt(obj, fl);
       }
       case OP.StoreNamedField: {
         const obj = this.loadRawSlot(this.wLocals[op.a]);
         const val = this.loadRawSlot(this.wLocals[op.b]);
-        const fl = this.fieldLayoutForTy(obj.ty, op.s1, span);
-        const p = this.gepBytes(obj.v0, fl.offset, "fld");
-        const conv = this.convert(val, fl.ty, span);
-        if (isHeapOwning(fl.ty) || (fl.ty.kind === TY.Nullable && isHeapOwning(innerOf(fl.ty)))) {
-          if (conv.kind === VK.Heap && (val.kind !== VK.Heap || conv.v0 !== val.v0)) { this.releaseVal(val); }
-          const old = this.ll.buildLoad(this.ll.ptrTy(), p, "old");
-          this.ll.buildStore(conv.v0, p);
-          this.callRelease(old);
-        } else {
-          const lvs = valLeaves(conv);
-          if (lvs.length >= 1) {
-            this.ll.buildStore(lvs[0], p);
-          }
-          if (lvs.length >= 2) {
-            this.ll.buildStore(lvs[1], this.gepBytes(obj.v0, fl.offset + 8, "fld1"));
-          }
+        if (!this.storeNamedFieldDispatched(obj, val, op.s1, span)) {
+          const fl = this.fieldLayoutForTy(obj.ty, op.s1, span);
+          this.storeFieldAt(obj, val, fl, span);
         }
         return tvVoid(tySimple(TY.Void));
       }

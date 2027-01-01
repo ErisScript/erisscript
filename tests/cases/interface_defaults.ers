@@ -1,0 +1,29 @@
+// Interface default implementations (issue #6): a class that
+// implements an interface inherits the methods it does not
+// define; its own definitions win; subclasses inherit the
+// defaults through the parent's conformance.
+interface Greeter {
+  name(): string;
+  greet(): string {
+    return "hello, " + this.name();
+  }
+  greetTwice(): string {
+    return this.greet() + " " + this.greet();
+  }
+}
+class Person implements Greeter {
+  name(): string { return "person"; }
+}
+class LoudPerson implements Greeter {
+  name(): string { return "loud"; }
+  greet(): string { return "HELLO, " + this.name(); }
+}
+class Employee extends Person {
+}
+const p: Greeter = new Person();
+console.log(p.greet());
+console.log(p.greetTwice());
+const l: Greeter = new LoudPerson();
+console.log(l.greet());
+const e: Greeter = new Employee();
+console.log(e.greet());

@@ -38,6 +38,7 @@ import { readFileSync } from "std:fs";
 | `std:net` | クロスプラットフォーム TCP/UDP ソケット（POSIX + Win32） |
 | `std:http` | `std:net` 上の軽量 HTTP/1.1 クライアント・サーバーと HTTPS クライアント |
 | `std:sqlite` | `c:sqlite3.h` 直接バインディングの SQLite ラッパー（`--link sqlite3`） |
+| `std:collections` | `Comparable<T>` インターフェースと境界付き型パラメータによる汎用順序ヘルパー（`sort` / `min` / `max` / `clamp`） |
 
 ## 各モジュール詳細
 
@@ -190,6 +191,12 @@ Linux/macOS/Android では POSIX ソケット、Windows では Winsock2（`selfh
 
 - `Database.open(path)` — `c:sqlite3.h` を直接利用（`prepare_v2`/`step`/`finalize`）
 - `exec(sql)`, `query(sql): SqliteRow[]`, `close()`
+
+### `std:collections` — Comparable と汎用順序ヘルパー
+
+- `Comparable<T>` — `compareTo(other: T): int` と、インターフェースのデフォルト実装として提供される派生比較（`isLessThan`、`isGreaterThan`、`isLessOrEqual`、`isGreaterOrEqual`）
+- `sort<T extends Comparable<T>>(arr: T[]): T[]` — `compareTo` でインプレースにソートし、配列を返す
+- 任意の `T extends Comparable<T>` に対する `min(a, b)` / `max(a, b)` / `clamp(v, lo, hi)`
 
 ## 組み込みグローバル
 

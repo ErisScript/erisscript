@@ -372,6 +372,9 @@ export class SwitchCase {
 export class ClassDecl {
   name: Ident;
   typeParams: Ident[] = [];
+  // Parallel to `typeParams`: the `extends` bound of each type
+  // parameter (issue #6), or null when unbounded.
+  typeParamBounds: (TypeExpr?)[] = [];
   extendsTy: TypeExpr? = null;
   implements: TypeExpr[] = [];
   members: ClassMember[] = [];
@@ -402,6 +405,8 @@ export class ClassMember {
 export class InterfaceDecl {
   name: Ident;
   typeParams: Ident[] = [];
+  // Parallel to `typeParams`: `extends` bounds (issue #6).
+  typeParamBounds: (TypeExpr?)[] = [];
   extendsTy: TypeExpr[] = [];
   members: InterfaceMember[] = [];
   span: Span;
@@ -422,6 +427,11 @@ export class InterfaceMember {
   optional: bool = false;
   params: Param[] = [];
   returnType: TypeExpr? = null;
+  // Default implementation (issue #6): when a method member has a
+  // body, the body is stored as a full Function (name/params/
+  // returnType mirrored from the member) so the checker and the
+  // lowerer can treat it like a method definition.
+  defaultFn: Function? = null;
   span: Span;
   constructor(kind: int, span: Span) {
     this.kind = kind;
@@ -432,6 +442,8 @@ export class InterfaceMember {
 export class TypeAlias {
   name: Ident;
   typeParams: Ident[] = [];
+  // Parallel to `typeParams`: `extends` bounds (issue #6).
+  typeParamBounds: (TypeExpr?)[] = [];
   target: TypeExpr;
   span: Span;
   constructor(name: Ident, target: TypeExpr, span: Span) {
@@ -496,6 +508,8 @@ export class VariableDeclarator {
 export class Function {
   name: Ident? = null;
   typeParams: Ident[] = [];
+  // Parallel to `typeParams`: `extends` bounds (issue #6).
+  typeParamBounds: (TypeExpr?)[] = [];
   params: Param[] = [];
   returnType: TypeExpr? = null;
   body: Stmt[] = [];
@@ -1367,8 +1381,9 @@ export class Parser {
       : this.expect(K.Class, "`class`").span;
     const name = this.parseBindingIdent();
     let typeParams: Ident[] = [];
+    let typeParamBounds: (TypeExpr?)[] = [];
     if (this.at(K.Lt)) {
-      typeParams = this.parseTypeParams();
+      this.parseTypeParams(typeParams, typeParamBounds);
     }
     let extendsTy: TypeExpr? = null;
     const implements: TypeExpr[] = [];
@@ -1398,6 +1413,7 @@ export class Parser {
     const span = spanJoin(start, end);
     const decl = new ClassDecl(name, span);
     decl.typeParams = typeParams;
+    decl.typeParamBounds = typeParamBounds;
     decl.extendsTy = extendsTy;
     decl.implements = implements;
     decl.members = members;
@@ -1441,6 +1457,7 @@ export class Parser {
       func.body = block[0];
       func.isAsync = isAsync;
       const member = new ClassMember(1, start);
+      member.name = memberName;
       member.func = func;
       member.isStatic = isStatic;
       return member;
@@ -1469,8 +1486,9 @@ export class Parser {
     const start = this.expect(K.Interface, "`interface`").span;
     const name = this.parseBindingIdent();
     let typeParams: Ident[] = [];
+    let typeParamBounds: (TypeExpr?)[] = [];
     if (this.at(K.Lt)) {
-      typeParams = this.parseTypeParams();
+      this.parseTypeParams(typeParams, typeParamBounds);
     }
     const extendsList: TypeExpr[] = [];
     if (this.eat(K.Extends)) {
@@ -1500,12 +1518,27 @@ export class Parser {
         if (this.eat(K.Colon)) {
           returnType = this.parseType();
         }
+        // Default implementation (issue #6): a method member may
+        // carry a body block instead of ending at the signature.
+        let defaultFn: Function? = null;
+        let memberSpan = memberStart;
+        if (this.at(K.LBrace)) {
+          const block = this.parseBlockStatements();
+          const fn = new Function(spanJoin(memberStart, block[1]));
+          fn.name = memberName;
+          fn.params = params;
+          fn.returnType = returnType;
+          fn.body = block[0];
+          defaultFn = fn;
+          memberSpan = fn.span;
+        }
         this.eat(K.Semicolon);
         this.eat(K.Comma);
-        const member = new InterfaceMember(1, memberStart);
+        const member = new InterfaceMember(1, memberSpan);
         member.name = memberName;
         member.params = params;
         member.returnType = returnType;
+        member.defaultFn = defaultFn;
         members.push(member);
       } else {
         const optional = this.eat(K.Question);
@@ -1524,6 +1557,7 @@ export class Parser {
     const span = spanJoin(start, end);
     const decl = new InterfaceDecl(name, span);
     decl.typeParams = typeParams;
+    decl.typeParamBounds = typeParamBounds;
     decl.extendsTy = extendsList;
     decl.members = members;
     const stmt = new Stmt(SK.InterfaceDeclaration, span);
@@ -1535,8 +1569,9 @@ export class Parser {
     const start = this.expect(K.Type, "`type`").span;
     const name = this.parseBindingIdent();
     let typeParams: Ident[] = [];
+    let typeParamBounds: (TypeExpr?)[] = [];
     if (this.at(K.Lt)) {
-      typeParams = this.parseTypeParams();
+      this.parseTypeParams(typeParams, typeParamBounds);
     }
     this.expect(K.Assign, "`=` in type alias");
     const target = this.parseType();
@@ -1544,6 +1579,7 @@ export class Parser {
     const span = spanJoin(start, target.span);
     const alias = new TypeAlias(name, target, span);
     alias.typeParams = typeParams;
+    alias.typeParamBounds = typeParamBounds;
     const stmt = new Stmt(SK.TypeAliasDeclaration, span);
     stmt.aliasDecl = alias;
     return stmt;
@@ -2019,6 +2055,7 @@ export class Parser {
     }
 
     let typeParams: Ident[] = [];
+    let typeParamBounds: (TypeExpr?)[] = [];
     if (this.at(K.Lt)) {
       if (!isDeclaration) {
         this.fail(new LexError(
@@ -2026,7 +2063,7 @@ export class Parser {
           this.currentSpan(), "E2000", [], null, null,
         ));
       }
-      typeParams = this.parseTypeParams();
+      this.parseTypeParams(typeParams, typeParamBounds);
     }
     const params = this.parseParams();
     let returnType: TypeExpr? = null;
@@ -2037,6 +2074,7 @@ export class Parser {
     const func = new Function(spanJoin(start, block[1]));
     func.name = name;
     func.typeParams = typeParams;
+    func.typeParamBounds = typeParamBounds;
     func.params = params;
     func.returnType = returnType;
     func.body = block[0];
@@ -2059,8 +2097,9 @@ export class Parser {
       this.fail(this.errorHere("native function declaration requires a name"));
     }
     let typeParams: Ident[] = [];
+    let typeParamBounds: (TypeExpr?)[] = [];
     if (this.at(K.Lt)) {
-      typeParams = this.parseTypeParams();
+      this.parseTypeParams(typeParams, typeParamBounds);
     }
     const params = this.parseParams();
     let returnType: TypeExpr? = null;
@@ -2072,24 +2111,33 @@ export class Parser {
     const func = new Function(span);
     func.name = name;
     func.typeParams = typeParams;
+    func.typeParamBounds = typeParamBounds;
     func.params = params;
     func.returnType = returnType;
     func.isNative = true;
     return func;
   }
 
-  // `<T, U>` after a declaration name.
-  parseTypeParams(): Ident[] {
+  // `<T, U extends Bound>` after a declaration name. Returns the
+  // parameter names plus a parallel array of bound types (issue
+  // #6); a bound is a single type expression after `extends`.
+  // Parses `<T, U extends Bound, ...>`, appending the
+  // parameter names to `params` and each parameter's optional
+  // `extends` bound (issue #6) to `bounds`, index-parallel.
+  parseTypeParams(params: Ident[], bounds: (TypeExpr?)[]): void {
     this.expect(K.Lt, "`<` before type parameters");
-    const params: Ident[] = [];
     while (true) {
       params.push(this.parseBindingIdent());
+      let bound: TypeExpr? = null;
+      if (this.eat(K.Extends)) {
+        bound = this.parseType();
+      }
+      bounds.push(bound);
       if (!this.eat(K.Comma)) {
         break;
       }
     }
     this.expectGt();
-    return params;
   }
 
   parseParams(): Param[] {
