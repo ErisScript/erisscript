@@ -2764,12 +2764,25 @@ void *eris_channel_new(void) {
     return obj;
 }
 
+int8_t eris_channel_is_closed(void *ch) {
+    if (!ch) return 0;
+    ChanBox *cb = (ChanBox *)rd_ptr(ch, 48);
+    if (!cb) return 0;
+    eris_rt_mutex_lock(cb->mu);
+    int c = cb->closed;
+    eris_rt_mutex_unlock(cb->mu);
+    return (int8_t)c;
+}
+
 void eris_channel_send(void *ch, uint64_t s0, uint64_t s1, uint64_t mask) {
     if (!ch) return;
     ChanBox *cb = (ChanBox *)rd_ptr(ch, 48);
     if (!cb) return;
     eris_rt_mutex_lock(cb->mu);
-    if (cb->closed) { eris_rt_mutex_unlock(cb->mu); return; }
+    if (cb->closed) {
+        eris_rt_mutex_unlock(cb->mu);
+        eris_throw_error((const uint8_t *)"send on closed channel", 22);
+    }
     if ((mask & 1ULL) && s0) eris_retain((void *)(uintptr_t)s0);
     if ((mask & 2ULL) && s1) eris_retain((void *)(uintptr_t)s1);
     if (cb->wait_prom) {
