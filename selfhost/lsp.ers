@@ -969,7 +969,7 @@ function handleInlayHints(text: string): string {
     }
     const nameTok = tokens[i + 1];
     const opTok = tokens[i + 2];
-    if (nameTok.kind !== K.Ident || opTok.kind !== K.Eq) {
+    if (nameTok.kind !== K.Ident || opTok.kind !== K.Assign) {
       continue;
     }
     const hint = inferLiteralTypeHint(text, tokens, i + 2);
