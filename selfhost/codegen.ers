@@ -1454,7 +1454,7 @@ class Codegen {
     if (fl.length === tl.length && val.kind === VK.Heap && isHeapType(target)) {
       return tvHeap(target, val.v0);
     }
-    throw failCG(span, `Stage 5a convert unsupported: ${typeToString(val.ty)} -> ${typeToString(target)}`);
+    throw failCG(span, `Stage 5a convert unsupported: ${typeToString(val.ty)} -> ${typeToString(target)} (fn=${this.currentFnName}, hs=${this.wHasTypeSubst}, ret=${typeToString(this.retTy)}, tkind=${target.kind})`);
   }
 
   // ---- Arithmetic & comparisons ----
