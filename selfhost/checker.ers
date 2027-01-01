@@ -4440,20 +4440,16 @@ export class Checker {
       );
       return [];
     }
-    // As with object patterns, the lowering indexes the matched
-    // value directly, so every member of a union discriminant must
-    // be an array or tuple for an array pattern to be sound.
+    // Array and tuple union members have different layouts and the
+    // lowering does not dispatch TY.Union in array patterns yet;
+    // reject union discriminants here instead of silently failing
+    // to match at run time (issue #114).
     if (members.length > 1) {
-      for (const member of members) {
-        if (member.kind !== TY.Array && member.kind !== TY.Tuple
-          && member.kind !== TY.Never && member.kind !== TY.Error) {
-          this.error(
-            pattern.span,
-            `cannot match a value of type \`${typeToString(ty)}\` with an array pattern`,
-          );
-          return [];
-        }
-      }
+      this.error(
+        pattern.span,
+        `cannot match a union value of type \`${typeToString(ty)}\` with an array pattern`,
+      );
+      return [];
     }
     const out: MatchBindingInfo[] = [];
     for (let i = 0; i < pattern.elements.length; i++) {
