@@ -24,6 +24,16 @@ class DocItem {
   }
 }
 
+class ParsedExport {
+  kind: string;
+  name: string;
+
+  constructor(kind: string, name: string) {
+    this.kind = kind;
+    this.name = name;
+  }
+}
+
 function trimSpaces(s: string): string {
   let start = 0;
   let end = s.length;
@@ -111,7 +121,7 @@ function stripBlockDocLine(raw: string): string {
   return s;
 }
 
-function parseExportLine(trimmed: string): [string, string]? {
+function parseExportLine(trimmed: string): ParsedExport? {
   if (!trimmed.startsWith("export ")) {
     return null;
   }
@@ -127,7 +137,7 @@ function parseExportLine(trimmed: string): [string, string]? {
       const after = trimSpaces(rest.slice(kw.length, rest.length));
       const name = extractFirstIdent(after);
       if (name.length > 0) {
-        return [kind, name];
+        return new ParsedExport(kind, name);
       }
       return null;
     }
@@ -174,8 +184,8 @@ function extractDocsFromFile(filePath: string): DocItem[] {
     }
     const parsed = parseExportLine(t);
     if (parsed !== null) {
-      const kind = parsed[0];
-      const name = parsed[1];
+      const kind = parsed.kind;
+      const name = parsed.name;
       const docText = docLines.join("\n");
       items.push(new DocItem(filePath, kind, name, cleanSignature(t), docText, i + 1));
     }
