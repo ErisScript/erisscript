@@ -1,0 +1,11 @@
+// std:test bench gating (roadmap #29): without ERIS_BENCH=1 a
+// bench is reported as skipped, its body never runs, and the
+// returned counts are zero. (The measuring path is exercised
+// end-to-end through `eris test --bench`.)
+import { bench } from "std:test";
+
+let ran = 0;
+const r = bench("noop", () => {
+  ran += 1;
+});
+console.log(r.iterations, r.totalMs, r.nsPerOp === 0.0, ran);
