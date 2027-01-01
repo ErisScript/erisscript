@@ -41,16 +41,18 @@ All-in-One packages are available from [GitHub Releases](https://github.com/Eris
 | Android (Termux) | `curl` + `sh` below (runtime + `std` bundles for arm64 / x64 / x86) |
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/ErisScript/erisscript/main/scripts/install.sh | sh
+curl -fsSL https://github.com/ErisScript/erisscript/releases/download/v1.4.3/install.sh | sh
 ```
 
 To pin a version, pass `--version` (`ERIS_VERSION=v1.4.3` also works).
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/ErisScript/erisscript/main/scripts/install.sh | sh -s -- --version v1.4.3
+curl -fsSL https://github.com/ErisScript/erisscript/releases/download/v1.4.3/install.sh | sh -s -- --version v1.4.3
 ```
 
 Extracting the archive and running `./install.sh` also works.
+
+The installer verifies the downloaded archive against the release's `SHA256SUMS` before installing.
 
 > [!NOTE]
 > You can update with `eris update @latest`.

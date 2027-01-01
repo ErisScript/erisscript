@@ -3,7 +3,7 @@ set -eu
 
 # ErisScript installer for Linux, macOS, and Android (Termux).
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/ErisScript/erisscript/main/scripts/install.sh | sh
+#   curl -fsSL https://github.com/ErisScript/erisscript/releases/download/v1.4.3/install.sh | sh
 # When shipped inside a release archive, this script can also install the
 # neighboring bundle directly.
 

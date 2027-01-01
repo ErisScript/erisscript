@@ -41,16 +41,18 @@
 | Android (Termux) | 下記の `curl` + `sh`（arm64・x64・x86向けにランタイムと標準ライブラリを配布中） |
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/ErisScript/erisscript/main/scripts/install.sh | sh
+curl -fsSL https://github.com/ErisScript/erisscript/releases/download/v1.4.3/install.sh | sh
 ```
 
 バージョンを固定する場合は `--version` を渡します（`ERIS_VERSION=v1.4.3` でも指定可能です）。
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/ErisScript/erisscript/main/scripts/install.sh | sh -s -- --version v1.4.3
+curl -fsSL https://github.com/ErisScript/erisscript/releases/download/v1.4.3/install.sh | sh -s -- --version v1.4.3
 ```
 
 アーカイブを展開して `./install.sh` を実行する方法も利用できます。
+
+インストーラは、ダウンロードしたアーカイブをリリースの `SHA256SUMS` と照合してからインストールします。
 
 > [!NOTE]
 > アップデートは`eris update @latest`で可能です。
