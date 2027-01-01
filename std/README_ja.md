@@ -26,6 +26,7 @@ import { readFileSync } from "std:fs";
 | `std:time` | エポックミリ秒・スリープ・UTC カレンダー要素・ISO 8601 |
 | `std:json` | 型付き JSON パース／シリアライズ・妥当性検査 |
 | `std:test` | 簡易テストヘルパー |
+| `std:datetime` | タイムゾーン（同梱ルール）、ISO 8601、期間、日付演算 |
 | `std:cli` | 型安全な CLI ビルダー：オプション、サブコマンド、ヘルプ、シェル補完 |
 | `std:log` | 構造化ログ：レベル、テキスト/JSON 行を stderr へ |
 | `std:trace` | W3C / OpenTelemetry 互換のトレース・スパン ID とスパン計測 |
@@ -110,6 +111,12 @@ import { readFileSync } from "std:fs";
 - `assertTrue` / `assertThrows`
 - `finish(): int` — サマリを表示し、失敗件数を返す
 
+### `std:datetime` — タイムゾーン、ISO 8601、期間
+
+- カレンダー：`isLeapYear`、`daysInMonth`、`weekdayOf`、`dayOfYear`、`addDays`、`addMonths`（日を末日にクランプ）、`daysBetween`、`daysFromCivil`
+- ゾーン：`zone(name)` / `zoneNames()` — IANA 名の同梱テーブル（固定オフセット、または US / EU / 南半球 AU・NZ のルール型 DST）。`offsetAt(zone, ms)`、`toLocal(zone, ms)`、`fromLocal(zone, ...)`（重複時刻は最初の出現、空白時刻は標準時読み）
+- ISO 8601 / RFC 3339：`formatIso(ms, zone)`、`parseIso(text)`（オフセット `Z` / `±HH:MM` / `±HHMM`、小数秒）
+- 期間：`parseDurationMs(text)` / `formatDurationMs(ms)`（固定長単位の ISO 8601。年・暦月は対象外）
 ### `std:cli` — コマンドラインインターフェースビルダー
 
 - `new Cli(prog, description)` と `.option(spec)` / `.command(name, description)` でインターフェースを一度だけ宣言する。スペックは `flagOption(...)` / `valueOption(...)` / `optionSpec(...)` で作る

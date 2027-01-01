@@ -26,6 +26,7 @@ The compiler locates this directory in the following order:
 | `std:time` | Epoch milliseconds, sleep, UTC calendar parts, ISO 8601 |
 | `std:json` | Typed JSON parsing/stringification and validation |
 | `std:test` | Minimal in-program test helper |
+| `std:datetime` | Time zones (bundled rules), ISO 8601, durations, date arithmetic |
 | `std:cli` | Type-safe CLI builder: options, subcommands, help, shell completions |
 | `std:log` | Structured logging: levels, text/JSON lines to stderr |
 | `std:trace` | Span timing with W3C / OpenTelemetry trace & span ids |
@@ -110,6 +111,12 @@ Minimal test helper usable from any program:
 - `assertTrue` / `assertThrows`
 - `finish(): int` — prints a summary and returns the failure count
 
+### `std:datetime` — Time Zones, ISO 8601, Durations
+
+- Calendar: `isLeapYear`, `daysInMonth`, `weekdayOf`, `dayOfYear`, `addDays`, `addMonths` (day clamped), `daysBetween`, `daysFromCivil`
+- Zones: `zone(name)` / `zoneNames()` — bundled IANA names with fixed offsets or rule-based DST (US, EU, and southern-hemisphere AU/NZ rules); `offsetAt(zone, ms)`, `toLocal(zone, ms)`, `fromLocal(zone, ...)` (overlap → first occurrence, gap → standard-time reading)
+- ISO 8601 / RFC 3339: `formatIso(ms, zone)`, `parseIso(text)` (offsets `Z` / `±HH:MM` / `±HHMM`, fractional seconds)
+- Durations: `parseDurationMs(text)` / `formatDurationMs(ms)` (fixed-length ISO 8601 units; years/calendar months rejected)
 ### `std:cli` — Command-Line Interface Builder
 
 - `new Cli(prog, description)`, `.option(spec)`, `.command(name, description)` declare the interface once; specs come from `flagOption(...)` / `valueOption(...)` / `optionSpec(...)`
