@@ -95,7 +95,10 @@ export class MirProgram {
   // Phase 9: declared value types by name, with their resolved
   // fields (the checker's table).
   valueTypes: Map<string, TyField[]> = new Map<string, TyField[]>();
-
+  // Enum name -> MIR representation type (backing type for valued enums,
+  // full ADT type otherwise).
+  enumTypes: Map<string, Ty> = new Map<string, Ty>();
+  
   constructor(span: Span) {
     this.span = span;
   }
