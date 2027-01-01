@@ -577,6 +577,21 @@ void *eris_cstr_to_string(const char *p) {
     return eris_str_new((const uint8_t *)p, (int64_t)strlen(p));
 }
 
+void *eris_str_case(const uint8_t *s, int64_t len, uint8_t upper) {
+    if (!s || len <= 0) return eris_str_new(NULL, 0);
+    void *obj = rt_alloc_str(len);
+    wr_i64(obj, STR_LEN, len);
+    uint8_t *dst = (uint8_t *)obj + STR_BYTES;
+    for (int64_t i = 0; i < len; i++) {
+        uint8_t c = s[i];
+        if (upper) { if (c >= 'a' && c <= 'z') c = (uint8_t)(c - 'a' + 'A'); }
+        else { if (c >= 'A' && c <= 'Z') c = (uint8_t)(c - 'A' + 'a'); }
+        dst[i] = c;
+    }
+    dst[len] = 0;
+    return obj;
+}
+
 void *eris_str_concat(const uint8_t *a, int64_t alen, const uint8_t *b, int64_t blen) {
     if (alen < 0) alen = 0;
     if (blen < 0) blen = 0;
@@ -1298,6 +1313,16 @@ void *eris_error_new_at(const uint8_t *msg, int64_t len, const uint8_t *stk, int
     wr_ptr(obj, ERR_STACK, eris_str_new(stk, slen));
     return obj;
 }
+
+/* Frame chain: the wasm runtime keeps no call-frame chain (see the
+ * eris_error_new_stack fallback below), so the frame instrumentation
+ * codegen emits for every function is accepted and discarded here,
+ * matching the eris_exc_push/pop stubs. */
+void eris_frame_push(const char *name, int64_t nlen, const char *file, int64_t flen) {
+    (void)name; (void)nlen; (void)file; (void)flen;
+}
+void eris_frame_pop(void) {}
+void eris_frame_set_line(int32_t line) { (void)line; }
 
 /* Wasm fallback: no frame chain yet, keep the single construction frame. */
 void *eris_error_new_stack(const uint8_t *msg, int64_t len,
