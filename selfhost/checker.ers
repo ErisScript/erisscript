@@ -643,6 +643,9 @@ export class FnSig {
   params: ParamInfo[] = [];
   ret: Ty;
   typeParams: string[] = [];
+  // Parallel to `typeParams`: the resolved `extends` bound of
+  // each type parameter (issue #6), or null when unbounded.
+  typeParamBounds: (Ty?)[] = [];
   isAsync: bool = false;
   constructor(ret: Ty) {
     this.ret = ret;
@@ -728,8 +731,17 @@ export class IfaceField {
 
 export class InterfaceInfo {
   typeParams: string[] = [];
+  // Parallel to `typeParams`: resolved `extends` bounds (#6).
+  typeParamBounds: (Ty?)[] = [];
   fields: IfaceField[] = [];
   methods: Map<string, FnSig> = new Map<string, FnSig>();
+  // Methods with a default implementation (issue #6): method
+  // name -> the default body as a Function AST. Inherited
+  // defaults are merged in by buildInterface (a nearer
+  // declaration wins). Presence in this map is what conformance
+  // and class building consult; the signatures live in
+  // `methods` as usual.
+  defaults: Map<string, Function> = new Map<string, Function>();
 }
 
 // A class method entry: (declaring class, the declaring class's
@@ -747,6 +759,8 @@ export class MethodEntry {
 
 export class ClassInfo {
   typeParams: string[] = [];
+  // Parallel to `typeParams`: resolved `extends` bounds (#6).
+  typeParamBounds: (Ty?)[] = [];
   fields: ClassFieldInfo[] = [];
   methods: Map<string, MethodEntry> = new Map<string, MethodEntry>();
   statics: Map<string, FnSig> = new Map<string, FnSig>();
@@ -762,6 +776,8 @@ export class ClassInfo {
 
 export class AliasInfo {
   typeParams: string[] = [];
+  // Parallel to `typeParams`: resolved `extends` bounds (#6).
+  typeParamBounds: (Ty?)[] = [];
   target: TypeExpr;
   constructor(target: TypeExpr) {
     this.target = target;
@@ -1710,6 +1726,7 @@ export function substSig(sig: FnSig, map: Map<string, Ty>): FnSig {
     ));
   }
   out.typeParams = sig.typeParams.slice();
+  out.typeParamBounds = sig.typeParamBounds.map((b) => b !== null ? substType(b, map) : null);
   out.isAsync = sig.isAsync;
   return out;
 }
@@ -1758,6 +1775,10 @@ export class Checker {
   aliases: Map<string, AliasInfo> = new Map<string, AliasInfo>();
   building: Set<string> = new Set<string>();
   typeVarScopes: Set<string>[] = [];
+  // Parallel to `typeVarScopes`: the `extends` bound of each
+  // in-scope type parameter (issue #6), for the scopes pushed
+  // through pushTypeVarsBound.
+  typeVarBoundScopes: Map<string, Ty>[] = [];
   substStack: Map<string, Ty>[] = [];
   aliasExpanding: Set<string> = new Set<string>();
   thisStack: Ty[] = [];
@@ -2108,6 +2129,7 @@ export class Checker {
         );
         return tySimple(TY.Never);
       }
+      this.checkTypeArgBounds(name, alias.typeParams, alias.typeParamBounds, resolvedArgs, span);
       if (this.aliasExpanding.has(name)) {
         this.error(span, `circular type alias \`${name}\``);
         return tySimple(TY.Never);
@@ -2142,6 +2164,8 @@ export class Checker {
     // A declared class or interface.
     if (this.classDecls.has(name) || this.interfaceDecls.has(name)) {
       let expected = 0;
+      let bounds: (Ty?)[] = [];
+      let paramNames: string[] = [];
       if (this.building.has(name)) {
         const classDecl = this.classDecls.get(name);
         const ifaceDecl = this.interfaceDecls.get(name);
@@ -2154,10 +2178,14 @@ export class Checker {
         const ci = this.classInfo(name);
         if (ci !== null) {
           expected = ci.typeParams.length;
+          bounds = ci.typeParamBounds;
+          paramNames = ci.typeParams;
         } else {
           const ii = this.interfaceInfo(name);
           if (ii !== null) {
             expected = ii.typeParams.length;
+            bounds = ii.typeParamBounds;
+            paramNames = ii.typeParams;
           }
         }
       }
@@ -2167,6 +2195,12 @@ export class Checker {
       const resolved: Ty[] = [];
       for (const arg of args) {
         resolved.push(this.resolveType(arg));
+      }
+      // Bounds are skipped while the declaration itself is
+      // being built (its own parameters are still in scope
+      // there); every later instantiation is checked (#6).
+      if (!this.building.has(name)) {
+        this.checkTypeArgBounds(name, paramNames, bounds, resolved, span);
       }
       return tyNamed(name, resolved);
     }
@@ -2184,10 +2218,62 @@ export class Checker {
       scope.add(n);
     }
     this.typeVarScopes.push(scope);
+    this.typeVarBoundScopes.push(new Map<string, Ty>());
+  }
+
+  // pushTypeVars plus the resolved `extends` bound of each
+  // parameter (issue #6); `bounds` is parallel to `names`.
+  pushTypeVarsBound(names: string[], bounds: (Ty?)[]): void {
+    this.pushTypeVars(names);
+    const top = this.typeVarBoundScopes[this.typeVarBoundScopes.length - 1];
+    for (let i = 0; i < names.length && i < bounds.length; i++) {
+      const bound = bounds[i];
+      if (bound !== null) {
+        top.set(names[i], bound);
+      }
+    }
   }
 
   popTypeVars(): void {
     this.typeVarScopes.pop();
+    this.typeVarBoundScopes.pop();
+  }
+
+  // Push a declaration's type parameters, resolve their
+  // `extends` bounds (issue #6) while they are in scope, and
+  // record the bounds for member-access and constraint
+  // lookups. Returns the resolved bounds (parallel to
+  // `params`); the caller pops with popTypeVars as usual.
+  pushTypeVarsResolved(params: Ident[], bounds: (TypeExpr?)[]): (Ty?)[] {
+    const names: string[] = [];
+    for (const tp of params) {
+      names.push(tp.name);
+    }
+    this.pushTypeVars(names);
+    const resolved = this.resolveTypeParamBounds(params, bounds);
+    const top = this.typeVarBoundScopes[this.typeVarBoundScopes.length - 1];
+    for (let i = 0; i < names.length; i++) {
+      const bound = resolved[i];
+      if (bound !== null) {
+        top.set(names[i], bound);
+      }
+    }
+    return resolved;
+  }
+
+  // The `extends` bound declared for an in-scope type parameter
+  // (issue #6), or null when it is unbounded / not in scope.
+  typeVarBound(name: string): Ty? {
+    for (let i = this.typeVarBoundScopes.length - 1; i >= 0; i--) {
+      const bound = this.typeVarBoundScopes[i].get(name);
+      if (bound !== null) {
+        return bound;
+      }
+      if (this.typeVarScopes[i].has(name)) {
+        return null; // shadowed by an unbounded parameter
+      }
+    }
+    return null;
   }
 
   isTypeVar(name: string): bool {
@@ -2199,10 +2285,90 @@ export class Checker {
     return false;
   }
 
+  // Resolve the AST `extends` bounds of a declaration's type
+  // parameters (issue #6). The caller must already have the
+  // parameters in scope (pushTypeVars) so a bound may reference
+  // them, including the F-bounded form `T extends
+  // Comparable<T>`. A bound must name an interface; anything
+  // else is reported at the declaration and treated as no bound.
+  resolveTypeParamBounds(params: Ident[], bounds: (TypeExpr?)[]): (Ty?)[] {
+    const out: (Ty?)[] = [];
+    for (let i = 0; i < params.length; i++) {
+      const boundExpr = i < bounds.length ? bounds[i] : null;
+      if (boundExpr === null) {
+        out.push(null);
+        continue;
+      }
+      const resolved = this.resolveType(boundExpr);
+      if (resolved.kind === TY.Named && this.interfaceDecls.has(resolved.name)) {
+        out.push(resolved);
+      } else {
+        if (resolved.kind !== TY.Never) {
+          this.error(
+            boundExpr.span,
+            `the constraint of type parameter \`${params[i].name}\` must be an interface, found \`${typeToString(resolved)}\``,
+          );
+        }
+        out.push(null);
+      }
+    }
+    return out;
+  }
+
+  // Does the type argument `arg` satisfy the (already
+  // substituted) bound `bound`? A type parameter satisfies a
+  // bound only through its own declared bound; any other type
+  // must be assignable to the bound interface (structural
+  // conformance, via isAssignable/conforms).
+  satisfiesBound(arg: Ty, bound: Ty): bool {
+    if (arg.kind === TY.Never) {
+      return true;
+    }
+    if (arg.kind === TY.TypeVar) {
+      const own = this.typeVarBound(arg.name);
+      if (own === null) {
+        return false;
+      }
+      return typeEquals(own, bound) || this.isAssignable(own, bound);
+    }
+    return this.isAssignable(arg, bound);
+  }
+
+  // Verify resolved type arguments against the declared
+  // `extends` bounds of the corresponding type parameters
+  // (issue #6); each violation is a static error at the use
+  // site. `owner` is the display name of the generic
+  // declaration (function, class, interface or alias).
+  checkTypeArgBounds(
+    owner: string,
+    typeParams: string[],
+    bounds: (Ty?)[],
+    args: Ty[],
+    span: Span,
+  ): void {
+    if (bounds.length === 0) {
+      return;
+    }
+    for (let i = 0; i < typeParams.length && i < args.length; i++) {
+      const bound = i < bounds.length ? bounds[i] : null;
+      if (bound === null) {
+        continue;
+      }
+      const substBound = substType(bound, typeArgMap(typeParams, args));
+      if (!this.satisfiesBound(args[i], substBound)) {
+        this.error(
+          span,
+          `type argument \`${typeToString(args[i])}\` does not satisfy the constraint \`${typeParams[i]} extends ${typeToString(substBound)}\` of \`${owner}\``,
+        );
+      }
+    }
+  }
+
   // ----------------------------------------------------------------
   // Declarations, substitution, conformance
 
   registerDeclarations(statements: Stmt[]): void {
+    const newAliases: TypeAlias[] = [];
     for (const stmt of statements) {
       if (stmt.kind === SK.ClassDeclaration) {
         const decl = stmt.classDecl;
@@ -2245,6 +2411,7 @@ export class Checker {
           info.typeParams.push(tp.name);
         }
         this.aliases.set(name, info);
+        newAliases.push(alias);
       } else if (stmt.kind === SK.EnumDeclaration) {
         const decl = stmt.enumDecl;
         if (decl === null) {
@@ -2258,6 +2425,24 @@ export class Checker {
         }
         this.enumDecls.set(name, decl);
       }
+    }
+    // Second pass (issue #6): with every declaration of this
+    // list registered, resolve the new aliases' `extends`
+    // bounds (a bound may name an interface declared later in
+    // the same list).
+    for (const alias of newAliases) {
+      const infoOrNull = this.aliases.get(alias.name.name);
+      if (infoOrNull === null || alias.typeParams.length === 0) {
+        continue;
+      }
+      const info: AliasInfo = infoOrNull;
+      const names: string[] = [];
+      for (const tp of alias.typeParams) {
+        names.push(tp.name);
+      }
+      this.pushTypeVars(names);
+      info.typeParamBounds = this.resolveTypeParamBounds(alias.typeParams, alias.typeParamBounds);
+      this.popTypeVars();
     }
   }
 
@@ -2691,7 +2876,7 @@ export class Checker {
     for (const tp of decl.typeParams) {
       typeParams.push(tp.name);
     }
-    this.pushTypeVars(typeParams);
+    const typeParamBounds = this.pushTypeVarsResolved(decl.typeParams, decl.typeParamBounds);
     const fields: ClassFieldInfo[] = [];
     const methods = new Map<string, MethodEntry>();
     const statics = new Map<string, FnSig>();
@@ -2808,11 +2993,42 @@ export class Checker {
     for (const ty of decl.implements) {
       implementsList.push(this.resolveType(ty));
     }
+    // Interface default implementations (issue #6): a method
+    // the class (and its ancestors, whose entries are already
+    // merged above) does not provide is inherited from the
+    // interface's default, recorded as declared by this class
+    // so calls resolve to the synthesized method the lowerer
+    // emits for it.
+    const selfArgs: Ty[] = [];
+    for (const tp of typeParams) {
+      selfArgs.push(tyTypeVar(tp));
+    }
+    for (const impl of implementsList) {
+      if (impl.kind !== TY.Named) {
+        continue;
+      }
+      const ii = this.interfaceInfo(impl.name);
+      if (ii === null) {
+        continue;
+      }
+      const map = typeArgMap(ii.typeParams, impl.args);
+      for (const defaultPair of ii.defaults) {
+        const methodName = defaultPair[0];
+        if (methods.has(methodName)) {
+          continue;
+        }
+        const sig = ii.methods.get(methodName);
+        if (sig !== null) {
+          methods.set(methodName, new MethodEntry(ownName, selfArgs, substSig(sig, map)));
+        }
+      }
+    }
     this.popTypeVars();
 
     const emptyCtor = new FnSig(tySimple(TY.Void));
     const info = new ClassInfo(ctor !== null ? ctor : (parentCtor !== null ? parentCtor : emptyCtor));
     info.typeParams = typeParams;
+    info.typeParamBounds = typeParamBounds;
     info.fields = fields;
     info.methods = methods;
     info.statics = statics;
@@ -2828,7 +3044,7 @@ export class Checker {
     for (const tp of decl.typeParams) {
       info.typeParams.push(tp.name);
     }
-    this.pushTypeVars(info.typeParams);
+    info.typeParamBounds = this.pushTypeVarsResolved(decl.typeParams, decl.typeParamBounds);
     for (const extendsExpr of decl.extendsTy) {
       const resolved = this.resolveType(extendsExpr);
       if (resolved.kind === TY.Named) {
@@ -2842,6 +3058,11 @@ export class Checker {
           }
           for (const methodPair of parent.methods) {
             info.methods.set(methodPair[0], substSig(methodPair[1], map));
+          }
+          for (const defaultPair of parent.defaults) {
+            if (!info.defaults.has(defaultPair[0])) {
+              info.defaults.set(defaultPair[0], defaultPair[1]);
+            }
           }
         } else {
           this.error(extendsExpr.span, `\`${parentName}\` is not a declared interface`);
@@ -2883,6 +3104,14 @@ export class Checker {
         const methodName = member.name;
         if (methodName !== null) {
           info.methods.set(methodName.name, sig);
+          // Default implementation (issue #6): the body is
+          // kept as a Function AST; it is type-checked once
+          // against the interface (see the InterfaceDeclaration
+          // statement pass) and lowered per implementing class.
+          const defaultFn = member.defaultFn;
+          if (defaultFn !== null) {
+            info.defaults.set(methodName.name, defaultFn);
+          }
         }
       }
     }
@@ -3031,6 +3260,11 @@ export class Checker {
             }
             const ret = memberTy.inner ?? tySimple(TY.Never);
             methodOk = paramsMatch && this.isAssignable(ret, wanted.ret);
+          }
+          // A method the interface itself implements by
+          // default (issue #6) needs no member on the source.
+          if (!methodOk && info.defaults.has(methodName)) {
+            methodOk = true;
           }
           if (!methodOk) {
             ok = false;
@@ -3206,6 +3440,15 @@ export class Checker {
       // C `int32` parameter — never the other way around.
       const info = this.enumInfo(source.name);
       return info !== null && !info.isAdt && typeEquals(info.backing, target);
+    }
+    if (source.kind === TY.TypeVar) {
+      // A constrained type parameter (issue #6) is assignable
+      // wherever its bound is.
+      const bound = this.typeVarBound(source.name);
+      if (bound !== null) {
+        return this.isAssignable(bound, target);
+      }
+      return false;
     }
     if (target.kind === TY.Union) {
       for (const member of target.items) {
@@ -4991,8 +5234,12 @@ export class Checker {
     for (const tp of func.typeParams) {
       typeParams.push(tp.name);
     }
+    // Issue #6: call sites see this signature, so it must
+    // carry the resolved `extends` bounds for the
+    // constraint check at instantiation.
+    let typeParamBounds: (Ty?)[] = [];
     if (typeParams.length > 0) {
-      this.pushTypeVars(typeParams);
+      typeParamBounds = this.pushTypeVarsResolved(func.typeParams, func.typeParamBounds);
     }
     const sig = new FnSig(tySimple(TY.Void));
     for (const param of func.params) {
@@ -5029,6 +5276,7 @@ export class Checker {
     }
     this.quiet -= 1;
     sig.typeParams = typeParams;
+    sig.typeParamBounds = typeParamBounds;
     sig.isAsync = func.isAsync;
     return sig;
   }
@@ -5279,7 +5527,7 @@ export class Checker {
         if (decl === null) {
           break;
         }
-        this.interfaceInfo(decl.name.name);
+        const ifaceInfo = this.interfaceInfo(decl.name.name);
         const seen = new Set<string>();
         for (const member of decl.members) {
           const memberIdent = member.name;
@@ -5295,6 +5543,36 @@ export class Checker {
             seen.add(memberName);
           }
         }
+        // Default implementations (issue #6): type-check each
+        // default body once, against the interface itself
+        // (`this` has the interface type). The lowerer reuses
+        // the recorded expression types when it emits the
+        // body per implementing class.
+        if (ifaceInfo !== null) {
+          const tpNames: string[] = [];
+          for (const tp of decl.typeParams) {
+            tpNames.push(tp.name);
+          }
+          if (tpNames.length > 0) {
+            this.pushTypeVarsBound(tpNames, ifaceInfo.typeParamBounds);
+          }
+          const thisArgs: Ty[] = [];
+          for (const tp of tpNames) {
+            thisArgs.push(tyTypeVar(tp));
+          }
+          const thisTy = tyNamed(decl.name.name, thisArgs);
+          for (const member of decl.members) {
+            const defaultFn = member.defaultFn;
+            if (member.kind === 1 && defaultFn !== null) {
+              this.pendingThis = thisTy;
+              this.checkFunction(defaultFn, null, false);
+              this.pendingThis = null;
+            }
+          }
+          if (tpNames.length > 0) {
+            this.popTypeVars();
+          }
+        }
         break;
       }
       case SK.TypeAliasDeclaration: {
@@ -5307,7 +5585,11 @@ export class Checker {
           typeParams.push(tp.name);
         }
         if (typeParams.length > 0) {
-          this.pushTypeVars(typeParams);
+          const aliasInfo = this.aliases.get(alias.name.name);
+          this.pushTypeVarsBound(
+            typeParams,
+            aliasInfo !== null ? aliasInfo.typeParamBounds : [],
+          );
         }
         this.resolveType(alias.target);
         if (typeParams.length > 0) {
@@ -6157,7 +6439,7 @@ export class Checker {
     }
     const thisTy = tyNamed(className, thisArgs);
     if (typeParams.length > 0) {
-      this.pushTypeVars(typeParams);
+      this.pushTypeVarsBound(typeParams, info.typeParamBounds);
     }
     let ctorFunction: Function? = null;
     for (const member of classDecl.members) {
@@ -6603,8 +6885,9 @@ export class Checker {
     for (const tp of func.typeParams) {
       typeParams.push(tp.name);
     }
+    let typeParamBounds: (Ty?)[] = [];
     if (typeParams.length > 0) {
-      this.pushTypeVars(typeParams);
+      typeParamBounds = this.pushTypeVarsResolved(func.typeParams, func.typeParamBounds);
     }
     const funcRet = func.returnType;
     const annotatedRet = funcRet !== null ? this.resolveType(funcRet) : null;
@@ -6622,6 +6905,7 @@ export class Checker {
     const provisional = new FnSig(expectedRet !== null ? expectedRet : tySimple(TY.Void));
     provisional.params = sig.params;
     provisional.typeParams = typeParams;
+    provisional.typeParamBounds = typeParamBounds;
     provisional.isAsync = func.isAsync;
     if (isDeclaration) {
       if (ctxFuncName !== null) {
@@ -6688,6 +6972,7 @@ export class Checker {
     const finalSig = new FnSig(finalRet);
     finalSig.params = sig.params;
     finalSig.typeParams = typeParams;
+    finalSig.typeParamBounds = typeParamBounds;
     finalSig.isAsync = func.isAsync;
     if (isDeclaration && ctxFuncName !== null) {
       this.updateFunctionSymbol(ctxFuncName.name, finalSig);
@@ -8545,6 +8830,23 @@ export class Checker {
       return this.unknownMember(ty, name, span);
     }
     if (ty.kind === TY.TypeVar) {
+      // A constrained type parameter (issue #6) exposes the
+      // members of its bound: `x.compareTo(...)` inside
+      // `f<T extends Comparable<T>>` resolves through the
+      // bound interface, with the bound's own type arguments
+      // (which mention T itself) left in terms of T.
+      const bound = this.typeVarBound(ty.name);
+      if (bound !== null) {
+        const viaBound = this.tryMemberType(bound, name);
+        if (viaBound !== null) {
+          return viaBound;
+        }
+        this.error(
+          span,
+          `type \`${typeToString(bound)}\`, the constraint of \`${ty.name}\`, has no member \`${name}\``,
+        );
+        return tySimple(TY.Never);
+      }
       this.error(
         span,
         `cannot access member \`${ty.name}\` of the generic type parameter \`${ty.name}\`; constrain it or use a concrete type`,
@@ -9347,6 +9649,7 @@ export class Checker {
         if (sig.typeParams.length > 0) {
           return this.checkGenericCall(
             sig,
+            ident.name,
             symbol !== null ? symbol.declSpan : 0,
             symbol !== null ? symbol.hasDeclSpan : false,
             typeArgs, args, span,
@@ -9542,6 +9845,7 @@ export class Checker {
 
   checkGenericCall(
     sig: FnSig,
+    fnName: string,
     declSpan: int,
     hasDeclSpan: bool,
     typeArgs: TypeExpr[],
@@ -9614,6 +9918,11 @@ export class Checker {
     for (const param of sig.typeParams) {
       ordered.push(subst.get(param) ?? tySimple(TY.Never));
     }
+    // Constraint check at instantiation (issue #6): the
+    // inferred or explicit type arguments must satisfy the
+    // declared `extends` bounds before the call is specialized
+    // (the monomorphization pipeline consumes this signature).
+    this.checkTypeArgBounds(fnName, sig.typeParams, sig.typeParamBounds, ordered, span);
     const concrete = substSig(sig, typeArgMap(sig.typeParams, ordered));
     let restIndex = -1;
     for (let i = 0; i < concrete.params.length; i++) {
@@ -10193,6 +10502,7 @@ export class Checker {
           for (const param of info.typeParams) {
             ordered.push(subst.get(param) ?? tySimple(TY.Never));
           }
+          this.checkTypeArgBounds(name, info.typeParams, info.typeParamBounds, ordered, span);
           const concrete = substSig(info.ctor, typeArgMap(info.typeParams, ordered));
           for (let index = 0; index < args.length; index++) {
             const argument = args[index];
@@ -10215,6 +10525,7 @@ export class Checker {
         for (const param of info.typeParams) {
           ordered.push(subst.get(param) ?? tySimple(TY.Never));
         }
+        this.checkTypeArgBounds(name, info.typeParams, info.typeParamBounds, ordered, span);
         const ty = tyNamed(name, ordered);
         this.setExprType(callee.span, ty);
         this.validateArguments(ctor, args, span);
@@ -10291,6 +10602,7 @@ function cloneSigWithRet(sig: FnSig, ret: Ty): FnSig {
   const copy = new FnSig(ret);
   copy.params = sig.params;
   copy.typeParams = sig.typeParams;
+  copy.typeParamBounds = sig.typeParamBounds;
   copy.isAsync = sig.isAsync;
   return copy;
 }

@@ -1,0 +1,5 @@
+class NotAnInterface {
+}
+function f<T extends NotAnInterface>(x: T): T {
+  return x;
+}

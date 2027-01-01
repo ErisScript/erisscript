@@ -1489,6 +1489,11 @@ class Lowerer {
   bodyBySpan: Map<int, int> = new Map<int, int>();
   fnBySpan: Map<int, Function> = new Map<int, Function>();
   classAst: Map<string, ClassDecl> = new Map<string, ClassDecl>();
+  // Issue #6: for each synthesized interface-default method
+  // (by fnDecl index), the parameter/return types resolved in
+  // the implementing class's context, applied by the body
+  // driver through FnBodySpec's signature overrides.
+  defaultSigOverrides: Map<int, [Ty[], Ty]> = new Map<int, [Ty[], Ty]>();
   globals: MirGlobal[] = [];
   programFns: Map<string, int> = new Map<string, int>();
   mainPlaceholder: int = 0;
@@ -1821,6 +1826,153 @@ class Lowerer {
             this.programFns.set(fname.name, idx);
           }
         }
+      }
+    }
+    // Interface default implementations (issue #6): materialize
+    // each defaulted method an implementing class does not
+    // provide itself as a real method of that class.
+    this.synthesizeInterfaceDefaults();
+  }
+
+  // For every class, walk its own and inherited `implements`
+  // (and the interfaces' `extends` chains); for each
+  // defaulted interface method the class hierarchy does not
+  // provide, register the interface's default body as a
+  // method of the class, with its signature resolved in the
+  // class's context recorded as a body-build override.
+  synthesizeInterfaceDefaults(): void {
+    for (let ci = 0; ci < this.classes.length; ci++) {
+      const mc = this.classes[ci];
+      if (mc.isValue) {
+        continue;
+      }
+      const ast = this.classAst.get(mc.name);
+      if (ast === null) {
+        continue;
+      }
+      // Method names provided by the class or any ancestor.
+      const provided = new Set<string>();
+      {
+        let cur: ClassDecl? = ast;
+        const seen = new Set<string>();
+        while (cur !== null && !seen.has(cur.name.name)) {
+          seen.add(cur.name.name);
+          for (const m of cur.members) {
+            if (m.kind === 1) {
+              const mn = m.name;
+              if (mn !== null) {
+                provided.add(mn.name);
+              }
+            }
+          }
+          cur = this.superclassAst(cur);
+        }
+      }
+      const synthesized = new Set<string>();
+      // Walk the extends chain carrying the substitution that
+      // maps each ancestor's type parameters to types in this
+      // class's context.
+      let subst = new Map<string, Ty>();
+      for (const tp of ast.typeParams) {
+        subst.set(tp.name, tyTypeVar(tp.name));
+      }
+      let cur2: ClassDecl? = ast;
+      const seen2 = new Set<string>();
+      while (cur2 !== null && !seen2.has(cur2.name.name)) {
+        seen2.add(cur2.name.name);
+        for (const impl of cur2.implements) {
+          const implTy = this.resolveTypeSubst(impl, subst);
+          if (implTy.kind === TY.Named) {
+            this.addDefaultsFromInterface(mc, implTy, provided, synthesized, 0);
+          }
+        }
+        const ext = cur2.extendsTy;
+        const sup = this.superclassAst(cur2);
+        if (ext === null || sup === null) {
+          break;
+        }
+        const nextSubst = new Map<string, Ty>();
+        for (let i = 0; i < sup.typeParams.length; i++) {
+          const argTy = i < ext.args.length
+            ? this.resolveTypeSubst(ext.args[i], subst)
+            : tyTypeVar(sup.typeParams[i].name);
+          nextSubst.set(sup.typeParams[i].name, argTy);
+        }
+        subst = nextSubst;
+        cur2 = sup;
+      }
+    }
+  }
+
+  superclassAst(decl: ClassDecl): ClassDecl? {
+    const ext = decl.extendsTy;
+    if (ext === null || ext.kind !== 0 || ext.name.length === 0) {
+      return null;
+    }
+    return this.classAst.get(ext.name);
+  }
+
+  // `ifaceTy` is the interface instantiated with argument
+  // types already expressed in the implementing class's
+  // context.
+  addDefaultsFromInterface(
+    mc: MirClass,
+    ifaceTy: Ty,
+    provided: Set<string>,
+    synthesized: Set<string>,
+    depth: int,
+  ): void {
+    if (depth > 32) {
+      return;
+    }
+    const idxRaw = this.interfaceByName.get(ifaceTy.name);
+    if (idxRaw === null) {
+      return;
+    }
+    const decl = this.interfaces[idxRaw];
+    const paramNames: string[] = [];
+    for (const tp of decl.typeParams) {
+      paramNames.push(tp.name);
+    }
+    const subst = this.zipSubst(paramNames, ifaceTy.args);
+    for (const member of decl.members) {
+      if (member.kind !== 1) {
+        continue;
+      }
+      const defaultFn = member.defaultFn;
+      const mnameIdent = member.name;
+      if (defaultFn === null || mnameIdent === null) {
+        continue;
+      }
+      const mname = mnameIdent.name;
+      if (provided.has(mname) || synthesized.has(mname)) {
+        continue;
+      }
+      synthesized.add(mname);
+      const declIdx = this.registerFn(defaultFn, mc.name, false);
+      mc.members.push(mirMemberMethod(declIdx, false, member.span));
+      const paramTys: Ty[] = [];
+      for (const p of defaultFn.params) {
+        const pty = p.ty;
+        let resolved = pty !== null
+          ? this.resolveTypeSubst(pty, subst)
+          : tySimple(TY.Never);
+        if (p.optional) {
+          resolved = typeNullable(resolved);
+        }
+        paramTys.push(resolved);
+      }
+      const rt = defaultFn.returnType;
+      const retTy = rt !== null
+        ? this.resolveTypeSubst(rt, subst)
+        : tySimple(TY.Void);
+      this.defaultSigOverrides.set(declIdx, [paramTys, retTy]);
+      this.transcribeStmts(defaultFn.body);
+    }
+    for (const parentExpr of decl.extendsTy) {
+      const parentTy = this.resolveTypeSubst(parentExpr, subst);
+      if (parentTy.kind === TY.Named) {
+        this.addDefaultsFromInterface(mc, parentTy, provided, synthesized, depth + 1);
       }
     }
   }
@@ -8630,6 +8782,16 @@ function lowerDriver(l: Lowerer, program: Program): void {
       spec.classCtxArgs = cls.typeParams.map((n) => tyTypeVar(n));
       spec.typeParams = tp;
       spec.fnScopes = [l.programFns];
+      // Issue #6: a synthesized interface-default method
+      // carries its signature resolved in this class's
+      // context (its AST types are written against the
+      // interface's own type parameters).
+      const sigOv = l.defaultSigOverrides.get(declIdx);
+      if (sigOv !== null) {
+        const sigOvNN: [Ty[], Ty] = sigOv;
+        spec.sigOverrideTys = sigOvNN[0];
+        spec.sigOverrideRet = sigOvNN[1];
+      }
       l.buildFnBody(bodyId, spec);
     } else {
       const tp: string[] = [];

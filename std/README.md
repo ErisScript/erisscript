@@ -42,6 +42,7 @@ The compiler locates this directory in the following order:
 | `std:net` | Cross-platform TCP and UDP sockets (POSIX + Win32) |
 | `std:http` | Lightweight HTTP/1.1 client and server built on `std:net`, plus an HTTPS client |
 | `std:sqlite` | Direct `c:sqlite3.h` SQLite database wrapper (`--link sqlite3`) |
+| `std:collections` | `Comparable<T>` interface and generic ordering helpers on bounded type parameters |
 
 ## Modules
 
@@ -223,6 +224,12 @@ Backed by POSIX sockets on Linux/macOS/Android and Winsock2 on Windows (`selfhos
 
 - `Database.open(path)` — wraps `c:sqlite3.h` directly via `prepare_v2`/`step`/`finalize`
 - `exec(sql)`, `query(sql): SqliteRow[]`, `close()`
+
+### `std:collections` — Comparable & Generic Ordering Helpers
+
+- `Comparable<T>` — `compareTo(other: T): int`, with the derived comparisons (`isLessThan`, `isGreaterThan`, `isLessOrEqual`, `isGreaterOrEqual`) supplied as interface default implementations
+- `sort<T extends Comparable<T>>(arr: T[]): T[]` — sorts in place by `compareTo` and returns the array
+- `min(a, b)` / `max(a, b)` / `clamp(v, lo, hi)` for any `T extends Comparable<T>`
 
 ## Core Globals
 

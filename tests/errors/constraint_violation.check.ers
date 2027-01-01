@@ -1,0 +1,9 @@
+interface Comparable<T> {
+  compareTo(other: T): int;
+}
+class Plain {
+}
+function pick<T extends Comparable<T>>(a: T, b: T): T {
+  return a.compareTo(b) >= 0 ? a : b;
+}
+const x = pick<Plain>(new Plain(), new Plain());
