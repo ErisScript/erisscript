@@ -4116,7 +4116,7 @@ class Codegen {
         const bufAlign = this.ll.buildAnd(bufBump, this.ll.constInt(i64t, -16, true), "jmpbuf.align");
         const buf = this.ll.buildIntToPtr(bufAlign, pt, "jmpbuf.ptr");
         this.callRuntime("eris_exc_push", null, [pt, pt], [buf, excSlot]);
-        const sj = platform() === "win32"
+        const sj = (!this.isWasmTarget && platform() === "win32")
           ? this.callRuntime("_setjmp", i32t, [pt, pt], [buf, this.ll.constNull(pt)])
           : this.callRuntime("setjmp", i32t, [pt], [buf]);
         const isNormal = this.ll.buildICmp(ICMP_EQ, sj, this.ll.constInt(i32t, 0, false), "try.ok");
