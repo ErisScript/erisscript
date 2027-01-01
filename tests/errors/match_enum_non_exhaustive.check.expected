@@ -1,0 +1,4 @@
+match_enum_non_exhaustive.check.ers:7:17: error [E3018]: non-exhaustive switch: missing Rect
+  return match (s) {
+                ^
+help: add the missing cases or a `default` case

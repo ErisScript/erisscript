@@ -43,9 +43,10 @@ import {
   Program, Stmt, Expr, Function, Param, Pattern, PatternElem, PatternProp,
   VariableDeclaration, VariableDeclarator, ClassDecl, ClassMember,
   InterfaceDecl, InterfaceMember, TypeAlias, EnumDecl, CatchClause, SwitchCase,
+  MatchPattern, MatchProp,
   ForInit, ForEachHead, ArrayElement, ObjectProperty, ObjectKey,
   CallArgument, TypeExpr, Ident, Literal,
-  EK, SK, TK, PK, PEK, PPK, LK, VK, FEK, UOP, BOP, LOP, AOP,
+  EK, SK, TK, PK, PEK, PPK, MPK, LK, VK, FEK, UOP, BOP, LOP, AOP,
 } from "./parser.ers";
 
 // ------------------------------------------------------------------
@@ -882,6 +883,32 @@ export function finiteCaseEquals(a: FiniteCase, b: FiniteCase): bool {
 }
 
 // ------------------------------------------------------------------
+
+// One name bound by a match pattern (checker-internal).
+class MatchBindingInfo {
+  name: string;
+  ty: Ty;
+  span: Span;
+  mutable: bool;
+  constructor(name: string, ty: Ty, span: Span, mutable: bool) {
+    this.name = name;
+    this.ty = ty;
+    this.span = span;
+    this.mutable = mutable;
+  }
+}
+
+// A discriminant ("tag") field shared by every member of a
+// union of object shapes, with the finite set of its values.
+class MatchTagInfo {
+  field: string;
+  cases: FiniteCase[];
+  constructor(field: string, cases: FiniteCase[]) {
+    this.field = field;
+    this.cases = cases;
+  }
+}
+
 // Free helpers (Rust free functions in the original).
 
 export function isComparableType(ty: Ty): bool {
@@ -1085,6 +1112,83 @@ export function stmtUsesThis(stmt: Stmt): bool {
   }
 }
 
+
+// Whether any value expression inside a match pattern uses
+// `this` (guard expressions live on the arm, not the pattern).
+function exprUsesThisMatchPattern(pattern: MatchPattern): bool {
+  const valueExpr = pattern.valueExpr;
+  if (valueExpr !== null && exprUsesThis(valueExpr)) {
+    return true;
+  }
+  for (const prop of pattern.props) {
+    if (exprUsesThisMatchPattern(prop.pattern)) {
+      return true;
+    }
+  }
+  for (let i = 0; i < pattern.elements.length; i++) {
+    const elem = pattern.elements[i];
+    if (elem !== null && exprUsesThisMatchPattern(elem)) {
+      return true;
+    }
+  }
+  for (const alt of pattern.alternatives) {
+    if (exprUsesThisMatchPattern(alt)) {
+      return true;
+    }
+  }
+  for (const arg of pattern.args) {
+    if (exprUsesThisMatchPattern(arg)) {
+      return true;
+    }
+  }
+  const sub = pattern.sub;
+  if (sub !== null && exprUsesThisMatchPattern(sub)) {
+    return true;
+  }
+  const rest = pattern.rest;
+  if (rest !== null && exprUsesThisMatchPattern(rest)) {
+    return true;
+  }
+  return false;
+}
+
+// Definite-assignment scan of the value expressions inside a
+// match pattern (evaluated as part of the arm's test, like a
+// guard).
+function scanAssignmentsMatchPattern(
+  pattern: MatchPattern,
+  required: Set<string>,
+  assigned: Set<string>,
+): void {
+  const valueExpr = pattern.valueExpr;
+  if (valueExpr !== null) {
+    scanAssignments(valueExpr, required, assigned);
+  }
+  for (const prop of pattern.props) {
+    scanAssignmentsMatchPattern(prop.pattern, required, assigned);
+  }
+  for (let i = 0; i < pattern.elements.length; i++) {
+    const elem = pattern.elements[i];
+    if (elem !== null) {
+      scanAssignmentsMatchPattern(elem, required, assigned);
+    }
+  }
+  for (const alt of pattern.alternatives) {
+    scanAssignmentsMatchPattern(alt, required, assigned);
+  }
+  for (const arg of pattern.args) {
+    scanAssignmentsMatchPattern(arg, required, assigned);
+  }
+  const sub = pattern.sub;
+  if (sub !== null) {
+    scanAssignmentsMatchPattern(sub, required, assigned);
+  }
+  const rest = pattern.rest;
+  if (rest !== null) {
+    scanAssignmentsMatchPattern(rest, required, assigned);
+  }
+}
+
 function exprUsesThis(expr: Expr): bool {
   switch (expr.kind) {
     case EK.This:
@@ -1136,6 +1240,26 @@ function exprUsesThis(expr: Expr): bool {
       return (c !== null && exprUsesThis(c))
         || (t !== null && exprUsesThis(t))
         || (a !== null && exprUsesThis(a));
+    }
+    case EK.Match: {
+      const d = expr.matchDisc;
+      if (d !== null && exprUsesThis(d)) {
+        return true;
+      }
+      for (const arm of expr.matchArms) {
+        if (exprUsesThisMatchPattern(arm.pattern)) {
+          return true;
+        }
+        const g = arm.guard;
+        if (g !== null && exprUsesThis(g)) {
+          return true;
+        }
+        const b = arm.bodyExpr;
+        if (b !== null && exprUsesThis(b)) {
+          return true;
+        }
+      }
+      return false;
     }
     case EK.Call: {
       const callee = expr.callee;
@@ -1367,6 +1491,22 @@ export function scanAssignments(expr: Expr, required: Set<string>, assigned: Set
       const cond = expr.condition;
       if (cond !== null) {
         scanAssignments(cond, required, assigned);
+      }
+      break;
+    }
+    case EK.Match: {
+      // Arms are conditional paths (like a conditional's branches):
+      // only the discriminant and guards are always evaluated.
+      const disc = expr.matchDisc;
+      if (disc !== null) {
+        scanAssignments(disc, required, assigned);
+      }
+      for (const arm of expr.matchArms) {
+        scanAssignmentsMatchPattern(arm.pattern, required, assigned);
+        const g = arm.guard;
+        if (g !== null) {
+          scanAssignments(g, required, assigned);
+        }
       }
       break;
     }
@@ -3472,6 +3612,1162 @@ export class Checker {
     if (missing.length > 0) {
       this.errorCoded(span, "E3018", [new DiagArg("missing", missing.join(", "))]);
     }
+  }
+
+  // ----------------------------------------------------------------
+  // ----------------------------------------------------------------
+  // `match` expressions (roadmap #01, TC39 shape): pattern
+  // checking, binding and exhaustiveness. Non-exhaustiveness is
+  // E3018, shared with `switch`. The enum-variant support is
+  // written against the enum registry of issue #9; every touch of
+  // that API goes through matchEnumInfoOf / matchEnumVariant /
+  // matchEnumShapeTy below.
+
+  // shapeFields plus value structs (whose fields ride on the Ty).
+  matchShapeFields(ty: Ty): TyField[]? {
+    if (ty.kind === TY.ValueStruct) {
+      return ty.fields;
+    }
+    return this.shapeFields(ty);
+  }
+
+  // The enum registry entry for a (possibly nullable) enum type.
+  matchEnumInfoOf(ty: Ty): EnumInfo? {
+    if (ty.kind === TY.Nullable) {
+      const inner = ty.inner;
+      return inner !== null ? this.matchEnumInfoOf(inner) : null;
+    }
+    if (ty.kind === TY.Enum) {
+      return this.enumInfo(ty.name);
+    }
+    return null;
+  }
+
+  // The variant of an enum named by a pattern path, if it exists.
+  matchEnumVariant(enumName: string, variantName: string): EnumVariantInfo? {
+    const info = this.enumInfo(enumName);
+    if (info === null) {
+      return null;
+    }
+    return info.variant(variantName);
+  }
+
+  // The heap-object shape type of one variant of an enum type
+  // (the enum type's `items` entry for the variant's ordinal).
+  matchEnumShapeTy(ty: Ty, ordinal: int): Ty? {
+    if (ty.kind === TY.Nullable) {
+      const inner = ty.inner;
+      return inner !== null ? this.matchEnumShapeTy(inner, ordinal) : null;
+    }
+    if (ty.kind === TY.Enum && ordinal >= 0 && ordinal < ty.items.length) {
+      return ty.items[ordinal];
+    }
+    return null;
+  }
+
+  checkMatchExpr(expr: Expr, expected: Ty?): Ty {
+    const disc = expr.matchDisc;
+    if (disc === null) {
+      return tySimple(TY.Never);
+    }
+    const discTy = this.checkExpr(disc);
+    const finiteSet = finiteCaseSet(discTy);
+    const tagInfo = this.matchTagInfo(discTy);
+    const enumInfo = this.matchEnumInfoOf(discTy);
+    let catchAll = false;
+    const covered: FiniteCase[] = [];
+    const tagCovered: FiniteCase[] = [];
+    const variantCovered: string[] = [];
+    let resultTy: Ty? = null;
+    let allArmsAssignable = expected !== null;
+    for (const arm of expr.matchArms) {
+      this.pushScope();
+      if (!arm.isDefault) {
+        const bindings = this.collectMatchBindings(arm.pattern, discTy);
+        for (const b of bindings) {
+          if (this.lookupCurrent(b.name) !== null) {
+            this.error(b.span, `duplicate binding \`${b.name}\` in match pattern`);
+          } else {
+            this.insertSymbol(b.name, b.ty, SK3.Variable, b.mutable, true);
+          }
+        }
+      }
+      const guard = arm.guard;
+      if (guard !== null) {
+        const guardTy = this.checkExpr(guard);
+        this.requireBool(guardTy, guard.span, "match guard");
+      }
+      let armTy: Ty;
+      const body = arm.bodyExpr;
+      if (body === null) {
+        armTy = tySimple(TY.Never);
+      } else if (expected !== null) {
+        armTy = this.checkExprExpected(body, expected);
+      } else {
+        armTy = this.checkExpr(body);
+      }
+      if (expected !== null && !this.isAssignable(armTy, expected)) {
+        allArmsAssignable = false;
+      }
+      resultTy = resultTy === null ? armTy : this.joinTypes(resultTy, armTy);
+      this.popScope();
+      if (arm.isDefault) {
+        catchAll = true;
+      } else if (guard === null) {
+        if (this.matchPatternCatchAll(arm.pattern, discTy)
+          || this.matchPatternIrrefutable(arm.pattern, discTy)) {
+          catchAll = true;
+        }
+        this.collectMatchCoverage(arm.pattern, covered);
+        if (tagInfo !== null) {
+          this.collectMatchTagCoverage(arm.pattern, discTy, tagInfo, tagCovered);
+        }
+        if (enumInfo !== null) {
+          this.collectMatchVariantCoverage(arm.pattern, enumInfo.name, variantCovered);
+        }
+      }
+    }
+    if (!catchAll) {
+      if (enumInfo !== null) {
+        const missing: string[] = [];
+        for (const v of enumInfo.variants) {
+          let present = false;
+          for (const name of variantCovered) {
+            if (name === v.name) {
+              present = true;
+            }
+          }
+          if (!present) {
+            missing.push(v.name);
+          }
+        }
+        if (discTy.kind === TY.Nullable) {
+          // Variant coverage says nothing about the null case: a
+          // nullable discriminant also needs a `null` arm (or a
+          // catch-all, handled above).
+          let nullCovered = false;
+          for (const c of covered) {
+            if (finiteCaseEquals(c, fcNull())) {
+              nullCovered = true;
+            }
+          }
+          if (!nullCovered) {
+            missing.push("null");
+          }
+        }
+        if (missing.length > 0) {
+          this.errorCoded(disc.span, "E3018", [new DiagArg("missing", missing.join(", "))]);
+        }
+      } else if (finiteSet !== null) {
+        const missing = this.missingFiniteCases(finiteSet, covered);
+        if (missing.length > 0) {
+          this.errorCoded(disc.span, "E3018", [new DiagArg("missing", missing.join(", "))]);
+        }
+      } else if (tagInfo !== null) {
+        const missing = this.missingFiniteCases(tagInfo.cases, tagCovered);
+        if (missing.length > 0) {
+          this.errorCoded(disc.span, "E3018", [new DiagArg("missing", missing.join(", "))]);
+        } else if (discTy.kind === TY.Nullable) {
+          let nullCovered = false;
+          for (const c of covered) {
+            if (finiteCaseEquals(c, fcNull())) {
+              nullCovered = true;
+            }
+          }
+          if (!nullCovered) {
+            this.errorCoded(disc.span, "E3018", [new DiagArg("missing", "null")]);
+          }
+        }
+      } else {
+        this.errorCoded(disc.span, "E3018", [new DiagArg("missing", "a `default` arm")]);
+      }
+    }
+    if (expected !== null && allArmsAssignable && resultTy !== null) {
+      return expected;
+    }
+    return resultTy !== null ? resultTy : tySimple(TY.Void);
+  }
+
+  missingFiniteCases(required: FiniteCase[], covered: FiniteCase[]): string[] {
+    const missing: string[] = [];
+    for (const req of required) {
+      let present = false;
+      for (const cov of covered) {
+        if (finiteCaseEquals(cov, req)) {
+          present = true;
+        }
+      }
+      if (!present) {
+        missing.push(req.describe());
+      }
+    }
+    return missing;
+  }
+
+  // Collect the bindings a pattern introduces against a value of
+  // type `ty`, checking literal compatibility and field existence
+  // on the way. Against a union, bindings are collected per member
+  // and merged with joined types.
+  collectMatchBindings(pattern: MatchPattern, ty: Ty): MatchBindingInfo[] {
+    switch (pattern.kind) {
+      case MPK.Literal: {
+        const lit = pattern.literal;
+        if (lit !== null && ty.kind !== TY.Never && ty.kind !== TY.Error) {
+          const litTy = this.literalType(lit);
+          if (!this.comparable(ty, litTy)) {
+            this.error(
+              pattern.span,
+              `pattern of type \`${typeToString(litTy)}\` can never match `
+                + `a value of type \`${typeToString(ty)}\``,
+            );
+          }
+        }
+        return [];
+      }
+      case MPK.Wildcard:
+        return [];
+      case MPK.Binding: {
+        const ident = pattern.ident;
+        if (ident === null) {
+          return [];
+        }
+        return [new MatchBindingInfo(ident.name, ty, ident.span, pattern.bindingMutable)];
+      }
+      case MPK.Name: {
+        this.classifyMatchName(pattern, ty);
+        return [];
+      }
+      case MPK.Variant:
+        return this.collectMatchVariantBindings(pattern, ty);
+      case MPK.And: {
+        // Sub-patterns test the same subject in order; a class or
+        // variant test narrows the subject type for the operands
+        // that follow it (and for their bindings).
+        const out: MatchBindingInfo[] = [];
+        let curTy = ty;
+        for (const sub of pattern.alternatives) {
+          for (const b of this.collectMatchBindings(sub, curTy)) {
+            out.push(b);
+          }
+          const narrowed = this.matchNarrowedTy(sub, curTy);
+          if (narrowed !== null) {
+            curTy = narrowed;
+          }
+        }
+        return out;
+      }
+      case MPK.Not: {
+        const sub = pattern.sub;
+        if (sub !== null) {
+          const inner = this.collectMatchBindings(sub, ty);
+          if (inner.length > 0) {
+            this.error(pattern.span, "bindings are not allowed inside a `not` pattern");
+          }
+        }
+        return [];
+      }
+      case MPK.Guard: {
+        // The parser folds arm-level guards into the arm; a Guard
+        // node never reaches the checker.
+        return [];
+      }
+      case MPK.Or: {
+        const lists: MatchBindingInfo[][] = [];
+        for (const alt of pattern.alternatives) {
+          lists.push(this.collectMatchBindings(alt, ty));
+        }
+        if (lists.length === 0) {
+          return [];
+        }
+        const first = lists[0];
+        for (let i = 1; i < lists.length; i++) {
+          const sub = lists[i];
+          let same = sub.length === first.length;
+          if (same) {
+            for (const s of sub) {
+              let found: MatchBindingInfo? = null;
+              for (const f of first) {
+                if (f.name === s.name) {
+                  found = f;
+                }
+              }
+              if (found === null) {
+                same = false;
+              } else if (!typeEquals(found.ty, s.ty)) {
+                this.error(
+                  pattern.span,
+                  `binding \`${s.name}\` has different types across the `
+                    + "alternatives of an or-pattern",
+                );
+              }
+            }
+          }
+          if (!same) {
+            this.error(
+              pattern.span,
+              "every alternative of an or-pattern must bind the same names",
+            );
+          }
+        }
+        return first;
+      }
+      case MPK.Object:
+        return this.collectMatchObjectBindings(pattern, ty);
+      case MPK.Array:
+        return this.collectMatchArrayBindings(pattern, ty);
+      default:
+        return [];
+    }
+  }
+
+  // Resolve a Name pattern's path and record the classification on
+  // the pattern for the lowering: a value in scope (equality test),
+  // an enum variant, or a class/interface name (instanceof test).
+  // A bare name never binds in this syntax — an identifier that
+  // resolves to none of these is an error pointing at `let`.
+  classifyMatchName(pattern: MatchPattern, ty: Ty): void {
+    const path = pattern.path;
+    if (path.length === 2) {
+      const info = this.enumInfo(path[0].name);
+      if (info !== null) {
+        const variant = info.variant(path[1].name);
+        if (variant !== null) {
+          if (info.isAdt) {
+            pattern.nameClass = 3;
+            pattern.variantOrdinal = variant.ordinal;
+          } else {
+            // A valued variant is a value: equality test.
+            pattern.nameClass = 1;
+            this.checkMatchValuePattern(pattern, ty);
+          }
+          return;
+        }
+      }
+    }
+    if (path.length === 1) {
+      const name = path[0].name;
+      if (this.lookup(name) !== null) {
+        pattern.nameClass = 1;
+        this.checkMatchValuePattern(pattern, ty);
+        return;
+      }
+      if (this.classInfo(name) !== null || this.interfaceInfo(name) !== null) {
+        pattern.nameClass = 2;
+        return;
+      }
+      this.error(
+        pattern.span,
+        `\`${name}\` does not name a value, class, or enum variant in a match pattern; `
+          + `to bind the matched value, write \`let ${name}\``,
+      );
+      return;
+    }
+    // A longer path can only be a value (a member expression).
+    pattern.nameClass = 1;
+    this.checkMatchValuePattern(pattern, ty);
+  }
+
+  // Type-check a value pattern's expression and verify it can
+  // ever equal a value of the matched type.
+  checkMatchValuePattern(pattern: MatchPattern, ty: Ty): void {
+    const valueExpr = pattern.valueExpr;
+    if (valueExpr === null || ty.kind === TY.Never || ty.kind === TY.Error) {
+      return;
+    }
+    const valueTy = this.checkExpr(valueExpr);
+    if (!this.comparable(ty, valueTy)) {
+      this.error(
+        pattern.span,
+        `pattern of type \`${typeToString(valueTy)}\` can never match `
+          + `a value of type \`${typeToString(ty)}\``,
+      );
+    }
+  }
+
+  // Bindings of an extractor-form variant pattern
+  // (`Enum.Variant(arg, ...)`): the args match the payload fields
+  // positionally, or a single object-pattern arg matches them by
+  // name against the variant's shape type.
+  collectMatchVariantBindings(pattern: MatchPattern, ty: Ty): MatchBindingInfo[] {
+    const path = pattern.path;
+    if (path.length !== 2) {
+      this.error(
+        pattern.span,
+        "a variant pattern must name an enum variant: `Enum.Variant(...)`",
+      );
+      return [];
+    }
+    const info = this.enumInfo(path[0].name);
+    const variant = info !== null ? info.variant(path[1].name) : null;
+    if (info === null || variant === null) {
+      this.error(
+        pattern.span,
+        `\`${path[0].name}.${path[1].name}\` is not an enum variant`,
+      );
+      return [];
+    }
+    if (!info.isAdt) {
+      this.error(
+        pattern.span,
+        `\`${path[0].name}.${path[1].name}\` is a valued variant; `
+          + "match it as a value pattern, without arguments",
+      );
+      return [];
+    }
+    pattern.nameClass = 3;
+    pattern.variantOrdinal = variant.ordinal;
+    if (pattern.args.length === 1 && pattern.args[0].kind === MPK.Object) {
+      const shapeTy = this.matchEnumShapeTy(ty, variant.ordinal);
+      if (shapeTy === null) {
+        return [];
+      }
+      return this.collectMatchBindings(pattern.args[0], shapeTy);
+    }
+    if (pattern.args.length !== variant.fields.length) {
+      this.error(
+        pattern.span,
+        `variant \`${variant.name}\` has ${variant.fields.length} payload field(s), `
+          + `but the pattern supplies ${pattern.args.length}`,
+      );
+      return [];
+    }
+    const out: MatchBindingInfo[] = [];
+    for (let i = 0; i < pattern.args.length; i++) {
+      for (const b of this.collectMatchBindings(pattern.args[i], variant.fields[i].ty)) {
+        out.push(b);
+      }
+    }
+    return out;
+  }
+
+  // The subject type after `pattern` has matched: a class test
+  // narrows to the class, a variant test to the variant's shape.
+  matchNarrowedTy(pattern: MatchPattern, ty: Ty): Ty? {
+    if (pattern.kind === MPK.Name && pattern.nameClass === 2 && pattern.path.length === 1) {
+      return tyNamed(pattern.path[0].name, []);
+    }
+    if (pattern.kind === MPK.Variant
+      || (pattern.kind === MPK.Name && pattern.nameClass === 3)) {
+      return this.matchEnumShapeTy(ty, pattern.variantOrdinal);
+    }
+    return null;
+  }
+
+  // The member types an object/array pattern is matched against:
+  // union members individually, a nullable's inner type (null
+  // itself never matches a structural pattern).
+  matchMembers(ty: Ty): Ty[] {
+    if (ty.kind === TY.Union) {
+      return ty.items;
+    }
+    if (ty.kind === TY.Nullable) {
+      const inner = ty.inner;
+      return inner !== null ? this.matchMembers(inner) : [];
+    }
+    return [ty];
+  }
+
+  matchFieldType(ty: Ty, name: string): Ty? {
+    const fields = this.matchShapeFields(ty);
+    const fieldList: TyField[] = fields !== null ? fields : [];
+    for (const f of fieldList) {
+      if (f.name === name) {
+        return f.ty;
+      }
+    }
+    return null;
+  }
+
+  // The finite cases a literal (or or-pattern of literals) denotes,
+  // or null when the pattern is not purely literal.
+  matchLiteralCases(pattern: MatchPattern): FiniteCase[]? {
+    if (pattern.kind === MPK.Literal) {
+      const lit = pattern.literal;
+      if (lit === null) {
+        return null;
+      }
+      if (lit.kind === LK.String) {
+        return [fcStr(lit.text)];
+      }
+      if (lit.kind === LK.Bool) {
+        return [fcBool(lit.boolValue)];
+      }
+      if (lit.kind === LK.Null) {
+        return [fcNull()];
+      }
+      return null;
+    }
+    if (pattern.kind === MPK.Or) {
+      const cases: FiniteCase[] = [];
+      for (const alt of pattern.alternatives) {
+        const sub = this.matchLiteralCases(alt);
+        if (sub === null) {
+          return null;
+        }
+        const subList: FiniteCase[] = sub;
+        for (const c of subList) {
+          pushFiniteCase(cases, c);
+        }
+      }
+      return cases;
+    }
+    return null;
+  }
+
+  matchMemberTagCase(member: Ty, field: string): FiniteCase? {
+    const fieldTy = this.matchFieldType(member, field);
+    if (fieldTy === null) {
+      return null;
+    }
+    const set = finiteCaseSet(fieldTy);
+    if (set !== null && set.length === 1) {
+      return set[0];
+    }
+    return null;
+  }
+
+  // The members an object pattern can still match: a literal (or
+  // or-of-literals) tag subpattern narrows the union to the members
+  // carrying one of those tag values.
+  matchFeasibleMembers(pattern: MatchPattern, ty: Ty): Ty[] {
+    const members = this.matchMembers(ty);
+    const tagInfo = this.matchTagInfo(ty);
+    if (tagInfo === null) {
+      return members;
+    }
+    let allowed: FiniteCase[]? = null;
+    for (const prop of pattern.props) {
+      if (prop.key === tagInfo.field) {
+        allowed = this.matchLiteralCases(prop.pattern);
+        break;
+      }
+    }
+    if (allowed === null) {
+      return members;
+    }
+    const allowedList: FiniteCase[] = allowed;
+    const feasible: Ty[] = [];
+    for (const member of members) {
+      const tagCase = this.matchMemberTagCase(member, tagInfo.field);
+      if (tagCase === null) {
+        continue;
+      }
+      for (const c of allowedList) {
+        if (finiteCaseEquals(tagCase, c)) {
+          feasible.push(member);
+          break;
+        }
+      }
+    }
+    return feasible;
+  }
+
+  // A pattern that provably matches every value of `ty`: bindings
+  // and wildcards always do; an or-pattern does when one alternative
+  // does; an and-pattern does when every operand does; a class test
+  // does when the subject type is exactly the tested type; a variant
+  // test does for a single-variant enum whose payload patterns are
+  // all irrefutable; object/array patterns do when every member
+  // shape is fully covered by irrefutable subpatterns (array
+  // patterns only against tuples of the exact length — a dynamic
+  // array can have any length, and a structural pattern never
+  // matches `null`).
+  matchPatternIrrefutable(pattern: MatchPattern, ty: Ty): bool {
+    if (pattern.kind === MPK.Binding || pattern.kind === MPK.Wildcard) {
+      return true;
+    }
+    if (pattern.kind === MPK.Or) {
+      for (const alt of pattern.alternatives) {
+        if (this.matchPatternIrrefutable(alt, ty)) {
+          return true;
+        }
+      }
+      return false;
+    }
+    if (pattern.kind === MPK.And) {
+      for (const sub of pattern.alternatives) {
+        if (!this.matchPatternIrrefutable(sub, ty)) {
+          return false;
+        }
+      }
+      return pattern.alternatives.length > 0;
+    }
+    if (pattern.kind === MPK.Name && pattern.nameClass === 2 && pattern.path.length === 1) {
+      return typeEquals(ty, tyNamed(pattern.path[0].name, []));
+    }
+    if (pattern.kind === MPK.Variant
+      || (pattern.kind === MPK.Name && pattern.nameClass === 3)) {
+      const info = this.matchEnumInfoOf(ty);
+      if (info === null || info.variants.length !== 1) {
+        return false;
+      }
+      const variant = info.variants[0];
+      if (pattern.kind === MPK.Name) {
+        return true;
+      }
+      if (pattern.args.length === 1 && pattern.args[0].kind === MPK.Object) {
+        const shapeTy = this.matchEnumShapeTy(ty, variant.ordinal);
+        return shapeTy !== null
+          && this.matchPatternIrrefutable(pattern.args[0], shapeTy);
+      }
+      if (pattern.args.length !== variant.fields.length) {
+        return false;
+      }
+      for (let i = 0; i < pattern.args.length; i++) {
+        if (!this.matchPatternIrrefutable(pattern.args[i], variant.fields[i].ty)) {
+          return false;
+        }
+      }
+      return true;
+    }
+    if (pattern.kind === MPK.Object) {
+      if (ty.kind === TY.Nullable) {
+        return false;
+      }
+      const members = this.matchMembers(ty);
+      if (members.length === 0) {
+        return false;
+      }
+      for (const member of members) {
+        if (member.kind === TY.Never || member.kind === TY.Error) {
+          continue;
+        }
+        const fields = this.matchShapeFields(member);
+        if (fields === null) {
+          return false;
+        }
+        for (const prop of pattern.props) {
+          const fieldTy = this.matchFieldType(member, prop.key);
+          if (fieldTy === null) {
+            return false;
+          }
+          if (!this.matchPatternIrrefutable(prop.pattern, fieldTy)) {
+            return false;
+          }
+        }
+      }
+      return true;
+    }
+    if (pattern.kind === MPK.Array) {
+      if (ty.kind === TY.Nullable) {
+        return false;
+      }
+      if (pattern.restPresent) {
+        // A rest element relaxes the length test to a minimum,
+        // which a dynamic array can still fail.
+        const members = this.matchMembers(ty);
+        let allTuple = members.length > 0;
+        for (const member of members) {
+          if (member.kind === TY.Never || member.kind === TY.Error) {
+            continue;
+          }
+          if (member.kind !== TY.Tuple || member.items.length < pattern.elements.length) {
+            allTuple = false;
+          }
+        }
+        if (!allTuple) {
+          return false;
+        }
+      }
+      const members = this.matchMembers(ty);
+      if (members.length === 0) {
+        return false;
+      }
+      for (const member of members) {
+        if (member.kind === TY.Never || member.kind === TY.Error) {
+          continue;
+        }
+        if (member.kind !== TY.Tuple) {
+          return false;
+        }
+        if (!pattern.restPresent && member.items.length !== pattern.elements.length) {
+          return false;
+        }
+        if (pattern.restPresent && member.items.length < pattern.elements.length) {
+          return false;
+        }
+        for (let i = 0; i < pattern.elements.length; i++) {
+          const elem = pattern.elements[i];
+          if (elem === null) {
+            continue;
+          }
+          if (!this.matchPatternIrrefutable(elem, member.items[i])) {
+            return false;
+          }
+        }
+      }
+      return true;
+    }
+    return false;
+  }
+
+  collectMatchObjectBindings(pattern: MatchPattern, ty: Ty): MatchBindingInfo[] {
+    const members = this.matchMembers(ty);
+    let anyShape = false;
+    for (const member of members) {
+      if (member.kind === TY.Never || member.kind === TY.Error) {
+        anyShape = true;
+      } else if (this.matchShapeFields(member) !== null) {
+        anyShape = true;
+      }
+    }
+    if (!anyShape && ty.kind !== TY.Never && ty.kind !== TY.Error) {
+      this.error(
+        pattern.span,
+        `cannot match a value of type \`${typeToString(ty)}\` with an object pattern`,
+      );
+      return [];
+    }
+    // The lowering extracts fields from the matched value without a
+    // per-member shape test, so every member this pattern can still
+    // match (after a tag literal narrows the feasible set) must be
+    // object-shaped and must carry every field the pattern reads.
+    const feasible = this.matchFeasibleMembers(pattern, ty);
+    if (members.length > 1) {
+      for (const member of feasible) {
+        if (member.kind !== TY.Never && member.kind !== TY.Error
+          && this.matchShapeFields(member) === null) {
+          this.error(
+            pattern.span,
+            `cannot match a value of type \`${typeToString(ty)}\` with an object pattern`,
+          );
+          return [];
+        }
+      }
+    }
+    const out: MatchBindingInfo[] = [];
+    for (const prop of pattern.props) {
+      const perMember: MatchBindingInfo[][] = [];
+      let foundSomewhere = false;
+      for (const member of members) {
+        const fieldTy = this.matchFieldType(member, prop.key);
+        if (fieldTy === null) {
+          continue;
+        }
+        foundSomewhere = true;
+        perMember.push(this.collectMatchBindings(prop.pattern, fieldTy));
+      }
+      if (!foundSomewhere && ty.kind !== TY.Never && ty.kind !== TY.Error) {
+        this.errorCoded(prop.keySpan, "E3015", [
+          new DiagArg("ty", typeToString(ty)),
+          new DiagArg("name", prop.key),
+        ]);
+      } else if (foundSomewhere && members.length > 1) {
+        for (const member of feasible) {
+          if (member.kind === TY.Never || member.kind === TY.Error) {
+            continue;
+          }
+          if (this.matchFieldType(member, prop.key) === null) {
+            this.error(
+              prop.keySpan,
+              `pattern field \`${prop.key}\` does not exist on every value this pattern can match`,
+            );
+            break;
+          }
+        }
+      }
+      for (const b of this.mergeMatchBindings(perMember)) {
+        out.push(b);
+      }
+    }
+    const rest = pattern.rest;
+    const restIdent = rest !== null ? rest.ident : null;
+    if (rest !== null && restIdent !== null) {
+      // The rest binding's type: each member's own object type
+      // with the pattern's named fields removed (as destructuring).
+      const restTys: Ty[] = [];
+      for (const member of members) {
+        const fieldsOrNull = this.matchShapeFields(member);
+        const fields: TyField[] = fieldsOrNull !== null ? fieldsOrNull : [];
+        if (fieldsOrNull !== null) {
+          const restFields: TyField[] = [];
+          for (const f of fields) {
+            let used = false;
+            for (const prop of pattern.props) {
+              if (prop.key === f.name) {
+                used = true;
+              }
+            }
+            if (!used) {
+              restFields.push(f);
+            }
+          }
+          restTys.push(typeObject(restFields));
+        }
+      }
+      if (restTys.length > 0) {
+        let restTy = restTys[0];
+        for (let i = 1; i < restTys.length; i++) {
+          restTy = this.joinTypes(restTy, restTys[i]);
+        }
+        out.push(new MatchBindingInfo(restIdent.name, restTy, restIdent.span, rest.bindingMutable));
+      }
+    }
+    return out;
+  }
+
+  collectMatchArrayBindings(pattern: MatchPattern, ty: Ty): MatchBindingInfo[] {
+    const members = this.matchMembers(ty);
+    let anyShape = false;
+    for (const member of members) {
+      if (member.kind === TY.Array || member.kind === TY.Tuple
+        || member.kind === TY.Never || member.kind === TY.Error) {
+        anyShape = true;
+      }
+    }
+    if (!anyShape && ty.kind !== TY.Never && ty.kind !== TY.Error) {
+      this.error(
+        pattern.span,
+        `cannot match a value of type \`${typeToString(ty)}\` with an array pattern`,
+      );
+      return [];
+    }
+    // As with object patterns, the lowering indexes the matched
+    // value directly, so every member of a union discriminant must
+    // be an array or tuple for an array pattern to be sound.
+    if (members.length > 1) {
+      for (const member of members) {
+        if (member.kind !== TY.Array && member.kind !== TY.Tuple
+          && member.kind !== TY.Never && member.kind !== TY.Error) {
+          this.error(
+            pattern.span,
+            `cannot match a value of type \`${typeToString(ty)}\` with an array pattern`,
+          );
+          return [];
+        }
+      }
+    }
+    const out: MatchBindingInfo[] = [];
+    for (let i = 0; i < pattern.elements.length; i++) {
+      const elem = pattern.elements[i];
+      if (elem === null) {
+        continue;
+      }
+      const perMember: MatchBindingInfo[][] = [];
+      for (const member of members) {
+        if (member.kind === TY.Array) {
+          const elemTy = member.inner ?? tySimple(TY.Never);
+          perMember.push(this.collectMatchBindings(elem, elemTy));
+        } else if (member.kind === TY.Tuple) {
+          if (i < member.items.length) {
+            perMember.push(this.collectMatchBindings(elem, member.items[i]));
+          } else {
+            this.error(
+              pattern.span,
+              `tuple has no element at position ${i} to match`,
+            );
+          }
+        }
+      }
+      for (const b of this.mergeMatchBindings(perMember)) {
+        out.push(b);
+      }
+    }
+    const rest = pattern.rest;
+    const restIdent = rest !== null ? rest.ident : null;
+    if (rest !== null && restIdent !== null) {
+      const restTys: Ty[] = [];
+      for (const member of members) {
+        if (member.kind === TY.Array) {
+          restTys.push(member);
+        } else if (member.kind === TY.Tuple) {
+          // The remaining items as a tuple (as in destructuring).
+          const restItems: Ty[] = [];
+          for (let i = pattern.elements.length; i < member.items.length; i++) {
+            restItems.push(member.items[i]);
+          }
+          restTys.push(tyItems(TY.Tuple, restItems));
+        }
+      }
+      if (restTys.length > 0) {
+        let restTy = restTys[0];
+        for (let i = 1; i < restTys.length; i++) {
+          restTy = this.joinTypes(restTy, restTys[i]);
+        }
+        out.push(new MatchBindingInfo(restIdent.name, restTy, restIdent.span, rest.bindingMutable));
+      }
+    }
+    return out;
+  }
+
+  // Merge per-member binding lists: a name bound against several
+  // union members gets the joined type.
+  mergeMatchBindings(lists: MatchBindingInfo[][]): MatchBindingInfo[] {
+    const out: MatchBindingInfo[] = [];
+    for (let li = 0; li < lists.length; li++) {
+      const list = lists[li];
+      for (let bi = 0; bi < list.length; bi++) {
+        const b = list[bi];
+        let existing: MatchBindingInfo? = null;
+        for (const o of out) {
+          if (o.name === b.name) {
+            existing = o;
+          }
+        }
+        if (existing === null) {
+          out.push(new MatchBindingInfo(b.name, b.ty, b.span, b.mutable));
+        } else {
+          const ex: MatchBindingInfo = existing;
+          ex.ty = this.joinTypes(ex.ty, b.ty);
+        }
+      }
+    }
+    return out;
+  }
+
+  // A pattern that matches every value of its type: a binding, a
+  // wildcard, an or-pattern with such an alternative, an and-pattern
+  // whose operands all are, or a class test against the subject's
+  // own type.
+  matchPatternCatchAll(pattern: MatchPattern, ty: Ty): bool {
+    if (pattern.kind === MPK.Binding || pattern.kind === MPK.Wildcard) {
+      return true;
+    }
+    if (pattern.kind === MPK.Or) {
+      for (const alt of pattern.alternatives) {
+        if (this.matchPatternCatchAll(alt, ty)) {
+          return true;
+        }
+      }
+      return false;
+    }
+    if (pattern.kind === MPK.And) {
+      if (pattern.alternatives.length === 0) {
+        return false;
+      }
+      for (const sub of pattern.alternatives) {
+        if (!this.matchPatternCatchAll(sub, ty)) {
+          return false;
+        }
+      }
+      return true;
+    }
+    if (pattern.kind === MPK.Name && pattern.nameClass === 2 && pattern.path.length === 1) {
+      return this.isAssignable(ty, tyNamed(pattern.path[0].name, []));
+    }
+    return false;
+  }
+
+  // Finite cases a pattern covers (for finite discriminant types).
+  collectMatchCoverage(pattern: MatchPattern, covered: FiniteCase[]): void {
+    if (pattern.kind === MPK.Literal) {
+      const lit = pattern.literal;
+      if (lit !== null) {
+        if (lit.kind === LK.String) {
+          pushFiniteCase(covered, fcStr(lit.text));
+        } else if (lit.kind === LK.Bool) {
+          pushFiniteCase(covered, fcBool(lit.boolValue));
+        } else if (lit.kind === LK.Null) {
+          pushFiniteCase(covered, fcNull());
+        }
+      }
+      return;
+    }
+    if (pattern.kind === MPK.Or || pattern.kind === MPK.And) {
+      for (const alt of pattern.alternatives) {
+        this.collectMatchCoverage(alt, covered);
+      }
+    }
+  }
+
+  // Enum variants a pattern covers (for an enum discriminant): a
+  // variant pattern, a bare variant name, or an or/and combination
+  // containing one. Guarded arms never reach here.
+  collectMatchVariantCoverage(pattern: MatchPattern, enumName: string, covered: string[]): void {
+    if (pattern.kind === MPK.Or || pattern.kind === MPK.And) {
+      for (const alt of pattern.alternatives) {
+        this.collectMatchVariantCoverage(alt, enumName, covered);
+      }
+      return;
+    }
+    if (pattern.kind === MPK.Variant && pattern.path.length === 2) {
+      this.addVariantCovered(covered, pattern.path[1].name);
+      return;
+    }
+    if (pattern.kind === MPK.Name && pattern.path.length === 2
+      && pattern.path[0].name === enumName
+      && (pattern.nameClass === 3 || pattern.nameClass === 1)) {
+      this.addVariantCovered(covered, pattern.path[1].name);
+    }
+  }
+
+  addVariantCovered(covered: string[], name: string): void {
+    for (const existing of covered) {
+      if (existing === name) {
+        return;
+      }
+    }
+    covered.push(name);
+  }
+
+  // The shared tag field of a union of object shapes, if any:
+  // a field present on every member whose type is a finite set of
+  // string/bool literals.
+  matchTagInfo(ty: Ty): MatchTagInfo? {
+    const members = this.matchMembers(ty);
+    if (members.length === 0) {
+      return null;
+    }
+    const firstFields = this.matchShapeFields(members[0]);
+    if (firstFields === null) {
+      return null;
+    }
+    const candidateList: TyField[] = firstFields;
+    for (const candidate of candidateList) {
+      const cases: FiniteCase[] = [];
+      let ok = true;
+      for (const member of members) {
+        const fieldTy = this.matchFieldType(member, candidate.name);
+        if (fieldTy === null) {
+          ok = false;
+          break;
+        }
+        const set = finiteCaseSet(fieldTy);
+        if (set === null) {
+          ok = false;
+          break;
+        }
+        const setList: FiniteCase[] = set;
+        for (const c of setList) {
+          if (c.kind === 2) {
+            ok = false;
+          }
+          pushFiniteCase(cases, c);
+        }
+        if (!ok) {
+          break;
+        }
+      }
+      if (ok && cases.length > 0) {
+        return new MatchTagInfo(candidate.name, cases);
+      }
+    }
+    return null;
+  }
+
+  // Tag coverage of one object pattern: the pattern counts toward
+  // a member's tag when it can structurally match that member and
+  // carries no literals besides the tag field itself (a literal
+  // elsewhere could reject the member's values, so such patterns
+  // conservatively cover nothing).
+  collectMatchTagCoverage(
+    pattern: MatchPattern,
+    discTy: Ty,
+    tagInfo: MatchTagInfo,
+    covered: FiniteCase[],
+  ): void {
+    if (pattern.kind === MPK.Or) {
+      for (const alt of pattern.alternatives) {
+        this.collectMatchTagCoverage(alt, discTy, tagInfo, covered);
+      }
+      return;
+    }
+    if (pattern.kind !== MPK.Object) {
+      return;
+    }
+    if (!this.matchPatternTagPure(pattern, tagInfo.field, true)) {
+      return;
+    }
+    const members = this.matchMembers(discTy);
+    for (const member of members) {
+      if (!this.matchPatternCanMatch(pattern, member)) {
+        continue;
+      }
+      const tagTy = this.matchFieldType(member, tagInfo.field);
+      if (tagTy === null) {
+        continue;
+      }
+      const set = finiteCaseSet(tagTy);
+      if (set !== null) {
+        const setList: FiniteCase[] = set;
+        for (const c of setList) {
+          pushFiniteCase(covered, c);
+        }
+      }
+    }
+  }
+
+  matchPatternTagPure(pattern: MatchPattern, tagField: string, topLevel: bool): bool {
+    switch (pattern.kind) {
+      case MPK.Literal:
+        return false;
+      case MPK.Object: {
+        for (const prop of pattern.props) {
+          const isTag = topLevel && prop.key === tagField;
+          if (prop.pattern.kind === MPK.Literal) {
+            if (!isTag) {
+              return false;
+            }
+          } else if (!this.matchPatternTagPure(prop.pattern, tagField, false)) {
+            return false;
+          }
+        }
+        return true;
+      }
+      case MPK.Array: {
+        for (let i = 0; i < pattern.elements.length; i++) {
+          const elem = pattern.elements[i];
+          if (elem !== null && !this.matchPatternTagPure(elem, tagField, false)) {
+            return false;
+          }
+        }
+        return true;
+      }
+      case MPK.Or: {
+        for (const alt of pattern.alternatives) {
+          if (!this.matchPatternTagPure(alt, tagField, false)) {
+            return false;
+          }
+        }
+        return true;
+      }
+      default:
+        return true;
+    }
+  }
+
+  // Whether an object pattern can match a value of the member type
+  // at all (used only for tag coverage; mirrors the field/literal
+  // feasibility the binding collector checks with errors).
+  matchPatternCanMatch(pattern: MatchPattern, memberTy: Ty): bool {
+    if (pattern.kind === MPK.Or) {
+      for (const alt of pattern.alternatives) {
+        if (this.matchPatternCanMatch(alt, memberTy)) {
+          return true;
+        }
+      }
+      return false;
+    }
+    if (pattern.kind === MPK.Literal) {
+      const lit = pattern.literal;
+      if (lit === null) {
+        return true;
+      }
+      const litTy = this.literalType(lit);
+      if (memberTy.kind === TY.StrLit && litTy.kind === TY.StrLit) {
+        return memberTy.text === litTy.text;
+      }
+      if (memberTy.kind === TY.BoolLit && litTy.kind === TY.BoolLit) {
+        return memberTy.boolVal === litTy.boolVal;
+      }
+      return this.comparable(memberTy, litTy);
+    }
+    if (pattern.kind !== MPK.Object) {
+      return true;
+    }
+    if (this.matchShapeFields(memberTy) === null) {
+      return false;
+    }
+    for (const prop of pattern.props) {
+      const fieldTy = this.matchFieldType(memberTy, prop.key);
+      if (fieldTy === null) {
+        return false;
+      }
+      if (!this.matchPatternCanMatch(prop.pattern, fieldTy)) {
+        return false;
+      }
+    }
+    return true;
   }
 
   // ----------------------------------------------------------------
@@ -5876,6 +7172,8 @@ export class Checker {
         }
         return this.joinTypes(thenTy, elseTy);
       }
+      case EK.Match:
+        return this.checkMatchExpr(expr, expected);
       case EK.Call:
         return this.checkCall(expr);
       case EK.Member:

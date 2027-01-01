@@ -1,0 +1,42 @@
+// Regression: an or-pattern nested inside an object or array
+// pattern must materialize each alternative's bindings at the end
+// of that alternative's own test segment. The alternatives used to
+// accumulate their binding requests into one shared list that was
+// copied after the join block, so a later alternative's piece
+// local — never stored on the path the earlier alternative took —
+// overwrote the matched alternative's binding with an
+// uninitialized slot (review finding on PR #79; the fix in its
+// commit 1f60eb1b is carried over unchanged).
+type Shape =
+  | { kind: "circle", radius: int }
+  | { kind: "rect", w: int, h: int };
+
+type Box = { item: Shape, note: string };
+
+function pick(b: Box): int {
+  return match (b) {
+    when { item: ({ kind: "circle", radius: let r } or { kind: "rect", w: let r }) }: r;
+    default: 0
+  };
+}
+
+function pickFlipped(b: Box): int {
+  return match (b) {
+    when { item: ({ kind: "rect", w: let r } or { kind: "circle", radius: let r }) }: r;
+    default: 0
+  };
+}
+
+function pickPair(p: [Shape, int]): int {
+  return match (p) {
+    when [({ kind: "circle", radius: let r } or { kind: "rect", w: let r }), _]: r;
+    default: 0
+  };
+}
+
+console.log(pick({ item: { kind: "circle", radius: 7 }, note: "a" }));
+console.log(pick({ item: { kind: "rect", w: 3, h: 4 }, note: "b" }));
+console.log(pickFlipped({ item: { kind: "rect", w: 9, h: 1 }, note: "c" }));
+console.log(pickFlipped({ item: { kind: "circle", radius: 13 }, note: "d" }));
+console.log(pickPair([{ kind: "circle", radius: 11 }, 0]));
+console.log(pickPair([{ kind: "rect", w: 5, h: 6 }, 0]));

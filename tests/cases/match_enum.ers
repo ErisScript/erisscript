@@ -1,0 +1,52 @@
+// Enum variant patterns (roadmap #01 + #05): the extractor form
+// `Enum.Variant(...)` — the same shape as construction — with
+// positional payloads, a named-payload object argument, a bare
+// variant test, valued variants as value patterns, and
+// exhaustiveness with no `default` arm.
+enum Shape {
+  Point,
+  Circle(radius: int),
+  Rect(w: int, h: int),
+}
+
+enum Color { Red, Green, Blue }
+
+function area(s: Shape): int {
+  return match (s) {
+    when Shape.Circle(let r): r * r;
+    when Shape.Rect(let w, let h): w * h;
+    when Shape.Point: 0
+  };
+}
+
+function label(s: Shape): string {
+  return match (s) {
+    when Shape.Rect({ w: let width }): "rect " + width.toString();
+    when Shape.Circle: "circle";
+    when Shape.Point: "point";
+    default: "other"
+  };
+}
+
+// NOTE: the valued-enum match runs over a local, not a function
+// parameter: passing a valued enum as a call argument currently
+// hits a pre-existing codegen gap on dev (E4000 "Stage 5a convert
+// unsupported: int64 -> Color", reproduced on bare dev without any
+// match code). Switch and equality over valued enums work there.
+const greenValue: Color = Color.Green;
+
+function colorName(): string {
+  return match (greenValue) {
+    when Color.Red: "red";
+    when Color.Green: "green";
+    when Color.Blue: "blue"
+  };
+}
+
+console.log(area(Shape.Circle(3)));
+console.log(area(Shape.Rect(2, 5)));
+console.log(area(Shape.Point));
+console.log(label(Shape.Rect(4, 6)));
+console.log(label(Shape.Circle(1)));
+console.log(label(Shape.Point));
+console.log(colorName());

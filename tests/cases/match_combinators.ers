@@ -1,0 +1,46 @@
+// Combinator patterns (`and` / `or` / `not`), value patterns
+// (a bare name tests equality with an existing binding), and
+// class patterns (a class name is an instanceof test that
+// narrows a following binding).
+const LIMIT: int = 100;
+
+function compass(dir: string): string {
+  return match (dir) {
+    when let d and ("north" or "south"): "vertical " + d;
+    when let d and ("east" or "west"): "horizontal " + d;
+    default: "diagonal"
+  };
+}
+
+function limitLabel(n: int): string {
+  return match (n) {
+    when LIMIT: "at";
+    when not 0: "nonzero";
+    default: "zero"
+  };
+}
+
+class Animal {
+  name: string;
+  constructor(name: string) { this.name = name; }
+}
+class Dog extends Animal {
+  constructor(name: string) { super(name); }
+}
+
+function kindOf(a: Animal): string {
+  return match (a) {
+    when Dog and let d: "dog " + d.name;
+    when Animal: "animal";
+    default: "other"
+  };
+}
+
+console.log(compass("north"));
+console.log(compass("west"));
+console.log(compass("northeast"));
+console.log(limitLabel(100));
+console.log(limitLabel(7));
+console.log(limitLabel(0));
+console.log(kindOf(new Dog("rex")));
+console.log(kindOf(new Animal("cat")));

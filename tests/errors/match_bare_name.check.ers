@@ -1,0 +1,6 @@
+function label(n: int): string {
+  return match (n) {
+    when something: "x";
+    default: "y"
+  };
+}
