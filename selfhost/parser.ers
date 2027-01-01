@@ -89,6 +89,7 @@ export class SK {
   static TypeAliasDeclaration: int = 17;
   static Unsafe: int = 18;
   static Switch: int = 19;
+  static EnumDeclaration: int = 20;
 }
 
 // TypeExprKind.
@@ -353,6 +354,7 @@ export class Stmt {
   classDecl: ClassDecl? = null;
   ifaceDecl: InterfaceDecl? = null;
   aliasDecl: TypeAlias? = null;
+  enumDecl: EnumDecl? = null;
   cases: SwitchCase[] = [];
   constructor(kind: int, span: Span) {
     this.kind = kind;
@@ -437,6 +439,59 @@ export class TypeAlias {
   constructor(name: Ident, target: TypeExpr, span: Span) {
     this.name = name;
     this.target = target;
+    this.span = span;
+  }
+}
+
+// One payload field of an ADT enum variant: `name: Type` or a
+// bare positional `Type`.
+export class EnumPayloadField {
+  // Field name; "" for a positional (unnamed) field.
+  name: string = "";
+  nameSpan: Span;
+  ty: TypeExpr;
+  span: Span;
+  constructor(ty: TypeExpr, span: Span) {
+    this.ty = ty;
+    this.span = span;
+    this.nameSpan = span;
+  }
+}
+
+// One variant of an enum declaration: a unit variant, a valued
+// variant (`Name = 4` / `Name = "x"`), or a payload variant
+// (`Name(field: Type, ...)`).
+export class EnumVariant {
+  name: Ident;
+  // Explicit value (valued enums only). The integer text is the
+  // literal digits without sign; the string text is the literal
+  // contents.
+  hasValue: bool = false;
+  valueIsString: bool = false;
+  valueNegative: bool = false;
+  valueText: string = "";
+  // Payload fields; `hasPayload` distinguishes `Name(...)` from
+  // a bare `Name` (an empty `()` is a unit variant).
+  hasPayload: bool = false;
+  payload: EnumPayloadField[] = [];
+  span: Span;
+  constructor(name: Ident, span: Span) {
+    this.name = name;
+    this.span = span;
+  }
+}
+
+// `enum Name (: Backing)? { Variant, ... }` — the unified valued /
+// ADT enum declaration (Roadmap #05). The backing annotation
+// (`: int32`, `: string`, ...) is the repr specifier: it fixes the
+// C ABI representation of a valued enum.
+export class EnumDecl {
+  name: Ident;
+  backing: TypeExpr? = null;
+  variants: EnumVariant[] = [];
+  span: Span;
+  constructor(name: Ident, span: Span) {
+    this.name = name;
     this.span = span;
   }
 }
@@ -746,6 +801,10 @@ function declaredNames(stmt: Stmt): string[] {
   }
   if (stmt.kind === SK.TypeAliasDeclaration) {
     const decl = stmt.aliasDecl;
+    return decl !== null ? [decl.name.name] : [];
+  }
+  if (stmt.kind === SK.EnumDeclaration) {
+    const decl = stmt.enumDecl;
     return decl !== null ? [decl.name.name] : [];
   }
   if (stmt.kind === SK.VariableDeclaration) {
@@ -1138,6 +1197,15 @@ export class Parser {
       this.bump();
       return this.parseClassDeclaration(true);
     }
+    // `enum Name { ... }` / `enum Name: int32 { ... }` (Roadmap
+    // #05). `enum` is contextual like `struct`: a declaration only
+    // when followed by a name and `{` or a backing annotation;
+    // everywhere else it stays an ordinary identifier.
+    if (this.atIdent("enum")
+      && this.peekKind(1) === K.Ident
+      && (this.peekKindIs(2, K.LBrace) || this.peekKindIs(2, K.Colon))) {
+      return this.parseEnumDeclaration();
+    }
     const kind = this.currentKind();
     if (kind === K.Semicolon) {
       this.bump();
@@ -1409,6 +1477,99 @@ export class Parser {
     const stmt = new Stmt(SK.ClassDeclaration, span);
     stmt.classDecl = decl;
     return stmt;
+  }
+
+  // `enum` was not yet consumed (it is a contextual keyword).
+  parseEnumDeclaration(): Stmt {
+    const start = this.currentSpan();
+    this.bump(); // `enum`
+    const name = this.parseBindingIdent();
+    let backing: TypeExpr? = null;
+    if (this.eat(K.Colon)) {
+      backing = this.parseType();
+    }
+    this.expect(K.LBrace, "`{` before enum body");
+    const variants: EnumVariant[] = [];
+    while (!this.at(K.RBrace)) {
+      if (this.at(K.Eof)) {
+        this.fail(this.errorHere("unterminated enum body; expected `}`"));
+      }
+      // Variants are separated by commas, semicolons or newlines
+      // (ASI); each variant's own parse is self-terminating.
+      if (this.eat(K.Comma) || this.eat(K.Semicolon)) {
+        continue;
+      }
+      variants.push(this.parseEnumVariant());
+    }
+    const end = this.bump().span;
+    const span = spanJoin(start, end);
+    const decl = new EnumDecl(name, span);
+    decl.backing = backing;
+    decl.variants = variants;
+    const stmt = new Stmt(SK.EnumDeclaration, span);
+    stmt.enumDecl = decl;
+    return stmt;
+  }
+
+  parseEnumVariant(): EnumVariant {
+    const name = this.parseBindingIdent();
+    const variant = new EnumVariant(name, name.span);
+    if (this.at(K.LParen)) {
+      // Payload variant: `Name(field: Type, Type, ...)`.
+      this.bump();
+      variant.hasPayload = true;
+      if (!this.at(K.RParen)) {
+        while (true) {
+          const fieldStart = this.currentSpan();
+          let fieldName = "";
+          let fieldNameSpan = fieldStart;
+          // A leading `name:` marks a named field; a type can
+          // never begin with `ident :` at this position (object
+          // and function types open with `{` / `(`).
+          const propName = tokenPropertyName(this.current());
+          if (propName !== null && this.peekKindIs(1, K.Colon)) {
+            const tok = this.bump();
+            fieldName = propName;
+            fieldNameSpan = tok.span;
+            this.bump(); // `:`
+          }
+          const ty = this.parseType();
+          const field = new EnumPayloadField(ty, spanJoin(fieldStart, ty.span));
+          field.name = fieldName;
+          field.nameSpan = fieldNameSpan;
+          variant.payload.push(field);
+          if (!this.eat(K.Comma)) {
+            break;
+          }
+        }
+      }
+      const end = this.expect(K.RParen, "`)` after enum variant payload").span;
+      variant.span = spanJoin(name.span, end);
+      return variant;
+    }
+    if (this.eat(K.Assign)) {
+      // Valued variant: `Name = 4`, `Name = -4`, `Name = "x"`.
+      variant.hasValue = true;
+      if (this.eat(K.Minus)) {
+        variant.valueNegative = true;
+        const tok = this.expect(K.IntLit, "an integer literal after `= -` in an enum variant");
+        variant.valueText = tok.text;
+        variant.span = spanJoin(name.span, tok.span);
+        return variant;
+      }
+      if (this.currentKind() === K.StringLit) {
+        const tok = this.bump();
+        variant.valueIsString = true;
+        variant.valueText = tok.text;
+        variant.span = spanJoin(name.span, tok.span);
+        return variant;
+      }
+      const tok = this.expect(K.IntLit, "an integer or string literal after `=` in an enum variant");
+      variant.valueText = tok.text;
+      variant.span = spanJoin(name.span, tok.span);
+      return variant;
+    }
+    return variant;
   }
 
   parseClassMember(): ClassMember {

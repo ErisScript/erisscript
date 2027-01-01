@@ -655,6 +655,7 @@ class Codegen {
       case TY.Object:
       case TY.Named:
       case TY.Union:
+      case TY.Enum:
       case TY.Function:
       case TY.Error:
         return [this.ll.ptrTy()];
@@ -704,6 +705,7 @@ class Codegen {
       case TY.Object:
       case TY.Named:
       case TY.Union:
+      case TY.Enum:
       case TY.Function:
       case TY.Error:
         return tvHeap(ty, this.ll.constNull(this.ll.ptrTy()));
@@ -7237,6 +7239,40 @@ class Codegen {
             const fv = isHeapOrNullableHeap(fl.ty) ? tvHeap(fl.ty, rawV) : tvScalar(fl.ty, rawV);
             this.retainVal(fv);
             val = dstTy.kind === TY.Nullable && fv.ty.kind !== TY.Nullable ? this.wrapNullable(fv, dstTy) : this.convert(fv, dstTy, span);
+          } else if (u.ty.kind === TY.Enum) {
+            const i64t = this.ll.i64Ty();
+            const pt = this.ll.ptrTy();
+            const cid = this.callRuntime("eris_struct_class_id", i64t, [pt], [u.v0]);
+            const eSlot = this.makeVarSlots(dstTy, `oem.r${this.tmpCounter++}`, null);
+            this.storeRawSlot(eSlot, this.zeroVal(dstTy));
+            const eEndBB = this.ll.appendBB(this.currentFn, `oem.e${this.bbCounter++}`);
+            for (const m of u.ty.items) {
+              if (m.kind !== TY.Object) { continue; }
+              const cl = this.ensureObjectLayout(m, span);
+              let found: ClassFieldLayout? = null;
+              for (const f of cl.fields) {
+                if (f.name === prop.name) { found = f; break; }
+              }
+              const fl = found;
+              if (fl === null) { continue; }
+              const hitBB = this.ll.appendBB(this.currentFn, `oem.h${this.bbCounter++}`);
+              const nextBB = this.ll.appendBB(this.currentFn, `oem.n${this.bbCounter++}`);
+              const eq = this.ll.buildICmp(ICMP_EQ, cid, this.ll.constInt(i64t, cl.classId, false), "oem.eq");
+              this.ll.buildCondBr(eq, hitBB, nextBB);
+              this.ll.positionAtEnd(hitBB);
+              const fp = this.gepBytes(u.v0, fl.offset, "oem.fp");
+              const lts = this.leafTypes(fl.ty);
+              const rawV = this.ll.buildLoad(lts[0], fp, "oem.v");
+              const fv = isHeapOrNullableHeap(fl.ty) ? tvHeap(fl.ty, rawV) : tvScalar(fl.ty, rawV);
+              this.retainVal(fv);
+              const conv = dstTy.kind === TY.Nullable && fv.ty.kind !== TY.Nullable ? this.wrapNullable(fv, dstTy) : this.convert(fv, dstTy, span);
+              this.storeRawSlot(eSlot, conv);
+              this.ll.buildBr(eEndBB);
+              this.ll.positionAtEnd(nextBB);
+            }
+            this.ll.buildBr(eEndBB);
+            this.ll.positionAtEnd(eEndBB);
+            val = this.loadRawSlot(eSlot);
           } else if (isStringy(u.ty) && prop.name === "length") {
             const [sptr, slen] = this.strBytes(u, span);
             const lenV = tvScalar(tySimple(TY.Int64), this.callRuntime("eris_str_len_chars", this.ll.i64Ty(), [this.ll.ptrTy(), this.ll.i64Ty()], [sptr, slen]));
@@ -7283,7 +7319,7 @@ class Codegen {
         if (obj.ty.kind === TY.Tuple && prop.name === "length") {
           return tvScalar(tySimple(TY.Int64), this.ll.constInt(this.ll.i64Ty(), obj.ty.items.length, false));
         }
-        if (obj.ty.kind === TY.Union) {
+        if (obj.ty.kind === TY.Union || obj.ty.kind === TY.Enum) {
           const i64t = this.ll.i64Ty();
           const pt = this.ll.ptrTy();
           const cid = this.callRuntime("eris_struct_class_id", i64t, [pt], [obj.v0]);

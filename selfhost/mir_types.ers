@@ -27,7 +27,7 @@ import { TypeExpr, TypeAlias, LK, TK } from "./parser.ers";
 import {
   Ty, TY, TyField, tySimple, tyInner, tyMap, tyItems, tyFunction,
   tyNamed, typeObject, tyValueStruct, tyStrLit, tyBoolLit, tyTypeVar,
-  typeNullable, typeUnion, typeEquals, typeToString,
+  typeNullable, typeUnion, typeEquals, typeToString, tyEnum,
 } from "./checker.ers";
 
 // ------------------------------------------------------------------
@@ -85,6 +85,7 @@ export function isHeapType(t: Ty): bool {
     case TY.Function:
     case TY.Union:
     case TY.Array:
+    case TY.Enum:
       return true;
     default:
       return false;
@@ -317,6 +318,13 @@ export function substTypeMap(ty: Ty, map: Map<string, Ty>): Ty {
       }
       return typeUnion(items);
     }
+    case TY.Enum: {
+      const items: Ty[] = [];
+      for (const t of ty.items) {
+        items.push(substTypeMap(t, map));
+      }
+      return tyEnum(ty.name, items);
+    }
     case TY.Pointer:
       return tyInner(TY.Pointer, substTypeMap(innerOf(ty), map));
     case TY.ValueStruct: {
@@ -383,12 +391,114 @@ export function fixValueTypes(ty: Ty, valueTypes: Map<string, TyField[]>): Ty {
       }
       return typeUnion(items);
     }
+    case TY.Enum: {
+      const items: Ty[] = [];
+      for (const t of ty.items) {
+        items.push(fixValueTypes(t, valueTypes));
+      }
+      return tyEnum(ty.name, items);
+    }
     case TY.Pointer:
       return tyInner(TY.Pointer, fixValueTypes(innerOf(ty), valueTypes));
     case TY.ValueStruct: {
       const fields: TyField[] = [];
       for (const f of ty.fields) {
         fields.push(new TyField(f.name, fixValueTypes(f.ty, valueTypes)));
+      }
+      return tyValueStruct(ty.name, fields);
+    }
+    default:
+      return ty;
+  }
+}
+
+// Roadmap #05: rewrite enum types into their MIR representation.
+// A valued enum becomes its backing (repr) type; an ADT enum
+// stays a TY.Enum whose variant object shapes are themselves
+// fixed up. `enumTypes` maps an enum name to the checker's
+// representation type for it (the backing type, or the full ADT
+// type). Nominal references (annotations resolved inside this
+// layer stay `Named`) are rewritten too. A recursive reference
+// (the enum being fixed is already in progress) keeps the
+// shallow checker type: nested occurrences only need the pointer
+// shape, and the top-level occurrence carries the full shapes.
+export function fixEnumTypes(
+  ty: Ty,
+  enumTypes: Map<string, Ty>,
+  valueTypes: Map<string, TyField[]>,
+  inProgress: Set<string>,
+): Ty {
+  switch (ty.kind) {
+    case TY.Enum: {
+      if (inProgress.has(ty.name)) {
+        return ty;
+      }
+      const repr = enumTypes.get(ty.name);
+      if (repr === null) {
+        return ty;
+      }
+      inProgress.add(ty.name);
+      const fixed = fixEnumTypes(fixValueTypes(repr, valueTypes), enumTypes, valueTypes, inProgress);
+      inProgress.delete(ty.name);
+      return fixed;
+    }
+    case TY.Named: {
+      if (ty.args.length === 0 && enumTypes.has(ty.name) && !inProgress.has(ty.name)) {
+        const repr = enumTypes.get(ty.name);
+        if (repr !== null) {
+          inProgress.add(ty.name);
+          const fixed = fixEnumTypes(fixValueTypes(repr, valueTypes), enumTypes, valueTypes, inProgress);
+          inProgress.delete(ty.name);
+          return fixed;
+        }
+      }
+      return ty;
+    }
+    case TY.Array:
+      return tyInner(TY.Array, fixEnumTypes(innerOf(ty), enumTypes, valueTypes, inProgress));
+    case TY.Map:
+      return tyMap(
+        fixEnumTypes(keyOf(ty), enumTypes, valueTypes, inProgress),
+        fixEnumTypes(innerOf(ty), enumTypes, valueTypes, inProgress),
+      );
+    case TY.Set:
+      return tyInner(TY.Set, fixEnumTypes(innerOf(ty), enumTypes, valueTypes, inProgress));
+    case TY.Tuple: {
+      const items: Ty[] = [];
+      for (const t of ty.items) {
+        items.push(fixEnumTypes(t, enumTypes, valueTypes, inProgress));
+      }
+      return tyItems(TY.Tuple, items);
+    }
+    case TY.Function: {
+      const params: Ty[] = [];
+      for (const t of ty.items) {
+        params.push(fixEnumTypes(t, enumTypes, valueTypes, inProgress));
+      }
+      return tyFunction(params, fixEnumTypes(innerOf(ty), enumTypes, valueTypes, inProgress));
+    }
+    case TY.Nullable:
+      return typeNullable(fixEnumTypes(innerOf(ty), enumTypes, valueTypes, inProgress));
+    case TY.Object: {
+      const fields: TyField[] = [];
+      for (const f of ty.fields) {
+        fields.push(new TyField(f.name, fixEnumTypes(f.ty, enumTypes, valueTypes, inProgress)));
+      }
+      return typeObject(fields);
+    }
+    case TY.Union: {
+      const items: Ty[] = [];
+      for (const t of ty.items) {
+        items.push(fixEnumTypes(t, enumTypes, valueTypes, inProgress));
+      }
+      return typeUnion(items);
+    }
+    case TY.Pointer:
+      return tyInner(TY.Pointer, fixEnumTypes(innerOf(ty), enumTypes, valueTypes, inProgress));
+    case TY.ValueStruct: {
+      const fields: TyField[] = [];
+      for (const f of ty.fields) {
+        fields.push(new TyField(f.name, fixEnumTypes(f.ty, enumTypes, valueTypes, inProgress)));
       }
       return tyValueStruct(ty.name, fields);
     }
@@ -598,6 +708,7 @@ export function elemLayout(ty: Ty): [int, int]? {
     case TY.Named:
     case TY.Function:
     case TY.Union:
+    case TY.Enum:
       return [8, EK_HEAP];
     case TY.Nullable: {
       const inner = elemLayout(innerOf(ty));
@@ -783,7 +894,8 @@ export function checkSupportedType(ty: Ty, classes: Set<string>, interfaces: Set
       return null;
     }
     case TY.Tuple:
-    case TY.Union: {
+    case TY.Union:
+    case TY.Enum: {
       for (const t of ty.items) {
         const bad = checkSupportedType(t, classes, interfaces);
         if (bad !== null) {
@@ -853,7 +965,8 @@ export function containsTypevar(ty: Ty): bool {
       return false;
     }
     case TY.Tuple:
-    case TY.Union: {
+    case TY.Union:
+    case TY.Enum: {
       for (const t of ty.items) {
         if (containsTypevar(t)) {
           return true;
