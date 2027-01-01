@@ -1820,6 +1820,21 @@ void eris_array_reverse(void *arr) {
     }
     if (buf != tmp) free(buf);
 }
+static void eris_print_oom_hint(void) {
+#ifdef _WIN32
+    MEMORYSTATUSEX ms;
+    ms.dwLength = sizeof(ms);
+    if (GlobalMemoryStatusEx(&ms)) {
+        unsigned long long total_commit_mb = (unsigned long long)(ms.ullTotalPageFile / (1024ULL * 1024ULL));
+        unsigned long long avail_commit_mb = (unsigned long long)(ms.ullAvailPageFile / (1024ULL * 1024ULL));
+        unsigned long long used_commit_mb = total_commit_mb >= avail_commit_mb ? (total_commit_mb - avail_commit_mb) : 0ULL;
+        unsigned long long avail_phys_mb = (unsigned long long)(ms.ullAvailPhys / (1024ULL * 1024ULL));
+        fprintf(stderr,
+                "hint: commit %llu/%llu MB used (avail %llu MB, avail RAM %llu MB) — system commit limit may be exhausted (e.g. concurrent builds or small pagefile)\n",
+                used_commit_mb, total_commit_mb, avail_commit_mb, avail_phys_mb);
+    }
+#endif
+}
 
 void eris_array_push_repeat_byte(void *arr, int64_t count, uint8_t val) {
     if (!arr || count <= 0) return;
@@ -1832,7 +1847,7 @@ void eris_array_push_repeat_byte(void *arr, int64_t count, uint8_t val) {
         int64_t ncap = need >= 65536 ? need : (cap == 0 ? 8 : (cap >= 4096 ? cap * 4 : cap * 2));
         if (ncap < need) ncap = need;
         uint8_t *ndata = (uint8_t *)realloc(data, (size_t)ncap);
-        if (!ndata) { fprintf(stderr, "panic: out of memory (eris_array_push_repeat_byte: ncap=%lld)\n", (long long)ncap); fflush(stderr); exit(1); }
+        if (!ndata) { fprintf(stderr, "panic: out of memory (eris_array_push_repeat_byte: ncap=%lld)\n", (long long)ncap); eris_print_oom_hint(); fflush(stderr); exit(1); }
         data = ndata;
         wr_ptr(arr, ARR_DATA, data);
         wr_i64(arr, ARR_CAP, ncap);
@@ -1851,7 +1866,7 @@ void eris_array_push(void *arr, const void *elem_ptr) {
     if (len >= cap) {
         int64_t ncap = cap == 0 ? 8 : (cap >= 4096 ? cap * 4 : cap * 2);
         uint8_t *ndata = (uint8_t *)realloc(data, (size_t)ncap * (size_t)esize);
-        if (!ndata) { fprintf(stderr, "panic: out of memory (eris_array_push: ncap=%lld esize=%lld bytes=%zu)\n", (long long)ncap, (long long)esize, (size_t)ncap * (size_t)esize); fflush(stderr); exit(1); }
+        if (!ndata) { fprintf(stderr, "panic: out of memory (eris_array_push: ncap=%lld esize=%lld bytes=%zu)\n", (long long)ncap, (long long)esize, (size_t)ncap * (size_t)esize); eris_print_oom_hint(); fflush(stderr); exit(1); }
         data = ndata;
         wr_ptr(arr, ARR_DATA, data);
         wr_i64(arr, ARR_CAP, ncap);
