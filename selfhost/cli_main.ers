@@ -939,13 +939,22 @@ function defaultAppId(appName: string): string {
 }
 
 function versionCodeFrom(version: string): int {
+  // The parts are read with `?? 0`, not a `v !== null && v > 0` guard: on
+  // the current selfhost build that guard on an `int?` silently evaluates
+  // false for every part (measured with a probe replicating this function:
+  // "0.8.0" yielded 1 instead of 800), which pinned every packaged APK to
+  // versionCode 1 no matter what eris.toml said.
   const parts = version.split(".");
-  const nums: int[] = [0, 0, 0];
-  for (let i = 0; i < parts.length && i < 3; i++) {
-    const v = parseInt(parts[i]);
-    nums[i] = v !== null && v > 0 ? v : 0;
-  }
-  const code = nums[0] * 10000 + nums[1] * 100 + nums[2];
+  let major = 0;
+  let minor = 0;
+  let patch = 0;
+  if (parts.length > 0) { major = parseInt(parts[0]) ?? 0; }
+  if (parts.length > 1) { minor = parseInt(parts[1]) ?? 0; }
+  if (parts.length > 2) { patch = parseInt(parts[2]) ?? 0; }
+  if (major < 0) { major = 0; }
+  if (minor < 0) { minor = 0; }
+  if (patch < 0) { patch = 0; }
+  const code = major * 10000 + minor * 100 + patch;
   return code > 0 ? code : 1;
 }
 
@@ -1165,8 +1174,11 @@ function runAndroidApk(
   }
   const stageDir = join(work, "stage");
 
-  const triples: string[] = ["aarch64-linux-android24", "x86_64-linux-android24"];
-  const abis: string[] = ["arm64-v8a", "x86_64"];
+  // arm64-v8a only: a second ABI doubles the packaged native payload
+  // (the x86_64 .so alone was ~18 MB) and is dead weight on the arm64
+  // devices this packaging targets.
+  const triples: string[] = ["aarch64-linux-android24"];
+  const abis: string[] = ["arm64-v8a"];
   for (let ai = 0; ai < triples.length; ai++) {
     const triple = triples[ai];
     const abi = abis[ai];
@@ -1232,7 +1244,11 @@ function runAndroidApk(
       return false;
     }
     const soPath = join(abiDir, "liberis_app.so");
-    const linkArgs: string[] = [`--target=${triple}`, "-shared", "-Wl,-soname,liberis_app.so", "-Wl,-u,ANativeActivity_onCreate"];
+    // -z max-page-size=16384: Android 15+ devices with 16 KiB pages refuse
+    // to load shared libraries whose LOAD segments are only 4 KiB-aligned
+    // (the app dies in the linker before android_main runs). Align the
+    // segments to 16 KiB so the same .so loads on both page sizes.
+    const linkArgs: string[] = [`--target=${triple}`, "-shared", "-Wl,-soname,liberis_app.so", "-Wl,-u,ANativeActivity_onCreate", "-Wl,-z,max-page-size=16384"];
     for (const o of linkObjs) {
       linkArgs.push(o);
     }
@@ -1267,7 +1283,7 @@ function runAndroidApk(
     android:versionCode="${versionCodeFrom(appVersion)}"
     android:versionName="${appVersion}">
     <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="34" />
-    <application android:label="@string/app_name" android:hasCode="false" android:extractNativeLibs="true">
+    <application android:label="@string/app_name" android:hasCode="false" android:extractNativeLibs="false">
         <activity android:name="android.app.NativeActivity"
             android:exported="true"
             android:configChanges="orientation|keyboardHidden|screenSize">
@@ -1290,8 +1306,11 @@ function runAndroidApk(
   if (!runTool(aapt2, ["link", "-o", unsignedApk, "-I", androidJar, "--manifest", join(genDir, "AndroidManifest.xml"), resZip], "aapt2 link")) {
     return false;
   }
-  // 6. Add the native libraries to the APK.
-  const jarArgs: string[] = ["uf", unsignedApk];
+  // 6. Add the native libraries to the APK. The `0` option stores them
+  //    WITHOUT compression: with extractNativeLibs="false" the loader
+  //    mmaps the .so directly out of the APK, which requires stored
+  //    entries whose data starts on a 16 KiB boundary (see step 7).
+  const jarArgs: string[] = ["uf0", unsignedApk];
   for (const abi of abis) {
     jarArgs.push("-C");
     jarArgs.push(stageDir);
@@ -1301,8 +1320,14 @@ function runAndroidApk(
     return false;
   }
   // 7. Align, sign with the standard debug key, and verify the signature.
+  //    The align argument is 16384 so the stored .so data starts on a
+  //    16 KiB boundary (required for direct-from-APK loading on 16 KiB
+  //    page devices; a multiple of 4096, so 4 KiB devices are fine too).
+  //    Do NOT pass -p here: in build-tools 34 zipalign it forces .so
+  //    alignment to 4096 and overrides the 16384 align argument
+  //    (measured: .so data offset 4096 instead of a 16 KiB boundary).
   const alignedApk = join(work, "aligned.apk");
-  if (!runTool(zipalign, ["-f", "-p", "4", unsignedApk, alignedApk], "zipalign")) {
+  if (!runTool(zipalign, ["-f", "16384", unsignedApk, alignedApk], "zipalign")) {
     return false;
   }
   const ks = ensureDebugKeystore();
@@ -1321,7 +1346,7 @@ function runAndroidApk(
   try {
     size = statSync(outPath).size;
   } catch (e) {}
-  writeStdout(`[android-apk] wrote ${outPath} (${size} bytes; abis: arm64-v8a, x86_64; signed with the Android debug key)\n`);
+  writeStdout(`[android-apk] wrote ${outPath} (${size} bytes; abi: arm64-v8a; .so stored uncompressed and 16 KiB-aligned, extractNativeLibs=false; signed with the Android debug key)\n`);
   writeStdout("[android-apk] note: release distribution needs your own keystore; sign the aligned APK with apksigner and your release key instead of the debug key.\n");
   return true;
 }
