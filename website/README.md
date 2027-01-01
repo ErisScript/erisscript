@@ -131,7 +131,7 @@ Configure the repository:
 | `CLOUDFLARE_ACCOUNT_ID` | Secret | Cloudflare account ID |
 | `SITE_URL` | Variable (optional) | Canonical origin, e.g. `https://erisscript.pages.dev` or a custom domain |
 
-The workflow uses the Cloudflare Pages project name `erisscript` (from `wrangler.toml`).
+The workflow uses the Cloudflare Pages project name `eris-script` (from `wrangler.toml`).
 If your Pages project's production branch is not `main`, update the `--branch` value in the workflow.
 
 ### Cloudflare Pages build settings / direct upload
@@ -153,7 +153,7 @@ Direct upload also works:
 ```bash
 cd website
 pnpm install && pnpm build
-pnpm dlx wrangler pages deploy docs/.vitepress/dist --project-name erisscript
+pnpm dlx wrangler pages deploy docs/.vitepress/dist --project-name eris-script
 ```
 
 `docs/public/_headers` sets security headers and long-lived cache for hashed assets;

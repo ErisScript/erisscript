@@ -76,7 +76,7 @@ jobs:
           packageManager: pnpm
           command: >-
             pages deploy docs/.vitepress/dist
-            --project-name=erisscript
+            --project-name=eris-script
             --branch=${{ steps.pages-branch.outputs.name }}
             --commit-hash=${{ github.sha }}
             --commit-dirty=true
