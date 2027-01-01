@@ -3889,7 +3889,7 @@ class Codegen {
       this.wPollFrame = null;
       this.currentFn = info.llvmFn;
       this.currentFnName = info.name;
-      this.retTy = info.retTy;
+      this.retTy = this.wHasTypeSubst ? substTypeMap(info.retTy, this.wTypeSubst) : info.retTy;
       const wEntry = this.ll.appendBB(info.llvmFn, "entry");
       this.ll.positionAtEnd(wEntry);
       if (this.isWasmTarget && this.wasmInitFn !== null) {
@@ -4037,7 +4037,7 @@ class Codegen {
 
     this.currentFn = info.llvmFn;
     this.currentFnName = info.name;
-    this.retTy = info.retTy;
+    this.retTy = this.wHasTypeSubst ? substTypeMap(info.retTy, this.wTypeSubst) : info.retTy;
     this.wPollFrame = null;
     this.wPollStates = [];
     this.wPollLandings = [];
