@@ -1936,6 +1936,11 @@ int32_t eris_os_fs_mkdir_c(const char *path) {
     return 0;
 }
 
+int32_t eris_os_fs_mkdir_private_c(const char *path) {
+    (void)path;
+    return 0;
+}
+
 int32_t eris_os_fs_remove_c(const char *path) {
     int idx = wasm_vfs_find_cstr(path);
     if (idx < 0) return -1;

@@ -1,3 +1,14 @@
+# Unreleased
+
+## General
+- Feat: `std:crypto` にRFC 9562の `uuidv4()` とUnix時刻ベースの `uuidv7()` を追加
+- Feat: `std:net` の `TcpStream.connect` に省略可能なタイムアウト引数と `TcpStream.setTimeout` を追加し、読み書きのタイムアウトを検出できるようにしました
+- Security enhance: `std:crypto` の `constantTimeEqual` をCランタイムの volatile ループに移し、最適化による早期終了・`memcmp` 化を防止（長さ差も早期 return せず結果へ畳み込み）。CRC32 のデータ依存分岐も除去
+- Security fix: `std:http` のヘッダー・リクエストライン検証を強化し、管理ヘッダー（`Host`・`Connection`・`Content-Length`・`Transfer-Encoding`）の `headers` 指定を拒否（CR/LF/NUL、不正なヘッダー名、obs-fold、重複 Content-Length/Host、Transfer-Encoding を拒否）
+- Security fix: `std:http` の HTTPS クライアントが一時ファイルを予測可能なパスに作成する問題を修正（乱数名の 0700 ディレクトリに隔離し、終了時に削除）
+- Security fix: `std:http` の `HttpServer` が分割受信したリクエストと不正リクエストを正しく扱うように修正（Content-Length による本文読み取り、400 応答、切断時のサーバー停止を防止）
+- Security fix: `std:http` の HTTP/HTTPS クライアントと `HttpServer` にタイムアウトとサイズ上限を追加（接続 30 秒・全体 120 秒・本文 64 MiB、サーバーは 15 秒アイドル・30 秒期限・64 KiB 上限）
+
 # v1.4.3
 
 ## General

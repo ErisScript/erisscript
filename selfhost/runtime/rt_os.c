@@ -301,6 +301,14 @@ int32_t eris_os_fs_mkdir(void *path_obj) {
     return rc;
 }
 
+int32_t eris_os_fs_mkdir_private(void *path_obj) {
+    wchar_t *p = obj_to_wide(path_obj);
+    if (!p) return -1;
+    int32_t rc = _wmkdir(p) == 0 ? 0 : -1;
+    free(p);
+    return rc;
+}
+
 int32_t eris_os_fs_remove(void *path_obj) {
     wchar_t *p = obj_to_wide(path_obj);
     if (!p) return -1;
@@ -679,6 +687,13 @@ int32_t eris_os_fs_mkdir(void *path_obj) {
     return rc;
 }
 
+int32_t eris_os_fs_mkdir_private(void *path_obj) {
+    char *p = obj_to_cstr(path_obj);
+    int32_t rc = mkdir(p, 0700) == 0 ? 0 : -1;
+    eris_free_cstr(p);
+    return rc;
+}
+
 int32_t eris_os_fs_remove(void *path_obj) {
     char *p = obj_to_cstr(path_obj);
     int32_t rc = unlink(p) == 0 ? 0 : -1;
@@ -969,6 +984,20 @@ void *eris_os_process_spawn_sync(void *prog_obj, void *argv_arr, void *cwd_obj,
 }
 #endif
 
+int32_t eris_crypto_constant_time_equal_c(const uint8_t *a, int64_t alen,
+                                          const uint8_t *b, int64_t blen) {
+    if (alen < 0 || blen < 0) return 0;
+    if ((!a && alen > 0) || (!b && blen > 0)) return 0;
+    int64_t n = alen > blen ? alen : blen;
+    volatile uint8_t diff = alen == blen ? 0 : 1;
+    for (int64_t i = 0; i < n; i++) {
+        uint8_t av = i < alen ? a[i] : 0;
+        uint8_t bv = i < blen ? b[i] : 0;
+        diff = (uint8_t)(diff | (uint8_t)(av ^ bv));
+    }
+    return diff == 0 ? 1 : 0;
+}
+
 int64_t eris_os_fs_write_bytes(void *path_obj, void *data_arr) {
     char *p = obj_to_cstr(path_obj);
     FILE *f = rt_fopen_utf8(p, "wb");
@@ -1064,6 +1093,13 @@ int32_t eris_os_fs_mkdir_c(const char *path) {
     if (!path) return -1;
     void *p = eris_str_new((const uint8_t *)path, (int64_t)strlen(path));
     int32_t rc = eris_os_fs_mkdir(p);
+    eris_release(p);
+    return rc;
+}
+int32_t eris_os_fs_mkdir_private_c(const char *path) {
+    if (!path) return -1;
+    void *p = eris_str_new((const uint8_t *)path, (int64_t)strlen(path));
+    int32_t rc = eris_os_fs_mkdir_private(p);
     eris_release(p);
     return rc;
 }
