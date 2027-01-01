@@ -1,0 +1,24 @@
+// Roadmap #05 completion condition (a): an `int32`-backed
+// enum is C-compatible — its values cross the FFI boundary as
+// 32-bit ints, both as call arguments and in memory.
+import { abs, malloc, free } from "c:stdlib.h";
+
+enum Status: int32 { Ok = 200, NotFound = 404, Neg = -7 }
+
+unsafe {
+  // As a C call argument (C `int` is int32 on this platform):
+  // the value must arrive with its exact 32-bit value.
+  console.log(abs(Status.Neg));
+  console.log(abs(Status.NotFound));
+
+  // In memory: two adjacent int32 slots written through enum
+  // values read back distinctly — each value occupies exactly
+  // 4 bytes, the `repr(i32)` layout.
+  const buf = malloc(8);
+  const p: ptr<int32> = buf;
+  p[0] = Status.Ok;
+  p[1] = Status.NotFound;
+  console.log(p[0]);
+  console.log(p[1]);
+  free(buf);
+}

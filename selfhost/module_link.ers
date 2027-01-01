@@ -128,6 +128,11 @@ function collectTopNames(prog: Program): string[] {
       if (ta !== null) {
         out.push(ta.name.name);
       }
+    } else if (st.kind === SK.EnumDeclaration) {
+      const en = st.enumDecl;
+      if (en !== null) {
+        out.push(en.name.name);
+      }
     }
   }
   return out;
@@ -608,6 +613,9 @@ class Renamer {
       } else if (st.kind === SK.TypeAliasDeclaration) {
         const ta = st.aliasDecl;
         if (ta !== null) { this.bind(ta.name.name); }
+      } else if (st.kind === SK.EnumDeclaration) {
+        const en = st.enumDecl;
+        if (en !== null) { this.bind(en.name.name); }
       }
     }
     for (const st of stmts) {
@@ -704,6 +712,23 @@ class Renamer {
         this.pushTypeParams(ta.typeParams);
         this.renameTypeExpr(ta.target);
         this.popTypeParams();
+      }
+      return;
+    }
+    if (st.kind === SK.EnumDeclaration) {
+      const en = st.enumDecl;
+      if (en !== null) {
+        if (this.scopes.length === 0) {
+          const mapped = this.map.get(en.name.name);
+          if (mapped !== null) { en.name.name = mapped; }
+        }
+        const backing = en.backing;
+        if (backing !== null) { this.renameTypeExpr(backing); }
+        for (const v of en.variants) {
+          for (const f of v.payload) {
+            this.renameTypeExpr(f.ty);
+          }
+        }
       }
       return;
     }

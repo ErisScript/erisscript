@@ -42,7 +42,7 @@ import { Span, DiagArg, messageFor } from "./diag.ers";
 import {
   Program, Stmt, Expr, Function, Param, Pattern, PatternElem, PatternProp,
   VariableDeclaration, VariableDeclarator, ClassDecl, ClassMember,
-  InterfaceDecl, InterfaceMember, TypeAlias, CatchClause, SwitchCase,
+  InterfaceDecl, InterfaceMember, TypeAlias, EnumDecl, CatchClause, SwitchCase,
   ForInit, ForEachHead, ArrayElement, ObjectProperty, ObjectKey,
   CallArgument, TypeExpr, Ident, Literal,
   EK, SK, TK, PK, PEK, PPK, LK, VK, FEK, UOP, BOP, LOP, AOP,
@@ -88,6 +88,7 @@ export class TY {
   static ValueStruct: int = 33;
   static BoolLit: int = 34;
   static TypeVar: int = 35;
+  static Enum: int = 36;
 }
 
 // One (name, type) field of an object shape or a value type.
@@ -190,6 +191,68 @@ export function tyTypeVar(name: string): Ty {
   const t = new Ty(TY.TypeVar);
   t.name = name;
   return t;
+}
+
+// An enum type (Roadmap #05). `items` holds the ADT variants'
+// object shapes (each `{ $tag: int64, ...payload }`); it is empty
+// for valued enums and for shallow (recursive) references.
+export function tyEnum(name: string, variantTys: Ty[]): Ty {
+  const t = new Ty(TY.Enum);
+  t.name = name;
+  t.items = variantTys;
+  return t;
+}
+
+// Parse an enum variant's integer literal (underscores and
+// 0x/0b/0o radices, like mir_types' parseIntLiteral).
+export function parseEnumIntLiteral(raw: string): int {
+  const cleaned = raw.split("_").join("");
+  let radix = 10;
+  let digits = cleaned;
+  if (cleaned.startsWith("0x") || cleaned.startsWith("0X")) {
+    radix = 16;
+    digits = cleaned.slice(2);
+  } else if (cleaned.startsWith("0b") || cleaned.startsWith("0B")) {
+    radix = 2;
+    digits = cleaned.slice(2);
+  } else if (cleaned.startsWith("0o") || cleaned.startsWith("0O")) {
+    radix = 8;
+    digits = cleaned.slice(2);
+  }
+  if (digits.length === 0) {
+    return 0;
+  }
+  let value = 0;
+  for (const ch of digits) {
+    const cp = ch.codePoint();
+    let d = -1;
+    if (cp >= 48 && cp <= 57) {
+      d = cp - 48;
+    } else if (cp >= 97 && cp <= 122) {
+      d = cp - 87;
+    } else if (cp >= 65 && cp <= 90) {
+      d = cp - 55;
+    }
+    if (d < 0 || d >= radix) {
+      return 0;
+    }
+    value = value * radix + d;
+  }
+  return value;
+}
+
+// Whether an integer enum value fits the backing (repr) type.
+export function enumValueFits(value: int, backing: Ty): bool {
+  switch (backing.kind) {
+    case TY.Int8: return value >= -128 && value <= 127;
+    case TY.UInt8: return value >= 0 && value <= 255;
+    case TY.Int16: return value >= -32768 && value <= 32767;
+    case TY.UInt16: return value >= 0 && value <= 65535;
+    case TY.Int32: return value >= -2147483648 && value <= 2147483647;
+    case TY.UInt32: return value >= 0 && value <= 4294967295;
+    case TY.UInt64: case TY.UInt128: case TY.Usize: return value >= 0;
+    default: return true;
+  }
 }
 
 // Rust `Type::nullable`: collapses Null/Never/Nullable.
@@ -326,6 +389,8 @@ export function typeEquals(a: Ty, b: Ty): bool {
     }
     case TY.Named:
       return a.name === b.name && typeListEquals(a.args, b.args);
+    case TY.Enum:
+      return a.name === b.name;
     case TY.StrLit:
       return a.text === b.text;
     case TY.BoolLit:
@@ -384,6 +449,7 @@ export function isHeapOwningTy(ty: Ty): bool {
   switch (ty.kind) {
     case TY.String: case TY.Array: case TY.Map: case TY.Set: case TY.Tuple:
     case TY.Object: case TY.Named: case TY.Union: case TY.Error:
+    case TY.Enum:
       return true;
     case TY.Nullable:
       return isHeapOwningTy(ty.inner ?? tySimple(TY.Never));
@@ -477,6 +543,7 @@ export function typeToString(ty: Ty): string {
     }
     case TY.StrLit: return `"${ty.text}"`;
     case TY.BoolLit: return ty.boolVal ? "true" : "false";
+    case TY.Enum: return ty.name;
     case TY.TypeVar: return ty.name;
     case TY.Pointer: return `ptr<${typeToString(ty.inner ?? tySimple(TY.Never))}>`;
     case TY.CString: return "cstr";
@@ -544,6 +611,7 @@ export class CheckOutput {
   genericCalls: Map<int, GenericCall> = new Map<int, GenericCall>();
   cFunctions: Map<string, CFnInfo> = new Map<string, CFnInfo>();
   valueTypes: Map<string, TyField[]> = new Map<string, TyField[]>();
+  enumInfos: Map<string, EnumInfo> = new Map<string, EnumInfo>();
 }
 
 // ------------------------------------------------------------------
@@ -716,6 +784,50 @@ export class ValueInfo {
   methods: Map<string, FnSig> = new Map<string, FnSig>();
   statics: Map<string, FnSig> = new Map<string, FnSig>();
   staticFields: TyField[] = [];
+}
+
+// One variant of an enum (Roadmap #05), after value assignment.
+export class EnumVariantInfo {
+  name: string = "";
+  ordinal: int = 0;
+  // ADT variants: payload fields (named; positional fields are
+  // named `$0`, `$1`, ...). Empty for unit variants.
+  hasPayload: bool = false;
+  fields: TyField[] = [];
+  // Valued variants: the constant value (exactly one of the two
+  // representations is meaningful, per EnumInfo.isString).
+  intValue: int = 0;
+  strValue: string = "";
+  span: Span;
+  constructor(span: Span) {
+    this.span = span;
+  }
+}
+
+// A built enum declaration: either a valued enum (every variant
+// is a constant of the backing type) or an ADT enum (at least one
+// variant carries a payload; values are heap objects shaped like
+// the variant's entry in the enum type's `items`).
+export class EnumInfo {
+  name: string = "";
+  isAdt: bool = false;
+  // Valued enums: string-backed when true, integer-backed else.
+  isString: bool = false;
+  // Valued enums: the backing (repr) type — int64 by default, or
+  // the declaration's `: <type>` annotation (e.g. int32 for the
+  // C ABI). String-backed enums use String.
+  backing: Ty = tySimple(TY.Int64);
+  variants: EnumVariantInfo[] = [];
+  // The TY.Enum type for this declaration.
+  ty: Ty = tySimple(TY.Never);
+  variant(name: string): EnumVariantInfo? {
+    for (const v of this.variants) {
+      if (v.name === name) {
+        return v;
+      }
+    }
+    return null;
+  }
 }
 
 export class DeclContext {
@@ -1490,6 +1602,13 @@ export class Checker {
   valueDecls: Map<string, ClassDecl> = new Map<string, ClassDecl>();
   valueInfos: Map<string, ValueInfo> = new Map<string, ValueInfo>();
   valueBuilding: Set<string> = new Set<string>();
+  enumDecls: Map<string, EnumDecl> = new Map<string, EnumDecl>();
+  enumInfos: Map<string, EnumInfo> = new Map<string, EnumInfo>();
+  enumBuilding: Set<string> = new Set<string>();
+  // While a switch case test is being checked, the name of the
+  // ADT enum whose variants may be referenced bare (payload
+  // variants are not values anywhere else); "" otherwise.
+  enumCaseTest: string = "";
   unsafeDepth: int = 0;
   fnNativeKinds: Map<string, int> = new Map<string, int>();
   cFunctions: Map<string, CFnInfo> = new Map<string, CFnInfo>();
@@ -1532,6 +1651,7 @@ export class Checker {
     out.genericCalls = this.genericCalls;
     out.cFunctions = this.cFunctions;
     out.valueTypes = this.valueTypesOut;
+    out.enumInfos = this.enumInfos;
     return out;
   }
 
@@ -1859,6 +1979,16 @@ export class Checker {
       this.aliasExpanding.delete(name);
       return expanded;
     }
+    // A declared enum: nominal, no type arguments.
+    if (this.enumDecls.has(name)) {
+      if (args.length > 0) {
+        this.error(span, `enum \`${name}\` does not take type arguments`);
+      }
+      const enumTy = this.enumInfo(name);
+      if (enumTy !== null) {
+        return enumTy.ty;
+      }
+    }
     // A declared value type: nominal, no type arguments.
     if (this.valueDecls.has(name)) {
       if (args.length > 0) {
@@ -1975,6 +2105,18 @@ export class Checker {
           info.typeParams.push(tp.name);
         }
         this.aliases.set(name, info);
+      } else if (stmt.kind === SK.EnumDeclaration) {
+        const decl = stmt.enumDecl;
+        if (decl === null) {
+          continue;
+        }
+        const name = decl.name.name;
+        if (this.classDecls.has(name) || this.interfaceDecls.has(name)
+          || this.valueDecls.has(name) || this.enumDecls.has(name)) {
+          this.error(decl.name.span, `duplicate type declaration of \`${name}\``);
+          continue;
+        }
+        this.enumDecls.set(name, decl);
       }
     }
   }
@@ -2046,6 +2188,166 @@ export class Checker {
     }
     this.valueTypesOut.set(name, pairs);
     this.valueInfos.set(name, info);
+    return info;
+  }
+
+  enumInfo(name: string): EnumInfo? {
+    const cached = this.enumInfos.get(name);
+    if (cached !== null) {
+      return cached;
+    }
+    const decl = this.enumDecls.get(name);
+    if (decl === null) {
+      return null;
+    }
+    if (this.enumBuilding.has(name)) {
+      // A payload field refers back to this enum while it is
+      // being built. Enums are heap types, so a shallow type
+      // (name only) is enough to keep building the outer
+      // declaration; it is deliberately not cached.
+      const shallow = new EnumInfo();
+      shallow.name = name;
+      shallow.isAdt = true;
+      shallow.ty = tyEnum(name, []);
+      return shallow;
+    }
+    this.enumBuilding.add(name);
+    const info = this.buildEnum(decl);
+    this.enumBuilding.delete(name);
+    this.enumInfos.set(name, info);
+    return info;
+  }
+
+  buildEnum(decl: EnumDecl): EnumInfo {
+    const info = new EnumInfo();
+    info.name = decl.name.name;
+    const seen = new Set<string>();
+    let anyPayload = false;
+    let anyStringValue = false;
+    let anyIntValue = false;
+    for (const v of decl.variants) {
+      if (seen.has(v.name.name)) {
+        this.error(v.name.span, `duplicate variant \`${v.name.name}\` in enum \`${info.name}\``);
+      }
+      seen.add(v.name.name);
+      if (v.hasPayload && v.payload.length > 0) {
+        anyPayload = true;
+      }
+      if (v.hasValue && v.valueIsString) {
+        anyStringValue = true;
+      }
+      if (v.hasValue && !v.valueIsString) {
+        anyIntValue = true;
+      }
+    }
+    info.isAdt = anyPayload;
+    let backingTy: Ty? = null;
+    const backingExpr = decl.backing;
+    if (backingExpr !== null) {
+      backingTy = this.resolveType(backingExpr);
+    }
+    if (info.isAdt) {
+      if (backingExpr !== null) {
+        this.error(
+          backingExpr.span,
+          "an enum with payload variants has no backing type; the annotation only applies to valued enums",
+        );
+      }
+      const variantTys: Ty[] = [];
+      for (let i = 0; i < decl.variants.length; i++) {
+        const v = decl.variants[i];
+        if (v.hasValue) {
+          this.error(v.span, `variant \`${v.name.name}\` of ADT enum \`${info.name}\` cannot have a value`);
+        }
+        const vi = new EnumVariantInfo(v.span);
+        vi.name = v.name.name;
+        vi.ordinal = i;
+        vi.hasPayload = v.hasPayload && v.payload.length > 0;
+        const fields: TyField[] = [new TyField("$tag", tySimple(TY.Int64))];
+        const fieldNames = new Set<string>();
+        fieldNames.add("$tag");
+        for (let j = 0; j < v.payload.length; j++) {
+          const f = v.payload[j];
+          let fname = f.name;
+          if (fname === "") {
+            fname = `$${j}`;
+          }
+          if (fname === "$tag") {
+            this.error(f.nameSpan, "`$tag` is reserved for the enum discriminant");
+          }
+          if (fieldNames.has(fname)) {
+            this.error(f.nameSpan, `duplicate payload field \`${fname}\` in variant \`${vi.name}\``);
+          }
+          fieldNames.add(fname);
+          const fty = this.resolveType(f.ty);
+          vi.fields.push(new TyField(fname, fty));
+          fields.push(new TyField(fname, fty));
+        }
+        info.variants.push(vi);
+        variantTys.push(typeObject(fields));
+      }
+      info.ty = tyEnum(info.name, variantTys);
+      return info;
+    }
+    // Valued enum: every variant is a constant of the backing
+    // type (the repr). Integer-backed by default.
+    info.isString = anyStringValue
+      || (backingTy !== null && backingTy.kind === TY.String);
+    if (anyStringValue && anyIntValue) {
+      this.error(decl.name.span, `enum \`${info.name}\` mixes integer and string values; pick one backing kind`);
+    }
+    if (backingTy !== null) {
+      if (info.isString) {
+        if (backingTy.kind !== TY.String) {
+          this.error(backingExpr !== null ? backingExpr.span : decl.name.span, `string-valued enum \`${info.name}\` must use a \`string\` backing`);
+        }
+        info.backing = tySimple(TY.String);
+      } else if (isIntegerTy(backingTy)) {
+        info.backing = backingTy;
+      } else {
+        this.error(backingExpr !== null ? backingExpr.span : decl.name.span, "an enum backing must be an integer type or `string`");
+      }
+    } else if (info.isString) {
+      info.backing = tySimple(TY.String);
+    }
+    let next = 0;
+    for (let i = 0; i < decl.variants.length; i++) {
+      const v = decl.variants[i];
+      const vi = new EnumVariantInfo(v.span);
+      vi.name = v.name.name;
+      vi.ordinal = i;
+      if (info.isString) {
+        if (!v.hasValue) {
+          this.error(v.span, `variant \`${vi.name}\` of string enum \`${info.name}\` needs an explicit value`);
+        } else if (!v.valueIsString) {
+          this.error(v.span, `variant \`${vi.name}\` of string enum \`${info.name}\` needs a string value`);
+        } else {
+          vi.strValue = v.valueText;
+        }
+      } else {
+        let value = next;
+        if (v.hasValue) {
+          if (v.valueIsString) {
+            this.error(v.span, `variant \`${vi.name}\` of integer enum \`${info.name}\` needs an integer value`);
+          } else {
+            value = parseEnumIntLiteral(v.valueText);
+            if (v.valueNegative) {
+              value = -value;
+            }
+          }
+        }
+        vi.intValue = value;
+        next = value + 1;
+        if (!enumValueFits(value, info.backing)) {
+          this.error(
+            v.span,
+            `value ${value} does not fit the backing type \`${typeToString(info.backing)}\` of enum \`${info.name}\``,
+          );
+        }
+      }
+      info.variants.push(vi);
+    }
+    info.ty = tyEnum(info.name, []);
     return info;
   }
 
@@ -2758,6 +3060,13 @@ export class Checker {
     if (source.kind === TY.Nullable) {
       return false;
     }
+    if (source.kind === TY.Enum) {
+      // A valued enum is assignable to its backing type (its
+      // repr) — this is what lets a `repr(i32)` enum flow into a
+      // C `int32` parameter — never the other way around.
+      const info = this.enumInfo(source.name);
+      return info !== null && !info.isAdt && typeEquals(info.backing, target);
+    }
     if (target.kind === TY.Union) {
       for (const member of target.items) {
         if (this.isAssignable(source, member)) {
@@ -3085,6 +3394,36 @@ export class Checker {
       if (c.test === null) {
         return;
       }
+    }
+    if (discriminantTy.kind === TY.Enum) {
+      // Every variant must be named by a case (valued and ADT
+      // enums alike); a `default` case satisfies this via the
+      // early return above.
+      const info = this.enumInfo(discriminantTy.name);
+      if (info === null) {
+        return;
+      }
+      const covered = new Set<string>();
+      for (const c of cases) {
+        const test = c.test;
+        if (test === null) {
+          continue;
+        }
+        const variantName = this.enumVariantRefOf(test, discriminantTy.name);
+        if (variantName !== "") {
+          covered.add(variantName);
+        }
+      }
+      const missingNames: string[] = [];
+      for (const v of info.variants) {
+        if (!covered.has(v.name)) {
+          missingNames.push(v.name);
+        }
+      }
+      if (missingNames.length > 0) {
+        this.errorCoded(span, "E3018", [new DiagArg("missing", missingNames.join(", "))]);
+      }
+      return;
     }
     const requiredSet = finiteCaseSet(discriminantTy);
     if (requiredSet === null) {
@@ -3469,6 +3808,15 @@ export class Checker {
         }
         break;
       }
+      case SK.EnumDeclaration: {
+        const decl = stmt.enumDecl;
+        if (decl !== null) {
+          // Building the info performs every declaration-level
+          // validation (duplicates, values, backing, payloads).
+          this.enumInfo(decl.name.name);
+        }
+        break;
+      }
       case SK.Unsafe:
         this.unsafeDepth += 1;
         this.checkBlock(stmt.body);
@@ -3521,6 +3869,25 @@ export class Checker {
           break;
         }
         const discriminantTy = this.checkExpr(discriminant);
+        // ADT enum discriminant: cases are variant references
+        // and bodies see the discriminant narrowed to the
+        // variant's object view.
+        const discEnumInfo = discriminantTy.kind === TY.Enum
+          ? this.enumInfo(discriminantTy.name)
+          : null;
+        const discEnum = discEnumInfo !== null && discEnumInfo.isAdt ? discEnumInfo : null;
+        const coveredVariants = new Set<string>();
+        if (discEnum !== null) {
+          for (const c of stmt.cases) {
+            const test = c.test;
+            if (test !== null) {
+              const variantName = this.enumVariantRefOf(test, discEnum.name);
+              if (variantName !== "") {
+                coveredVariants.add(variantName);
+              }
+            }
+          }
+        }
         this.pushScope();
         const snapshot = cloneNarrowed(this.narrowed);
         this.breakDepth += 1;
@@ -3546,16 +3913,53 @@ export class Checker {
                 }
               }
             }
+            if (discEnum !== null && discriminant.kind === EK.Identifier) {
+              const discIdent = discriminant.ident;
+              if (discIdent !== null) {
+                const keep: bool[] = [];
+                for (const v of discEnum.variants) {
+                  keep.push(!coveredVariants.has(v.name));
+                }
+                this.narrowEnumTo(discIdent, discEnum, keep);
+              }
+            }
           }
           const test = c.test;
           if (test !== null) {
+            let enumTestVariant = "";
+            if (discEnum !== null) {
+              enumTestVariant = this.enumVariantRefOf(test, discEnum.name);
+              if (enumTestVariant === "") {
+                this.error(
+                  test.span,
+                  `a case for ADT enum \`${discEnum.name}\` must be a variant reference like \`${discEnum.name}.Variant\``,
+                );
+              } else {
+                // Payload variants are not values, but naming
+                // one as a case test is the case itself.
+                this.enumCaseTest = discEnum.name;
+              }
+            }
             const testTy = this.checkExpr(test);
+            this.enumCaseTest = "";
             if (discriminantTy.kind !== TY.Never && testTy.kind !== TY.Never
               && !this.comparable(discriminantTy, testTy)) {
               this.error(
                 test.span,
                 `case value of type \`${typeToString(testTy)}\` can never equal the switch discriminant of type \`${typeToString(discriminantTy)}\``,
               );
+            }
+            if (discEnum !== null && enumTestVariant !== ""
+              && discriminant.kind === EK.Identifier) {
+              const discIdent = discriminant.ident;
+              const variant = discEnum.variant(enumTestVariant);
+              if (discIdent !== null && variant !== null) {
+                const keep: bool[] = [];
+                for (const v of discEnum.variants) {
+                  keep.push(v.ordinal === variant.ordinal);
+                }
+                this.narrowEnumTo(discIdent, discEnum, keep);
+              }
             }
             const testLit = test.literal;
             if (discriminant.kind === EK.Member && discriminant.propKind === 0
@@ -5068,6 +5472,60 @@ export class Checker {
     }
   }
 
+  // If `test` is a reference `EnumName.Variant`, the variant
+  // name; "" otherwise.
+  enumVariantRefOf(test: Expr, enumName: string): string {
+    if (test.kind !== EK.Member || test.propKind !== 0) {
+      return "";
+    }
+    const object = test.object;
+    const prop = test.propIdent;
+    if (object === null || prop === null || object.kind !== EK.Identifier) {
+      return "";
+    }
+    const objIdent = object.ident;
+    if (objIdent === null || objIdent.name !== enumName) {
+      return "";
+    }
+    return prop.name;
+  }
+
+  // Narrow an ADT-enum discriminant to the variants whose
+  // ordinals are marked in `keep` (their object views).
+  narrowEnumTo(root: Ident, info: EnumInfo, keep: bool[]): void {
+    const symbol = this.lookup(root.name);
+    if (symbol === null) {
+      return;
+    }
+    const narrowedExisting = this.narrowed.get(symbol.id);
+    const current = narrowedExisting !== null ? narrowedExisting : symbol.ty;
+    const views: Ty[] = [];
+    if (current.kind === TY.Enum && current.name === info.name) {
+      for (let i = 0; i < info.variants.length; i++) {
+        if (keep[i]) {
+          views.push(info.ty.items[i]);
+        }
+      }
+    } else {
+      const curList = current.kind === TY.Union ? current.items : [current];
+      for (const c of curList) {
+        for (let i = 0; i < info.variants.length; i++) {
+          if (keep[i] && typeEquals(c, info.ty.items[i])) {
+            views.push(c);
+            break;
+          }
+        }
+      }
+    }
+    if (views.length === 0) {
+      this.narrowed.set(symbol.id, tySimple(TY.Never));
+    } else if (views.length === 1) {
+      this.narrowed.set(symbol.id, views[0]);
+    } else {
+      this.narrowed.set(symbol.id, typeUnion(views));
+    }
+  }
+
   narrowTag(root: Ident, field: string, literal: Literal, equal: bool): void {
     const symbol = this.lookup(root.name);
     if (symbol === null) {
@@ -6387,11 +6845,15 @@ export class Checker {
     if (object.kind === EK.Identifier && objIdent !== null) {
       const ident = objIdent;
       if (this.lookup(ident.name) === null
-        && (this.classDecls.has(ident.name) || this.valueDecls.has(ident.name))) {
+        && (this.classDecls.has(ident.name) || this.valueDecls.has(ident.name)
+          || this.enumDecls.has(ident.name))) {
         const className = ident.name;
         this.setExprType(object.span, tyNamed(className, []));
         const propIdent = expr.propIdent;
         if (expr.propKind === 0 && propIdent !== null) {
+          if (this.enumDecls.has(className)) {
+            return this.enumVariantType(className, propIdent.name, span);
+          }
           return this.staticMemberType(className, propIdent.name, span);
         }
         const index = expr.propExpr;
@@ -6456,6 +6918,28 @@ export class Checker {
     return tySimple(TY.Never);
   }
 
+  // `Enum.Variant` as a value: a unit variant of either enum
+  // kind, or — only while a switch case test is being checked —
+  // a payload variant (there it names the case, not a value).
+  enumVariantType(enumName: string, member: string, span: Span): Ty {
+    const info = this.enumInfo(enumName);
+    if (info === null) {
+      return tySimple(TY.Never);
+    }
+    const variant = info.variant(member);
+    if (variant === null) {
+      this.error(span, `enum \`${enumName}\` has no variant \`${member}\``);
+      return tySimple(TY.Never);
+    }
+    if (variant.hasPayload && this.enumCaseTest !== enumName) {
+      this.error(
+        span,
+        `variant \`${member}\` of enum \`${enumName}\` has a payload; construct it as \`${enumName}.${member}(...)\``,
+      );
+    }
+    return info.ty;
+  }
+
   memberFieldType(ty: Ty, name: string, span: Span): Ty {
     if (ty.kind === TY.Never) {
       return tySimple(TY.Never);
@@ -6515,6 +6999,52 @@ export class Checker {
         return this.unknownMember(ty, name, span);
       }
       return this.unknownMember(ty, name, span);
+    }
+    if (ty.kind === TY.Enum) {
+      const info = this.enumInfo(ty.name);
+      if (info === null || !info.isAdt) {
+        return this.unknownMember(ty, name, span);
+      }
+      if (name === "$tag") {
+        this.error(
+          span,
+          "`$tag` is the enum discriminant and cannot be accessed directly; switch on the value instead",
+        );
+        return tySimple(TY.Never);
+      }
+      let present = 0;
+      let fieldTy: Ty? = null;
+      let mismatch = false;
+      for (const v of info.variants) {
+        for (const f of v.fields) {
+          if (f.name === name) {
+            present += 1;
+            if (fieldTy === null) {
+              fieldTy = f.ty;
+            } else if (!typeEquals(fieldTy, f.ty)) {
+              mismatch = true;
+            }
+          }
+        }
+      }
+      if (present === 0 || fieldTy === null) {
+        return this.unknownMember(ty, name, span);
+      }
+      if (present < info.variants.length) {
+        this.error(
+          span,
+          `member \`${name}\` is not present on every variant of enum \`${ty.name}\`; narrow the enum first (for example with a switch)`,
+        );
+        return tySimple(TY.Never);
+      }
+      if (mismatch) {
+        this.error(
+          span,
+          `member \`${name}\` has different types across the variants of enum \`${ty.name}\`; narrow the enum first`,
+        );
+        return tySimple(TY.Never);
+      }
+      return fieldTy;
     }
     if (ty.kind === TY.Union) {
       const found: Ty[] = [];
@@ -7192,6 +7722,52 @@ export class Checker {
     return null;
   }
 
+  // `Enum.Variant(args)`: the arguments are the variant's
+  // payload values, in declaration order.
+  checkEnumConstruct(enumName: string, member: string, args: CallArgument[], span: Span): Ty {
+    const info = this.enumInfo(enumName);
+    if (info === null) {
+      return tySimple(TY.Never);
+    }
+    const variant = info.variant(member);
+    if (variant === null) {
+      this.error(span, `enum \`${enumName}\` has no variant \`${member}\``);
+      for (const argument of args) {
+        this.checkExpr(argument.expr);
+      }
+      return tySimple(TY.Never);
+    }
+    if (!variant.hasPayload) {
+      this.error(
+        span,
+        `variant \`${member}\` of enum \`${enumName}\` has no payload; use \`${enumName}.${member}\` without calling it`,
+      );
+      for (const argument of args) {
+        this.checkExpr(argument.expr);
+      }
+      return info.ty;
+    }
+    if (args.length !== variant.fields.length) {
+      this.error(
+        span,
+        `variant \`${member}\` of enum \`${enumName}\` takes ${variant.fields.length} payload value(s), found ${args.length}`,
+      );
+    }
+    for (let i = 0; i < args.length; i++) {
+      const argument = args[i];
+      if (argument.kind !== 0) {
+        this.checkExpr(argument.expr);
+        this.error(argument.expr.span, "spread is not allowed here");
+        continue;
+      }
+      const argTy = this.checkExpr(argument.expr);
+      if (i < variant.fields.length) {
+        this.requireAssignable(argTy, variant.fields[i].ty, argument.expr.span, `payload of variant \`${member}\``);
+      }
+    }
+    return info.ty;
+  }
+
   checkCall(expr: Expr): Ty {
     const callee = expr.callee;
     const args = expr.args;
@@ -7225,6 +7801,13 @@ export class Checker {
       if (objectName === "Promise" && this.isBuiltinNamed("Promise", "::promise")) {
         return this.checkPromiseCall(method, args, span);
       }
+    }
+    // `Enum.Variant(args)` constructs a payload variant.
+    if (callee.kind === EK.Member && callee.propKind === 0 && calleeProp !== null
+      && calleeObject !== null && calleeObject.kind === EK.Identifier
+      && calleeObjectIdent !== null && this.enumDecls.has(calleeObjectIdent.name)
+      && this.lookup(calleeObjectIdent.name) === null) {
+      return this.checkEnumConstruct(calleeObjectIdent.name, calleeProp.name, args, span);
     }
     // `Error("message")` builds the builtin Error value.
     if (callee.kind === EK.Identifier && calleeIdent !== null && calleeIdent.name === "Error") {

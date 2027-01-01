@@ -1,0 +1,81 @@
+// Roadmap #05: ADT enums — variants carrying payloads, built
+// positionally (`Shape.Circle(1.5)`), switched exhaustively
+// with the discriminant narrowed to the variant's payload in
+// each case. Enums are heap values; payloads may be any type,
+// including the enum itself (recursion) and other enums.
+enum Shape {
+  Point,
+  Circle(radius: float64),
+  Rect(w: float64, h: float64),
+}
+
+function describe(s: Shape): string {
+  switch (s) {
+    case Shape.Point: return "point";
+    case Shape.Circle: return `circle r=${s.radius}`;
+    case Shape.Rect: return `rect ${s.w} x ${s.h}`;
+  }
+  return "unknown";
+}
+
+console.log(describe(Shape.Point));
+console.log(describe(Shape.Circle(1.5)));
+console.log(describe(Shape.Rect(2.5, 3.25)));
+
+// Recursion through the enum's own type: a tree whose leaves
+// carry values, summed through the narrowed views.
+enum Tree {
+  Leaf(value: int64),
+  Node(left: Tree, right: Tree),
+}
+
+function sum(t: Tree): int64 {
+  switch (t) {
+    case Tree.Leaf: return t.value;
+    case Tree.Node: return sum(t.left) + sum(t.right);
+  }
+  return 0;
+}
+
+const tree = Tree.Node(Tree.Leaf(1), Tree.Node(Tree.Leaf(2), Tree.Leaf(3)));
+console.log(sum(tree));
+
+// An enum as another enum's payload, enums in arrays, and a
+// nullable enum.
+enum Wrap {
+  One(shape: Shape),
+  None,
+}
+
+function unwrap(w: Wrap): string {
+  switch (w) {
+    case Wrap.One: return describe(w.shape);
+    case Wrap.None: return "none";
+  }
+  return "unknown";
+}
+
+console.log(unwrap(Wrap.One(Shape.Circle(4.5))));
+console.log(unwrap(Wrap.None));
+
+let shapes: Shape[] = [Shape.Point, Shape.Rect(1.5, 2.5), Shape.Circle(0.5)];
+console.log(shapes.length);
+const second = shapes[1];
+switch (second) {
+  case Shape.Rect: console.log(`rect area ${second.w * second.h}`); break;
+  default: console.log("not rect");
+}
+
+function describeMaybe(m: Shape?): string {
+  if (m === null) {
+    return "null";
+  }
+  switch (m) {
+    case Shape.Circle: return `maybe circle ${m.radius}`;
+    default: return "maybe other";
+  }
+}
+
+console.log(describeMaybe(null));
+console.log(describeMaybe(Shape.Circle(2.5)));
+console.log(describeMaybe(Shape.Point));
