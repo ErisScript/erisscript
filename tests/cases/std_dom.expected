@@ -1,0 +1,4 @@
+<h1 id="title">Hello &lt;World&gt; &amp; &quot;Friends&quot;</h1>
+<div class="card"><span style="color:red">ok</span></div>
+<ul><li data-k="1">a</li><li>b</li></ul>
+<!-- mount:#app --><div>hi</div>

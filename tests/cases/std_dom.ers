@@ -1,0 +1,15 @@
+// std:dom: fluent HTML builder, escaping, fragments, and mount marker.
+import { div, span, h1, ul, li, text, fragment, toHtml, mount } from "std:dom";
+
+const heading = h1().id("title").child(text("Hello <World> & \"Friends\""));
+console.log(heading.toHtml());
+
+const box = div().className("card").child(span().style("color:red").text("ok"));
+console.log(toHtml(box));
+
+const frag = fragment()
+  .child(li().attr("data-k", "1").text("a"))
+  .child(li().text("b"));
+console.log(ul().child(frag).toHtml());
+
+console.log(mount(div().text("hi"), "#app"));
