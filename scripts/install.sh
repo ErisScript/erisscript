@@ -116,18 +116,49 @@ else
   BIN_LINK_DIR="${ERIS_BIN_DIR:-$HOME/.local/bin}"
 fi
 
+validate_payload() {
+  src="$1"
+  if [ ! -d "$src/lib" ]; then
+    echo "error: payload is missing lib/ (incomplete archive)" >&2
+    exit 1
+  fi
+  case "$PLATFORM" in
+    android-*)
+      # Android bundles are runtime-only: no compiler binary is shipped.
+      ;;
+    *)
+      if [ ! -f "$src/bin/eris" ]; then
+        echo "error: payload is missing bin/eris (incomplete archive)" >&2
+        exit 1
+      fi
+      ;;
+  esac
+}
+
 install_payload() {
   src="$1"
+  # Validate first: nothing under $INSTALL_DIR is touched until the payload
+  # is known to be complete.
+  validate_payload "$src"
   echo "Installing ErisScript into $INSTALL_DIR"
   mkdir -p "$INSTALL_DIR" "$BIN_LINK_DIR"
-  for sub in bin lib std include selfhost; do
-    rm -rf "$INSTALL_DIR/$sub"
-  done
+  # Stage the new payload next to the existing install, then swap it in.
+  # A failed copy leaves the current installation untouched.
+  stage="$INSTALL_DIR/.staging"
+  rm -rf "$stage"
+  mkdir -p "$stage"
   for sub in bin lib std include selfhost; do
     if [ -d "$src/$sub" ]; then
-      cp -R "$src/$sub" "$INSTALL_DIR/$sub"
+      cp -R "$src/$sub" "$stage/$sub"
     fi
   done
+  for sub in bin lib std include selfhost; do
+    rm -rf "$INSTALL_DIR/$sub"
+    if [ -d "$stage/$sub" ]; then
+      mv "$stage/$sub" "$INSTALL_DIR/$sub"
+    fi
+  done
+  rm -rf "$stage"
   if [ -f "$INSTALL_DIR/bin/eris" ]; then
     chmod +x "$INSTALL_DIR/bin/eris"
     ln -sf "$INSTALL_DIR/bin/eris" "$BIN_LINK_DIR/eris"
