@@ -85,10 +85,29 @@ Linux (x64) の動作要件: glibc 2.38 以上（Ubuntu 23.10 / 24.04 以降、�
 </p>
 <!-- CONTRIBUTORS:END -->
 
+## スポンサー / Sponsors
+
+<!-- SPONSORS:START -->
+<p>
+  <a href="https://github.com/alexfrih"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/sponsors/gh-alexfrih-ja-dark.svg" /><img src="docs/images/sponsors/gh-alexfrih-ja-light.svg" width="380" alt="Alexandre FRIH (@alexfrih) — スポンサー（Buy Me a Coffee）" /></picture></a>
+</p>
+<!-- SPONSORS:END -->
+
+<sub>スポンサー情報は <a href="sponsors.json"><code>sponsors.json</code></a> で管理しており、GitHub リンクがある場合は GitHub Actions でカード画像を自動生成します。</sub>
+
 ## ライセンス
 
 > [!WARNING]
-> `docs/images/contributors/`配下のコントリビュータ画像はそれぞれの権利者に帰属します。
+> `docs/images/contributors/`・`docs/images/sponsors/`配下のコントリビュータ／スポンサー画像はそれぞれの権利者に帰属します。
 
 - **ソースコード・ドキュメント**: [Apache License, Version 2.0](LICENSE)
 - **ErisScript 公式画像アセット**（`docs/images/erisscript-icon.svg`, `docs/images/erisscript-icon.png`, `docs/images/wgpu_ui_demo.png`）: [MIT License](docs/images/LICENSE)（各画像ファイル内のヘッダ／メタデータにも MIT ライセンスを記載しています）
+
+<div align="center">
+  <a href="https://buymeacoffee.com/sofiagros">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="docs/images/sponsors/buymeacoffee-ja-dark.svg" />
+      <img src="docs/images/sponsors/buymeacoffee-ja-light.svg" width="760" alt="スポンサー募集中 — Buy Me a Coffee で ErisScript を支援" />
+    </picture>
+  </a>
+</div>
