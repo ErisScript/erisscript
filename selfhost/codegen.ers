@@ -315,6 +315,7 @@ class FnInfo {
   retTy: Ty;
   isNative: bool;
   hasRest: bool = false;
+  witExportName: string? = null;
   constructor(
     llvmFn: ptr<void>,
     fnTy: ptr<void>,
@@ -428,6 +429,8 @@ class Codegen {
   currentFnName: string = "main";
   retTy: Ty = tySimple(TY.Void);
   isMainPreamble: bool = false;
+  wasmInitFn: ptr<void> = null;
+  wasmInitFlag: ptr<void> = null;
   wLocals: VarSlot[] = [];
   wBlocks: ptr<void>[] = [];
   wExcSlots: Map<int, ptr<void>> = new Map<int, ptr<void>>();
@@ -2534,6 +2537,7 @@ class Codegen {
       this.ll.addTargetDependentFnAttr(fn, "wasm-export-name", witExportName);
     }
     const info = new FnInfo(fn, fty, traceName, paramTys, paramNames, paramDefaults, retTy, decl.isNative);
+    info.witExportName = witExportName;
     if (decl.params.length > 0 && decl.params[decl.params.length - 1].rest) {
       info.hasRest = true;
     }
@@ -2617,6 +2621,39 @@ class Codegen {
     const mainTy = this.ll.fnTy(i32t, [i32t, pt], false);
     const mainFn = this.ll.addFunction("main", mainTy);
     const mainInfo = new FnInfo(mainFn, mainTy, "main", [], [], [], tySimple(TY.Int32), false);
+
+    if (this.isWasmTarget) {
+      // Issue #97: a wasm component host (e.g. wasmtime serve for
+      // wasi:http) never calls `main` — it only invokes the exported
+      // handlers. The MIR main body holds every top-level statement
+      // (global/static initializers), so without an entry point that
+      // runs it, all module globals stay zero and the first handler
+      // call reads uninitialized state. Emit an init-once guard:
+      // the first exported function call runs the main body exactly
+      // once. Hosts that do call `main` directly (browser JS) set
+      // the same flag in the main entry (see emitMirBodyForce).
+      const flag = this.ll.addGlobal(i32t, "__eris_init_done");
+      this.ll.setLinkage(flag, LINK_INTERNAL);
+      this.ll.setInitializer(flag, this.ll.constInt(i32t, 0, false));
+      this.wasmInitFlag = flag;
+      const initTy = this.ll.fnTy(this.ll.voidTy(), [], false);
+      const initFn = this.ll.addFunction("__eris_ensure_init", initTy);
+      this.ll.setLinkage(initFn, LINK_INTERNAL);
+      this.wasmInitFn = initFn;
+      const entryBB = this.ll.appendBB(initFn, "entry");
+      const runBB = this.ll.appendBB(initFn, "run");
+      const doneBB = this.ll.appendBB(initFn, "done");
+      this.ll.positionAtEnd(entryBB);
+      const flagVal = this.ll.buildLoad(i32t, flag, "init.flag");
+      const already = this.ll.buildICmp(ICMP_NE, flagVal, this.ll.constInt(i32t, 0, false), "init.done");
+      this.ll.buildCondBr(already, doneBB, runBB);
+      this.ll.positionAtEnd(runBB);
+      this.ll.buildStore(this.ll.constInt(i32t, 1, false), flag);
+      this.ll.buildCall(mainTy, mainFn, [this.ll.constInt(i32t, 0, false), this.ll.constNull(pt)], "");
+      this.ll.buildBr(doneBB);
+      this.ll.positionAtEnd(doneBB);
+      this.ll.buildRetVoid();
+    }
 
     this.isMainPreamble = true;
     this.emitMirBody(this.mir.main, mainInfo);
@@ -3671,6 +3708,13 @@ class Codegen {
       this.retTy = info.retTy;
       const wEntry = this.ll.appendBB(info.llvmFn, "entry");
       this.ll.positionAtEnd(wEntry);
+      if (this.isWasmTarget && this.wasmInitFn !== null) {
+        if (isMainEntry) {
+          this.ll.buildStore(this.ll.constInt(i32t, 1, false), this.wasmInitFlag);
+        } else if (info.witExportName !== null) {
+          this.ll.buildCall(this.ll.fnTy(this.ll.voidTy(), [], false), this.wasmInitFn, [], "");
+        }
+      }
       const isActualMain = isMainEntry && info.name === "main" && info.retTy.kind === TY.Int32;
       if (isActualMain) {
         const argc = this.ll.getParam(info.llvmFn, 0);
@@ -3854,6 +3898,14 @@ class Codegen {
           }
           this.globals.set(g.name, slot);
         }
+      }
+    }
+
+    if (this.isWasmTarget && this.wasmInitFn !== null) {
+      if (isMainEntry) {
+        this.ll.buildStore(this.ll.constInt(this.ll.i32Ty(), 1, false), this.wasmInitFlag);
+      } else if (info.witExportName !== null) {
+        this.ll.buildCall(this.ll.fnTy(this.ll.voidTy(), [], false), this.wasmInitFn, [], "");
       }
     }
 
