@@ -57,6 +57,8 @@ The installer verifies the downloaded archive against the release's `SHA256SUMS`
 > [!NOTE]
 > You can update with `eris update @latest`.
 
+Linux (x64) requirement: glibc 2.38 or newer (Ubuntu 23.10 / 24.04 or later, or an equivalent distribution). The LLVM libraries the compiler uses, including their dependencies (libedit / libtinfo and friends), are all bundled in the package, so there is nothing extra to install.
+
 ---
 
 ## About Benchmarks
