@@ -1,0 +1,4 @@
+match_tag_impure.check.ers:6:17: error [E3018]: non-exhaustive switch: missing "circle"
+  return match (s) {
+                ^
+help: add the missing cases or a `default` case

@@ -1,0 +1,4 @@
+match_and_coverage.check.ers:2:17: error [E3018]: non-exhaustive switch: missing true, false
+  return match (b) {
+                ^
+help: add the missing cases or a `default` case

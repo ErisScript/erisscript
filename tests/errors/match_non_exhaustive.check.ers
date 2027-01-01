@@ -1,0 +1,8 @@
+type Shape =
+  | { kind: "circle", radius: int }
+  | { kind: "rect", w: int, h: int };
+function area(s: Shape): int {
+  return match (s) {
+    when { kind: "circle", radius: let r }: r
+  };
+}

@@ -1,0 +1,38 @@
+// Match expressions (roadmap #01, TC39 shape): literal, or-,
+// binding and wildcard patterns over int, string and bool
+// discriminants, with `default` as the catch-all arm.
+function grade(score: int): string {
+  return match (score) {
+    when 100: "perfect";
+    when 90 or 80: "great";
+    default: "other"
+  };
+}
+
+function label(s: string): string {
+  return match (s) {
+    when "on": "ON";
+    when "off": "OFF";
+    when let other: "?" + other
+  };
+}
+
+function yesNo(b: bool): string {
+  return match (b) {
+    when true: "yes";
+    when false: "no"
+  };
+}
+
+console.log(grade(100));
+console.log(grade(80));
+console.log(grade(42));
+console.log(label("on"));
+console.log(label("off"));
+console.log(label("dim"));
+console.log(yesNo(true));
+console.log(yesNo(false));
+const doubled = match (21) {
+  when let n: n * 2
+};
+console.log(doubled);
