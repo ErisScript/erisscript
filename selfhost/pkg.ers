@@ -686,6 +686,168 @@ function fetchUrlToFile(url: string, destPath: string): string {
   }
   return "";
 }
+class SemVer {
+  major: int;
+  minor: int;
+  patch: int;
+
+  constructor(major: int, minor: int, patch: int) {
+    this.major = major;
+    this.minor = minor;
+    this.patch = patch;
+  }
+}
+
+function parseNonNegInt(s: string): int {
+  if (s.length === 0) {
+    return -1;
+  }
+  let val = 0;
+  for (let i = 0; i < s.length; i++) {
+    const cp = s.codePointAt(i) ?? 0;
+    if (cp < 48 || cp > 57) {
+      return -1;
+    }
+    val = val * 10 + (cp - 48);
+  }
+  return val;
+}
+
+function parseSemVer(raw: string): SemVer? {
+  let s = raw.trim();
+  if (s.startsWith("v") || s.startsWith("V")) {
+    s = s.slice(1, s.length);
+  }
+  const dashIdx = s.indexOf("-");
+  if (dashIdx >= 0) {
+    s = s.slice(0, dashIdx);
+  }
+  const plusIdx = s.indexOf("+");
+  if (plusIdx >= 0) {
+    s = s.slice(0, plusIdx);
+  }
+  const parts = s.split(".");
+  if (parts.length === 0 || parts.length > 3) {
+    return null;
+  }
+  const major = parseNonNegInt(parts[0]);
+  if (major < 0) {
+    return null;
+  }
+  const minor = parts.length >= 2 ? parseNonNegInt(parts[1]) : 0;
+  if (minor < 0) {
+    return null;
+  }
+  const patch = parts.length >= 3 ? parseNonNegInt(parts[2]) : 0;
+  if (patch < 0) {
+    return null;
+  }
+  return new SemVer(major, minor, patch);
+}
+
+function cmpSemVer(a: SemVer, b: SemVer): int {
+  if (a.major !== b.major) {
+    return a.major < b.major ? -1 : 1;
+  }
+  if (a.minor !== b.minor) {
+    return a.minor < b.minor ? -1 : 1;
+  }
+  if (a.patch !== b.patch) {
+    return a.patch < b.patch ? -1 : 1;
+  }
+  return 0;
+}
+
+function matchesSemVerTerm(ver: SemVer, term: string): bool {
+  if (term.length === 0 || term === "*" || term === "latest") {
+    return true;
+  }
+  if (term.startsWith("^")) {
+    const base = parseSemVer(term.slice(1, term.length));
+    if (base === null) {
+      return false;
+    }
+    if (cmpSemVer(ver, base) < 0) {
+      return false;
+    }
+    if (base.major > 0) {
+      return cmpSemVer(ver, new SemVer(base.major + 1, 0, 0)) < 0;
+    }
+    if (base.minor > 0) {
+      return cmpSemVer(ver, new SemVer(0, base.minor + 1, 0)) < 0;
+    }
+    return cmpSemVer(ver, new SemVer(0, 0, base.patch + 1)) < 0;
+  }
+  if (term.startsWith("~")) {
+    const base = parseSemVer(term.slice(1, term.length));
+    if (base === null) {
+      return false;
+    }
+    if (cmpSemVer(ver, base) < 0) {
+      return false;
+    }
+    return cmpSemVer(ver, new SemVer(base.major, base.minor + 1, 0)) < 0;
+  }
+  if (term.startsWith(">=")) {
+    const base = parseSemVer(term.slice(2, term.length));
+    return base !== null && cmpSemVer(ver, base) >= 0;
+  }
+  if (term.startsWith("<=")) {
+    const base = parseSemVer(term.slice(2, term.length));
+    return base !== null && cmpSemVer(ver, base) <= 0;
+  }
+  if (term.startsWith(">")) {
+    const base = parseSemVer(term.slice(1, term.length));
+    return base !== null && cmpSemVer(ver, base) > 0;
+  }
+  if (term.startsWith("<")) {
+    const base = parseSemVer(term.slice(1, term.length));
+    return base !== null && cmpSemVer(ver, base) < 0;
+  }
+  const exactStr = term.startsWith("=") ? term.slice(1, term.length) : term;
+  const base = parseSemVer(exactStr);
+  return base !== null && cmpSemVer(ver, base) === 0;
+}
+
+function matchesSemVerRange(candidate: string, range: string): bool {
+  const ver = parseSemVer(candidate);
+  if (ver === null) {
+    return false;
+  }
+  const terms = range.trim().split(" ");
+  for (let i = 0; i < terms.length; i++) {
+    const t = terms[i].trim();
+    if (t.length > 0 && !matchesSemVerTerm(ver, t)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function resolveRegistryVersion(pkg: RegistryPkg, wantVersion: string): string {
+  const want = wantVersion.trim();
+  if (want.length === 0 || want === "*" || want === "latest") {
+    return pkg.latest;
+  }
+  if (pkg.versions.get(want) !== null) {
+    return want;
+  }
+  let bestKey = "";
+  let bestVer: SemVer? = null;
+  pkg.versions.forEach((_info, key) => {
+    if (matchesSemVerRange(key, want)) {
+      const sv = parseSemVer(key);
+      if (sv !== null) {
+        const cur = bestVer;
+        if (cur === null || cmpSemVer(sv, cur) > 0) {
+          bestVer = sv;
+          bestKey = key;
+        }
+      }
+    }
+  });
+  return bestKey.length > 0 ? bestKey : want;
+}
 
 function ensureRegistryDep(name: string, wantVersion: string): [string, string, string, string] {
   if (name.length === 0) {
@@ -704,9 +866,7 @@ function ensureRegistryDep(name: string, wantVersion: string): [string, string, 
   } catch (e) {
     return ["", "", "", `registry metadata parse error for '${name}': ${e.message}`];
   }
-  const resolvedVer = (wantVersion.length === 0 || wantVersion === "*" || wantVersion === "latest")
-    ? pkg.latest
-    : wantVersion;
+  const resolvedVer = resolveRegistryVersion(pkg, wantVersion);
   const vinfo = pkg.versions.get(resolvedVer);
   if (vinfo === null) {
     return ["", "", "", `registry package '${name}' has no version '${resolvedVer}' (latest: ${pkg.latest})`];
