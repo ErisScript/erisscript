@@ -1,0 +1,286 @@
+// selfhost/doc.ers — Automatic API documentation generator (`eris doc`).
+// Extracts /// and /** */ doc comments attached to exported declarations
+// (function, class, interface, enum, const, type) and outputs Markdown with
+// a table of contents or JSON for search/site indexing (Roadmap #42 / #45).
+
+import { existsSync, readFileSync, writeFileSync } from "std:fs";
+import { writeStdout, writeStderr } from "std:io";
+
+class DocItem {
+  file: string;
+  kind: string;
+  name: string;
+  signature: string;
+  doc: string;
+  line: int;
+
+  constructor(file: string, kind: string, name: string, signature: string, doc: string, line: int) {
+    this.file = file;
+    this.kind = kind;
+    this.name = name;
+    this.signature = signature;
+    this.doc = doc;
+    this.line = line;
+  }
+}
+
+function trimSpaces(s: string): string {
+  let start = 0;
+  let end = s.length;
+  while (start < end && (s.charAt(start) === " " || s.charAt(start) === "\t" || s.charAt(start) === "\r")) {
+    start = start + 1;
+  }
+  while (end > start && (s.charAt(end - 1) === " " || s.charAt(end - 1) === "\t" || s.charAt(end - 1) === "\r")) {
+    end = end - 1;
+  }
+  return s.slice(start, end);
+}
+
+function isIdentChar(cp: int): bool {
+  return (cp >= 65 && cp <= 90)
+    || (cp >= 97 && cp <= 122)
+    || (cp >= 48 && cp <= 57)
+    || cp === 95
+    || cp === 36;
+}
+
+function extractFirstIdent(s: string): string {
+  const t = trimSpaces(s);
+  let i = 0;
+  while (i < t.length && isIdentChar(t.codePointAt(i) ?? 0)) {
+    i = i + 1;
+  }
+  return t.slice(0, i);
+}
+
+function cleanSignature(line: string): string {
+  let s = trimSpaces(line);
+  if (s.endsWith("{")) {
+    s = trimSpaces(s.slice(0, s.length - 1));
+  }
+  return s;
+}
+
+function escapeJson(s: string): string {
+  let out = "";
+  for (let i = 0; i < s.length; i++) {
+    const ch = s.charAt(i);
+    if (ch === "\\") {
+      out = out + "\\\\";
+    } else if (ch === "\"") {
+      out = out + "\\\"";
+    } else if (ch === "\n") {
+      out = out + "\\n";
+    } else if (ch === "\r") {
+      out = out + "\\r";
+    } else if (ch === "\t") {
+      out = out + "\\t";
+    } else {
+      out = out + ch;
+    }
+  }
+  return out;
+}
+
+function slugAnchor(name: string): string {
+  const lower = name.toLowerCase();
+  let out = "";
+  for (let i = 0; i < lower.length; i++) {
+    const cp = lower.codePointAt(i) ?? 0;
+    if ((cp >= 97 && cp <= 122) || (cp >= 48 && cp <= 57) || cp === 45 || cp === 95) {
+      out = out + lower.charAt(i);
+    } else if (cp === 32) {
+      out = out + "-";
+    }
+  }
+  return out.length > 0 ? out : "item";
+}
+
+function stripBlockDocLine(raw: string): string {
+  let s = trimSpaces(raw);
+  if (s.startsWith("/**")) {
+    s = s.slice(3, s.length);
+  }
+  if (s.endsWith("*/")) {
+    s = s.slice(0, s.length - 2);
+  }
+  s = trimSpaces(s);
+  if (s.startsWith("*")) {
+    s = trimSpaces(s.slice(1, s.length));
+  }
+  return s;
+}
+
+function parseExportLine(trimmed: string): [string, string]? {
+  if (!trimmed.startsWith("export ")) {
+    return null;
+  }
+  let rest = trimSpaces(trimmed.slice(7, trimmed.length));
+  if (rest.startsWith("async ")) {
+    rest = trimSpaces(rest.slice(6, rest.length));
+  }
+  const kinds: string[] = ["function ", "class ", "interface ", "enum ", "const ", "type "];
+  for (let i = 0; i < kinds.length; i++) {
+    const kw = kinds[i];
+    if (rest.startsWith(kw)) {
+      const kind = trimSpaces(kw);
+      const after = trimSpaces(rest.slice(kw.length, rest.length));
+      const name = extractFirstIdent(after);
+      if (name.length > 0) {
+        return [kind, name];
+      }
+      return null;
+    }
+  }
+  return null;
+}
+
+function extractDocsFromFile(filePath: string): DocItem[] {
+  const src = readFileSync(filePath);
+  const lines = src.split("\n");
+  const items: DocItem[] = [];
+  let docLines: string[] = [];
+  let inBlockDoc = false;
+
+  for (let i = 0; i < lines.length; i++) {
+    const t = trimSpaces(lines[i]);
+    if (inBlockDoc) {
+      const cleaned = stripBlockDocLine(t);
+      if (cleaned.length > 0) {
+        docLines.push(cleaned);
+      }
+      if (t.endsWith("*/")) {
+        inBlockDoc = false;
+      }
+      continue;
+    }
+    if (t.startsWith("///")) {
+      docLines.push(trimSpaces(t.slice(3, t.length)));
+      continue;
+    }
+    if (t.startsWith("/**")) {
+      const cleaned = stripBlockDocLine(t);
+      if (cleaned.length > 0) {
+        docLines.push(cleaned);
+      }
+      if (!t.endsWith("*/")) {
+        inBlockDoc = true;
+      }
+      continue;
+    }
+    if (t.length === 0) {
+      docLines = [];
+      continue;
+    }
+    const parsed = parseExportLine(t);
+    if (parsed !== null) {
+      const kind = parsed[0];
+      const name = parsed[1];
+      const docText = docLines.join("\n");
+      items.push(new DocItem(filePath, kind, name, cleanSignature(t), docText, i + 1));
+    }
+    docLines = [];
+  }
+  return items;
+}
+
+function renderMarkdown(items: DocItem[], files: string[]): string {
+  const lines: string[] = ["# API Reference", ""];
+  if (files.length > 0) {
+    lines.push("## Table of Contents");
+    lines.push("");
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      lines.push(`- [\`${it.name}\`](#${slugAnchor(it.name)}) (${it.kind}, \`${it.file}:${it.line}\`)`);
+    }
+    lines.push("");
+  }
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    lines.push(`## ${it.name}`);
+    lines.push("");
+    lines.push(`- **Kind:** ${it.kind}`);
+    lines.push(`- **Source:** \`${it.file}:${it.line}\``);
+    lines.push("");
+    lines.push("```ts");
+    lines.push(it.signature);
+    lines.push("```");
+    if (it.doc.length > 0) {
+      lines.push("");
+      lines.push(it.doc);
+    }
+    lines.push("");
+  }
+  return lines.join("\n");
+}
+
+function renderJson(items: DocItem[]): string {
+  const lines: string[] = ["["];
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    const comma = i + 1 < items.length ? "," : "";
+    lines.push(
+      `  {"file":"${escapeJson(it.file)}","kind":"${escapeJson(it.kind)}","name":"${escapeJson(it.name)}","signature":"${escapeJson(it.signature)}","doc":"${escapeJson(it.doc)}","line":${it.line}}${comma}`,
+    );
+  }
+  lines.push("]\n");
+  return lines.join("\n");
+}
+
+export function cmdDoc(args: string[]): int {
+  let format = "md";
+  let outPath = "";
+  const files: string[] = [];
+
+  let i = 0;
+  while (i < args.length) {
+    const a = args[i];
+    if (a === "--format" && i + 1 < args.length) {
+      format = args[i + 1];
+      i = i + 2;
+      continue;
+    }
+    if ((a === "-o" || a === "--out") && i + 1 < args.length) {
+      outPath = args[i + 1];
+      i = i + 2;
+      continue;
+    }
+    if (a.startsWith("-")) {
+      writeStderr(`error: unknown option for eris doc: ${a}\n`);
+      return 1;
+    }
+    files.push(a);
+    i = i + 1;
+  }
+
+  if (files.length === 0) {
+    writeStderr("usage: eris doc [--format md|json] [-o <out>] <file.ers ...>\n");
+    return 1;
+  }
+  if (format !== "md" && format !== "json") {
+    writeStderr(`error: unsupported format '${format}' (expected 'md' or 'json')\n`);
+    return 1;
+  }
+
+  const allItems: DocItem[] = [];
+  for (let f = 0; f < files.length; f++) {
+    const fp = files[f];
+    if (!existsSync(fp)) {
+      writeStderr(`error: file not found: ${fp}\n`);
+      return 1;
+    }
+    const items = extractDocsFromFile(fp);
+    for (let j = 0; j < items.length; j++) {
+      allItems.push(items[j]);
+    }
+  }
+
+  const output = format === "json" ? renderJson(allItems) : renderMarkdown(allItems, files);
+  if (outPath.length > 0) {
+    writeFileSync(outPath, output);
+    writeStdout(`wrote ${outPath} (${allItems.length} symbol(s))\n`);
+  } else {
+    writeStdout(output);
+  }
+  return 0;
+}
