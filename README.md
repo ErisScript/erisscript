@@ -36,9 +36,21 @@
 | プラットフォーム | 方法 |
 | --- | --- |
 | Windows (x64) | `erisscript-windows-x64-setup.exe`（管理者権限不要・`AppData\Local`にインストール） |
-| Linux (x64) | アーカイブを展開して `./install.sh` |
-| macOS (arm64 / x64) | アーカイブを展開して `./install.sh` |
-| Android (Termux) | arm64・x64・x86向けにランタイムと標準ライブラリを配布中 |
+| Linux (x64) | 下記の `curl` + `sh` |
+| macOS (arm64 / x64) | 下記の `curl` + `sh` |
+| Android (Termux) | 下記の `curl` + `sh`（arm64・x64・x86向けにランタイムと標準ライブラリを配布中） |
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/ErisScript/erisscript/main/scripts/install.sh | sh
+```
+
+バージョンを固定する場合は `--version` を渡します（`ERIS_VERSION=v1.4.3` でも指定可能です）。
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/ErisScript/erisscript/main/scripts/install.sh | sh -s -- --version v1.4.3
+```
+
+アーカイブを展開して `./install.sh` を実行する方法も利用できます。
 
 > [!NOTE]
 > アップデートは`eris update @latest`で可能です。

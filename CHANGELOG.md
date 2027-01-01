@@ -2,6 +2,7 @@
 
 ## General
 - Feat: wasm32 でデスクトップ/Web 共通メインループ用のライブラリフック `eris_web_frame` をエクスポート
+- Feat: `install.sh` を `curl | sh` で実行できるようにし、GitHub Releases からビルド済みアーカイブを取得してインストールするように変更
 
 v1.4.2からの全ての変更は[こちら](https://github.com/ErisScript/erisscript/compare/v1.4.2...v1.4.3)を参照してください。
 
