@@ -19,13 +19,13 @@ import {
   CallArgument, EK, SK, LK, PK, PEK, PPK, FEK, BOP, UOP, AOP, UPD, LOP,
 } from "./parser.ers";
 import {
-  Ty, TY, TyField, CheckOutput, GenericCall, CFnInfo, typeEquals, typeToString,
+  Ty, TY, TyField, CheckOutput, GenericCall, CFnInfo, EnumInfo, EnumVariantInfo, typeEquals, typeToString,
   typeNullable, typeUnion, typeObject, tySimple, tyInner, tyMap, tyItems,
   tyFunction, tyNamed, tyValueStruct, tyTypeVar, spanTypeKey,
 } from "./checker.ers";
 import {
   isStringy, isHeapOwning, isNumeric, promoteNumeric, joinTypes,
-  fixValueTypes, resolveTypeExprAs, memberResultType, MProp, mpropIdent,
+  fixValueTypes, fixEnumTypes, resolveTypeExprAs, memberResultType, MProp, mpropIdent,
   unwrapType, checkSupportedType, containsTypevar, parseIntLiteral,
   typeNameOf, typeNameOfInner, unwrapLiteral,
 } from "./mir_types.ers";
@@ -1336,6 +1336,8 @@ class Lowerer {
   genericCalls: Map<int, GenericCall>;
   cFunctions: Map<string, CFnInfo>;
   valueTypes: Map<string, TyField[]>;
+  enumInfos: Map<string, EnumInfo>;
+  enumReprCache: Map<string, Ty>? = null;
   fnDecls: MirFnDecl[] = [];
   declBySpan: Map<int, int> = new Map<int, int>();
   classes: MirClass[] = [];
@@ -1362,6 +1364,7 @@ class Lowerer {
     this.genericCalls = check.genericCalls;
     this.cFunctions = check.cFunctions;
     this.valueTypes = check.valueTypes;
+    this.enumInfos = check.enumInfos;
     this.sentinel = new Error("eris mir lowering failure");
     this.mainPlaceholder = this.newBodyPlaceholder();
   }
@@ -1379,13 +1382,54 @@ class Lowerer {
   exprTy(e: Expr): Ty {
     const exact = this.exprSpanTypes.get(spanTypeKey(e.span));
     if (exact !== null) {
-      return exact;
+      return this.fixEnum(exact);
     }
     const ty = this.exprTypes.get(e.span.start);
     if (ty === null) {
       return tySimple(TY.Never);
     }
-    return ty;
+    return this.fixEnum(ty);
+  }
+
+  // The checker's enum registry entry for a name (null when the
+  // name is not an enum).
+  enumInfo(name: string): EnumInfo? {
+    return this.enumInfos.get(name);
+  }
+
+  // Enum name -> MIR representation type (backing type for
+  // valued enums, the full ADT type otherwise), from the
+  // checker's registry.
+  enumReprMap(): Map<string, Ty> {
+    const cached = this.enumReprCache;
+    if (cached !== null) {
+      return cached;
+    }
+    const map = new Map<string, Ty>();
+    this.enumInfos.forEach((info, name) => {
+      map.set(name, info.isAdt ? info.ty : info.backing);
+    });
+    this.enumReprCache = map;
+    return map;
+  }
+
+  // Rewrite enum types in a checker-produced type into their
+  // MIR representation (see mir_types.fixEnumTypes).
+  fixEnum(ty: Ty): Ty {
+    if (this.enumReprCache === null && this.enumInfosEmpty()) {
+      return ty;
+    }
+    return fixEnumTypes(ty, this.enumReprMap(), this.valueTypes, new Set<string>());
+  }
+
+  // Whether the checker registered any enums. Emptiness is
+  // probed by iteration rather than a `Map.size` read: the
+  // bootstrap compiler (v1.2.1) rejects the `.size` form in
+  // this position (E4000 int64 -> bool), so it is avoided.
+  enumInfosEmpty(): bool {
+    let empty = true;
+    this.enumInfos.forEach(() => { empty = false; });
+    return empty;
   }
 
   exprPtr(b: BodyB, e: Expr): [int, Ty] {
@@ -1433,14 +1477,14 @@ class Lowerer {
   }
 
   resolveType(ty: TypeExpr): Ty {
-    return fixValueTypes(
+    return this.fixEnum(fixValueTypes(
       resolveTypeExprAs(ty, this.aliasMap(), new Map<string, Ty>()),
       this.valueTypes,
-    );
+    ));
   }
 
   resolveTypeSubst(ty: TypeExpr, subst: Map<string, Ty>): Ty {
-    return fixValueTypes(resolveTypeExprAs(ty, this.aliasMap(), subst), this.valueTypes);
+    return this.fixEnum(fixValueTypes(resolveTypeExprAs(ty, this.aliasMap(), subst), this.valueTypes));
   }
 
   checkSupported(ty: Ty, span: Span): void {
@@ -2206,7 +2250,10 @@ class Lowerer {
       b.emit(stmtOp(opGenClassBodies(decl.name.name)), s.span);
       return;
     }
-    if (s.kind === SK.InterfaceDeclaration || s.kind === SK.TypeAliasDeclaration) {
+    if (s.kind === SK.InterfaceDeclaration || s.kind === SK.TypeAliasDeclaration
+      || s.kind === SK.EnumDeclaration) {
+      // Enum declarations are types only; the checker's registry
+      // (carried in the check output) describes them.
       return;
     }
     if (s.kind === SK.Return) {
@@ -2652,9 +2699,20 @@ class Lowerer {
 
   // Bind an owned value to a destructuring pattern's variables.
   bindPattern(b: BodyB, pattern: Pattern, value: int, span: Span): void {
+    this.bindPatternMode(b, pattern, value, span, false);
+  }
+
+  // bindPattern, or — with assign=true — the destructuring
+  // assignment form: pieces are stored into existing variables
+  // instead of declaring new ones.
+  bindPatternMode(b: BodyB, pattern: Pattern, value: int, span: Span, assign: bool): void {
     if (pattern.kind === PK.Identifier) {
       const ident = pattern.ident;
       if (ident === null) {
+        return;
+      }
+      if (assign) {
+        this.assignPatternLeaf(b, ident.name, value, span);
         return;
       }
       const ty = b.localTy(value);
@@ -2684,7 +2742,7 @@ class Lowerer {
               opArrayRest(value, i, elem),
               span,
             );
-            this.bindPattern(b, inner, rest, span);
+            this.bindPatternMode(b, inner, rest, span, assign);
             continue;
           }
           // Pattern element with an optional default.
@@ -2717,7 +2775,7 @@ class Lowerer {
             b.emit(stmtOp(opBoundsCheck(value, idx)), span);
             piece = b.produce(elem, opLoadElement(value, idx, elem, true), span);
           }
-          this.bindPatternPiece(b, inner, piece, element.def, span);
+          this.bindPatternPiece(b, inner, piece, element.def, span, assign);
         }
       } else if (sourceTy.kind === TY.Tuple) {
         const items = sourceTy.items;
@@ -2738,11 +2796,11 @@ class Lowerer {
             }
             const restTy = tyItems(TY.Tuple, restItems);
             const rest = b.produce(restTy, opTupleRest(value, fromIdx, restTy), span);
-            this.bindPattern(b, inner, rest, span);
+            this.bindPatternMode(b, inner, rest, span, assign);
             continue;
           }
           const piece = b.produce(items[i], opLoadTupleField(value, i), span);
-          this.bindPatternPiece(b, inner, piece, element.def, span);
+          this.bindPatternPiece(b, inner, piece, element.def, span, assign);
         }
       } else {
         this.fail(span, "cannot destructure a value of type `" + typeToString(sourceTy) + "`");
@@ -2763,9 +2821,20 @@ class Lowerer {
           continue;
         }
         const ft = fieldTyOf(sourceTy, property.key);
-        const pieceTy = ft === null ? tySimple(TY.Never) : ft;
-        const piece = b.produce(pieceTy, opLoadNamedField(value, property.key), span);
-        this.bindPatternPiece(b, inner, piece, property.def, span);
+        if (ft === null) {
+          // The field is absent from the source shape: only a
+          // default can produce the piece (the checker has already
+          // rejected the no-default case).
+          const def = property.def;
+          if (def === null) {
+            continue;
+          }
+          const [dv] = this.expr(b, def);
+          this.bindPatternMode(b, inner, dv, span, assign);
+          continue;
+        }
+        const piece = b.produce(ft, opLoadNamedField(value, property.key), span);
+        this.bindPatternPiece(b, inner, piece, property.def, span, assign);
       } else {
         // Rest.
         if (sourceTy.kind !== TY.Object) {
@@ -2782,8 +2851,12 @@ class Lowerer {
         const rest = b.produce(restTy, opObjectRest(value, restTy), span);
         const ident = property.ident;
         if (ident !== null) {
-          const local = b.declareVar(ident.name, restTy, span);
-          this.storeLocal(b, local, rest, span);
+          if (assign) {
+            this.assignPatternLeaf(b, ident.name, rest, span);
+          } else {
+            const local = b.declareVar(ident.name, restTy, span);
+            this.storeLocal(b, local, rest, span);
+          }
         }
       }
     }
@@ -2791,14 +2864,14 @@ class Lowerer {
     b.emit(stmtRelease(value), span);
   }
 
-  bindPatternPiece(b: BodyB, pattern: Pattern, piece: int, def: Expr?, span: Span): void {
+  bindPatternPiece(b: BodyB, pattern: Pattern, piece: int, def: Expr?, span: Span, assign: bool): void {
     if (def === null) {
-      this.bindPattern(b, pattern, piece, span);
+      this.bindPatternMode(b, pattern, piece, span, assign);
       return;
     }
     const pieceTy = b.localTy(piece);
     if (pieceTy.kind !== TY.Nullable) {
-      this.bindPattern(b, pattern, piece, span);
+      this.bindPatternMode(b, pattern, piece, span, assign);
       return;
     }
     const innerTy = unwrapType(pieceTy);
@@ -2819,7 +2892,38 @@ class Lowerer {
     b.goto(endBb, span);
     b.switchTo(endBb);
     const value = this.loadResult(b, result, span, false);
-    this.bindPattern(b, pattern, value, span);
+    this.bindPatternMode(b, pattern, value, span, assign);
+  }
+
+  // The leaf of a destructuring assignment: store the piece into
+  // an existing variable — a local when one is in scope, otherwise
+  // a global. The checker has already verified the name exists and
+  // is mutable.
+  assignPatternLeaf(b: BodyB, name: string, value: int, span: Span): void {
+    const varId = b.lookupVar(name);
+    if (varId !== -1) {
+      this.storeLocal(b, varId, value, span);
+      return;
+    }
+    const g = this.findGlobal(name);
+    if (g !== null) {
+      this.storeGlobal(b, name, g.ty, value, span);
+      return;
+    }
+    this.fail(span, "unknown variable `" + name + "`");
+  }
+
+  // `[a, b] = rhs` / `({x} = rhs)`: evaluate the RHS once, keep a
+  // copy as the expression's value, then store the pieces into the
+  // pattern's existing variables.
+  genPatternAssignment(b: BodyB, pattern: Pattern, value: Expr, span: Span): [int, Ty] {
+    // Take the discard flag before evaluating anything (as in
+    // genAssignment); the value is produced regardless.
+    b.discardResult = false;
+    const [v, vTy] = this.expr(b, value);
+    const result = b.produce(vTy, opCopy(v), span);
+    this.bindPatternMode(b, pattern, v, span, true);
+    return [result, vTy];
   }
 
   // ------------------------------------------------------------------
@@ -3324,8 +3428,42 @@ class Lowerer {
     b.popScope();
   }
 
+  // If `test` is a reference `EnumName.Variant`, the variant
+  // name; "" otherwise.
+  enumVariantRefName(test: Expr, enumName: string): string {
+    if (test.kind !== EK.Member || test.propKind !== 0) {
+      return "";
+    }
+    const object = test.object;
+    const prop = test.propIdent;
+    if (object === null || prop === null || object.kind !== EK.Identifier) {
+      return "";
+    }
+    const objIdent = object.ident;
+    if (objIdent === null || objIdent.name !== enumName) {
+      return "";
+    }
+    return prop.name;
+  }
+
   genSwitch(b: BodyB, discriminant: Expr, cases: SwitchCase[], span: Span): void {
-    const [disc, discTy] = this.expr(b, discriminant);
+    const [discRaw, rawDiscTy] = this.expr(b, discriminant);
+    // A discriminant the checker narrowed out of a nullable
+    // enum (a preceding `!== null` guard) still sits in a
+    // nullable-typed slot here; switch dispatch works on the
+    // enum itself, so unwrap it before storing. The checker
+    // only lets variant cases through when it proved the
+    // discriminant non-null (its recorded type is the enum).
+    let disc = discRaw;
+    let discTy = rawDiscTy;
+    if (rawDiscTy.kind === TY.Nullable) {
+      const inner = rawDiscTy.inner;
+      if (inner !== null && inner.kind === TY.Enum
+        && this.exprTy(discriminant).kind === TY.Enum) {
+        disc = this.convert(b, discRaw, inner, span);
+        discTy = inner;
+      }
+    }
     const discLocal = b.newLocal(null, discTy, LOK.Slot);
     this.storeResult(b, discLocal, disc, span);
     const endBb = b.newBlock();
@@ -3371,6 +3509,39 @@ class Lowerer {
       const test = cases[i].test;
       if (test === null) {
         continue;
+      }
+      if (discTy.kind === TY.Enum) {
+        // ADT enum: the test names a variant; compare the
+        // discriminant's `$tag` field with the variant ordinal
+        // instead of evaluating the test as a value.
+        const variantName = this.enumVariantRefName(test, discTy.name);
+        const info = this.enumInfo(discTy.name);
+        let ordinal = -1;
+        if (info !== null) {
+          for (const v of info.variants) {
+            if (v.name === variantName) {
+              ordinal = v.ordinal;
+              break;
+            }
+          }
+        }
+        if (ordinal !== -1) {
+          const tagVal = b.produceReg(
+            tySimple(TY.Int64),
+            opMemberGet(discVal, propNamed("$tag"), false),
+            span,
+            false,
+          );
+          const ordVal = b.produceReg(tySimple(TY.Int64), opConstInt(`${ordinal}`), span, false);
+          const eq = b.produceReg(tySimple(TY.Bool), opValuesEqual(tagVal, ordVal), span, false);
+          b.releaseTempsFrom(mark, span);
+          let next = defaultTarget;
+          if (order + 1 < testIndices.length) {
+            next = checkBbs[testIndices[order + 1]];
+          }
+          b.setTerm(termBranch(eq, bodyBbs[i], next), span);
+          continue;
+        }
       }
       const [testVal, testTy] = this.expr(b, test);
       let eq: int;
@@ -3522,6 +3693,15 @@ class Lowerer {
       const varId = b.declareVar(CTRL1 + "foreach", declared, span);
       return [true, varId, pattern];
     }
+    // Expression head with a destructuring pattern: iterate into a
+    // hidden slot; the pieces are assigned each round (see
+    // bindLoopPattern with assign=true).
+    const headPattern = head.pattern;
+    if (headPattern !== null) {
+      b.pushScope();
+      const varId = b.declareVar(CTRL1 + "foreach", elemTy, span);
+      return [true, varId, headPattern];
+    }
     // Expression head.
     const target = head.expr;
     if (target !== null && target.kind === EK.Identifier) {
@@ -3546,11 +3726,11 @@ class Lowerer {
     }
   }
 
-  bindLoopPattern(b: BodyB, pattern: Pattern?, varId: int, span: Span): void {
+  bindLoopPattern(b: BodyB, pattern: Pattern?, varId: int, span: Span, assign: bool): void {
     if (pattern !== null) {
       const ty = b.localTy(varId);
       const value = b.produce(ty, opCopy(varId), span);
-      this.bindPattern(b, pattern, value, span);
+      this.bindPatternMode(b, pattern, value, span, assign);
     }
   }
 
@@ -3588,7 +3768,7 @@ class Lowerer {
     const idxV2 = b.produceReg(tySimple(TY.Int64), opCopy(idx), span, false);
     const elem = b.produceReg(elemTy, opLoadElement(arr, idxV2, elemTy, true), span, false);
     this.storeLocal(b, varId, elem, span);
-    this.bindLoopPattern(b, pattern, varId, span);
+    this.bindLoopPattern(b, pattern, varId, span, head.kind === 1);
     b.loops.push(new LoopB(endBb, incrBb, b.scopes.length, b.temps.length, false));
     try {
       this.stmt(b, body);
@@ -3624,7 +3804,7 @@ class Lowerer {
     this.rebindEachVar(b, pushed, varId, pattern, span);
     const idxV2 = b.produceReg(tySimple(TY.Int64), opCopy(idx), span, false);
     this.storeLocal(b, varId, idxV2, span);
-    this.bindLoopPattern(b, pattern, varId, span);
+    this.bindLoopPattern(b, pattern, varId, span, head.kind === 1);
     b.loops.push(new LoopB(endBb, incrBb, b.scopes.length, b.temps.length, false));
     try {
       this.stmt(b, body);
@@ -3663,7 +3843,7 @@ class Lowerer {
     this.rebindEachVar(b, pushed, varId, pattern, span);
     const cpV = b.produceReg(tySimple(TY.Char32), opCopy(cp), span, false);
     this.storeLocal(b, varId, cpV, span);
-    this.bindLoopPattern(b, pattern, varId, span);
+    this.bindLoopPattern(b, pattern, varId, span, head.kind === 1);
     b.loops.push(new LoopB(endBb, condBb, b.scopes.length, b.temps.length, false));
     try {
       this.stmt(b, body);
@@ -3703,7 +3883,7 @@ class Lowerer {
     const idxV2 = b.produceReg(tySimple(TY.Int64), opCopy(idx), span, false);
     const item = b.produceReg(itemTy, opForEachMapNext(map, idxV2, keyTy, valTy, keysOnly), span, false);
     this.storeLocal(b, varId, item, span);
-    this.bindLoopPattern(b, pattern, varId, span);
+    this.bindLoopPattern(b, pattern, varId, span, head.kind === 1);
     b.loops.push(new LoopB(endBb, incrBb, b.scopes.length, b.temps.length, false));
     try {
       this.stmt(b, body);
@@ -3885,6 +4065,10 @@ class Lowerer {
       const target = e.target;
       const value = e.value;
       if (target !== null && value !== null) {
+        const pattern = e.pattern;
+        if (e.op === AOP.Assign && pattern !== null) {
+          return this.genPatternAssignment(b, pattern, value, e.span);
+        }
         return this.genAssignment(b, e.op, target, value, e.span);
       }
       return [-1, tySimple(TY.Never)];
@@ -5777,6 +5961,30 @@ class Lowerer {
         }
         return this.exprTy(e);
       }
+      if (objTy.kind === TY.Enum) {
+        // Payload access on an ADT enum value (usually already
+        // narrowed to one variant's object view by the checker;
+        // this covers the enum-typed receiver directly): the
+        // field's type from the variant registry.
+        const info = this.enumInfo(objTy.name);
+        if (info !== null && info.isAdt) {
+          const distinct: Ty[] = [];
+          for (const v of info.variants) {
+            for (const f of v.fields) {
+              if (f.name === name) {
+                const ft = this.fixEnum(f.ty);
+                if (!tyListContains(distinct, ft)) {
+                  distinct.push(ft);
+                }
+              }
+            }
+          }
+          if (distinct.length >= 1) {
+            return distinct[0];
+          }
+        }
+        return this.exprTy(e);
+      }
       if (objTy.kind === TY.Union) {
         // Mirror codegen's `gen_union_member` result type exactly.
         const distinct: Ty[] = [];
@@ -5838,8 +6046,95 @@ class Lowerer {
     return this.exprTy(e);
   }
 
+  // `Enum.Variant` as a value (unit variants and valued enums).
+  genEnumVariantRef(b: BodyB, info: EnumInfo, variantName: string, span: Span): int {
+    let variant: EnumVariantInfo? = null;
+    for (const v of info.variants) {
+      if (v.name === variantName) {
+        variant = v;
+        break;
+      }
+    }
+    if (variant === null) {
+      this.fail(span, `enum \`${info.name}\` has no variant \`${variantName}\``);
+      return -1;
+    }
+    if (!info.isAdt) {
+      if (info.isString) {
+        return b.produce(info.backing, opConstString(variant.strValue), span);
+      }
+      return b.produce(info.backing, opConstInt(`${variant.intValue}`), span);
+    }
+    if (variant.hasPayload) {
+      // Not a value; only a switch case test names it, and
+      // genSwitch handles those without coming here.
+      this.fail(span, `variant \`${variantName}\` of enum \`${info.name}\` has a payload`);
+      return -1;
+    }
+    const enumTy = this.fixEnum(info.ty);
+    const variantTy = enumTy.items[variant.ordinal];
+    const tag = b.produce(tySimple(TY.Int64), opConstInt(`${variant.ordinal}`), span);
+    const fields: MirObjField[] = [new MirObjField("$tag", tag)];
+    for (const f of fields) {
+      b.consumeTemp(f.value);
+    }
+    const obj = b.produce(variantTy, opObjectLiteral(variantTy, fields), span);
+    return b.produce(enumTy, opConvert(obj, enumTy), span);
+  }
+
+  // `Enum.Variant(args)`: build the variant's object (tag first,
+  // then the payload values in declaration order) and convert it
+  // to the enum type.
+  genEnumConstruct(
+    b: BodyB,
+    info: EnumInfo,
+    variantName: string,
+    args: CallArgument[],
+    span: Span,
+  ): [int, Ty] {
+    let variant: EnumVariantInfo? = null;
+    for (const v of info.variants) {
+      if (v.name === variantName) {
+        variant = v;
+        break;
+      }
+    }
+    if (variant === null) {
+      this.fail(span, `enum \`${info.name}\` has no variant \`${variantName}\``);
+      return [-1, tySimple(TY.Never)];
+    }
+    const enumTy = this.fixEnum(info.ty);
+    const variantTy = enumTy.items[variant.ordinal];
+    const fields: MirObjField[] = [];
+    const tag = b.produce(tySimple(TY.Int64), opConstInt(`${variant.ordinal}`), span);
+    fields.push(new MirObjField("$tag", tag));
+    for (let i = 0; i < args.length; i++) {
+      const argument = args[i];
+      const [value] = this.expr(b, argument.expr);
+      fields.push(new MirObjField(variant.fields[i].name, value));
+    }
+    for (const f of fields) {
+      b.consumeTemp(f.value);
+    }
+    const obj = b.produce(variantTy, opObjectLiteral(variantTy, fields), span);
+    const v = b.produce(enumTy, opConvert(obj, enumTy), span);
+    return [v, enumTy];
+  }
+
   genMember(b: BodyB, object: Expr, memberExpr: Expr, optional: bool, e: Expr): int {
     const span = e.span;
+    // Enum variant reference through the enum name.
+    if (object.kind === EK.Identifier && !optional) {
+      const ident = object.ident;
+      if (ident !== null && b.lookupVar(ident.name) === -1 && b.lookupFn(ident.name) === -1
+        && this.findGlobal(ident.name) === null && memberExpr.propKind === 0) {
+        const info = this.enumInfo(ident.name);
+        const prop = memberExpr.propIdent;
+        if (info !== null && prop !== null) {
+          return this.genEnumVariantRef(b, info, prop.name, span);
+        }
+      }
+    }
     // Static member access through a class name.
     if (object.kind === EK.Identifier) {
       const ident = object.ident;
@@ -6035,6 +6330,20 @@ class Lowerer {
 
   genCall(b: BodyB, callee: Expr, arguments: CallArgument[], optional: bool, e: Expr): [int, Ty] {
     const span = e.span;
+    // `Enum.Variant(args)` constructs a payload variant.
+    if (callee.kind === EK.Member && callee.propKind === 0 && !optional) {
+      const object = callee.object;
+      const prop = callee.propIdent;
+      const objIdent = object !== null ? object.ident : null;
+      if (object !== null && object.kind === EK.Identifier && objIdent !== null
+        && prop !== null && b.lookupVar(objIdent.name) === -1
+        && b.lookupFn(objIdent.name) === -1 && this.findGlobal(objIdent.name) === null) {
+        const info = this.enumInfo(objIdent.name);
+        if (info !== null && info.isAdt) {
+          return this.genEnumConstruct(b, info, prop.name, arguments, span);
+        }
+      }
+    }
     if (callee.kind === EK.Member) {
       const object = callee.object;
       if (object !== null) {

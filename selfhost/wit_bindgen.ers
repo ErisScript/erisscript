@@ -569,7 +569,7 @@ export function buildWitSymbolMaps(pkg: WitPackage, world: WitWorld): WitSymbolM
     } else if (!it.isExport && it.kind === "interface") {
       const ifaceRaw = pkg.findInterface(it.name);
       if (ifaceRaw !== null) {
-        const fullMod = it.ifacePath.includes(":") ? it.ifacePath : pkg.ifaceFullName(ifaceRaw.name);
+        const fullMod = it.ifacePath.includes(":") ? it.ifacePath : pkg.ifaceFullNameOf(ifaceRaw);
         const iPrefix = `wit_imp_${kebabToSnake(ifaceRaw.name)}`;
         for (let j = 0; j < ifaceRaw.typeDefs.length; j++) {
           if (ifaceRaw.typeDefs[j].kind === "resource") {
@@ -584,7 +584,7 @@ export function buildWitSymbolMaps(pkg: WitPackage, world: WitWorld): WitSymbolM
     } else if (it.isExport && it.kind === "interface") {
       const ifaceRaw = pkg.findInterface(it.name);
       if (ifaceRaw !== null) {
-        const fullMod = it.ifacePath.includes(":") ? it.ifacePath : pkg.ifaceFullName(ifaceRaw.name);
+        const fullMod = it.ifacePath.includes(":") ? it.ifacePath : pkg.ifaceFullNameOf(ifaceRaw);
         const iSnake = kebabToSnake(ifaceRaw.name);
         for (let j = 0; j < ifaceRaw.funcs.length; j++) {
           const fn = ifaceRaw.funcs[j];
@@ -768,7 +768,7 @@ export function generateWitBindings(pkg: WitPackage, world: WitWorld): string {
     if (!it.isExport && it.kind === "interface") {
       const ifaceRaw = pkg.findInterface(it.name);
       if (ifaceRaw === null) { continue; }
-      const fullMod = it.ifacePath.includes(":") ? it.ifacePath : pkg.ifaceFullName(ifaceRaw.name);
+      const fullMod = it.ifacePath.includes(":") ? it.ifacePath : pkg.ifaceFullNameOf(ifaceRaw);
       const iSnake = kebabToSnake(ifaceRaw.name);
       const iPascal = kebabToPascal(ifaceRaw.name);
       out += `// ---- Imported Interface: ${fullMod} ----\n`;

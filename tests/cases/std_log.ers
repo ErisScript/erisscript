@@ -1,0 +1,38 @@
+// std:log (roadmap #24): level names and parsing, text and
+// JSON line rendering for a fixed timestamp, and level
+// filtering decisions.
+import {
+  TRACE, DEBUG, INFO, WARN, ERROR, OFF,
+  levelName, parseLevel, setLevel, setLevelByName, getLevel,
+  enabled, formatText, formatJson, setJsonMode, isJsonMode,
+} from "std:log";
+
+console.log(levelName(TRACE), levelName(INFO), levelName(ERROR), levelName(99));
+console.log(parseLevel("info"), parseLevel("WARN"), parseLevel("off"));
+
+const fields = new Map<string, string>();
+fields.set("user", "sofia");
+fields.set("path", "/index");
+console.log(formatText(INFO, "request done", 1766736000000, fields));
+console.log(formatJson(INFO, "request done", 1766736000000, fields));
+console.log(formatJson(ERROR, "bad \"quote\"", 0, new Map<string, string>()));
+
+console.log(enabled(DEBUG), enabled(INFO), enabled(ERROR));
+setLevel(ERROR);
+console.log(getLevel(), enabled(WARN), enabled(ERROR));
+setLevelByName("trace");
+console.log(getLevel(), enabled(TRACE));
+setLevel(OFF);
+console.log(enabled(ERROR));
+
+let threw = false;
+try {
+  parseLevel("nope");
+} catch (e) {
+  threw = true;
+}
+console.log(threw);
+
+console.log(isJsonMode());
+setJsonMode(true);
+console.log(isJsonMode());

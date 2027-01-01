@@ -1,0 +1,8 @@
+ok - isValidJson accepts valid documents
+ok - isValidJson rejects malformed documents
+ok - parse and stringify roundtrip typed records
+ok - parse arrays, maps and primitives
+ok - stringify primitives and arrays
+ok - parse throws on malformed input and shape mismatch
+failures: 6/6 tests passed
+0

@@ -261,9 +261,9 @@ void eris_print_str(const char *ptr, int64_t len) {
 }
 
 void eris_panic_at(const char *msg, int64_t mlen, const char *file, int64_t flen, int32_t line, int32_t col) {
-    fprintf(stderr, "panic at %.*s:%d:%d: %.*s\n",
-            (int)flen, file ? file : "", line, col,
-            (int)mlen, msg ? msg : "");
+    fprintf(stderr, "panic: %.*s at %.*s:%d:%d\n",
+            (int)mlen, msg ? msg : "",
+            (int)flen, file ? file : "", line, col);
     fflush(stderr);
     exit(1);
 }
@@ -1943,6 +1943,7 @@ typedef struct ExcNode {
     jmp_buf *buf;
     void **slot;
     struct ExcNode *prev;
+    int64_t frame_depth;
 } ExcNode;
 
 static ExcNode *exc_top_get(void) {
@@ -1967,6 +1968,76 @@ void *eris_error_new_at(const uint8_t *msg, int64_t len, const uint8_t *stk, int
     return obj;
 }
 
+/* ---- Call-frame chain for Error.stack ----
+ * Codegen pushes a frame at each function entry (name/file are static
+ * string literals), records the call-site line on the top frame before
+ * each call, and pops the frame at each return. Frames live in a
+ * per-thread ring holding the newest ERIS_FRAME_RING frames; the depth
+ * counter stays authoritative so a longjmp landing can truncate the
+ * chain back to the depth recorded by eris_exc_push. */
+#define ERIS_FRAME_RING 128
+typedef struct ErisFrame {
+    const char *name; int64_t nlen;
+    const char *file; int64_t flen;
+    int32_t line;
+} ErisFrame;
+static ERIS_ABI_TLS ErisFrame g_frames[ERIS_FRAME_RING];
+static ERIS_ABI_TLS int64_t g_frame_depth = 0;
+
+void eris_frame_push(const char *name, int64_t nlen, const char *file, int64_t flen) {
+    ErisFrame *f = &g_frames[g_frame_depth % ERIS_FRAME_RING];
+    f->name = name; f->nlen = nlen;
+    f->file = file; f->flen = flen;
+    f->line = 0;
+    g_frame_depth++;
+}
+
+void eris_frame_pop(void) {
+    if (g_frame_depth > 0) g_frame_depth--;
+}
+
+void eris_frame_set_line(int32_t line) {
+    if (g_frame_depth > 0) {
+        g_frames[(g_frame_depth - 1) % ERIS_FRAME_RING].line = line;
+    }
+}
+
+static void eris_frames_truncate(int64_t depth) {
+    if (depth < 0) depth = 0;
+    if (depth < g_frame_depth) g_frame_depth = depth;
+}
+
+/* Build an Error whose stack is the construction frame (the arguments,
+ * with the exact construction line) followed by the caller frames from
+ * the chain, innermost first: "at fn (file:line)" joined by newlines. */
+void *eris_error_new_stack(const uint8_t *msg, int64_t len,
+                           const char *tname, int64_t tnlen,
+                           const char *tfile, int64_t tflen, int32_t tline) {
+    int64_t depth = g_frame_depth;
+    int64_t below = depth > 0 ? depth - 1 : 0;
+    if (below > ERIS_FRAME_RING - 1) below = ERIS_FRAME_RING - 1;
+    size_t cap = (size_t)tnlen + (size_t)tflen + 24;
+    for (int64_t i = 0; i < below; i++) {
+        const ErisFrame *f = &g_frames[(depth - 2 - i) % ERIS_FRAME_RING];
+        cap += (size_t)f->nlen + (size_t)f->flen + 24;
+    }
+    char *buf = (char *)malloc(cap + 1);
+    if (!buf) { fputs("panic: out of memory\n", stderr); exit(1); }
+    size_t n = 0;
+    n += (size_t)snprintf(buf + n, cap + 1 - n, "at %.*s (%.*s:%d)",
+                          (int)tnlen, tname ? tname : "",
+                          (int)tflen, tfile ? tfile : "", (int)tline);
+    for (int64_t i = 0; i < below; i++) {
+        const ErisFrame *f = &g_frames[(depth - 2 - i) % ERIS_FRAME_RING];
+        n += (size_t)snprintf(buf + n, cap + 1 - n, "\nat %.*s (%.*s:%d)",
+                              (int)f->nlen, f->name ? f->name : "",
+                              (int)f->flen, f->file ? f->file : "", (int)f->line);
+    }
+    void *obj = eris_error_new_at(msg, len, (const uint8_t *)buf, (int64_t)n);
+    free(buf);
+    return obj;
+}
+
 void eris_exc_push(void *buf, void **slot) {
     if (!buf) {
         fputs("panic: eris_exc_push received null jmp_buf\n", stderr);
@@ -1984,6 +2055,7 @@ void eris_exc_push(void *buf, void **slot) {
     ExcNode *n = (ExcNode *)malloc(sizeof(ExcNode));
     n->buf = (jmp_buf *)buf;
     n->slot = slot;
+    n->frame_depth = g_frame_depth;
     n->prev = exc_top_get();
     exc_top_set(n);
 }
@@ -2001,7 +2073,7 @@ void eris_throw(void *err) {
         if (err) {
             void *m = rd_ptr(err, ERR_MSG);
             if (m) {
-                fprintf(stderr, "uncaught error: %.*s\n",
+                fprintf(stderr, "uncaught exception: %.*s\n",
                         (int)rd_i64(m, STR_LEN), (const char *)m + STR_BYTES);
             }
             void *stk = rd_ptr(err, ERR_STACK);
@@ -2010,12 +2082,13 @@ void eris_throw(void *err) {
                         (int)rd_i64(stk, STR_LEN), (const char *)stk + STR_BYTES);
             }
         } else {
-            fputs("uncaught error\n", stderr);
+            fputs("uncaught exception\n", stderr);
         }
         fflush(stderr);
         exit(1);
     }
     exc_top_set(n->prev);
+    eris_frames_truncate(n->frame_depth);
     if (n->slot) *n->slot = err;
     jmp_buf *b = n->buf;
     free(n);
@@ -2691,12 +2764,25 @@ void *eris_channel_new(void) {
     return obj;
 }
 
+int8_t eris_channel_is_closed(void *ch) {
+    if (!ch) return 0;
+    ChanBox *cb = (ChanBox *)rd_ptr(ch, 48);
+    if (!cb) return 0;
+    eris_rt_mutex_lock(cb->mu);
+    int c = cb->closed;
+    eris_rt_mutex_unlock(cb->mu);
+    return (int8_t)c;
+}
+
 void eris_channel_send(void *ch, uint64_t s0, uint64_t s1, uint64_t mask) {
     if (!ch) return;
     ChanBox *cb = (ChanBox *)rd_ptr(ch, 48);
     if (!cb) return;
     eris_rt_mutex_lock(cb->mu);
-    if (cb->closed) { eris_rt_mutex_unlock(cb->mu); return; }
+    if (cb->closed) {
+        eris_rt_mutex_unlock(cb->mu);
+        eris_throw_error((const uint8_t *)"send on closed channel", 22);
+    }
     if ((mask & 1ULL) && s0) eris_retain((void *)(uintptr_t)s0);
     if ((mask & 2ULL) && s1) eris_retain((void *)(uintptr_t)s1);
     if (cb->wait_prom) {

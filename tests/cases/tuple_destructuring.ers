@@ -1,0 +1,98 @@
+// Tuple types and destructuring: multi-value returns, loop
+// destructuring, nested destructuring (const and let), rest
+// elements, defaults, and destructuring assignment.
+
+// Multi-value returns (const and let).
+function divmod(a: int, b: int): [int, int] { return [a / b, a % b]; }
+const [q, r] = divmod(17, 5);
+console.log(q, r);
+let [q2, r2] = divmod(20, 6);
+q2 += 1;
+console.log(q2, r2);
+class Calc {
+  divmod(a: int, b: int): [int, int] { return [a / b, a % b]; }
+}
+const calc = new Calc();
+const [mq, mr] = calc.divmod(29, 4);
+console.log(mq, mr);
+const arrow = (a: int): [int, string] => [a * 2, "n"];
+const [an, as] = arrow(21);
+console.log(an, as);
+
+// Loop destructuring (const and let).
+const pairs: [string, int][] = [["a", 1], ["b", 2]];
+for (const [s, n] of pairs) { console.log(s, n); }
+for (let [s2, n2] of pairs) { n2 = n2 * 10; console.log(s2, n2); }
+const pts = [{ x: 1, y: 2 }, { x: 3, y: 4 }];
+for (const { x, y } of pts) { console.log(x + y); }
+for (let { x: px, y: py } of pts) { px += py; console.log(px); }
+const m = new Map<string, int>();
+m.set("k1", 10);
+m.set("k2", 20);
+for (let [k, v] of m) { v += 1; console.log(k, v); }
+
+// Nested destructuring (const and let).
+const data: [[int, int], string] = [[1, 2], "three"];
+const [[a, b], c] = data;
+console.log(a, b, c);
+const nestedSrc: [[int, int], string] = [[5, 6], "four"];
+let [[d, e], f] = nestedSrc;
+d += 100;
+console.log(d, e, f);
+const obj = { p: { x: 10, y: 20 }, q: 5 };
+const { p: { x: gx, y: gy }, q: gq } = obj;
+console.log(gx, gy, gq);
+const mixed: [{ v: int }, [string, bool]] = [{ v: 7 }, ["s", true]];
+const [{ v }, [sv, bv]] = mixed;
+console.log(v, sv, bv);
+
+// Rest elements: array, tuple (with .length), object, in loops.
+const [head, ...tail] = [1, 2, 3, 4];
+console.log(head, tail.length, tail[0], tail[2]);
+const srcT: [int, string, bool] = [9, "z", true];
+const [n9, ...restT] = srcT;
+console.log(n9, restT.length);
+console.log(restT[0], restT[1]);
+const { x: ox, ...others } = { x: 1, y: 2, z: 3 };
+console.log(ox, others.y, others.z);
+for (const [first, ...rem] of [[1, 2, 3], [4, 5]]) { console.log(first, rem.length); }
+let [lh, ...lt] = [10, 20, 30];
+lh += 1;
+console.log(lh, lt.length, lt[1]);
+
+// Defaults: nullable element, absent object field.
+const [da, db = 5] = [1, null];
+console.log(da, db);
+const { miss = 3, dy } = { dy: 7 };
+console.log(miss, dy);
+
+// Destructuring assignment: swap, object form, nested, in a
+// function (global target), as a value, and in for-of.
+let sa = 1;
+let sb = 2;
+[sa, sb] = [sb, sa];
+console.log(sa, sb);
+let oa = 0;
+let ob = 0;
+({ oa, ob } = { oa: 5, ob: 6 });
+console.log(oa, ob);
+let na = 0;
+let nb = 0;
+[na, [nb]] = [7, [8]];
+console.log(na, nb);
+let ga = 0;
+function setGa(): void { [ga] = [42]; }
+setGa();
+console.log(ga);
+let va = 0;
+let vb = 0;
+const [vc, vd] = ([va, vb] = [11, 12]);
+console.log(va, vb, vc, vd);
+let fa = 0;
+let fb = 0;
+const fpairs: [int, int][] = [[1, 2], [3, 4]];
+for ([fa, fb] of fpairs) { console.log(fa + fb); }
+console.log(fa, fb);
+let [wq, wr] = divmod(17, 5);
+[wq, wr] = divmod(29, 4);
+console.log(wq, wr);

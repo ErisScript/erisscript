@@ -1,0 +1,53 @@
+Usage: demo [options] <command> [args]
+
+Demo program.
+
+Commands:
+  build  Build the project
+  run    Run the project
+
+Options:
+  -o, --output <FILE>  Output file
+  -v, --verbose        Verbose output
+  -h, --help           Show this help
+---
+Usage: demo build [options] [args]
+
+Build the project
+
+Options:
+  -r, --release        Release build
+  -o, --output <FILE>  Output file
+  -v, --verbose        Verbose output
+  -h, --help           Show this help
+---
+build true src.ers
+build out.txt
+true true --literal
+x.bin a,b
+true true out.txt
+fast abc
+true
+unknown option: --nope
+option --output requires a value
+missing required option: --token
+unknown command: fly
+unsupported shell: tcsh
+true true
+# bash completion for demo
+_demo() {
+  local cur prev
+  cur="${COMP_WORDS[COMP_CWORD]}"
+  prev="${COMP_WORDS[COMP_CWORD-1]}"
+  if [ "$COMP_CWORD" -eq 1 ]; then
+    COMPREPLY=( $(compgen -W "build run --output -o --verbose -v --release -r --help" -- "$cur") )
+  else
+    COMPREPLY=( $(compgen -W "--output -o --verbose -v --release -r --help" -- "$cur") )
+  fi
+}
+complete -F _demo demo
+true
+true
+true
+built 1
+7

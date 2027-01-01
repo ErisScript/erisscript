@@ -26,6 +26,10 @@ The compiler locates this directory in the following order:
 | `std:time` | Epoch milliseconds, sleep, UTC calendar parts, ISO 8601 |
 | `std:json` | Typed JSON parsing/stringification and validation |
 | `std:test` | Minimal in-program test helper |
+| `std:datetime` | Time zones (bundled rules), ISO 8601, durations, date arithmetic |
+| `std:cli` | Type-safe CLI builder: options, subcommands, help, shell completions |
+| `std:log` | Structured logging: levels, text/JSON lines to stderr |
+| `std:trace` | Span timing with W3C / OpenTelemetry trace & span ids |
 | `std:c` | C string boundary helpers (`CString`, `toCString`, `fromCString`) |
 | `std:encoding` | Strict UTF-8 `TextEncoder` / `TextDecoder` |
 | `std:regex` | Regular expressions (no flags, no look-around/backreferences) |
@@ -106,6 +110,31 @@ Minimal test helper usable from any program:
 - `assertEqual` — compares with `!==` (value equality for primitives, identity for objects/arrays)
 - `assertTrue` / `assertThrows`
 - `finish(): int` — prints a summary and returns the failure count
+
+### `std:datetime` — Time Zones, ISO 8601, Durations
+
+- Calendar: `isLeapYear`, `daysInMonth`, `weekdayOf`, `dayOfYear`, `addDays`, `addMonths` (day clamped), `daysBetween`, `daysFromCivil`
+- Zones: `zone(name)` / `zoneNames()` — bundled IANA names with fixed offsets or rule-based DST (US, EU, and southern-hemisphere AU/NZ rules); `offsetAt(zone, ms)`, `toLocal(zone, ms)`, `fromLocal(zone, ...)` (overlap → first occurrence, gap → standard-time reading)
+- ISO 8601 / RFC 3339: `formatIso(ms, zone)`, `parseIso(text)` (offsets `Z` / `±HH:MM` / `±HHMM`, fractional seconds)
+- Durations: `parseDurationMs(text)` / `formatDurationMs(ms)` (fixed-length ISO 8601 units; years/calendar months rejected)
+### `std:cli` — Command-Line Interface Builder
+
+- `new Cli(prog, description)`, `.option(spec)`, `.command(name, description)` declare the interface once; specs come from `flagOption(...)` / `valueOption(...)` / `optionSpec(...)`
+- `parse(args)` — long/short options, `--name=value`, grouped short flags, `--` terminator, defaults and required checks; unknown options/commands throw a user-facing `Error`
+- `helpText()` / `commandHelpText(name)` — aligned usage text; `dispatch(args)` routes to handlers registered with `on(name, handler)` / `onRoot(handler)` and handles `--help` / `--version`
+- `completions("bash" | "zsh" | "fish" | "powershell")` — completion scripts generated from the same declarations
+### `std:log` — Structured Logging
+
+- Levels `TRACE` / `DEBUG` / `INFO` / `WARN` / `ERROR` / `OFF` with `levelName(level)` / `parseLevel(name)`
+- `setLevel(level)` / `setLevelByName(name)` — minimum emitted level (default `INFO`); `enabled(level)` reports whether a level would be emitted
+- `log(level, msg)` / `logFields(level, msg, fields)` plus `trace` / `debug` / `info` / `warn` / `error` (and `…Fields`) helpers; lines go to stderr
+- `setJsonMode(true)` switches emitted lines to JSON; `formatText(level, msg, tsMs, fields)` / `formatJson(...)` render a line for an explicit timestamp without emitting
+
+### `std:trace` — Spans & Trace Context
+
+- `newTraceId()` (32 lowercase hex chars) / `newSpanId()` (16 hex) from the OS CSPRNG — the W3C Trace Context / OpenTelemetry id shapes
+- `startSpan(name)` opens a root `Span`; `span.child(name)` continues the same trace; `span.end(): int` returns the duration in ms
+- `traceparent(ctx)` renders `00-<traceId>-<spanId>-01`; `parseTraceparent(header)` parses an incoming header into a `SpanContext`, continued with `startSpanWithContext(name, ctx)`
 
 ### `std:c` — C Boundary Helpers
 

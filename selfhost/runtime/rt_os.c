@@ -73,6 +73,7 @@ static char *obj_to_cstr(void *str_obj) {
 #include <direct.h>
 #include <io.h>
 #include <process.h>
+#include <fcntl.h>
 
 static wchar_t *utf8_to_wide(const char *s, int slen) {
     if (!s) return NULL;
@@ -395,6 +396,13 @@ int64_t eris_os_time_now_ms(void) {
 
 void eris_os_time_sleep(int64_t ms) {
     if (ms > 0) Sleep((DWORD)ms);
+}
+
+/* Byte-exact stdio (the LSP transport): leave the CRT text mode that
+ * would translate LF <-> CRLF on stdin/stdout. */
+void eris_os_io_binary_mode_c(void) {
+    _setmode(_fileno(stdin), _O_BINARY);
+    _setmode(_fileno(stdout), _O_BINARY);
 }
 
 int64_t eris_os_io_write(int32_t fd, void *str_obj) {
@@ -780,6 +788,9 @@ void *eris_os_io_read_line(void) {
     free(buf);
     return s;
 }
+
+/* POSIX stdio has no text/binary distinction. */
+void eris_os_io_binary_mode_c(void) {}
 
 int64_t eris_os_io_read_exact_c(uint8_t *buf, int64_t len) {
     if (!buf || len <= 0) return 0;

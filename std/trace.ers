@@ -1,0 +1,163 @@
+// std:trace — span measurement with W3C / OpenTelemetry
+// compatible identifiers (roadmap #24).
+//
+// A trace id is 16 random bytes rendered as 32 lowercase hex
+// characters; a span id is 8 bytes / 16 hex characters — the
+// exact shapes the W3C Trace Context `traceparent` header
+// carries, so contexts cross process boundaries as plain
+// strings:
+//
+//   traceparent(ctx) == "00-<traceId>-<spanId>-01"
+//
+// Spans are explicit values: `startSpan` opens a root span,
+// `span.child(name)` opens a child in the same trace, and
+// `span.end()` returns the elapsed milliseconds. There is no
+// hidden ambient context; pass SpanContext values (for example
+// parsed from an incoming `traceparent` header with
+// `parseTraceparent`) wherever propagation is needed.
+
+import { randomBytes } from "std:crypto";
+import { toHex, toU8 } from "std:bytes";
+import { TextEncoder } from "std:encoding";
+import { now } from "std:time";
+
+export interface SpanContext {
+  traceId: string;
+  spanId: string;
+  // The span id of the parent span, or "" for a root span.
+  parentSpanId: string;
+}
+
+function randomHex(byteCount: int): string {
+  const bytes = randomBytes(byteCount);
+  // W3C Trace Context forbids all-zero ids. The CSPRNG will
+  // practically never produce one, but guarantee validity.
+  let allZero = true;
+  for (let i = 0; i < bytes.length; i++) {
+    if (bytes[i] + 0 !== 0) {
+      allZero = false;
+      break;
+    }
+  }
+  if (allZero) {
+    bytes[byteCount - 1] = toU8(1);
+  }
+  return toHex(bytes);
+}
+
+// A new random trace id (32 lowercase hex characters).
+export function newTraceId(): string {
+  return randomHex(16);
+}
+
+// A new random span id (16 lowercase hex characters).
+export function newSpanId(): string {
+  return randomHex(8);
+}
+
+export class Span {
+  name: string;
+  traceId: string;
+  spanId: string;
+  parentSpanId: string;
+  startMs: int;
+  endMs: int; // -1 while the span is open
+
+  constructor(name: string, traceId: string, spanId: string, parentSpanId: string) {
+    this.name = name;
+    this.traceId = traceId;
+    this.spanId = spanId;
+    this.parentSpanId = parentSpanId;
+    this.startMs = now();
+    this.endMs = -1;
+  }
+
+  context(): SpanContext {
+    return {
+      traceId: this.traceId,
+      spanId: this.spanId,
+      parentSpanId: this.parentSpanId,
+    };
+  }
+
+  // Open a child span in the same trace.
+  child(name: string): Span {
+    return new Span(name, this.traceId, newSpanId(), this.spanId);
+  }
+
+  // Close the span and return its duration in milliseconds.
+  // Calling end() again returns the same duration.
+  end(): int {
+    if (this.endMs < 0) {
+      this.endMs = now();
+    }
+    return this.endMs - this.startMs;
+  }
+
+  // Elapsed milliseconds so far (final once ended).
+  durationMs(): int {
+    if (this.endMs < 0) {
+      return now() - this.startMs;
+    }
+    return this.endMs - this.startMs;
+  }
+}
+
+// Open a root span in a fresh trace.
+export function startSpan(name: string): Span {
+  return new Span(name, newTraceId(), newSpanId(), "");
+}
+
+// Open a span continuing a remote parent context (for example
+// one parsed from an incoming `traceparent` header).
+export function startSpanWithContext(name: string, parent: SpanContext): Span {
+  return new Span(name, parent.traceId, newSpanId(), parent.spanId);
+}
+
+// Render a context as a W3C Trace Context `traceparent` header
+// value with the sampled flag set: "00-<trace>-<span>-01".
+export function traceparent(ctx: SpanContext): string {
+  return "00-" + ctx.traceId + "-" + ctx.spanId + "-01";
+}
+
+function isHexString(s: string, len: int): bool {
+  if (s.length !== len) {
+    return false;
+  }
+  const enc = new TextEncoder();
+  const bytes = enc.encode(s);
+  if (bytes.length !== len) {
+    return false;
+  }
+  for (let i = 0; i < bytes.length; i++) {
+    const b = bytes[i] + 0;
+    const digit = b >= 48 && b <= 57;
+    const lower = b >= 97 && b <= 102;
+    const upper = b >= 65 && b <= 70;
+    if (!digit && !lower && !upper) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Parse a `traceparent` header value into the remote parent's
+// context, or null when the value is not a well-formed version-00
+// header. The returned spanId is the remote span's id; pass the
+// context to startSpanWithContext to continue the trace.
+export function parseTraceparent(header: string): SpanContext? {
+  const parts = header.split("-");
+  if (parts.length !== 4) {
+    return null;
+  }
+  if (parts[0] !== "00") {
+    return null;
+  }
+  if (!isHexString(parts[1], 32) || !isHexString(parts[2], 16)) {
+    return null;
+  }
+  if (!isHexString(parts[3], 2)) {
+    return null;
+  }
+  return { traceId: parts[1], spanId: parts[2], parentSpanId: "" };
+}
