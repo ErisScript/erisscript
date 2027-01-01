@@ -1,0 +1,54 @@
+// std:trace (roadmap #24): W3C-shaped ids, traceparent
+// rendering/parsing, and span parent/child relationships.
+import {
+  newTraceId, newSpanId, startSpan, startSpanWithContext,
+  traceparent, parseTraceparent, SpanContext,
+} from "std:trace";
+import { TextEncoder } from "std:encoding";
+
+function allHex(s: string): bool {
+  const bytes = new TextEncoder().encode(s);
+  for (let i = 0; i < bytes.length; i++) {
+    const b = bytes[i] + 0;
+    const digit = b >= 48 && b <= 57;
+    const lower = b >= 97 && b <= 102;
+    if (!digit && !lower) {
+      return false;
+    }
+  }
+  return true;
+}
+
+const t = newTraceId();
+console.log(t.length, allHex(t));
+const s = newSpanId();
+console.log(s.length, allHex(s));
+console.log(newTraceId() !== newTraceId());
+
+const fixed: SpanContext = {
+  traceId: "0af7651916cd43dd8448eb211c80319c",
+  spanId: "b9c7c989b97918e1",
+  parentSpanId: "",
+};
+console.log(traceparent(fixed));
+
+const parsed = parseTraceparent("00-0af7651916cd43dd8448eb211c80319c-b9c7c989b97918e1-01");
+if (parsed !== null) {
+  console.log(parsed.traceId, parsed.spanId);
+} else {
+  console.log("null");
+}
+console.log(parseTraceparent("garbage") === null);
+console.log(parseTraceparent("00-xyz-b9c7c989b97918e1-01") === null);
+console.log(parseTraceparent("01-0af7651916cd43dd8448eb211c80319c-b9c7c989b97918e1-01") === null);
+
+const root = startSpan("root");
+const child = root.child("db");
+console.log(child.traceId === root.traceId, child.parentSpanId === root.spanId, child.spanId !== root.spanId);
+
+const remote = startSpanWithContext("handler", fixed);
+console.log(remote.traceId === fixed.traceId, remote.parentSpanId === fixed.spanId);
+
+const d = root.end();
+console.log(d >= 0, root.end() === d, root.durationMs() === d);
+console.log(root.context().traceId === root.traceId);

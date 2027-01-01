@@ -11,6 +11,23 @@
 // `assertEqual` compares with `!==`: numbers, strings, booleans
 // and chars compare by value; objects and arrays compare by
 // identity (same object), not by contents.
+//
+// Benchmarks (roadmap #29): `bench(name, body)` measures only
+// when the environment variable ERIS_BENCH is "1" — `eris test
+// --bench` sets it; otherwise the bench is reported as skipped
+// and the body never runs, so ordinary test runs stay fast.
+//
+// Snapshots (roadmap #29): `assertSnapshot(name, actual)`
+// compares `actual` against the golden file
+// `<dir>/<name>.snap`, where <dir> is ERIS_SNAPSHOT_DIR (the
+// `eris test` runner sets it to a `snapshots` folder next to
+// each test file; the default is `./snapshots`). With
+// ERIS_UPDATE_SNAPSHOTS=1 (`eris test --update-snapshots`) the
+// golden file is (re)written instead of compared.
+
+import { env, envOr } from "std:process";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "std:fs";
+import { now } from "std:time";
 
 let runCount = 0;
 let failCount = 0;
@@ -69,6 +86,95 @@ export function assertContains(haystack: string, needle: string): void {
   if (!haystack.includes(needle)) {
     throw new Error(`assertContains failed: '${needle}' not found in '${haystack}'`);
   }
+}
+
+export interface BenchResult {
+  name: string;
+  iterations: int;
+  totalMs: int;
+  nsPerOp: float64;
+}
+
+// Measure `body`: double the iteration count until a round
+// takes at least ~200 ms, then report the per-call cost.
+// Without ERIS_BENCH=1 the body is not run at all (see the
+// module header) and the returned counts are zero.
+export function bench(name: string, body: () => void): BenchResult {
+  if (env("ERIS_BENCH") !== "1") {
+    console.log("skip - bench " + name + " (run with eris test --bench)");
+    return { name: name, iterations: 0, totalMs: 0, nsPerOp: 0.0 };
+  }
+  try {
+    let iterations = 1;
+    let totalMs = 0;
+    while (true) {
+      const t0 = now();
+      for (let i = 0; i < iterations; i++) {
+        body();
+      }
+      totalMs = now() - t0;
+      if (totalMs >= 200 || iterations >= 100000000) {
+        break;
+      }
+      iterations = totalMs <= 0 ? iterations * 100 : iterations * 2;
+    }
+    const nsPerOp = totalMs * 1000000.0 / iterations;
+    console.log(
+      "bench - " + name + ": " + nsPerOp + " ns/op (" +
+      iterations + " iterations, " + totalMs + "ms)"
+    );
+    return { name: name, iterations: iterations, totalMs: totalMs, nsPerOp: nsPerOp };
+  } catch (e) {
+    failCount += 1;
+    failedNames.push("bench " + name);
+    console.log("FAIL - bench " + name + ": " + e.message);
+    return { name: name, iterations: 0, totalMs: 0, nsPerOp: 0.0 };
+  }
+}
+
+function snapshotFileName(name: string): string {
+  let out = "";
+  for (const ch of name) {
+    const cp = ch.codePoint();
+    const safe =
+      (cp >= 97 && cp <= 122) || (cp >= 65 && cp <= 90) ||
+      (cp >= 48 && cp <= 57) || cp === 45 || cp === 95 || cp === 46;
+    if (safe) {
+      out += ch;
+    } else {
+      out += "_";
+    }
+  }
+  return out + ".snap";
+}
+
+// Compare `actual` with the recorded golden text for `name`,
+// or record it when ERIS_UPDATE_SNAPSHOTS=1 (see the module
+// header). Throws on a missing or mismatched golden file.
+export function assertSnapshot(name: string, actual: string): void {
+  const dir = envOr("ERIS_SNAPSHOT_DIR", "snapshots");
+  const file = dir + "/" + snapshotFileName(name);
+  if (env("ERIS_UPDATE_SNAPSHOTS") === "1") {
+    if (!existsSync(dir)) {
+      mkdirSync(dir);
+    }
+    writeFileSync(file, actual);
+    console.log("snap - " + name + " (recorded)");
+    return;
+  }
+  if (!existsSync(file)) {
+    throw new Error(
+      "snapshot missing for '" + name + "' (run eris test --update-snapshots)"
+    );
+  }
+  const expected = readFileSync(file);
+  if (expected !== actual) {
+    throw new Error(
+      "snapshot mismatch for '" + name + "':\n--- expected ---\n" +
+      expected + "\n--- actual ---\n" + actual
+    );
+  }
+  console.log("snap - " + name);
 }
 
 // Print the summary line and return the number of failed tests.
