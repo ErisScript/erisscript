@@ -441,6 +441,9 @@ class Codegen {
   wPollStates: int[] = [];
   wPollLandings: (int?)[] = [];
   wPollRetTy: Ty = tySimple(TY.Void);
+  // True while emitting a poll body that installed the C-level
+  // exception guard (issue #86): exits must pop it exactly once.
+  wPollGuard: bool = false;
   resumeTrampoline: ptr<void>? = null;
   genFnInfos: Map<string, FnInfo> = new Map<string, FnInfo>();
   hasAsync: bool = false;
@@ -3435,6 +3438,7 @@ class Codegen {
     const savedSubst = this.wTypeSubst;
     const savedHasSubst = this.wHasTypeSubst;
     const savedPollFrame = this.wPollFrame;
+    const savedPollGuard = this.wPollGuard;
     const savedPollStates = this.wPollStates;
     const savedPollLandings = this.wPollLandings;
     const savedPollRetTy = this.wPollRetTy;
@@ -3485,6 +3489,32 @@ class Codegen {
       this.wLastExcSlot = null;
       this.wCurBlockIdx = -1;
 
+      // Issue #86: every poll invocation runs under a C-level
+      // exception guard so that runtime throws (eris_throw /
+      // eris_throw_error, e.g. bounds checks) longjmp into a
+      // dispatch that routes them to the throwing block's landing
+      // pad, like emitAsyncThrow does for language-level throws.
+      // Bodies without any try region need the guard too: an
+      // uncaught runtime throw must reject the promise (the
+      // dispatch's default case) instead of escaping to the
+      // process-level handler — including a throw from the first
+      // poll of a body that never awaits, and one from a resumed
+      // poll after an await. Only empty bodies skip the guard:
+      // they cannot throw, and their resolve-and-return path has
+      // no pop site. Every exit of a guarded poll pops the
+      // guard exactly once (a throw is already popped by eris_throw
+      // itself before it longjmps into the dispatch).
+      let pollNeedsGuard = body.blocks.length > 0;
+      const savedVolatile = this.ll.volatileMem;
+      if (pollNeedsGuard) {
+        this.ll.volatileMem = true;
+        this.wPollGuard = true;
+      }
+      let guardSlot: ptr<void> = null;
+      let guardBuf: ptr<void> = null;
+      let curBlkSlot: ptr<void> = null;
+      let catchBB: ptr<void> = null;
+
       const pEntry = this.ll.appendBB(pollFn, "entry");
       this.ll.positionAtEnd(pEntry);
       const framePtr = this.ll.getParam(pollFn, 0);
@@ -3507,6 +3537,41 @@ class Codegen {
       }
       for (let i = 0; i < body.blocks.length; i++) {
         this.wBlocks.push(this.ll.appendBB(pollFn, `bb${i}`));
+      }
+      if (pollNeedsGuard) {
+        // Pre-create the exception slot of every landing so the
+        // CatchValue op in a landing block finds it even when no
+        // language-level throw targeted that landing first; the
+        // C-throw dispatch below stores into the same slots.
+        for (let li = 0; li < body.blockLanding.length; li++) {
+          const lndOpt = body.blockLanding[li];
+          if (lndOpt !== null) {
+            const lnd: int = lndOpt;
+            if (lnd >= 0 && lnd < body.blocks.length && this.wExcSlots.get(lnd) === null) {
+              const s = this.entryAlloca(pt, `exc.g${this.tmpCounter++}`);
+              this.ll.buildStore(this.ll.constNull(pt), s);
+              this.wExcSlots.set(lnd, s);
+            }
+          }
+        }
+        catchBB = this.ll.appendBB(pollFn, "catch.c");
+        const dispBB = this.ll.appendBB(pollFn, "poll.disp");
+        guardSlot = this.entryAlloca(pt, "exc.gslot");
+        this.ll.buildStore(this.ll.constNull(pt), guardSlot);
+        curBlkSlot = this.entryAlloca(i32t, "exc.cur");
+        this.ll.buildStore(this.ll.constInt(i32t, 0, false), curBlkSlot);
+        const rawBuf = this.entryAlloca(this.ll.arrayTy(this.ll.i8Ty(), 272), "exc.gbuf");
+        const bufAddr = this.ll.buildPtrToInt(rawBuf, i64t, "gbuf.addr");
+        const bufBump = this.ll.buildAdd(bufAddr, this.ll.constInt(i64t, 15, false), "gbuf.bump");
+        const bufAlign = this.ll.buildAnd(bufBump, this.ll.constInt(i64t, -16, true), "gbuf.align");
+        guardBuf = this.ll.buildIntToPtr(bufAlign, pt, "gbuf.ptr");
+        this.callRuntime("eris_exc_push", null, [pt, pt], [guardBuf, guardSlot]);
+        const sj = platform() === "win32"
+          ? this.callRuntime("_setjmp", i32t, [pt, pt], [guardBuf, this.ll.constNull(pt)])
+          : this.callRuntime("setjmp", i32t, [pt], [guardBuf]);
+        const isNormal = this.ll.buildICmp(ICMP_EQ, sj, this.ll.constInt(i32t, 0, false), "guard.ok");
+        this.ll.buildCondBr(isNormal, dispBB, catchBB);
+        this.ll.positionAtEnd(dispBB);
       }
       if (body.blocks.length > 0) {
         const states = this.wPollStates;
@@ -3534,6 +3599,11 @@ class Codegen {
         this.wCurBlockIdx = i;
         const blk = body.blocks[i];
         this.ll.positionAtEnd(this.wBlocks[i]);
+        if (pollNeedsGuard) {
+          // Record the executing block so the C-throw dispatch can
+          // route a runtime throw to this block's landing pad.
+          this.ll.buildStore(this.ll.constInt(i32t, i, false), curBlkSlot);
+        }
         for (const st of blk.stmts) {
           this.emitStmt(st);
         }
@@ -3541,6 +3611,50 @@ class Codegen {
         if (curBB !== null && this.ll.getBBTerminator(curBB) === null) {
           this.emitTerm(blk.term);
         }
+      }
+
+      if (pollNeedsGuard && catchBB !== null) {
+        // C-throw dispatch: eris_throw popped the guard and wrote
+        // the error object into guardSlot before longjmping here.
+        // Route it to the landing of the block that was executing,
+        // mirroring emitAsyncThrow; without a landing, reject the
+        // promise (the guard is already popped on this path).
+        this.ll.positionAtEnd(catchBB);
+        const err = this.ll.buildLoad(pt, guardSlot, "exc.err");
+        const curBlk = this.ll.buildLoad(i32t, curBlkSlot, "exc.blk");
+        const rejBB = this.ll.appendBB(pollFn, "catch.rej");
+        let nCases = 0;
+        for (let ci = 0; ci < body.blockLanding.length; ci++) {
+          const loOpt = body.blockLanding[ci];
+          if (loOpt !== null) {
+            const lo: int = loOpt;
+            if (lo >= 0 && lo < body.blocks.length) { nCases += 1; }
+          }
+        }
+        const sw = this.ll.buildSwitch(curBlk, rejBB, nCases);
+        for (let ci2 = 0; ci2 < body.blockLanding.length; ci2++) {
+          const lndOpt2 = body.blockLanding[ci2];
+          if (lndOpt2 === null) { continue; }
+          const land: int = lndOpt2;
+          if (land < 0 || land >= body.blocks.length) { continue; }
+          const caseBB = this.ll.appendBB(pollFn, `catch.l${ci2}`);
+          this.ll.addSwitchCase(sw, this.ll.constInt(i32t, ci2, false), caseBB);
+          this.ll.positionAtEnd(caseBB);
+          const slot = this.wExcSlots.get(land);
+          if (slot !== null) {
+            this.ll.buildStore(err, slot);
+          }
+          // Re-install the guard: the rest of this poll invocation
+          // (the catch block included) still needs C-throw coverage,
+          // and the exit paths pop it exactly once.
+          this.callRuntime("eris_exc_push", null, [pt, pt], [guardBuf, guardSlot]);
+          this.ll.buildBr(this.wBlocks[land]);
+        }
+        this.ll.positionAtEnd(rejBB);
+        const prom = this.loadPtrAt(framePtr, FRAME_PROMISE_OFF);
+        this.callRuntime("eris_promise_reject", null, [pt, pt], [prom, err]);
+        this.callRuntime("eris_task_finish", null, [pt], [framePtr]);
+        this.ll.buildRetVoid();
       }
 
       // Emit wrapper function
@@ -3675,9 +3789,11 @@ class Codegen {
       this.wTypeSubst = savedSubst;
       this.wHasTypeSubst = savedHasSubst;
       this.wPollFrame = savedPollFrame;
+      this.wPollGuard = savedPollGuard;
       this.wPollStates = savedPollStates;
       this.wPollLandings = savedPollLandings;
       this.wPollRetTy = savedPollRetTy;
+      this.ll.volatileMem = savedVolatile;
       if (savedBB !== null) {
         this.ll.positionAtEnd(savedBB);
       }
@@ -3889,6 +4005,9 @@ class Codegen {
       const prom = this.loadPtrAt(pf, FRAME_PROMISE_OFF);
       this.callRuntime("eris_promise_reject", null, [pt, pt], [prom, errObj]);
       this.callRuntime("eris_task_finish", null, [pt], [pf]);
+      if (this.wPollGuard) {
+        this.callRuntime("eris_exc_pop", null, [], []);
+      }
       this.ll.buildRetVoid();
       return;
     }
@@ -4036,7 +4155,14 @@ class Codegen {
         break;
       }
       case MSK.HandlerPop:
-        this.callRuntime("eris_exc_pop", null, [], []);
+        // In a poll body there is no per-try C handler to pop (the
+        // Setjmp terminator was lowered away); popping here would
+        // remove the poll guard (issue #86) or an outer frame's
+        // handler. The per-block landing table tracks try scopes
+        // for async code instead.
+        if (this.wPollFrame === null) {
+          this.callRuntime("eris_exc_pop", null, [], []);
+        }
         break;
       case MSK.Unguard:
         this.callRuntime("eris_op_unlock", null, [], []);
@@ -4075,6 +4201,9 @@ class Codegen {
             this.callRuntime("eris_promise_resolve", null, [pt, i64t, i64t, i64t], [prom, z, z, z]);
           }
           this.callRuntime("eris_task_finish", null, [pt], [pf]);
+          if (this.wPollGuard) {
+            this.callRuntime("eris_exc_pop", null, [], []);
+          }
           this.ll.buildRetVoid();
           break;
         }
@@ -4189,6 +4318,9 @@ class Codegen {
         this.callRuntime("eris_task_frame_retain", null, [pt], [pf]);
         const tramp = this.ensureResumeTrampoline();
         this.callRuntime("eris_promise_on_settle", null, [pt, pt, pt], [pv.v0, tramp, pf]);
+        if (this.wPollGuard) {
+          this.callRuntime("eris_exc_pop", null, [], []);
+        }
         this.ll.buildRetVoid();
         break;
       }

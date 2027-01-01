@@ -1,0 +1,7 @@
+true
+ab
+outer: index out of bounds
+outer2: index out of bounds
+inner: index out of bounds
+before
+after
