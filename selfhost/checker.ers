@@ -3933,6 +3933,15 @@ export class Checker {
         const variant = info.variant(path[1].name);
         if (variant !== null) {
           if (info.isAdt) {
+            const discInfo = this.matchEnumInfoOf(ty);
+            if (discInfo !== null && discInfo.name !== info.name) {
+              this.error(
+                pattern.span,
+                `\`${path[0].name}.${path[1].name}\` is a variant of enum \`${info.name}\`, `
+                  + `but the matched value is of enum \`${discInfo.name}\``,
+              );
+              return;
+            }
             pattern.nameClass = 3;
             pattern.variantOrdinal = variant.ordinal;
           } else {
@@ -4003,6 +4012,15 @@ export class Checker {
       this.error(
         pattern.span,
         `\`${path[0].name}.${path[1].name}\` is not an enum variant`,
+      );
+      return [];
+    }
+    const discInfo = this.matchEnumInfoOf(ty);
+    if (discInfo !== null && discInfo.name !== path[0].name) {
+      this.error(
+        pattern.span,
+        `\`${path[0].name}.${path[1].name}\` is a variant of enum \`${path[0].name}\`, `
+          + `but the matched value is of enum \`${discInfo.name}\``,
       );
       return [];
     }
@@ -4550,45 +4568,163 @@ export class Checker {
 
   // Finite cases a pattern covers (for finite discriminant types).
   collectMatchCoverage(pattern: MatchPattern, covered: FiniteCase[]): void {
+    const cases = this.matchCoverageSet(pattern);
+    if (cases === null) {
+      return;
+    }
+    const list: FiniteCase[] = cases;
+    for (const c of list) {
+      pushFiniteCase(covered, c);
+    }
+  }
+
+  // The finite cases a pattern provably covers, or null when the
+  // pattern places no restriction on the value at all (a binding
+  // or wildcard covers the whole universe). An or-pattern covers
+  // the union of its alternatives; an and-pattern covers only the
+  // intersection — a value must satisfy every operand, so crediting
+  // the union would claim cases the arm can never match (`true and
+  // false` covering both bools). Any other test shape (a value
+  // pattern, a `not`, a structural pattern) is a runtime test whose
+  // outcome the checker cannot predict, so it covers no finite case.
+  matchCoverageSet(pattern: MatchPattern): FiniteCase[]? {
     if (pattern.kind === MPK.Literal) {
       const lit = pattern.literal;
       if (lit !== null) {
         if (lit.kind === LK.String) {
-          pushFiniteCase(covered, fcStr(lit.text));
-        } else if (lit.kind === LK.Bool) {
-          pushFiniteCase(covered, fcBool(lit.boolValue));
-        } else if (lit.kind === LK.Null) {
-          pushFiniteCase(covered, fcNull());
+          return [fcStr(lit.text)];
+        }
+        if (lit.kind === LK.Bool) {
+          return [fcBool(lit.boolValue)];
+        }
+        if (lit.kind === LK.Null) {
+          return [fcNull()];
         }
       }
-      return;
+      return [];
     }
-    if (pattern.kind === MPK.Or || pattern.kind === MPK.And) {
+    if (pattern.kind === MPK.Or) {
+      const out: FiniteCase[] = [];
       for (const alt of pattern.alternatives) {
-        this.collectMatchCoverage(alt, covered);
+        const sub = this.matchCoverageSet(alt);
+        if (sub === null) {
+          return null;
+        }
+        const subList: FiniteCase[] = sub;
+        for (const c of subList) {
+          pushFiniteCase(out, c);
+        }
       }
+      return out;
     }
+    if (pattern.kind === MPK.And) {
+      let acc: FiniteCase[] = [];
+      let restricted = false;
+      for (const sub of pattern.alternatives) {
+        const subSet = this.matchCoverageSet(sub);
+        if (subSet === null) {
+          continue;
+        }
+        const subList: FiniteCase[] = subSet;
+        if (!restricted) {
+          acc = subList;
+          restricted = true;
+          continue;
+        }
+        const next: FiniteCase[] = [];
+        for (const c of acc) {
+          for (const d of subList) {
+            if (finiteCaseEquals(c, d)) {
+              next.push(c);
+              break;
+            }
+          }
+        }
+        acc = next;
+      }
+      return restricted ? acc : null;
+    }
+    if (pattern.kind === MPK.Binding || pattern.kind === MPK.Wildcard) {
+      return null;
+    }
+    return [];
   }
 
   // Enum variants a pattern covers (for an enum discriminant): a
   // variant pattern, a bare variant name, or an or/and combination
-  // containing one. Guarded arms never reach here.
+  // of those. Guarded arms never reach here.
   collectMatchVariantCoverage(pattern: MatchPattern, enumName: string, covered: string[]): void {
-    if (pattern.kind === MPK.Or || pattern.kind === MPK.And) {
-      for (const alt of pattern.alternatives) {
-        this.collectMatchVariantCoverage(alt, enumName, covered);
-      }
+    const names = this.matchVariantCoverageSet(pattern, enumName);
+    if (names === null) {
       return;
     }
-    if (pattern.kind === MPK.Variant && pattern.path.length === 2) {
-      this.addVariantCovered(covered, pattern.path[1].name);
-      return;
+    const list: string[] = names;
+    for (const name of list) {
+      this.addVariantCovered(covered, name);
+    }
+  }
+
+  // The variants a pattern provably covers, or null when the
+  // pattern places no restriction on the value (binding/wildcard).
+  // Or-patterns union their alternatives; and-patterns intersect —
+  // one value carries one tag, so `Circle(...) and Rect(...)` can
+  // never match and covers nothing. A variant only counts when it
+  // belongs to the discriminant's own enum.
+  matchVariantCoverageSet(pattern: MatchPattern, enumName: string): string[]? {
+    if (pattern.kind === MPK.Or) {
+      const out: string[] = [];
+      for (const alt of pattern.alternatives) {
+        const sub = this.matchVariantCoverageSet(alt, enumName);
+        if (sub === null) {
+          return null;
+        }
+        const subList: string[] = sub;
+        for (const name of subList) {
+          this.addVariantCovered(out, name);
+        }
+      }
+      return out;
+    }
+    if (pattern.kind === MPK.And) {
+      let acc: string[] = [];
+      let restricted = false;
+      for (const sub of pattern.alternatives) {
+        const subSet = this.matchVariantCoverageSet(sub, enumName);
+        if (subSet === null) {
+          continue;
+        }
+        const subList: string[] = subSet;
+        if (!restricted) {
+          acc = subList;
+          restricted = true;
+          continue;
+        }
+        const next: string[] = [];
+        for (const name of acc) {
+          for (const other of subList) {
+            if (name === other) {
+              next.push(name);
+              break;
+            }
+          }
+        }
+        acc = next;
+      }
+      return restricted ? acc : null;
+    }
+    if (pattern.kind === MPK.Variant && pattern.path.length === 2
+      && pattern.path[0].name === enumName) {
+      return [pattern.path[1].name];
     }
     if (pattern.kind === MPK.Name && pattern.path.length === 2
       && pattern.path[0].name === enumName
       && (pattern.nameClass === 3 || pattern.nameClass === 1)) {
-      this.addVariantCovered(covered, pattern.path[1].name);
+      return [pattern.path[1].name];
     }
+    if (pattern.kind === MPK.Binding || pattern.kind === MPK.Wildcard) {
+      return null;
+    }
+    return [];
   }
 
   addVariantCovered(covered: string[], name: string): void {
@@ -4687,10 +4823,21 @@ export class Checker {
     }
   }
 
+  // Whether a pattern contains no test that could reject a value
+  // on any ground other than the tag field itself: bindings and
+  // wildcards never reject, structural patterns are pure when
+  // their parts are, an or-pattern when every alternative is, and
+  // an and-pattern when every operand is. Every actual test — a
+  // literal outside the tag slot, a value/class/variant name test,
+  // a `not`, a variant extractor — can reject, so it is impure
+  // wherever it appears.
   matchPatternTagPure(pattern: MatchPattern, tagField: string, topLevel: bool): bool {
     switch (pattern.kind) {
       case MPK.Literal:
         return false;
+      case MPK.Binding:
+      case MPK.Wildcard:
+        return true;
       case MPK.Object: {
         for (const prop of pattern.props) {
           const isTag = topLevel && prop.key === tagField;
@@ -4721,8 +4868,16 @@ export class Checker {
         }
         return true;
       }
-      default:
+      case MPK.And: {
+        for (const sub of pattern.alternatives) {
+          if (!this.matchPatternTagPure(sub, tagField, false)) {
+            return false;
+          }
+        }
         return true;
+      }
+      default:
+        return false;
     }
   }
 
@@ -4743,13 +4898,18 @@ export class Checker {
       if (lit === null) {
         return true;
       }
+      // Against a literal-typed field (the usual tag shape), the
+      // pattern matches only the member carrying the same value:
+      // compare the literal itself, since literalType widens a
+      // string/bool literal to String/Bool and would make every
+      // literal "comparable" with every tag value.
+      if (memberTy.kind === TY.StrLit) {
+        return lit.kind === LK.String && memberTy.text === lit.text;
+      }
+      if (memberTy.kind === TY.BoolLit) {
+        return lit.kind === LK.Bool && memberTy.boolVal === lit.boolValue;
+      }
       const litTy = this.literalType(lit);
-      if (memberTy.kind === TY.StrLit && litTy.kind === TY.StrLit) {
-        return memberTy.text === litTy.text;
-      }
-      if (memberTy.kind === TY.BoolLit && litTy.kind === TY.BoolLit) {
-        return memberTy.boolVal === litTy.boolVal;
-      }
       return this.comparable(memberTy, litTy);
     }
     if (pattern.kind !== MPK.Object) {
