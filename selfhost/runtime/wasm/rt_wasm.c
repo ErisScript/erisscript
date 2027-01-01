@@ -1299,6 +1299,36 @@ void *eris_error_new_at(const uint8_t *msg, int64_t len, const uint8_t *stk, int
     return obj;
 }
 
+/* Wasm fallback: no frame chain yet, keep the single construction frame. */
+void *eris_error_new_stack(const uint8_t *msg, int64_t len,
+                           const char *tname, int64_t tnlen,
+                           const char *tfile, int64_t tflen, int32_t tline) {
+    char buf[1024];
+    size_t n = 0;
+    char num[16];
+    int nn = 0;
+    int64_t v = tline;
+    if (v == 0) { num[nn++] = '0'; }
+    else {
+        char rev[16]; int rn = 0;
+        while (v > 0) { rev[rn++] = (char)('0' + (v % 10)); v /= 10; }
+        while (rn > 0) { num[nn++] = rev[--rn]; }
+    }
+    num[nn] = '\0';
+    {
+        size_t need = 3 + (size_t)tnlen + 2 + (size_t)tflen + 1 + (size_t)nn + 1;
+        if (need > sizeof(buf)) { tnlen = 0; tflen = 0; }
+    }
+    memcpy(buf + n, "at ", 3); n += 3;
+    if (tnlen > 0) { memcpy(buf + n, tname, (size_t)tnlen); n += (size_t)tnlen; }
+    memcpy(buf + n, " (", 2); n += 2;
+    if (tflen > 0) { memcpy(buf + n, tfile, (size_t)tflen); n += (size_t)tflen; }
+    buf[n++] = ':';
+    memcpy(buf + n, num, (size_t)nn); n += (size_t)nn;
+    buf[n++] = ')';
+    return eris_error_new_at(msg, len, (const uint8_t *)buf, (int64_t)n);
+}
+
 void eris_throw(void *err) {
     if (err) {
         void *m = rd_ptr(err, ERR_MSG);
@@ -1307,7 +1337,7 @@ void eris_throw(void *err) {
             __builtin_trap();
         }
     }
-    static const uint8_t msg[] = "uncaught error";
+    static const uint8_t msg[] = "uncaught exception";
     host_panic(msg, (int32_t)(sizeof(msg) - 1));
     __builtin_trap();
 }

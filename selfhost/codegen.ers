@@ -3793,6 +3793,10 @@ class Codegen {
       }
     }
 
+    const frName = this.stringLiteralBytes(info.name);
+    const frFile = this.stringLiteralBytes(this.sourceName);
+    this.callRuntime("eris_frame_push", null, [this.ll.ptrTy(), this.ll.i64Ty(), this.ll.ptrTy(), this.ll.i64Ty()], [frName[0], frName[1], frFile[0], frFile[1]]);
+
     for (let i = 0; i < body.blocks.length; i++) {
       this.wBlocks.push(this.ll.appendBB(info.llvmFn, `bb${i}`));
     }
@@ -3869,7 +3873,16 @@ class Codegen {
     this.ll.buildUnreachable();
   }
 
+  emitFrameSetLine(line: int): void {
+    this.callRuntime("eris_frame_set_line", null, [this.ll.i32Ty()], [this.ll.constInt(this.ll.i32Ty(), line, false)]);
+  }
+
+  emitFramePop(): void {
+    this.callRuntime("eris_frame_pop", null, [], []);
+  }
+
   emitEmptyReturn(): void {
+    this.emitFramePop();
     if (this.retTy.kind === TY.Void) {
       this.ll.buildRetVoid();
     } else {
@@ -4052,6 +4065,7 @@ class Codegen {
           this.ll.buildBr(this.spliceCont);
           break;
         }
+        this.emitFramePop();
         if (this.currentFnName === "main" && this.retTy.kind === TY.Int32 && k.value < 0) {
           this.ll.buildRet(this.ll.constInt(this.ll.i32Ty(), 0, false));
           break;
@@ -5973,6 +5987,7 @@ class Codegen {
         this.callRuntime("eris_print_newline", null, [], []);
         return tvVoid(tySimple(TY.Void));
       case OP.CallPlain: {
+        this.emitFrameSetLine(span.line);
         if (!this.checked && this.wSelfRecBody >= 0 && op.num === this.wSelfRecDecl && this.wSelfRecDepth === 0 && op.args.length === 1) {
           const argV = this.loadRawSlot(this.wLocals[op.args[0].local]);
           return this.emitInlinePureSelfCall(this.wSelfRecBody, argV, dstTy, span);
@@ -5981,6 +5996,7 @@ class Codegen {
         return this.emitCallWithArgs(info, op.args, span);
       }
       case OP.CallC: {
+        this.emitFrameSetLine(span.line);
         const info = this.declareFn(op.num);
         const pt = this.ll.ptrTy();
         const i64t = this.ll.i64Ty();
@@ -6028,6 +6044,7 @@ class Codegen {
         return tvPair(info.retTy, l0, l1);
       }
       case OP.CallGeneric: {
+        this.emitFrameSetLine(span.line);
         let fnIdx = -1;
         for (let fi = 0; fi < this.mir.fnDecls.length; fi++) {
           if (this.mir.fnDecls[fi].span.start === op.num) {
@@ -6089,6 +6106,7 @@ class Codegen {
         return this.emitCallWithArgs(infoOpt, op.args, span);
       }
       case OP.CallNative: {
+        this.emitFrameSetLine(span.line);
         const sym = op.s1;
         const paramTys: ptr<void>[] = [];
         const callArgs: ptr<void>[] = [];
@@ -6422,9 +6440,9 @@ class Codegen {
             msgPtr = mp;
             msgLen = ml;
           }
-          const loc = `at ${this.currentFnName} (${this.sourceName}:${span.line})`;
-          const [stkPtr, stkLen] = this.stringLiteralBytes(loc);
-          const errObj = this.callRuntime("eris_error_new_at", pt, [pt, i64t, pt, i64t], [msgPtr, msgLen, stkPtr, stkLen]);
+          const [fnPtr, fnLen] = this.stringLiteralBytes(this.currentFnName);
+          const [sfPtr, sfLen] = this.stringLiteralBytes(this.sourceName);
+          const errObj = this.callRuntime("eris_error_new_stack", pt, [pt, i64t, pt, i64t, pt, i64t, this.ll.i32Ty()], [msgPtr, msgLen, fnPtr, fnLen, sfPtr, sfLen, this.ll.constInt(this.ll.i32Ty(), span.line, false)]);
           if (hasMsg) { this.releaseConsumedArg(rawMsg, convMsg); }
           return tvHeap(tySimple(TY.Error), errObj);
         }
@@ -6549,6 +6567,7 @@ class Codegen {
         return v;
       }
       case OP.CallStatic: {
+        this.emitFrameSetLine(span.line);
         this.ensureClassLayout(op.s1, span);
         const info = this.methodFns.get(`${op.s1}::${op.s2}`);
         if (info === null) {
@@ -6781,9 +6800,9 @@ class Codegen {
         const [mp, ml] = this.strBytes(mv, span);
         const pt = this.ll.ptrTy();
         const i64t = this.ll.i64Ty();
-        const loc = `at ${this.currentFnName} (${this.sourceName}:${span.line})`;
-        const [sp, sl] = this.stringLiteralBytes(loc);
-        const errObj = this.callRuntime("eris_error_new_at", pt, [pt, i64t, pt, i64t], [mp, ml, sp, sl]);
+        const [fnPtr, fnLen] = this.stringLiteralBytes(this.currentFnName);
+        const [sfPtr, sfLen] = this.stringLiteralBytes(this.sourceName);
+        const errObj = this.callRuntime("eris_error_new_stack", pt, [pt, i64t, pt, i64t, pt, i64t, this.ll.i32Ty()], [mp, ml, fnPtr, fnLen, sfPtr, sfLen, this.ll.constInt(this.ll.i32Ty(), span.line, false)]);
         if (mv.kind === VK.Heap && (rawM.kind !== VK.Heap || mv.v0 !== rawM.v0)) { this.releaseVal(mv); }
         return tvHeap(tySimple(TY.Error), errObj);
       }
@@ -6978,10 +6997,12 @@ class Codegen {
         return res;
       }
       case OP.CallValue: {
+        this.emitFrameSetLine(span.line);
         const callee = this.loadRawSlot(this.wLocals[op.a]);
         return this.emitCallValue(callee, op.args, dstTy, span);
       }
       case OP.CallMember: {
+        this.emitFrameSetLine(span.line);
         const obj = this.loadRawSlot(this.wLocals[op.a]);
         const prop = op.prop;
         if (prop === null) {
