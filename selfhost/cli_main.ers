@@ -24,6 +24,7 @@ import { CompileOptions, compileToIr, compileToObject } from "./codegen.ers";
 import { setExtraIncludeDirs } from "./cheader.ers";
 import { ERIS_VERSION, erisHome, detectInstallRoot, projectEntry, projectOutput, loadProjectManifest, collectDependencyBuildFlags, cmdPkg, cmdCache, cmdInstall, cmdSearch, cmdUpdate, cmdNew } from "./pkg.ers";
 import { cmdFmt } from "./fmt.ers";
+import { cmdDoc } from "./doc.ers";
 import { cmdLsp } from "./lsp.ers";
 import { parseWitPath, selectWorld } from "./wit_parser.ers";
 import { buildWitSymbolMaps, generateWitBindings } from "./wit_bindgen.ers";
@@ -41,6 +42,7 @@ function usage(): void {
   writeStderr("  eris search [<query>]\n");
   writeStderr("  eris update [@latest | vX.Y.Z | --check | --force | --dir <path>]\n");
   writeStderr("  eris fmt [--write|-w] [--check] <file.ers ...>\n");
+  writeStderr("  eris doc [--format md|json] [-o <out>] <file.ers ...>\n");
   writeStderr("  eris lsp\n");
   writeStderr("  eris pkg resolve [<dir>]\n");
   writeStderr("  eris new <name> [--template <cli|lib|wasm|http|wgpui|eriten>]\n");
@@ -1137,6 +1139,14 @@ function main(): void {
       sub.push(rest[i]);
     }
     exit(cmdFmt(sub));
+    return;
+  }
+  if (cmd === "doc") {
+    const sub: string[] = [];
+    for (let i = 1; i < rest.length; i++) {
+      sub.push(rest[i]);
+    }
+    exit(cmdDoc(sub));
     return;
   }
   if (cmd === "lsp") {
