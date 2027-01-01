@@ -7778,6 +7778,7 @@ export function lowerProgramRaw(program: Program, check: CheckOutput): [MirProgr
   out.globals = l.globals;
   out.cFunctions = check.cFunctions;
   out.valueTypes = check.valueTypes;
+  out.enumTypes = l.enumReprMap();
   return [out, []];
 }
 
