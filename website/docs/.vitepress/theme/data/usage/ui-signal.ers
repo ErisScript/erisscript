@@ -1,0 +1,14 @@
+import { batch, computed, onSignal, signal } from "std:ui";
+
+const count = signal<int>(1);
+const doubled = computed(() => count.get() * 2);
+
+onSignal<int>(count, (v: int): void => {
+  console.log("count:", v);
+});
+
+batch(() => {
+  count.set(2);
+  count.set(3);
+});
+console.log("doubled:", doubled.get()); // 6

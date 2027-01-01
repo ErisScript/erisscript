@@ -1,0 +1,10 @@
+import { HttpResponse, formatHttpResponse, parseHttpRequest } from "std:http";
+
+// Parse a raw HTTP/1.1 request (as read from a TcpStream).
+const raw = "GET /health?verbose=1 HTTP/1.1\r\nHost: localhost\r\nUser-Agent: demo\r\n\r\n";
+const req = parseHttpRequest(raw);
+console.log(req.method, req.path, req.version); // GET /health?verbose=1 HTTP/1.1
+console.log(req.header("host"));               // localhost
+
+// Serialize a response to the wire format.
+console.log(formatHttpResponse(HttpResponse.text("ok")));

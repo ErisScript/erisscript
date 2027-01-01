@@ -1,0 +1,12 @@
+import { args, cwd, env, envOr, exit, pid } from "std:process";
+
+console.log("args:", args.length);
+for (const a of args) {
+  console.log(" ", a);
+}
+console.log("cwd:", cwd());
+console.log("pid:", pid());
+console.log("home:", envOr("HOME", "(unset)"));
+if (env("ERIS_DEMO_EXIT") !== null) {
+  exit(2);
+}

@@ -2,11 +2,17 @@
 // plus a curl-backed HTTPS client (TLS is not implemented in std:net).
 import { TcpListener, TcpStream } from "std:net";
 import { TextEncoder, TextDecoder } from "std:encoding";
-import { spawnSync, pid } from "std:process";
-import { readFileSync, readFileBytes, writeFileBytes, removeSync, existsSync } from "std:fs";
+import { spawnSync } from "std:process";
+import {
+  readFileSync, readFileBytes, writeFileBytes, removeSync, removeDirSync, existsSync, statSync,
+} from "std:fs";
 import { tmpDir } from "std:os";
 import { join } from "std:path";
 import { now } from "std:time";
+import { randomBytes } from "std:crypto";
+import { toHex } from "std:bytes";
+import { toCString } from "std:c";
+import { eris_os_fs_mkdir_private_c } from "c:runtime/rt_os.h";
 
 export class HttpRequest {
   method: string;
@@ -77,32 +83,203 @@ export class HttpResponse {
   }
 }
 
+const MANAGED_HEADERS: string[] = ["host", "connection", "content-length", "transfer-encoding"];
+const MAX_REQUEST_BYTES: int = 65536;
+const MAX_RESPONSE_BYTES: int = 67108864;
+const MAX_HEADER_BYTES: int = 1048576;
+const CLIENT_CONNECT_TIMEOUT_MS: int = 30000;
+const CLIENT_IO_TIMEOUT_MS: int = 30000;
+const CLIENT_TOTAL_TIMEOUT_MS: int = 120000;
+const SERVER_IO_TIMEOUT_MS: int = 15000;
+const SERVER_REQUEST_TIMEOUT_MS: int = 30000;
+const HTTPS_CONNECT_TIMEOUT_SEC: int = 30;
+const HTTPS_MAX_TIME_SEC: int = 120;
+
+function isTokenChar(code: int): bool {
+  if (code >= 48 && code <= 57) {
+    return true;
+  }
+  if (code >= 65 && code <= 90) {
+    return true;
+  }
+  if (code >= 97 && code <= 122) {
+    return true;
+  }
+  return code === 33 || code === 35 || code === 36 || code === 37 || code === 38
+  || code === 39 || code === 42 || code === 43 || code === 45 || code === 46
+  || code === 94 || code === 95 || code === 96 || code === 124 || code === 126;
+}
+
+function isToken(s: string): bool {
+  if (s.length === 0) {
+    return false;
+  }
+  for (const ch of s) {
+    if (!isTokenChar(ch.codePoint())) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isDecimalDigits(s: string): bool {
+  if (s.length === 0) {
+    return false;
+  }
+  for (const ch of s) {
+    const code = ch.codePoint();
+    if (code < 48 || code > 57) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function validateHeaderValue(label: string, value: string): void {
+  for (const ch of value) {
+    const code = ch.codePoint();
+    if (code === 13 || code === 10 || code === 0) {
+      throw new Error(`invalid ${label}: CR, LF and NUL are not allowed`);
+    }
+    if ((code < 32 && code !== 9) || code === 127) {
+      throw new Error(`invalid ${label}: control characters are not allowed`);
+    }
+  }
+}
+
+function validateLineComponent(label: string, value: string): void {
+  for (const ch of value) {
+    const code = ch.codePoint();
+    if (code < 32 || code === 127) {
+      throw new Error(`invalid ${label}: control characters are not allowed`);
+    }
+  }
+}
+
+function isManagedHeader(lowerName: string): bool {
+  for (let i = 0; i < MANAGED_HEADERS.length; i++) {
+    if (lowerName === MANAGED_HEADERS[i]) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function validateOutgoingHeaders(headers: Map<string, string>): void {
+  const seen = new Set<string>();
+  for (const [k, v] of headers) {
+    if (!isToken(k)) {
+      throw new Error("invalid HTTP header name");
+    }
+    const lower = k.toLowerCase();
+    if (isManagedHeader(lower)) {
+      throw new Error(`HTTP header "${k}" is managed by std:http`);
+    }
+    if (seen.has(lower)) {
+      throw new Error(`duplicate HTTP header name "${k}"`);
+    }
+    seen.add(lower);
+    validateHeaderValue(`HTTP header value for "${k}"`, v);
+  }
+}
+
+function validateRequestParts(
+  host: string,
+  method: string,
+  path: string,
+  headers: Map<string, string>,
+): void {
+  if (host.length === 0) {
+    throw new Error("invalid HTTP host");
+  }
+  validateLineComponent("HTTP host", host);
+  if (!isToken(method)) {
+    throw new Error("invalid HTTP method");
+  }
+  validateLineComponent("HTTP request path", path);
+  validateOutgoingHeaders(headers);
+}
+
 export function parseHttpRequest(raw: string): HttpRequest {
   const sepIdx = raw.indexOf("\r\n\r\n");
-  const head = sepIdx >= 0 ? raw.slice(0, sepIdx) : raw;
-  const body = sepIdx >= 0 ? raw.slice(sepIdx + 4, raw.length) : "";
+  if (sepIdx < 0) {
+    throw new Error("malformed HTTP request: missing header terminator");
+  }
+  const head = raw.slice(0, sepIdx);
+  const body = raw.slice(sepIdx + 4, raw.length);
   const lines = head.split("\r\n");
   if (lines.length === 0) {
-    return new HttpRequest("GET", "/", "HTTP/1.1", [], [], "");
+    throw new Error("malformed HTTP request: empty request line");
   }
   const reqParts = lines[0].split(" ");
-  const method = reqParts.length > 0 ? reqParts[0] : "GET";
-  const path = reqParts.length > 1 ? reqParts[1] : "/";
-  const version = reqParts.length > 2 ? reqParts[2] : "HTTP/1.1";
+  if (reqParts.length !== 3) {
+    throw new Error("malformed HTTP request line");
+  }
+  const method = reqParts[0];
+  const path = reqParts[1];
+  const version = reqParts[2];
+  if (!isToken(method)) {
+    throw new Error("invalid HTTP method");
+  }
+  if (path.length === 0) {
+    throw new Error("invalid HTTP request path");
+  }
+  validateLineComponent("HTTP request path", path);
+  if (version !== "HTTP/1.1" && version !== "HTTP/1.0") {
+    throw new Error("unsupported HTTP version");
+  }
   const keys: string[] = [];
   const vals: string[] = [];
+  let seenLength = false;
+  let seenHost = false;
   for (let i = 1; i < lines.length; i++) {
     const ln = lines[i];
-    const colon = ln.indexOf(":");
-    if (colon > 0) {
-      keys.push(ln.slice(0, colon).trim());
-      vals.push(ln.slice(colon + 1, ln.length).trim());
+    if (ln.length === 0) {
+      continue;
     }
+    if (ln.charAt(0) === " " || ln.charAt(0) === "\t") {
+      throw new Error("obsolete HTTP header line folding is not supported");
+    }
+    const colon = ln.indexOf(":");
+    if (colon <= 0) {
+      throw new Error("malformed HTTP header line");
+    }
+    const name = ln.slice(0, colon);
+    if (!isToken(name)) {
+      throw new Error("invalid HTTP header name");
+    }
+    const value = ln.slice(colon + 1, ln.length).trim();
+    validateHeaderValue(`HTTP header "${name}"`, value);
+    const lower = name.toLowerCase();
+    if (lower === "transfer-encoding") {
+      throw new Error("Transfer-Encoding is not supported");
+    }
+    if (lower === "content-length") {
+      if (seenLength) {
+        throw new Error("duplicate Content-Length header");
+      }
+      seenLength = true;
+      if (!isDecimalDigits(value)) {
+        throw new Error("invalid Content-Length header");
+      }
+    } else if (lower === "host") {
+      if (seenHost) {
+        throw new Error("duplicate Host header");
+      }
+      seenHost = true;
+      if (value.length === 0) {
+        throw new Error("empty Host header");
+      }
+    }
+    keys.push(name);
+    vals.push(value);
   }
   return new HttpRequest(method, path, version, keys, vals, body);
 }
 
 export function formatHttpResponse(res: HttpResponse): string {
+  validateLineComponent("HTTP status text", res.statusText);
+  validateHeaderValue("HTTP Content-Type", res.contentType);
   const enc = new TextEncoder();
   const bodyBytes = enc.encode(res.body);
   return `HTTP/1.1 ${res.status} ${res.statusText}\r\nContent-Type: ${res.contentType}\r\nContent-Length: ${bodyBytes.length}\r\nConnection: close\r\n\r\n${res.body}`;
@@ -126,11 +303,24 @@ export class HttpServer {
   serveOnce(handler: (req: HttpRequest) => HttpResponse): void {
     const conn = this.listener.accept();
     try {
-      const raw = conn.readString(65536);
+      let raw = "";
+      try {
+        conn.setTimeout(SERVER_IO_TIMEOUT_MS);
+        raw = readHttpRequest(conn);
+      } catch (e) {
+        writeQuietly(conn, formatHttpResponse(HttpResponse.badRequest("Bad Request")));
+        return;
+      }
       if (raw.length > 0) {
-        const req = parseHttpRequest(raw);
-        const res = handler(req);
-        conn.writeString(formatHttpResponse(res));
+        let responseText = "";
+        try {
+          const req = parseHttpRequest(raw);
+          const res = handler(req);
+          responseText = formatHttpResponse(res);
+        } catch (e) {
+          responseText = formatHttpResponse(HttpResponse.internalError("Internal Server Error"));
+        }
+        writeQuietly(conn, responseText);
       }
     } finally {
       conn.close();
@@ -182,10 +372,10 @@ function concatBytes(a: uint8[], b: uint8[]): uint8[] {
   return out;
 }
 
-// Index of the first "\r\n\r\n" in `raw`, or -1.
-function findHeaderEnd(raw: uint8[]): int {
+// Index of the first "\r\n\r\n" in `raw` at or after `start`, or -1.
+function findHeaderEnd(raw: uint8[], start: int = 0): int {
   const n = raw.length;
-  for (let i = 0; i + 3 < n; i++) {
+  for (let i = start; i + 3 < n; i++) {
     const b0 = raw[i] + 0;
     const b1 = raw[i + 1] + 0;
     const b2 = raw[i + 2] + 0;
@@ -195,6 +385,68 @@ function findHeaderEnd(raw: uint8[]): int {
     }
   }
   return -1;
+}
+
+function writeQuietly(conn: TcpStream, text: string): void {
+  try {
+    conn.writeString(text);
+  } catch (e) {}
+}
+
+function readHttpRequest(conn: TcpStream): string {
+  const started = now();
+  const buf: uint8[] = [];
+  let headerEnd = -1;
+  let contentLength = 0;
+  let scanFrom = 0;
+  while (true) {
+    if (now() - started > SERVER_REQUEST_TIMEOUT_MS) {
+      throw new Error("HTTP request timed out");
+    }
+    if (buf.length >= MAX_REQUEST_BYTES) {
+      throw new Error("HTTP request too large");
+    }
+    const chunk = conn.read(4096);
+    if (chunk.length === 0) {
+      break;
+    }
+    for (let i = 0; i < chunk.length; i++) {
+      if (buf.length >= MAX_REQUEST_BYTES) {
+        throw new Error("HTTP request too large");
+      }
+      buf.push(chunk[i]);
+    }
+    if (headerEnd < 0) {
+      headerEnd = findHeaderEnd(buf, scanFrom);
+      scanFrom = buf.length > 3 ? buf.length - 3 : 0;
+      if (headerEnd >= 0) {
+        const headText = new TextDecoder().decode(sliceBytes(buf, 0, headerEnd));
+        const headReq = parseHttpRequest(headText + "\r\n\r\n");
+        const clText = headReq.header("content-length");
+        if (clText !== null) {
+          const parsed = parseInt(clText);
+          if (parsed === null || parsed < 0 || parsed > MAX_REQUEST_BYTES) {
+            throw new Error("invalid Content-Length header");
+          }
+          contentLength = parsed;
+        }
+      }
+    }
+    if (headerEnd >= 0 && buf.length >= headerEnd + 4 + contentLength) {
+      break;
+    }
+  }
+  if (buf.length === 0) {
+    return "";
+  }
+  if (headerEnd < 0) {
+    throw new Error("malformed HTTP request: missing header terminator");
+  }
+  if (buf.length < headerEnd + 4 + contentLength) {
+    throw new Error("incomplete HTTP request body");
+  }
+  const dec = new TextDecoder();
+  return dec.decode(sliceBytes(buf, 0, headerEnd + 4 + contentLength));
 }
 
 // Value of the last `name:` header line (case-insensitive), or "".
@@ -258,8 +510,8 @@ function buildHttpRequest(
   return concatBytes(enc.encode(head), body);
 }
 
-// Plain HTTP request returning raw response bytes. `headers` are sent
-// as-is in addition to Host and Connection: close.
+// Plain HTTP request returning raw response bytes. `headers` are validated
+// and sent in addition to Host and Connection: close.
 export function httpRequestBytes(
   host: string,
   port: int,
@@ -268,11 +520,28 @@ export function httpRequestBytes(
   body: uint8[],
   headers: Map<string, string> = new Map<string, string>(),
 ): HttpBytesResponse {
-  const stream = TcpStream.connect(host, port);
+  validateRequestParts(host, method, path, headers);
+  const started = now();
+  const stream = TcpStream.connect(host, port, CLIENT_CONNECT_TIMEOUT_MS);
   let raw: uint8[] = [];
   try {
+    stream.setTimeout(CLIENT_IO_TIMEOUT_MS);
     stream.write(buildHttpRequest(host, port, method, path, body, headers));
-    raw = stream.readAll();
+    while (true) {
+      if (now() - started > CLIENT_TOTAL_TIMEOUT_MS) {
+        throw new Error("HTTP response timed out");
+      }
+      const chunk = stream.read(4096);
+      if (chunk.length === 0) {
+        break;
+      }
+      if (raw.length + chunk.length > MAX_RESPONSE_BYTES) {
+        throw new Error("HTTP response too large");
+      }
+      for (let i = 0; i < chunk.length; i++) {
+        raw.push(chunk[i]);
+      }
+    }
   } finally {
     stream.close();
   }
@@ -326,15 +595,24 @@ export function httpPostBytes(
 // HTTPS client. TLS is delegated to the system `curl` executable so that
 // this module stays free of native TLS/OpenSSL link dependencies.
 
-let httpsTmpSeq = 0;
-
-function nextHttpsTmpBase(): string {
-  httpsTmpSeq = httpsTmpSeq + 1;
-  return join(tmpDir(), `eris_https_${pid()}_${now()}_${httpsTmpSeq}`);
+function makeHttpsTempDir(): string {
+  for (let attempt = 0; attempt < 6; attempt++) {
+    const dir = join(tmpDir(), "eris_https_" + toHex(randomBytes(16)));
+    const cDir = toCString(dir);
+    let rc: int32 = -1;
+    unsafe {
+      rc = eris_os_fs_mkdir_private_c(cDir.ptr);
+    }
+    cDir.free();
+    if (rc === 0) {
+      return dir;
+    }
+  }
+  throw new Error("failed to create HTTPS temp directory");
 }
 
-// HTTPS request returning raw response bytes. `headers` are passed as
-// `Name: Value` curl headers; redirects are not followed.
+// HTTPS request returning raw response bytes. `headers` are validated and
+// passed as `Name: Value` curl headers; redirects are not followed.
 export function httpsRequestBytes(
   host: string,
   port: int,
@@ -343,12 +621,19 @@ export function httpsRequestBytes(
   body: uint8[],
   headers: Map<string, string> = new Map<string, string>(),
 ): HttpBytesResponse {
-  const base = nextHttpsTmpBase();
-  const bodyOut = base + ".body";
-  const headerOut = base + ".hdr";
-  const bodyIn = base + ".in";
+  validateRequestParts(host, method, path, headers);
+  const dir = makeHttpsTempDir();
+  const bodyOut = join(dir, "body");
+  const headerOut = join(dir, "hdr");
+  const bodyIn = join(dir, "in");
   const tmpFiles: string[] = [bodyOut, headerOut, bodyIn];
-  const args: string[] = ["-sS", "-X", method, "-o", bodyOut, "-D", headerOut, "-w", "%{http_code}"];
+  const args: string[] = [
+    "-q", "-sS", "--proto", "=https",
+    "--connect-timeout", `${HTTPS_CONNECT_TIMEOUT_SEC}`,
+    "--max-time", `${HTTPS_MAX_TIME_SEC}`,
+    "--max-filesize", `${MAX_RESPONSE_BYTES}`,
+    "-X", method, "-o", bodyOut, "-D", headerOut, "-w", "%{http_code}",
+  ];
   for (const [k, v] of headers) {
     args.push("-H");
     args.push(`${k}: ${v}`);
@@ -368,7 +653,15 @@ export function httpsRequestBytes(
     if (status <= 0) {
       throw new Error(`HTTPS request to ${host}:${port}${path} failed: invalid HTTP status`);
     }
+    const headerStat = statSync(headerOut);
+    if (headerStat.size > MAX_HEADER_BYTES) {
+      throw new Error(`HTTPS response headers too large (${headerStat.size} bytes)`);
+    }
     const headerText = readFileSync(headerOut);
+    const bodyStat = statSync(bodyOut);
+    if (bodyStat.size > MAX_RESPONSE_BYTES) {
+      throw new Error("HTTPS response body too large");
+    }
     const bodyBytes = readFileBytes(bodyOut);
     const st = parseStatusLine(lastStatusLine(headerText));
     let ctype = "application/octet-stream";
@@ -379,10 +672,17 @@ export function httpsRequestBytes(
     return new HttpBytesResponse(status, st[1], ctype, bodyBytes);
   } finally {
     for (const f of tmpFiles) {
-      if (existsSync(f)) {
-        removeSync(f);
-      }
+      try {
+        if (existsSync(f)) {
+          removeSync(f);
+        }
+      } catch (e) {}
     }
+    try {
+      if (existsSync(dir)) {
+        removeDirSync(dir);
+      }
+    } catch (e) {}
   }
 }
 

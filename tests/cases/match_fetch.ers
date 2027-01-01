@@ -1,0 +1,18 @@
+// The TC39 proposal's motivating example in ErisScript types:
+// a fetch-style response matched by object patterns, a `let`
+// binding, a guard (`and if (...)`), and a `default` arm.
+type Response = { status: int, body: string };
+
+function handle(res: Response): string {
+  return match (res) {
+    when { status: 200, let body }: body;
+    when { status: 404 }: "not found";
+    when { status: let code } and if (code >= 500): "server error " + code.toString();
+    default: "other"
+  };
+}
+
+console.log(handle({ status: 200, body: "hello" }));
+console.log(handle({ status: 404, body: "" }));
+console.log(handle({ status: 503, body: "" }));
+console.log(handle({ status: 302, body: "" }));

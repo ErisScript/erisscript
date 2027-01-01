@@ -1,0 +1,12 @@
+# After installation
+$ eris --version
+$ eris check hello.ers          # Type-check only
+$ eris build hello.ers --release -o hello
+$ ./hello
+$ eris run hello.ers --release  # Build and run directly
+
+# Projects & packages
+$ eris new my-app --template cli
+$ eris test
+$ eris pkg resolve
+$ eris update @latest

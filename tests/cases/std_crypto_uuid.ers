@@ -1,0 +1,55 @@
+import { constantTimeEqual, crc32, uuidv4, uuidv7 } from "std:crypto";
+import { fromHex } from "std:bytes";
+import { now } from "std:time";
+
+const HEX = "0123456789abcdef";
+
+function isUuidShape(s: string, versionChar: string): bool {
+  if (s.length !== 36) {
+    return false;
+  }
+  for (let i = 0; i < 36; i++) {
+    if (i === 8 || i === 13 || i === 18 || i === 23) {
+      if (s.charAt(i) !== "-") {
+        return false;
+      }
+    } else if (HEX.indexOf(s.charAt(i)) < 0) {
+      return false;
+    }
+  }
+  if (s.charAt(14) !== versionChar) {
+    return false;
+  }
+  const variant = s.charAt(19);
+  return variant === "8" || variant === "9" || variant === "a" || variant === "b";
+}
+
+function parseHexInt(s: string): int {
+  let v = 0;
+  for (let i = 0; i < s.length; i++) {
+    const d = HEX.indexOf(s.charAt(i));
+    if (d < 0) {
+      return -1;
+    }
+    v = v * 16 + d;
+  }
+  return v;
+}
+
+const u4a = uuidv4();
+const u4b = uuidv4();
+const u7a = uuidv7();
+console.log(isUuidShape(u4a, "4"), isUuidShape(u7a, "7"));
+console.log(u4a !== u4b);
+
+const t0 = now();
+const u7b = uuidv7();
+const t1 = now();
+const ts = parseHexInt(`${u7b.slice(0, 8)}${u7b.slice(9, 13)}`);
+console.log(ts >= t0 && ts <= t1);
+
+const e = fromHex("01020304");
+console.log(constantTimeEqual(e, fromHex("01020304")), constantTimeEqual(e, fromHex("01020305")));
+console.log(constantTimeEqual(e, fromHex("0102030405")), constantTimeEqual(e, fromHex("010203")));
+console.log(constantTimeEqual(fromHex(""), fromHex("")));
+console.log(crc32(fromHex("313233343536373839")) === 0xcbf43926);

@@ -1,0 +1,78 @@
+// std:json regression suite: isValidJson over a valid/invalid
+// corpus, and the typed parse/stringify wrappers (roundtrip,
+// arrays, maps, error cases).
+import { test, assertEqual, assertTrue, assertThrows, finish } from "std:test";
+import { isValidJson, parse, stringify } from "std:json";
+
+interface Sale { item: string, price: int, qty: int }
+interface SalesData { shop: string, sales: Sale[], note: string? }
+
+test("isValidJson accepts valid documents", () => {
+  assertTrue(isValidJson("null"));
+  assertTrue(isValidJson("true"));
+  assertTrue(isValidJson("false"));
+  assertTrue(isValidJson("123"));
+  assertTrue(isValidJson("-12.5e+3"));
+  assertTrue(isValidJson("0"));
+  assertTrue(isValidJson("\"a\\u00e9\""));
+  assertTrue(isValidJson("\"esc\\n\\t\\\\\""));
+  assertTrue(isValidJson("[1, 2, {\"a\": null}]"));
+  assertTrue(isValidJson(" { \"x\" : [ ] } "));
+  assertTrue(isValidJson("{}"));
+  assertTrue(isValidJson("[]"));
+});
+
+test("isValidJson rejects malformed documents", () => {
+  assertEqual(isValidJson(""), false);
+  assertEqual(isValidJson("tru"), false);
+  assertEqual(isValidJson("nul"), false);
+  assertEqual(isValidJson("01"), false);
+  assertEqual(isValidJson("1."), false);
+  assertEqual(isValidJson("+1"), false);
+  assertEqual(isValidJson("[1,]"), false);
+  assertEqual(isValidJson("{\"a\":}"), false);
+  assertEqual(isValidJson("{\"a\":1,}"), false);
+  assertEqual(isValidJson("\"unterminated"), false);
+  assertEqual(isValidJson("\"bad\\q\""), false);
+  assertEqual(isValidJson("123 abc"), false);
+  assertEqual(isValidJson("[1 2]"), false);
+});
+
+test("parse and stringify roundtrip typed records", () => {
+  const data = parse<SalesData>("{\"shop\":\"eris\",\"sales\":[{\"item\":\"apple\",\"price\":120,\"qty\":3}],\"note\":null}");
+  assertEqual(data.shop, "eris");
+  assertEqual(data.sales.length, 1);
+  assertEqual(data.sales[0].item, "apple");
+  assertEqual(data.sales[0].price * data.sales[0].qty, 360);
+  assertEqual(data.note, null);
+  assertEqual(stringify(data), "{\"shop\":\"eris\",\"sales\":[{\"item\":\"apple\",\"price\":120,\"qty\":3}],\"note\":null}");
+});
+
+test("parse arrays, maps and primitives", () => {
+  const nums = parse<int[]>("[1, 2, 3]");
+  assertEqual(nums.length, 3);
+  assertEqual(nums[0] + nums[1] + nums[2], 6);
+  const words = parse<string[]>("[\"a\", \"b\"]");
+  assertEqual(words[1], "b");
+  const m = parse<Map<string, int>>("{\"a\": 1, \"b\": 2}");
+  assertEqual(m.get("a") ?? 0, 1);
+  assertEqual(m.get("b") ?? 0, 2);
+  assertEqual(parse<string>("\"hi\""), "hi");
+  assertEqual(parse<bool>("true"), true);
+  assertEqual(parse<int>("-42"), -42);
+});
+
+test("stringify primitives and arrays", () => {
+  assertEqual(stringify(42), "42");
+  assertEqual(stringify("x"), "\"x\"");
+  assertEqual(stringify(true), "true");
+  assertEqual(stringify([1, 2]), "[1,2]");
+});
+
+test("parse throws on malformed input and shape mismatch", () => {
+  assertThrows(() => { parse<int>("not json"); });
+  assertThrows(() => { parse<int[]>("[1, \"x\"]"); });
+  assertThrows(() => { parse<Sale>("{\"item\":\"a\"}"); });
+});
+
+console.log("failures:", finish());

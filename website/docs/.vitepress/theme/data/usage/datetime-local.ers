@@ -1,0 +1,11 @@
+import { fromLocal, offsetAt, toLocal, zone } from "std:datetime";
+
+const ny = zone("America/New_York");
+
+// 2025-07-15 12:00 local time in New York -> UTC epoch milliseconds
+const ms = fromLocal(ny, 2025, 7, 15, 12, 0, 0, 0);
+const back = toLocal(ny, ms);
+console.log(back.year, back.month, back.day, back.hour, back.abbrev); // 2025 7 15 12 EDT
+
+const off = offsetAt(ny, ms);
+console.log(off.offsetMin, off.isDst, off.abbrev); // -240 true EDT

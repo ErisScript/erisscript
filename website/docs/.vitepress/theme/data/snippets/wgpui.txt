@@ -1,0 +1,17 @@
+import { VStack, Card, HStack, Button, Badge, Text, wgpuiInit, WindowOptions } from "wgpui-kit";
+
+const ui = (
+  <VStack w={480} h={180} p={20} gap={12}>
+    <Card>
+      <Text text="wgpui-kit + eris-wgpu" />
+      <HStack gap={8}>
+        <Button label="Deploy" variantName="primary" />
+        <Badge label="v0.1.0" variantName="outline" />
+      </HStack>
+    </Card>
+  </VStack>
+);
+
+const app = wgpuiInit();
+const win = app.openWindow(new WindowOptions("Demo", 480, 180));
+win.captureToPng(ui, "out.png");

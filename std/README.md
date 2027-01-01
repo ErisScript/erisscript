@@ -26,12 +26,16 @@ The compiler locates this directory in the following order:
 | `std:time` | Epoch milliseconds, sleep, UTC calendar parts, ISO 8601 |
 | `std:json` | Typed JSON parsing/stringification and validation |
 | `std:test` | Minimal in-program test helper |
+| `std:datetime` | Time zones (bundled rules), ISO 8601, durations, date arithmetic |
+| `std:cli` | Type-safe CLI builder: options, subcommands, help, shell completions |
+| `std:log` | Structured logging: levels, text/JSON lines to stderr |
+| `std:trace` | Span timing with W3C / OpenTelemetry trace & span ids |
 | `std:c` | C string boundary helpers (`CString`, `toCString`, `fromCString`) |
 | `std:encoding` | Strict UTF-8 `TextEncoder` / `TextDecoder` |
 | `std:regex` | Regular expressions (no flags, no look-around/backreferences) |
 | `std:channel` | Channels for `async` task communication |
 | `std:bytes` | Zero-copy `ByteSlice`, growable `ByteBuffer`, Hex/Base64 codecs |
-| `std:crypto` | SHA-256, HMAC-SHA256, CRC32, FNV-1a 64, constant-time equal, OS CSPRNG |
+| `std:crypto` | SHA-256, HMAC-SHA256, CRC32, FNV-1a 64, constant-time equal, UUID v4/v7, OS CSPRNG |
 | `std:sync` | `Mutex`, `RwLock`, `CancelSource`/`CancelToken`, `TaskGroup` (zero custom syntax) |
 | `std:ui` | Decoupled zero-VDOM reactive `Signal` and fluent JSX `UiNode` tree builders |
 | `std:wasm` | Sandboxed `.wasm` loader with fuel/memory limits and string marshaling |
@@ -107,6 +111,31 @@ Minimal test helper usable from any program:
 - `assertTrue` / `assertThrows`
 - `finish(): int` — prints a summary and returns the failure count
 
+### `std:datetime` — Time Zones, ISO 8601, Durations
+
+- Calendar: `isLeapYear`, `daysInMonth`, `weekdayOf`, `dayOfYear`, `addDays`, `addMonths` (day clamped), `daysBetween`, `daysFromCivil`
+- Zones: `zone(name)` / `zoneNames()` — bundled IANA names with fixed offsets or rule-based DST (US, EU, and southern-hemisphere AU/NZ rules); `offsetAt(zone, ms)`, `toLocal(zone, ms)`, `fromLocal(zone, ...)` (overlap → first occurrence, gap → standard-time reading)
+- ISO 8601 / RFC 3339: `formatIso(ms, zone)`, `parseIso(text)` (offsets `Z` / `±HH:MM` / `±HHMM`, fractional seconds)
+- Durations: `parseDurationMs(text)` / `formatDurationMs(ms)` (fixed-length ISO 8601 units; years/calendar months rejected)
+### `std:cli` — Command-Line Interface Builder
+
+- `new Cli(prog, description)`, `.option(spec)`, `.command(name, description)` declare the interface once; specs come from `flagOption(...)` / `valueOption(...)` / `optionSpec(...)`
+- `parse(args)` — long/short options, `--name=value`, grouped short flags, `--` terminator, defaults and required checks; unknown options/commands throw a user-facing `Error`
+- `helpText()` / `commandHelpText(name)` — aligned usage text; `dispatch(args)` routes to handlers registered with `on(name, handler)` / `onRoot(handler)` and handles `--help` / `--version`
+- `completions("bash" | "zsh" | "fish" | "powershell")` — completion scripts generated from the same declarations
+### `std:log` — Structured Logging
+
+- Levels `TRACE` / `DEBUG` / `INFO` / `WARN` / `ERROR` / `OFF` with `levelName(level)` / `parseLevel(name)`
+- `setLevel(level)` / `setLevelByName(name)` — minimum emitted level (default `INFO`); `enabled(level)` reports whether a level would be emitted
+- `log(level, msg)` / `logFields(level, msg, fields)` plus `trace` / `debug` / `info` / `warn` / `error` (and `…Fields`) helpers; lines go to stderr
+- `setJsonMode(true)` switches emitted lines to JSON; `formatText(level, msg, tsMs, fields)` / `formatJson(...)` render a line for an explicit timestamp without emitting
+
+### `std:trace` — Spans & Trace Context
+
+- `newTraceId()` (32 lowercase hex chars) / `newSpanId()` (16 hex) from the OS CSPRNG — the W3C Trace Context / OpenTelemetry id shapes
+- `startSpan(name)` opens a root `Span`; `span.child(name)` continues the same trace; `span.end(): int` returns the duration in ms
+- `traceparent(ctx)` renders `00-<traceId>-<spanId>-01`; `parseTraceparent(header)` parses an incoming header into a `SpanContext`, continued with `startSpanWithContext(name, ctx)`
+
 ### `std:c` — C Boundary Helpers
 
 - `toCString(s): CString` — returns an owned, NUL-terminated copy (`ptr: cstr` field + `.free()` method)
@@ -139,12 +168,14 @@ No look-around, no backreferences, no flags; matching is case-sensitive and `.` 
 - `ByteSlice` — zero-copy view over `uint8[]` (`ByteSlice.from`, `length`, `slice`, `readU16LE`, `readU32BE`, `toUtf8`, etc.)
 - `ByteBuffer` — growable fluent builder (`ByteBuffer.create`, `writeU16LE`, `writeU32BE`, `writeUtf8`, `asSlice`, `toBytes`, `hex`)
 
-### `std:crypto` — Hashing, HMAC & OS CSPRNG
+### `std:crypto` — Hashing, HMAC, UUID & OS CSPRNG
 
 - `sha256(data): uint8[]` / `sha256Hex(text): string` (FIPS 180-4)
 - `hmacSha256(key, data): uint8[]` / `hmacSha256Hex(key, data): string` (RFC 2104)
 - `crc32(data): int` / `fnv1a64(data): int`
-- `constantTimeEqual(a, b): bool`
+- `constantTimeEqual(a, b): bool` — constant-time byte comparison using a C runtime loop without data-dependent branches; length differences are folded into the result (compare fixed-length secrets or hash variable-length inputs first)
+- `uuidv4(): string` — RFC 9562 version 4 random UUID
+- `uuidv7(): string` — RFC 9562 version 7 UUID using the current Unix time in milliseconds
 - `randomBytes(n): uint8[]` (POSIX `/dev/urandom`, Win32 `BCryptGenRandom`)
 
 ### `std:sync` — Structured Concurrency (Zero Custom Syntax)
@@ -171,7 +202,7 @@ No look-around, no backreferences, no flags; matching is case-sensitive and `.` 
 
 ### `std:net` — Cross-Platform TCP & UDP Sockets
 
-- `TcpStream` (`connect`, `read`, `readAll`, `readString`, `write`, `writeString`, `close`)
+- `TcpStream` (`connect(host, port, timeoutMs?)`, `setTimeout`, `read`, `readAll`, `readString`, `write`, `writeString`, `close`)
 - `TcpListener` (`bind`, `localPort`, `accept`, `close`)
 - `UdpSocket` (`bind`, `localPort`, `sendTo`, `recvFrom`, `close`)
 
@@ -185,6 +216,8 @@ Backed by POSIX sockets on Linux/macOS/Android and Winsock2 on Windows (`selfhos
 - `httpRequest(host, port, method, path, body)`, `httpGet(host, port, path)`, `httpPost(host, port, path, body)`
 - `HttpBytesResponse`, `httpRequestBytes`, `httpGetBytes`, `httpPostBytes` — binary bodies and extra headers over plain HTTP (`std:net`)
 - `httpsRequest(host, port, method, path, body, headers?)`, `httpsGet`, `httpsPost`, `httpsRequestBytes`, `httpsGetBytes` — HTTPS client; TLS is delegated to the system `curl` executable; `headers` is a `Map<string, string>` of `Name: Value` entries
+- Header values and request-line components reject CR, LF, NUL and invalid header names; `Host`, `Connection`, `Content-Length` and `Transfer-Encoding` are managed by `std:http` and cannot be supplied via `headers`
+- Clients use timeouts (30s connect, 30s idle I/O, 120s total) and response limits (64 MiB body, 1 MiB HTTPS headers); `HttpServer` enforces a 15s idle timeout, 30s request deadline and 64 KiB request cap
 
 ### `std:sqlite` — SQLite Bindings (`--link sqlite3`)
 

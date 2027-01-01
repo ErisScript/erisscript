@@ -39,7 +39,7 @@ jobs:
             chmod +x /tmp/llvm.sh
             sudo /tmp/llvm.sh 18
           fi
-          sudo apt-get install -y llvm-18 llvm-18-dev libclang-18-dev clang-18 lld-18 patchelf
+          sudo apt-get install -y llvm-18 llvm-18-dev libclang-18-dev clang-18 lld-18 patchelf binutils
           if [ "${{ matrix.name }}" = "linux-x86" ]; then
             sudo apt-get install -y gcc-multilib g++-multilib libc6-dev-i386
           fi
@@ -97,30 +97,98 @@ jobs:
             cp dist/bin/eris "$PKG/bin/eris"
             chmod +x "$PKG/bin/eris"
 
+            # lld is required at runtime (eris invokes it for every build), so a
+            # missing linker must fail the release instead of shipping silently.
             for lld_bin in /usr/lib/llvm-18/bin/ld.lld /usr/lib/llvm-18/bin/lld; do
-              if [ -e "$lld_bin" ]; then
-                cp -L "$lld_bin" "$PKG/bin/$(basename "$lld_bin")"
-                chmod +x "$PKG/bin/$(basename "$lld_bin")"
+              if [ ! -e "$lld_bin" ]; then
+                echo "error: required linker not found: $lld_bin" >&2
+                exit 1
               fi
+              cp -L "$lld_bin" "$PKG/bin/$(basename "$lld_bin")"
+              chmod +x "$PKG/bin/$(basename "$lld_bin")"
             done
             for so in /usr/lib/llvm-18/lib/libLLVM-18.so* /usr/lib/x86_64-linux-gnu/libLLVM-18.so*; do
               if [ -e "$so" ]; then
                 cp -L "$so" "$PKG/lib/"
               fi
             done
-            # Bundle LLVM runtime deps (avoid libedit/libtinfo to prevent GLIBC version lock-in across distros).
-            for dep in libxml2.so.* libzstd.so.* libffi.so.*; do
+            if ! ls "$PKG"/lib/libLLVM-18.so* >/dev/null 2>&1; then
+              echo "error: libLLVM-18 was not copied into the bundle" >&2
+              exit 1
+            fi
+            # Bundle the full LLVM runtime dependency closure so the package
+            # also starts on minimal systems: libLLVM needs libedit/libtinfo,
+            # libedit needs libbsd, and libbsd needs libmd. Their GLIBC
+            # requirements stay within the documented bundle floor (2.38);
+            # the ceiling check below fails the build if that ever changes.
+            for dep in libxml2.so.* libzstd.so.* libffi.so.* libedit.so.* libtinfo.so.* libbsd.so.* libmd.so.*; do
               for f in /usr/lib/x86_64-linux-gnu/$dep; do
                 if [ -e "$f" ]; then
                   cp -L "$f" "$PKG/lib/"
                 fi
               done
             done
+            for need in libedit.so.2 libtinfo.so.6 libbsd.so.0 libmd.so.0; do
+              if ! ls "$PKG/lib/$need" >/dev/null 2>&1; then
+                echo "error: required runtime library was not bundled: $need" >&2
+                exit 1
+              fi
+            done
             patchelf --set-rpath '$ORIGIN/../lib' "$PKG/bin/eris"
-            if [ -f "$PKG/bin/ld.lld" ]; then
-              patchelf --set-rpath '$ORIGIN/../lib' "$PKG/bin/ld.lld" || true
-            fi
-            ldd "$PKG/bin/eris" || true
+            patchelf --set-rpath '$ORIGIN/../lib' "$PKG/bin/ld.lld"
+            # Bundled libraries must find each other in the same directory:
+            # the libedit -> libbsd -> libmd chain carries no rpath of its own.
+            for so in "$PKG"/lib/libedit.so.* "$PKG"/lib/libtinfo.so.* "$PKG"/lib/libbsd.so.* "$PKG"/lib/libmd.so.*; do
+              if [ -f "$so" ]; then
+                patchelf --set-rpath '$ORIGIN' "$so"
+              fi
+            done
+
+            # --- Bundle verification: fail loudly, never ship a broken bundle ---
+            # (1) Every dependency of the shipped binaries must resolve either
+            #     inside the bundle or from the documented base-system set.
+            SYSTEM_LIBS=" linux-vdso.so.1 ld-linux-x86-64.so.2 ld-linux.so.2 libc.so.6 libm.so.6 libdl.so.2 libpthread.so.0 librt.so.1 libz.so.1 libstdc++.so.6 libgcc_s.so.1 "
+            for bin in "$PKG/bin/eris" "$PKG/bin/ld.lld"; do
+              ldd_out="$(ldd "$PWD/$bin")"
+              printf '%s\n' "$ldd_out"
+              if printf '%s\n' "$ldd_out" | grep -q 'not found'; then
+                echo "error: $bin has unresolved dependencies (see ldd output above)" >&2
+                exit 1
+              fi
+              outside="$(printf '%s\n' "$ldd_out" | grep '=>' | grep -v "=> $PWD/$PKG/" | sed -E 's/^[[:space:]]*([^[:space:]]+).*/\1/' || true)"
+              for soname in $outside; do
+                case "$SYSTEM_LIBS" in
+                  *" $soname "*) ;;
+                  *)
+                    echo "error: $bin resolves $soname from outside the bundle (not in the base-system set)" >&2
+                    exit 1
+                    ;;
+                esac
+              done
+            done
+            # (2) The documented GLIBC floor (see README) must not drift upward
+            #     silently when the runner image changes.
+            GLIBC_CEILING="2.38"
+            for elf in "$PKG/bin/eris" "$PKG/bin/ld.lld" "$PKG/bin/lld" "$PKG"/lib/*.so*; do
+              [ -f "$elf" ] || continue
+              maxv="$(readelf -V "$elf" 2>/dev/null | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -Vu | tail -n 1 | sed 's/GLIBC_//')"
+              if [ -n "$maxv" ] && [ "$(printf '%s\n%s\n' "$GLIBC_CEILING" "$maxv" | sort -V | tail -n 1)" != "$GLIBC_CEILING" ]; then
+                echo "error: $elf requires GLIBC_$maxv, above the documented floor GLIBC_$GLIBC_CEILING" >&2
+                exit 1
+              fi
+            done
+            # (3) Smoke test: the packaged compiler must build and run a
+            #     program, not just print its version.
+            SMOKE_DIR="$(mktemp -d)"
+            PKG_ABS="$PWD/$PKG"
+            printf 'console.log("hello from eris smoke")\n' > "$SMOKE_DIR/hello.ers"
+            (
+              cd "$SMOKE_DIR"
+              env -i PATH="$PKG_ABS/bin:/usr/bin:/bin" ERIS_NO_CACHE=1 "$PKG_ABS/bin/eris" build hello.ers -o hello
+              smoke_out="$(./hello)"
+              echo "smoke output: $smoke_out"
+              [ "$smoke_out" = "hello from eris smoke" ]
+            )
             "$PKG/bin/eris" --version
           fi
 
@@ -258,14 +326,24 @@ jobs:
           if ("${{ matrix.build_compiler }}" -eq "true" -and (Test-Path "dist\bin\eris.exe")) {
             Copy-Item "dist\bin\eris.exe" "$pkg\bin\eris.exe"
             $llvmPrefix = $env:LLVM_SYS_181_PREFIX
-            if (Test-Path "$llvmPrefix\bin") {
-              foreach ($tool in @("lld-link.exe", "ld.lld.exe", "lld.exe")) {
-                $tp = Join-Path "$llvmPrefix\bin" $tool
-                if (Test-Path $tp) { Copy-Item $tp "$pkg\bin\" -Force }
+            if (-not (Test-Path "$llvmPrefix\bin")) {
+              throw "LLVM prefix bin directory not found: $llvmPrefix\bin"
+            }
+            # The linker is required at runtime (eris invokes it for every build),
+            # so a missing tool must fail the release instead of shipping silently.
+            foreach ($tool in @("lld-link.exe", "ld.lld.exe", "lld.exe")) {
+              $tp = Join-Path "$llvmPrefix\bin" $tool
+              if (-not (Test-Path $tp)) {
+                throw "Required linker tool missing from LLVM prefix: $tp"
               }
-              Get-ChildItem "$llvmPrefix\bin" -Filter "*.dll" |
-                Where-Object { $_.Name -match '^(LLVM|libLLVM|libxml2|zstd|zlib|libz|iconv|charset|ffi|icu|liblzma)' } |
-                ForEach-Object { Copy-Item $_.FullName "$pkg\bin\" -Force }
+              Copy-Item $tp "$pkg\bin\" -Force
+            }
+            Get-ChildItem "$llvmPrefix\bin" -Filter "*.dll" |
+              Where-Object { $_.Name -match '^(LLVM|libLLVM|libxml2|zstd|zlib|libz|iconv|charset|ffi|icu|liblzma)' } |
+              ForEach-Object { Copy-Item $_.FullName "$pkg\bin\" -Force }
+            # eris.exe cannot start without LLVM-C.dll; a regex miss must not ship silently.
+            if (-not (Test-Path "$pkg\bin\LLVM-C.dll")) {
+              throw "LLVM-C.dll was not copied into the package (eris.exe would fail to start)."
             }
             if (Test-Path "$llvmPrefix\lib\LLVM-C.lib") {
               Copy-Item "$llvmPrefix\lib\LLVM-C.lib" "$pkg\lib\LLVM-C.lib" -Force
@@ -297,11 +375,30 @@ jobs:
               Copy-Item $srcA "$winlibsOut\" -Force
             }
             # Run smoke test with isolated PATH so missing transitive DLLs (e.g. icuuc*.dll) fail in CI.
+            # The packaged compiler must also build and run a program, not just print
+            # its version, so a missing linker or runtime piece fails here, not on a user machine.
             $origPath = $env:PATH
             $env:PATH = "$PWD\$pkg\bin;$env:SystemRoot\System32"
             try {
               & "$pkg\bin\eris.exe" --version
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              $pkgBin = "$PWD\$pkg\bin"
+              $smokeDir = Join-Path $env:TEMP "eris-smoke"
+              New-Item -ItemType Directory -Force -Path $smokeDir | Out-Null
+              Set-Content -Path "$smokeDir\hello.ers" -Value 'console.log("hello from eris smoke")' -Encoding ascii
+              $env:ERIS_NO_CACHE = "1"
+              Push-Location $smokeDir
+              try {
+                & "$pkgBin\eris.exe" build hello.ers -o hello.exe
+                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                $smokeOut = & "$smokeDir\hello.exe"
+                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                if ($smokeOut -ne "hello from eris smoke") {
+                  throw "Smoke test output mismatch: $smokeOut"
+                }
+              } finally {
+                Pop-Location
+              }
             } finally {
               $env:PATH = $origPath
             }
@@ -403,6 +500,14 @@ jobs:
         with:
           path: artifacts
           merge-multiple: true
+
+      - uses: actions/checkout@v4
+
+      - name: Add installer script and SHA256SUMS
+        run: |
+          cp scripts/install.sh artifacts/install.sh
+          cd artifacts
+          sha256sum * > SHA256SUMS
 
       - name: Create or update GitHub Release
         uses: softprops/action-gh-release@v2

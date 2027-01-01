@@ -150,51 +150,32 @@ assert rc == 0, f"lsp exited with {rc}: {proc.stderr.read().decode()}"
 print("PASS eris lsp JSON-RPC 2.0")
 PY
 
-echo "=== 6. Wasm32 Zed extension build & export check ==="
+echo "=== 6. Wasm Component Zed extension build & surface check ==="
 if [ -n "${ERIS_WASM_RUNTIME:-}" ] && [ -f "$ERIS_WASM_RUNTIME" ]; then
-    "$ERIS_ABS" build editors/zed/src/lib.ers --target wasm32 --release -o "$TMP_DIR/zed_ext.wasm"
-    if command -v node >/dev/null 2>&1; then
-        node - "$TMP_DIR/zed_ext.wasm" "$PWD/selfhost/runtime/wasm/eris_wasm.js" <<'JS'
-const fs = require("fs");
-const { pathToFileURL } = require("url");
-const wasmPath = process.argv[2];
-const loaderPath = process.argv[3];
-(async () => {
-  const { loadErisWasm } = await import(pathToFileURL(loaderPath).href);
-  const bytes = fs.readFileSync(wasmPath);
-  const { exports: ex } = await loadErisWasm(bytes);
-  const req = [
-    "eris_zed_extension_version",
-    "eris_zed_lsp_command_len",
-    "eris_zed_lsp_command_byte",
-    "eris_zed_lsp_arg_count",
-    "eris_zed_lsp_supports_ext",
-  ];
-  for (const name of req) {
-    if (typeof ex[name] !== "function") {
-      throw new Error(`missing export: ${name}`);
-    }
-  }
-  const cmd = [];
-  const len = Number(ex.eris_zed_lsp_command_len());
-  for (let i = 0; i < len; i++) {
-    cmd.push(String.fromCharCode(Number(ex.eris_zed_lsp_command_byte(BigInt(i)))));
-  }
-  if (cmd.join("") !== "eris") throw new Error(`unexpected command: ${cmd.join("")}`);
-  if (Number(ex.eris_zed_lsp_arg_count()) !== 1) throw new Error("unexpected arg count");
-  if (Number(ex.eris_zed_lsp_supports_ext(101n, 114n, 115n)) !== 1) throw new Error("ers not supported");
-  if (Number(ex.eris_zed_lsp_supports_ext(120n, 121n, 122n)) !== 0) throw new Error("xyz falsely supported");
-  console.log("PASS zed extension wasm exports");
-})().catch((e) => {
-  console.error(e);
-  process.exit(1);
-});
-JS
-    else
-        echo "SKIP node export check (node not installed)"
-    fi
+    # Since PR #106 the Zed extension is a Wasm Component, not a plain wasm32
+    # module: build it the way editors/zed/build.sh does and assert the
+    # component-level surface (component header, zed:api-version custom
+    # section, and the extension world's exports). Generic WIT/component
+    # machinery is covered by scripts/verify_wit_component.sh.
+    "$ERIS_ABS" build editors/zed/src/lib.ers \
+        --target wasm32-wasip2 \
+        --wit editors/zed/wit \
+        --world extension \
+        --zed-api-version 0.7.0 \
+        --release \
+        -o "$TMP_DIR/zed_ext.wasm"
+    python3 - "$TMP_DIR/zed_ext.wasm" <<'PY'
+import sys
+data = open(sys.argv[1], "rb").read()
+assert data[:8] == bytes.fromhex("0061736d0d000100"), f"bad component header: {data[:8].hex()}"
+needle = b"\x0fzed:api-version\x00\x00\x00\x07\x00\x00"
+assert needle in data, "missing zed:api-version 0.7.0 custom section"
+for name in (b"init-extension", b"language-server-command", b"get-dap-binary"):
+    assert name in data, f"missing extension world export: {name.decode()}"
+print(f"PASS zed extension component ({len(data)} bytes), zed:api-version=0.7.0, world exports present")
+PY
 else
-    echo "SKIP wasm32 build (liberis_rt_wasm.a not found)"
+    echo "SKIP zed extension component build (liberis_rt_wasm.a not found)"
 fi
 
 echo "=== 7. Incremental cycle GC & std:wasm smoke test ==="

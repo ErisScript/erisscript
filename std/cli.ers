@@ -1,0 +1,598 @@
+// std:cli — a type-safe command-line interface builder
+// (roadmap #25).
+//
+// Declare options and subcommands once, then get back:
+//   - parsing (long/short options, `--name=value`, grouped
+//     short flags, `--` terminator, defaults, required checks)
+//   - `--help` text for the program and each subcommand
+//   - shell completion scripts for bash / zsh / fish /
+//     PowerShell, generated from the same declarations
+//   - dispatch to per-command handlers
+//
+// Errors (unknown option, missing value, missing required
+// option, unknown command) throw an `Error` whose message is
+// meant to be shown to the user as-is.
+
+export interface OptionSpec {
+  name: string; // long name, without the leading "--"
+  short: string; // one character, or "" for none
+  description: string;
+  takesValue: bool;
+  valueName: string; // placeholder in help; "" uses the uppercased name
+  defaultValue: string; // applied when absent; "" means no default
+  required: bool;
+}
+
+// A boolean flag option (no value).
+export function flagOption(name: string, short: string, description: string): OptionSpec {
+  return {
+    name: name, short: short, description: description,
+    takesValue: false, valueName: "", defaultValue: "", required: false,
+  };
+}
+
+// An option that takes a value.
+export function valueOption(
+  name: string, short: string, description: string, valueName: string
+): OptionSpec {
+  return {
+    name: name, short: short, description: description,
+    takesValue: true, valueName: valueName, defaultValue: "", required: false,
+  };
+}
+
+// An option spec with every field set explicitly.
+export function optionSpec(
+  name: string, short: string, description: string, takesValue: bool,
+  valueName: string, defaultValue: string, required: bool
+): OptionSpec {
+  return {
+    name: name, short: short, description: description,
+    takesValue: takesValue, valueName: valueName,
+    defaultValue: defaultValue, required: required,
+  };
+}
+
+export class CommandDef {
+  name: string;
+  description: string;
+  options: OptionSpec[];
+
+  constructor(name: string, description: string) {
+    this.name = name;
+    this.description = description;
+    this.options = [];
+  }
+
+  option(spec: OptionSpec): CommandDef {
+    this.options.push(spec);
+    return this;
+  }
+}
+
+export class ParseResult {
+  command: string; // subcommand name, "" when none was given
+  positionals: string[];
+  values: Map<string, string>;
+  presentFlags: Set<string>;
+  helpRequested: bool;
+  versionRequested: bool;
+
+  constructor() {
+    this.command = "";
+    this.positionals = [];
+    this.values = new Map<string, string>();
+    this.presentFlags = new Set<string>();
+    this.helpRequested = false;
+    this.versionRequested = false;
+  }
+
+  // The value of an option (after defaults), or null when the
+  // option was not supplied and has no default.
+  value(name: string): string? {
+    return this.values.get(name);
+  }
+
+  // Whether a flag (or any option) was supplied on the line.
+  flag(name: string): bool {
+    return this.presentFlags.has(name) || this.values.has(name);
+  }
+}
+
+type Handler = (res: ParseResult) => int;
+
+export class Cli {
+  prog: string;
+  description: string;
+  version: string;
+  globalOptions: OptionSpec[];
+  commands: CommandDef[];
+  handlers: Map<string, Handler>;
+  rootHandler: Handler?;
+
+  constructor(prog: string, description: string) {
+    this.prog = prog;
+    this.description = description;
+    this.version = "";
+    this.globalOptions = [];
+    this.commands = [];
+    this.handlers = new Map<string, Handler>();
+    this.rootHandler = null;
+  }
+
+  setVersion(v: string): Cli {
+    this.version = v;
+    return this;
+  }
+
+  option(spec: OptionSpec): Cli {
+    this.globalOptions.push(spec);
+    return this;
+  }
+
+  command(name: string, description: string): CommandDef {
+    const def = new CommandDef(name, description);
+    this.commands.push(def);
+    return def;
+  }
+
+  on(name: string, handler: Handler): Cli {
+    this.handlers.set(name, handler);
+    return this;
+  }
+
+  onRoot(handler: Handler): Cli {
+    this.rootHandler = handler;
+    return this;
+  }
+
+  findCommand(name: string): CommandDef? {
+    for (const c of this.commands) {
+      if (c.name === name) {
+        return c;
+      }
+    }
+    return null;
+  }
+
+  parse(args: string[]): ParseResult {
+    const res = new ParseResult();
+    const globalByLong = new Map<string, OptionSpec>();
+    const globalByShort = new Map<string, OptionSpec>();
+    for (const s of this.globalOptions) {
+      if (!globalByLong.has(s.name)) {
+        globalByLong.set(s.name, s);
+      }
+      if (s.short !== "" && !globalByShort.has(s.short)) {
+        globalByShort.set(s.short, s);
+      }
+    }
+
+    // Locate the subcommand token, if any: the first bare token
+    // that names a declared command. Option tokens before it
+    // are global options (value-taking ones consume the next
+    // argument). A bare token that names no command ends the
+    // scan — parseTokens then reports it as an unknown command
+    // when commands are declared.
+    let cmdIndex = -1;
+    if (this.commands.length > 0) {
+      let i = 0;
+      while (i < args.length) {
+        const tok = args[i];
+        if (tok === "--") {
+          break;
+        }
+        if (tok.startsWith("--")) {
+          const eq = tok.indexOf("=");
+          const name = eq >= 0 ? tok.slice(2, eq) : tok.slice(2);
+          const spec = globalByLong.get(name);
+          if (spec !== null && spec.takesValue && eq < 0) {
+            i += 2;
+          } else {
+            i += 1;
+          }
+          continue;
+        }
+        if (tok.startsWith("-") && tok.length > 1) {
+          let step = 1;
+          let j = 1;
+          while (j < tok.length) {
+            const spec = globalByShort.get(tok.charAt(j));
+            if (spec !== null && spec.takesValue) {
+              if (j + 1 === tok.length) {
+                step = 2;
+              }
+              break;
+            }
+            j += 1;
+          }
+          i += step;
+          continue;
+        }
+        if (this.findCommand(tok) !== null) {
+          cmdIndex = i;
+        }
+        break;
+      }
+    }
+
+    let activeSpecs = this.globalOptions;
+    if (cmdIndex >= 0) {
+      const def = this.findCommand(args[cmdIndex]);
+      if (def !== null) {
+        res.command = def.name;
+        activeSpecs = def.options.concat(this.globalOptions);
+        this.parseTokens(args.slice(0, cmdIndex), this.globalOptions, res, false);
+        this.parseTokens(args.slice(cmdIndex + 1), activeSpecs, res, false);
+      }
+    } else {
+      this.parseTokens(args, this.globalOptions, res, this.commands.length > 0);
+    }
+
+    if (!res.helpRequested && !res.versionRequested) {
+      // Defaults, then required checks.
+      for (const s of activeSpecs) {
+        if (s.takesValue && s.defaultValue !== "" && !res.values.has(s.name)) {
+          res.values.set(s.name, s.defaultValue);
+        }
+      }
+      for (const s of activeSpecs) {
+        if (s.required && !res.flag(s.name)) {
+          throw new Error("missing required option: --" + s.name);
+        }
+      }
+    }
+    return res;
+  }
+
+  parseTokens(
+    args: string[], specs: OptionSpec[], res: ParseResult, bareIsCommand: bool
+  ): void {
+    const byLong = new Map<string, OptionSpec>();
+    const byShort = new Map<string, OptionSpec>();
+    for (const s of specs) {
+      if (!byLong.has(s.name)) {
+        byLong.set(s.name, s);
+      }
+      if (s.short !== "" && !byShort.has(s.short)) {
+        byShort.set(s.short, s);
+      }
+    }
+
+    let i = 0;
+    let positionalOnly = false;
+    while (i < args.length) {
+      const tok = args[i];
+      i += 1;
+      if (positionalOnly) {
+        res.positionals.push(tok);
+        continue;
+      }
+      if (tok === "--") {
+        positionalOnly = true;
+        continue;
+      }
+      if (tok === "--help" || tok === "-h") {
+        res.helpRequested = true;
+        continue;
+      }
+      if (tok === "--version" && this.version !== "") {
+        res.versionRequested = true;
+        continue;
+      }
+      if (tok.startsWith("--")) {
+        const eq = tok.indexOf("=");
+        const name = eq >= 0 ? tok.slice(2, eq) : tok.slice(2);
+        const spec = byLong.get(name);
+        if (spec === null) {
+          throw new Error("unknown option: --" + name);
+        }
+        if (spec.takesValue) {
+          if (eq >= 0) {
+            res.values.set(spec.name, tok.slice(eq + 1));
+          } else {
+            if (i >= args.length) {
+              throw new Error("option --" + name + " requires a value");
+            }
+            res.values.set(spec.name, args[i]);
+            i += 1;
+          }
+        } else {
+          if (eq >= 0) {
+            throw new Error("option --" + name + " does not take a value");
+          }
+          res.presentFlags.add(spec.name);
+        }
+        continue;
+      }
+      if (tok.startsWith("-") && tok.length > 1) {
+        // Short option cluster: flags may group (`-abc`); a
+        // value-taking short consumes the rest of the token or
+        // the next argument.
+        let j = 1;
+        let consumedNext = false;
+        while (j < tok.length) {
+          const ch = tok.charAt(j);
+          const spec = byShort.get(ch);
+          if (spec === null) {
+            throw new Error("unknown option: -" + ch);
+          }
+          if (spec.takesValue) {
+            if (j + 1 < tok.length) {
+              res.values.set(spec.name, tok.slice(j + 1));
+            } else {
+              if (i >= args.length) {
+                throw new Error("option -" + ch + " requires a value");
+              }
+              res.values.set(spec.name, args[i]);
+              consumedNext = true;
+            }
+            j = tok.length;
+          } else {
+            res.presentFlags.add(spec.name);
+            j += 1;
+          }
+        }
+        if (consumedNext) {
+          i += 1;
+        }
+        continue;
+      }
+      if (bareIsCommand) {
+        throw new Error("unknown command: " + tok);
+      }
+      res.positionals.push(tok);
+    }
+  }
+
+  // Parse and dispatch: prints help/version when requested and
+  // calls the registered handler. Returns the handler's exit
+  // code (0 for help/version).
+  dispatch(args: string[]): int {
+    const res = this.parse(args);
+    if (res.versionRequested) {
+      console.log(this.prog + " " + this.version);
+      return 0;
+    }
+    if (res.helpRequested) {
+      console.log(res.command === "" ? this.helpText() : this.commandHelpText(res.command));
+      return 0;
+    }
+    if (res.command === "") {
+      const rh = this.rootHandler;
+      if (rh !== null) {
+        return rh(res);
+      }
+      console.log(this.helpText());
+      return 0;
+    }
+    const handler = this.handlers.get(res.command);
+    if (handler === null) {
+      throw new Error("no handler registered for command: " + res.command);
+    }
+    return handler(res);
+  }
+
+  optionUsage(spec: OptionSpec): string {
+    let u = spec.short !== "" ? "-" + spec.short + ", --" + spec.name : "--" + spec.name;
+    if (spec.takesValue) {
+      u += " <" + (spec.valueName !== "" ? spec.valueName : spec.name.toUpperCase()) + ">";
+    }
+    return u;
+  }
+
+  optionsBlock(specs: OptionSpec[]): string {
+    const all = specs.concat([flagOption("help", "h", "Show this help")]);
+    let width = 0;
+    for (const s of all) {
+      const w = this.optionUsage(s).length;
+      if (w > width) {
+        width = w;
+      }
+    }
+    const lines: string[] = [];
+    for (const s of all) {
+      let line = "  " + this.optionUsage(s);
+      while (line.length < width + 4) {
+        line += " ";
+      }
+      line += s.description;
+      if (s.takesValue && s.defaultValue !== "") {
+        line += " (default: " + s.defaultValue + ")";
+      }
+      if (s.required) {
+        line += " (required)";
+      }
+      lines.push(line);
+    }
+    return lines.join("\n");
+  }
+
+  helpText(): string {
+    let out = "Usage: " + this.prog;
+    if (this.commands.length > 0) {
+      out += " [options] <command> [args]";
+    } else {
+      out += " [options] [args]";
+    }
+    if (this.description !== "") {
+      out += "\n\n" + this.description;
+    }
+    if (this.commands.length > 0) {
+      let width = 0;
+      for (const c of this.commands) {
+        if (c.name.length > width) {
+          width = c.name.length;
+        }
+      }
+      const lines: string[] = [];
+      for (const c of this.commands) {
+        let line = "  " + c.name;
+        while (line.length < width + 4) {
+          line += " ";
+        }
+        line += c.description;
+        lines.push(line);
+      }
+      out += "\n\nCommands:\n" + lines.join("\n");
+    }
+    out += "\n\nOptions:\n" + this.optionsBlock(this.globalOptions);
+    return out;
+  }
+
+  commandHelpText(name: string): string {
+    const def = this.findCommand(name);
+    if (def === null) {
+      throw new Error("unknown command: " + name);
+    }
+    let out = "Usage: " + this.prog + " " + def.name + " [options] [args]";
+    if (def.description !== "") {
+      out += "\n\n" + def.description;
+    }
+    out += "\n\nOptions:\n" + this.optionsBlock(def.options.concat(this.globalOptions));
+    return out;
+  }
+
+  allOptionNames(): string[] {
+    const names: string[] = [];
+    const seen = new Set<string>();
+    const collect = (specs: OptionSpec[]): void => {
+      for (const s of specs) {
+        if (!seen.has(s.name)) {
+          seen.add(s.name);
+          names.push("--" + s.name);
+        }
+        if (s.short !== "" && !seen.has("-" + s.short)) {
+          seen.add("-" + s.short);
+          names.push("-" + s.short);
+        }
+      }
+    };
+    collect(this.globalOptions);
+    for (const c of this.commands) {
+      collect(c.options);
+    }
+    names.push("--help");
+    return names;
+  }
+
+  commandNames(): string[] {
+    const names: string[] = [];
+    for (const c of this.commands) {
+      names.push(c.name);
+    }
+    return names;
+  }
+
+  // Generate a completion script for "bash", "zsh", "fish" or
+  // "powershell" from the declared commands and options.
+  completions(shell: string): string {
+    if (shell === "bash") {
+      return this.bashCompletions();
+    }
+    if (shell === "zsh") {
+      return this.zshCompletions();
+    }
+    if (shell === "fish") {
+      return this.fishCompletions();
+    }
+    if (shell === "powershell") {
+      return this.powershellCompletions();
+    }
+    throw new Error("unsupported shell: " + shell);
+  }
+
+  bashCompletions(): string {
+    const cmds = this.commandNames().join(" ");
+    const opts = this.allOptionNames().join(" ");
+    const fn = "_" + this.prog.replaceAll("-", "_");
+    let out = "# bash completion for " + this.prog + "\n";
+    out += fn + "() {\n";
+    out += "  local cur prev\n";
+    out += "  cur=\"${COMP_WORDS[COMP_CWORD]}\"\n";
+    out += "  prev=\"${COMP_WORDS[COMP_CWORD-1]}\"\n";
+    out += "  if [ \"$COMP_CWORD\" -eq 1 ]; then\n";
+    out += "    COMPREPLY=( $(compgen -W \"" + cmds + " " + opts + "\" -- \"$cur\") )\n";
+    out += "  else\n";
+    out += "    COMPREPLY=( $(compgen -W \"" + opts + "\" -- \"$cur\") )\n";
+    out += "  fi\n";
+    out += "}\n";
+    out += "complete -F " + fn + " " + this.prog + "\n";
+    return out;
+  }
+
+  zshCompletions(): string {
+    let out = "#compdef " + this.prog + "\n";
+    out += "_arguments \\\n";
+    const parts: string[] = [];
+    for (const s of this.globalOptions) {
+      let p = "  '";
+      if (s.short !== "") {
+        p += "(-" + s.short + " --" + s.name + ")\"{-" + s.short + ",--" + s.name + "}";
+      } else {
+        p += "--" + s.name;
+      }
+      if (s.takesValue) {
+        p += "=";
+      }
+      p += "[" + s.description + "]'";
+      parts.push(p);
+    }
+    parts.push("  '(-h --help)'{-h,--help}'[Show this help]'");
+    if (this.commands.length > 0) {
+      const cmds: string[] = [];
+      for (const c of this.commands) {
+        cmds.push(c.name + "\\:" + c.description);
+      }
+      parts.push("  '1:command:(" + cmds.join(" ") + ")'");
+    }
+    out += parts.join(" \\\n") + "\n";
+    return out;
+  }
+
+  fishCompletions(): string {
+    let out = "# fish completion for " + this.prog + "\n";
+    for (const c of this.commands) {
+      out += "complete -c " + this.prog + " -n '__fish_use_subcommand' -a " + c.name +
+        " -d '" + c.description + "'\n";
+    }
+    const emit = (s: OptionSpec): string => {
+      let line = "complete -c " + this.prog;
+      if (s.short !== "") {
+        line += " -s " + s.short;
+      }
+      line += " -l " + s.name + " -d '" + s.description + "'";
+      if (s.takesValue) {
+        line += " -r";
+      }
+      return line + "\n";
+    };
+    for (const s of this.globalOptions) {
+      out += emit(s);
+    }
+    for (const c of this.commands) {
+      for (const s of c.options) {
+        out += emit(s);
+      }
+    }
+    return out;
+  }
+
+  powershellCompletions(): string {
+    const words: string[] = [];
+    for (const n of this.commandNames()) {
+      words.push("'" + n + "'");
+    }
+    for (const n of this.allOptionNames()) {
+      words.push("'" + n + "'");
+    }
+    let out = "# PowerShell completion for " + this.prog + "\n";
+    out += "Register-ArgumentCompleter -CommandName " + this.prog + " -ScriptBlock {\n";
+    out += "  param($wordToComplete, $commandAst, $cursorPosition)\n";
+    out += "  @(" + words.join(", ") + ") |\n";
+    out += "    Where-Object { $_ -like \"$wordToComplete*\" } |\n";
+    out += "    ForEach-Object { [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterName', $_) }\n";
+    out += "}\n";
+    return out;
+  }
+}

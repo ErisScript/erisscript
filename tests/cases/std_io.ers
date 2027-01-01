@@ -1,0 +1,13 @@
+// std:io regression suite: raw stdout writes (no added
+// newline) and stdin reads at end of input. The test runner
+// provides no stdin, so readStdinSync returns "" and
+// readLineSync returns null.
+import { readLineSync, readStdinSync, writeStdout, writeStderr } from "std:io";
+
+const all = readStdinSync();
+console.log(all === "");
+const line = readLineSync();
+console.log(line === null);
+writeStdout("io-raw");
+console.log("|end");
+writeStderr("");

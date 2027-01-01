@@ -1,0 +1,18 @@
+import {
+  zone, zoneNames, utc, toLocal, formatIso, parseIso,
+  addDays, parseDurationMs, formatDurationMs,
+} from "std:datetime";
+
+const tokyo = toLocal(zone("Asia/Tokyo"), parseIso("2026-12-31T15:00:00Z"));
+console.log(tokyo.year, tokyo.month, tokyo.day, tokyo.hour, tokyo.abbrev);
+// 2027 1 1 0 JST
+
+console.log(formatIso(1766736000000, zone("Asia/Tokyo")));
+console.log(formatIso(1766736000000, utc()));
+console.log(zoneNames().length); // 12 bundled zones
+
+const next = addDays(2026, 12, 31, 1);
+console.log(next.year, next.month, next.day); // 2027 1 1
+
+const ms = parseDurationMs("PT1H30M");
+console.log(ms, formatDurationMs(ms)); // 5400000 PT1H30M

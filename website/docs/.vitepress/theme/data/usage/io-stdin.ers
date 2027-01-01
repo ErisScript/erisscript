@@ -1,0 +1,11 @@
+import { readLineSync, readStdinSync, writeStderr, writeStdout } from "std:io";
+
+let line = readLineSync();
+while (line !== null) {
+  writeStdout("line: " + line + "\n");
+  line = readLineSync();
+}
+writeStderr("done\n");
+
+// Or read the whole of stdin at once:
+// const all = readStdinSync();

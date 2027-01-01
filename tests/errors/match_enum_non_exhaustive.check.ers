@@ -1,0 +1,11 @@
+enum Shape {
+  Point,
+  Circle(radius: int),
+  Rect(w: int, h: int),
+}
+function area(s: Shape): int {
+  return match (s) {
+    when Shape.Circle(let r): r * r;
+    when Shape.Point: 0
+  };
+}

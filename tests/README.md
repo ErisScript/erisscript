@@ -9,6 +9,10 @@ builds the compiler and runtime first if they are missing.
 through the real `eris run`; its exact stdout must equal the
 `.expected` file.
 
+A case that needs an extra native library at link time (e.g.
+`std:sqlite`) adds a `<name>.link` file listing one library name
+per line; the runner passes each as `--link <lib>` to `eris run`.
+
 ## Check-only fixtures — `tests/fixtures/`
 
 Sources that must pass `eris check` (they use features that are

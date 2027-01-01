@@ -1,0 +1,11 @@
+point
+circle r=1.5
+rect 2.5 x 3.25
+6
+circle r=4.5
+none
+3
+rect area 3.75
+null
+maybe circle 2.5
+maybe other

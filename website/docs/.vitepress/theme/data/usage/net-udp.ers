@@ -1,0 +1,12 @@
+import { UdpSocket } from "std:net";
+
+const server = UdpSocket.bind("127.0.0.1", 0);
+const port = server.localPort();
+const client = UdpSocket.bind("127.0.0.1", 0);
+
+client.sendTo("127.0.0.1", port, [104, 105]); // "hi"
+const got = server.recvFrom(64);
+console.log(got.length); // 2
+
+client.close();
+server.close();

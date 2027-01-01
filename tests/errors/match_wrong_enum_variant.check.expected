@@ -1,0 +1,3 @@
+match_wrong_enum_variant.check.ers:9:10: error [E3000]: `Shape.Circle` is a variant of enum `Shape`, but the matched value is of enum `Color`
+    when Shape.Circle(let r): 1;
+         ^^^^^^^^^^^^^^^^^^^

@@ -1,0 +1,12 @@
+import { Game, Image, rgb, runGameHeadless, shutdownGraphics } from "eriten";
+
+class MyGame implements Game {
+  update(): bool { return true; }
+  draw(screen: Image): void { screen.fill(rgb(15, 23, 42)); }
+  layout(w: int, h: int): [int, int] { return [320, 240]; }
+}
+
+const out = runGameHeadless(new MyGame(), 10);
+out.savePNG("game.png");
+out.dispose();
+shutdownGraphics();

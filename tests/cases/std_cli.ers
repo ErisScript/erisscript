@@ -1,0 +1,66 @@
+// std:cli (roadmap #25): parsing (subcommands, long/short
+// options, grouped shorts, `--`, defaults, required), help
+// text, error messages, and completion generation.
+import { Cli, ParseResult, flagOption, valueOption, optionSpec } from "std:cli";
+
+const cli = new Cli("demo", "Demo program.");
+cli.setVersion("1.0.0");
+cli.option(valueOption("output", "o", "Output file", "FILE"));
+cli.option(flagOption("verbose", "v", "Verbose output"));
+const build = cli.command("build", "Build the project");
+build.option(flagOption("release", "r", "Release build"));
+cli.command("run", "Run the project");
+
+console.log(cli.helpText());
+console.log("---");
+console.log(cli.commandHelpText("build"));
+console.log("---");
+
+const r1 = cli.parse(["build", "-r", "src.ers"]);
+console.log(r1.command, r1.flag("release"), r1.positionals.join(","));
+
+const r2 = cli.parse(["--output=out.txt", "build"]);
+console.log(r2.command, r2.value("output"));
+
+const r3 = cli.parse(["-v", "--", "--literal"]);
+console.log(r3.command === "", r3.flag("verbose"), r3.positionals.join(","));
+
+const r4 = cli.parse(["build", "-o", "x.bin", "a", "b"]);
+console.log(r4.value("output"), r4.positionals.join(","));
+
+const r5 = cli.parse(["build", "-vr", "-oout.txt"]);
+console.log(r5.flag("verbose"), r5.flag("release"), r5.value("output"));
+
+const cli2 = new Cli("tool", "");
+cli2.option(optionSpec("mode", "", "Mode", true, "MODE", "fast", false));
+cli2.option(optionSpec("token", "", "Token", true, "TOKEN", "", true));
+const r6 = cli2.parse(["--token", "abc"]);
+console.log(r6.value("mode"), r6.value("token"));
+console.log(cli2.parse(["--token", "abc"]).value("missing") === null);
+
+function errMsg(f: () => void): string {
+  try {
+    f();
+    return "no-throw";
+  } catch (e) {
+    return e.message;
+  }
+}
+console.log(errMsg(() => { cli.parse(["build", "--nope"]); }));
+console.log(errMsg(() => { cli.parse(["build", "--output"]); }));
+console.log(errMsg(() => { cli2.parse([]); }));
+console.log(errMsg(() => { cli.parse(["fly"]); }));
+console.log(errMsg(() => { cli.completions("tcsh"); }));
+
+console.log(cli.parse(["--help"]).helpRequested, cli.parse(["--version"]).versionRequested);
+
+console.log(cli.completions("bash").trim());
+console.log(cli.completions("fish").includes("-l output -d 'Output file' -r"));
+console.log(cli.completions("zsh").includes("#compdef demo"));
+console.log(cli.completions("powershell").includes("Register-ArgumentCompleter -CommandName demo"));
+
+cli.on("build", (res: ParseResult) => {
+  console.log("built", res.positionals.length);
+  return 7;
+});
+console.log(cli.dispatch(["build", "x.ers"]));

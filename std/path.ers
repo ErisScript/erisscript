@@ -150,5 +150,12 @@ export function extname(path: string): string {
 // Resolve symlinks and relative segments to an absolute canonical path,
 // or `null` when the path does not exist or cannot be resolved.
 export function canonicalize(path: string): string? {
-  return rtPathCanonicalize(path);
+  const resolved = rtPathCanonicalize(path);
+  if (resolved === null) {
+    return null;
+  }
+  // The OS primitive returns platform separators (Windows gives
+  // backslashes); std:path output is normalized to "/" like every
+  // other function in this module.
+  return normalize(resolved);
 }

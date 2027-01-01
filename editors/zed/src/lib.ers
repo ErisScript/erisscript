@@ -1,33 +1,167 @@
-// editors/zed/src/lib.ers — Zed extension logic written in ErisScript and compiled to Wasm.
-// Exports Wasm functions describing the ErisScript LSP command and supported file extensions.
+// editors/zed/src/lib.ers — Zed extension logic written in ErisScript.
+// Compiled to a Wasm Component against the `zed:extension` world (WIT in ../wit,
+// Zed extension API 0.7.0) via:
+//   eris build src/lib.ers --target wasm32-wasip2 --wit wit --world extension \
+//     --zed-api-version 0.7.0 --release -o extension.wasm
+//
+// Core signatures must match the "World Export Signatures" section of
+// wit_bindings.ers (regenerate with `eris wit wit --world extension -o src/wit_bindings.ers`).
 
-export function eris_zed_extension_version(): int {
-  // 1.3.0 encoded as major*10000 + minor*100 + patch
-  return 10300;
+import {
+  cabiRetArea, cabiAlloc,
+  cabiStoreU8, cabiStoreI32, cabiLoadU8, cabiLoadI32,
+  cabiCopyString, cabiStringByteLen,
+} from "std:wasm";
+
+import {
+  wit_imp_root__drop_worktree,
+  wit_imp_root__drop_project,
+  wit_imp_root__drop_key_value_store,
+  wit_imp_root__method_worktree__which,
+} from "./wit_bindings.ers";
+
+// Integer literals widen to int64 in `int32 + literal` expressions, and
+// module-level `const`s are not folded on the wasm32 target, so literal byte
+// offsets are passed through this typed parameter instead.
+function off(base: int32, delta: int32): int32 {
+  return base + delta;
 }
 
-export function eris_zed_lsp_command_len(): int {
-  // "eris"
-  return 4;
+// Result payload starts at the return-area alignment (discriminant is 1 byte,
+// padded up to the payload alignment).
+function writeErrString(ret: int32, payloadOff: int32, msg: string): int32 {
+  cabiStoreU8(ret, 1);
+  const p = cabiCopyString(msg);
+  const base = off(ret, payloadOff);
+  cabiStoreI32(base, p);
+  cabiStoreI32(off(base, 4), cabiStringByteLen(msg));
+  return ret;
 }
 
-export function eris_zed_lsp_command_byte(idx: int): int {
-  if (idx === 0) { return 101; } // 'e'
-  if (idx === 1) { return 114; } // 'r'
-  if (idx === 2) { return 105; } // 'i'
-  if (idx === 3) { return 115; } // 's'
-  return 0;
+function writeOkNone(ret: int32): int32 {
+  cabiStoreU8(ret, 0);
+  cabiStoreU8(off(ret, 4), 0);
+  return ret;
 }
 
-export function eris_zed_lsp_arg_count(): int {
-  // ["lsp"]
-  return 1;
+function writeOkEmptyList(ret: int32): int32 {
+  cabiStoreU8(ret, 0);
+  cabiStoreI32(off(ret, 4), 0);
+  cabiStoreI32(off(ret, 8), 0);
+  return ret;
 }
 
-export function eris_zed_lsp_supports_ext(c0: int, c1: int, c2: int): int {
-  // Returns 1 for "ers"
-  if (c0 === 101 && c1 === 114 && c2 === 115) {
-    return 1;
+export function init_extension(): void {
+}
+
+// Resolves `eris` on the worktree's PATH and launches the self-hosted LSP
+// server as `eris lsp`. Zed resolves relative command names against the
+// extension's work directory, so the absolute path from `worktree.which` is
+// required.
+export function language_server_command(a0: int32, a1: int32, a2: int32): int32 {
+  const wasm = cabiAlloc(12, 4);
+  const binPtr = cabiCopyString("eris");
+  wit_imp_root__method_worktree__which(a2, binPtr, cabiStringByteLen("eris"), wasm);
+  wit_imp_root__drop_worktree(a2);
+  const ret = cabiRetArea();
+  if (cabiLoadU8(wasm) === 0) {
+    return writeErrString(ret, 4, "eris must be installed and available on your $PATH");
   }
-  return 0;
+  cabiStoreU8(ret, 0);
+  cabiStoreI32(off(ret, 4), cabiLoadI32(off(wasm, 4)));
+  cabiStoreI32(off(ret, 8), cabiLoadI32(off(wasm, 8)));
+  const argsPtr = cabiAlloc(8, 4);
+  const argPtr = cabiCopyString("lsp");
+  cabiStoreI32(argsPtr, argPtr);
+  cabiStoreI32(off(argsPtr, 4), cabiStringByteLen("lsp"));
+  cabiStoreI32(off(ret, 12), argsPtr);
+  cabiStoreI32(off(ret, 16), 1);
+  cabiStoreI32(off(ret, 20), 0);
+  cabiStoreI32(off(ret, 24), 0);
+  return ret;
+}
+
+export function language_server_initialization_options(a0: int32, a1: int32, a2: int32): int32 {
+  wit_imp_root__drop_worktree(a2);
+  return writeOkNone(cabiRetArea());
+}
+
+export function language_server_workspace_configuration(a0: int32, a1: int32, a2: int32): int32 {
+  wit_imp_root__drop_worktree(a2);
+  return writeOkNone(cabiRetArea());
+}
+
+export function language_server_additional_initialization_options(a0: int32, a1: int32, a2: int32, a3: int32, a4: int32): int32 {
+  wit_imp_root__drop_worktree(a4);
+  return writeOkNone(cabiRetArea());
+}
+
+export function language_server_additional_workspace_configuration(a0: int32, a1: int32, a2: int32, a3: int32, a4: int32): int32 {
+  wit_imp_root__drop_worktree(a4);
+  return writeOkNone(cabiRetArea());
+}
+
+export function labels_for_completions(a0: int32, a1: int32, a2: int32, a3: int32): int32 {
+  return writeOkEmptyList(cabiRetArea());
+}
+
+export function labels_for_symbols(a0: int32, a1: int32, a2: int32, a3: int32): int32 {
+  return writeOkEmptyList(cabiRetArea());
+}
+
+export function complete_slash_command_argument(a0: int32, a1: int32, a2: int32, a3: int32, a4: int32, a5: int32, a6: int32, a7: int32, a8: int32): int32 {
+  return writeOkEmptyList(cabiRetArea());
+}
+
+export function run_slash_command(a0: int32, a1: int32, a2: int32, a3: int32, a4: int32, a5: int32, a6: int32, a7: int32, a8: int32, a9: int32, a10: int32): int32 {
+  if (a9 !== 0) {
+    wit_imp_root__drop_worktree(a10);
+  }
+  return writeErrString(cabiRetArea(), 4, "slash commands are not supported by the ErisScript extension");
+}
+
+export function context_server_command(a0: int32, a1: int32, a2: int32): int32 {
+  wit_imp_root__drop_project(a2);
+  return writeErrString(cabiRetArea(), 4, "context servers are not supported by the ErisScript extension");
+}
+
+export function context_server_configuration(a0: int32, a1: int32, a2: int32): int32 {
+  wit_imp_root__drop_project(a2);
+  return writeErrString(cabiRetArea(), 4, "context servers are not supported by the ErisScript extension");
+}
+
+export function suggest_docs_packages(a0: int32, a1: int32): int32 {
+  return writeOkEmptyList(cabiRetArea());
+}
+
+export function index_docs(a0: int32, a1: int32, a2: int32, a3: int32, a4: int32): int32 {
+  wit_imp_root__drop_key_value_store(a4);
+  const ret = cabiRetArea();
+  cabiStoreU8(ret, 0);
+  return ret;
+}
+
+// Params are spilled into memory: adapter-name @0, config @8 (64B),
+// user-installed-path @72 (12B), worktree borrow handle @84.
+export function get_dap_binary(a0: int32): int32 {
+  wit_imp_root__drop_worktree(cabiLoadI32(off(a0, 84)));
+  return writeErrString(cabiRetArea(), 8, "debugging is not supported by the ErisScript extension");
+}
+
+export function dap_request_kind(a0: int32, a1: int32, a2: int32, a3: int32): int32 {
+  return writeErrString(cabiRetArea(), 4, "debugging is not supported by the ErisScript extension");
+}
+
+export function dap_config_to_scenario(a0: int32, a1: int32, a2: int32, a3: int32, a4: int32, a5: int32, a6: int32, a7: int32, a8: int32, a9: int32, a10: int32, a11: int32, a12: int32, a13: int32, a14: int32, a15: int32): int32 {
+  return writeErrString(cabiRetArea(), 8, "debugging is not supported by the ErisScript extension");
+}
+
+export function dap_locator_create_scenario(a0: int32): int32 {
+  const ret = cabiRetArea();
+  cabiStoreU8(ret, 0);
+  return ret;
+}
+
+export function run_dap_locator(a0: int32, a1: int32, a2: int32, a3: int32, a4: int32, a5: int32, a6: int32, a7: int32, a8: int32, a9: int32, a10: int32, a11: int32, a12: int32): int32 {
+  return writeErrString(cabiRetArea(), 4, "debugging is not supported by the ErisScript extension");
 }

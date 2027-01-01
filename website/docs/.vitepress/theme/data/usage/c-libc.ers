@@ -1,0 +1,7 @@
+import { strlen } from "c:string.h";
+import { printf } from "c:stdio.h";
+
+unsafe {
+  const n = strlen("hello, libc");
+  printf("len=%d\n", n);
+}
