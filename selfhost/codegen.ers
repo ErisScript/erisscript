@@ -21,7 +21,7 @@ import {
 import {
   isStringy, isHeapType, isHeapOwning, isSignedInt, isUnsignedInt,
   isInt, isFloat, isNumeric, intWidth, promoteNumeric, alignUp,
-  resolveTypeExprAs, substTypeMap, fixValueTypes, innerOf, keyOf,
+  resolveTypeExprAs, substTypeMap, fixValueTypes, fixEnumTypes, innerOf, keyOf,
 } from "./mir_types.ers";
 import {
   MirProgram, MirGlobal, MirFnDecl, MirParam, MirClass, MirMember,
@@ -417,6 +417,7 @@ class Codegen {
   classDecls: Map<string, MirClass> = new Map<string, MirClass>();
   classLayouts: Map<string, ClassLayout> = new Map<string, ClassLayout>();
   aliases: Map<string, TypeAlias> = new Map<string, TypeAlias>();
+  hasEnums: bool = false;
   frameSupport: FrameSupport? = null;
   strCounter: int = 0;
   bbCounter: int = 0;
@@ -2049,6 +2050,9 @@ class Codegen {
         return tyValueStruct(raw.name, flds);
       }
     }
+    if (this.hasEnums) {
+      return fixEnumTypes(raw, this.mir.enumTypes, this.mir.valueTypes, new Set<string>());
+    }
     return raw;
   }
 
@@ -2553,6 +2557,7 @@ class Codegen {
     for (const a of this.mir.aliases) {
       this.aliases.set(a.name.name, a);
     }
+    this.mir.enumTypes.forEach(() => { this.hasEnums = true; });
     this.ensureFrameSupport();
 
     for (let i = 0; i < this.mir.fnDecls.length; i++) {
