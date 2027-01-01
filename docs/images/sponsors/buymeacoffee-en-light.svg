@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="124" viewBox="0 0 760 124" role="img" aria-label="Become a Sponsor — Support ErisScript on Buy Me a Coffee">
+  <defs>
+    <linearGradient id="bmc-en-light-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#ffffff" />
+      <stop offset="100%" stop-color="#f6f8fa" />
+    </linearGradient>
+    <radialGradient id="bmc-en-light-g1" cx="0.08" cy="0.2" r="0.45">
+      <stop offset="0%" stop-color="#ffdd00" stop-opacity="0.18" />
+      <stop offset="100%" stop-color="#ffdd00" stop-opacity="0" />
+    </radialGradient>
+    <radialGradient id="bmc-en-light-g2" cx="0.92" cy="0.85" r="0.45">
+      <stop offset="0%" stop-color="#f43f5e" stop-opacity="0.08" />
+      <stop offset="100%" stop-color="#f43f5e" stop-opacity="0" />
+    </radialGradient>
+    <clipPath id="bmc-en-light-clip">
+      <rect x="0.5" y="0.5" width="759" height="123" rx="14" />
+    </clipPath>
+  </defs>
+  <g clip-path="url(#bmc-en-light-clip)">
+    <rect x="0.5" y="0.5" width="759" height="123" rx="14" fill="url(#bmc-en-light-bg)" />
+    <rect x="0" y="0" width="760" height="124" fill="url(#bmc-en-light-g1)" />
+    <rect x="0" y="0" width="760" height="124" fill="url(#bmc-en-light-g2)" />
+    <rect x="0" y="0" width="5" height="124" fill="#ffdd00" />
+  </g>
+  <rect x="0.5" y="0.5" width="759" height="123" rx="14" fill="none" stroke="#d0d7de" stroke-width="1" />
+
+  <rect x="26" y="30" width="64" height="64" rx="16" fill="rgba(255,221,0,0.28)" stroke="rgba(217,119,6,0.35)" stroke-width="1.2" />
+  <g transform="translate(42, 43)" fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M11 4c0 2-1.5 2.5-1.5 4.5M17 3c0 2.2-1.5 2.8-1.5 5M23 4c0 2-1.5 2.5-1.5 4.5" stroke="#d97706" stroke-width="1.8" />
+    <path d="M6 12h20l-2 17a3 3 0 0 1-3 2.7H11a3 3 0 0 1-3-2.7L6 12z" fill="#ffdd00" stroke="#1f2328" stroke-width="1.8" />
+    <path d="M25.5 16h2.2a3.8 3.8 0 0 1 0 7.6h-3" stroke="#1f2328" stroke-width="1.8" />
+    <path d="M16 18.8c-1.1-1.3-3.2-.9-3.2.8 0 1.4 3.2 3.3 3.2 3.3s3.2-1.9 3.2-3.3c0-1.7-2.1-2.1-3.2-.8z" fill="#f43f5e" stroke="none" />
+  </g>
+
+  <rect x="108" y="23" width="118" height="20" rx="10" fill="rgba(244,63,94,0.10)" stroke="rgba(244,63,94,0.32)" stroke-width="1" />
+  <text x="167.0" y="36.5" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans JP','Hiragino Kaku Gothic ProN',Helvetica,Arial,sans-serif" font-size="10" font-weight="700" letter-spacing="0.4" fill="#e11d48">SPONSORSHIP OPEN</text>
+
+  <text x="108" y="69" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans JP','Hiragino Kaku Gothic ProN',Helvetica,Arial,sans-serif" font-size="19.5" font-weight="700" fill="#1f2328">Support ErisScript Development</text>
+  <text x="108" y="93" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans JP','Hiragino Kaku Gothic ProN',Helvetica,Arial,sans-serif" font-size="12.5" fill="#59636e">Help sustain compiler work, tooling, and the growing ErisScript ecosystem.</text>
+
+  <rect x="556" y="40" width="178" height="44" rx="22" fill="#ffdd00" stroke="#eab308" stroke-width="1" />
+  <g transform="translate(574, 51)" fill="none" stroke="#0d1117" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M3 7h12l-1.3 10a2 2 0 0 1-2 1.8H6.3a2 2 0 0 1-2-1.8L3 7z" />
+    <path d="M14.7 9.5h1.5a2.5 2.5 0 0 1 0 5h-2.1" />
+    <path d="M6.5 3.5h5" />
+  </g>
+  <text x="657" y="66.5" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans JP','Hiragino Kaku Gothic ProN',Helvetica,Arial,sans-serif" font-size="13.5" font-weight="700" fill="#0d1117">Buy Me a Coffee</text>
+</svg>
