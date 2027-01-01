@@ -305,6 +305,12 @@ export function substTypeMap(ty: Ty, map: Map<string, Ty>): Ty {
       return typeObject(fields);
     }
     case TY.Named: {
+      if (ty.args.length === 0) {
+        const hit = map.get(ty.name);
+        if (hit !== null) {
+          return hit;
+        }
+      }
       const args: Ty[] = [];
       for (const t of ty.args) {
         args.push(substTypeMap(t, map));
