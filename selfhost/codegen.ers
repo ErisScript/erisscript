@@ -2490,6 +2490,10 @@ class Codegen {
       this.ll.buildBr(endBB);
       this.ll.positionAtEnd(nextBB);
     }
+    // Fall back to the interface's own layout (e.g., objects materialized by JSON.parse<I>).
+    const defFv = this.loadFieldAt(obj, ifaceFl);
+    const defConv = this.convert(defFv, ifaceFl.ty, span);
+    this.storeRawSlot(resSlot, defConv);
     this.ll.buildBr(endBB);
     this.ll.positionAtEnd(endBB);
     return this.loadRawSlot(resSlot);
@@ -2522,6 +2526,8 @@ class Codegen {
       this.ll.buildBr(endBB);
       this.ll.positionAtEnd(nextBB);
     }
+    // Fall back to the interface's own layout (e.g., objects materialized by JSON.parse<I>).
+    this.storeFieldAt(obj, val, ifaceFl, span);
     this.ll.buildBr(endBB);
     this.ll.positionAtEnd(endBB);
     return true;
