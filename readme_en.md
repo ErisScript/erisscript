@@ -36,9 +36,23 @@ All-in-One packages are available from [GitHub Releases](https://github.com/Eris
 | Platform | Method |
 | --- | --- |
 | Windows (x64) | `erisscript-windows-x64-setup.exe` (no admin required, installs to `AppData\Local`) |
-| Linux (x64) | Extract the archive and run `./install.sh` |
-| macOS (arm64 / x64) | Extract the archive and run `./install.sh` |
-| Android (Termux) | Runtime + `std` bundles for arm64 / x64 / x86 |
+| Linux (x64) | `curl` + `sh` below |
+| macOS (arm64 / x64) | `curl` + `sh` below |
+| Android (Termux) | `curl` + `sh` below (runtime + `std` bundles for arm64 / x64 / x86) |
+
+```sh
+curl -fsSL https://github.com/ErisScript/erisscript/releases/download/v1.4.3/install.sh | sh
+```
+
+To pin a version, pass `--version` (`ERIS_VERSION=v1.4.3` also works).
+
+```sh
+curl -fsSL https://github.com/ErisScript/erisscript/releases/download/v1.4.3/install.sh | sh -s -- --version v1.4.3
+```
+
+Extracting the archive and running `./install.sh` also works.
+
+The installer verifies the downloaded archive against the release's `SHA256SUMS` before installing.
 
 > [!NOTE]
 > You can update with `eris update @latest`.

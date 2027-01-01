@@ -36,9 +36,23 @@
 | プラットフォーム | 方法 |
 | --- | --- |
 | Windows (x64) | `erisscript-windows-x64-setup.exe`（管理者権限不要・`AppData\Local`にインストール） |
-| Linux (x64) | アーカイブを展開して `./install.sh` |
-| macOS (arm64 / x64) | アーカイブを展開して `./install.sh` |
-| Android (Termux) | arm64・x64・x86向けにランタイムと標準ライブラリを配布中 |
+| Linux (x64) | 下記の `curl` + `sh` |
+| macOS (arm64 / x64) | 下記の `curl` + `sh` |
+| Android (Termux) | 下記の `curl` + `sh`（arm64・x64・x86向けにランタイムと標準ライブラリを配布中） |
+
+```sh
+curl -fsSL https://github.com/ErisScript/erisscript/releases/download/v1.4.3/install.sh | sh
+```
+
+バージョンを固定する場合は `--version` を渡します（`ERIS_VERSION=v1.4.3` でも指定可能です）。
+
+```sh
+curl -fsSL https://github.com/ErisScript/erisscript/releases/download/v1.4.3/install.sh | sh -s -- --version v1.4.3
+```
+
+アーカイブを展開して `./install.sh` を実行する方法も利用できます。
+
+インストーラは、ダウンロードしたアーカイブをリリースの `SHA256SUMS` と照合してからインストールします。
 
 > [!NOTE]
 > アップデートは`eris update @latest`で可能です。
@@ -52,7 +66,7 @@ Linux (x64) の動作要件: glibc 2.38 以上（Ubuntu 23.10 / 24.04 以降、�
 小さなマイクロベンチマークにおける現時点のコード生成品質を[BENCH_ja.md](BENCH_ja.md)で公開しています。
 
 > [!CAUTION]
-> ** *あらゆるワークロードでRustやCを上回る*という主張ではありません**  
+> __*あらゆるワークロードでRustやCを上回る*という主張ではありません__  
 > 特に`fib`の数値は「関数呼び出しが何倍も速い」のではなく、純粋自己再帰の 1 段インライン化と LLVM CSE による漸化式変換の効果です。詳細は BENCH を参照してください。
 
 ## エディタサポート

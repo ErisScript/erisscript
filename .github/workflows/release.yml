@@ -498,6 +498,14 @@ jobs:
           path: artifacts
           merge-multiple: true
 
+      - uses: actions/checkout@v4
+
+      - name: Add installer script and SHA256SUMS
+        run: |
+          cp scripts/install.sh artifacts/install.sh
+          cd artifacts
+          sha256sum * > SHA256SUMS
+
       - name: Create or update GitHub Release
         uses: softprops/action-gh-release@v2
         with:
