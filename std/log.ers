@@ -1,0 +1,172 @@
+// std:log — structured logging (roadmap #24).
+//
+// One interface for application logging: five severity levels,
+// a process-wide minimum level, and two output formats — a
+// human-readable text line and a JSON line (via string escaping
+// rules identical to std:json) for machine consumption. Lines go
+// to stderr so stdout stays usable for program output.
+//
+// `formatText` / `formatJson` are pure and exported so callers
+// (and tests) can render a line for an explicit timestamp and
+// field set without emitting it. The emitting helpers (`log`,
+// `info`, ...) stamp the current time from std:time.
+
+import { now, toIsoString } from "std:time";
+import { writeStderr } from "std:io";
+
+export const TRACE = 0;
+export const DEBUG = 1;
+export const INFO = 2;
+export const WARN = 3;
+export const ERROR = 4;
+export const OFF = 5;
+
+let minLevel = INFO;
+let jsonMode = false;
+
+// The display name of a level ("TRACE" .. "ERROR"); "UNKNOWN"
+// for values outside the defined range.
+export function levelName(level: int): string {
+  if (level === TRACE) return "TRACE";
+  if (level === DEBUG) return "DEBUG";
+  if (level === INFO) return "INFO";
+  if (level === WARN) return "WARN";
+  if (level === ERROR) return "ERROR";
+  if (level === OFF) return "OFF";
+  return "UNKNOWN";
+}
+
+// Parse a level name (case-insensitive). Throws on unknown names.
+export function parseLevel(name: string): int {
+  const upper = name.toUpperCase();
+  if (upper === "TRACE") return TRACE;
+  if (upper === "DEBUG") return DEBUG;
+  if (upper === "INFO") return INFO;
+  if (upper === "WARN") return WARN;
+  if (upper === "ERROR") return ERROR;
+  if (upper === "OFF") return OFF;
+  throw new Error("unknown log level: " + name);
+}
+
+// Set the minimum emitted level; messages below it are dropped.
+export function setLevel(level: int): void {
+  minLevel = level;
+}
+
+export function setLevelByName(name: string): void {
+  minLevel = parseLevel(name);
+}
+
+export function getLevel(): int {
+  return minLevel;
+}
+
+// Switch the emitting helpers between text lines (default) and
+// JSON lines.
+export function setJsonMode(enabledFlag: bool): void {
+  jsonMode = enabledFlag;
+}
+
+export function isJsonMode(): bool {
+  return jsonMode;
+}
+
+// Whether a message at `level` would be emitted right now.
+export function enabled(level: int): bool {
+  return level >= minLevel;
+}
+
+// Render one text line: `<iso-ts> <LEVEL> <message> k=v k=v`
+// with fields in the map's insertion order.
+export function formatText(
+  level: int,
+  message: string,
+  tsMs: int,
+  fields: Map<string, string>
+): string {
+  let line = toIsoString(tsMs) + " " + levelName(level) + " " + message;
+  for (const [k, v] of fields) {
+    line += " " + k + "=" + v;
+  }
+  return line;
+}
+
+// Render one JSON line: {"ts":...,"level":...,"msg":...,<fields>}
+// with fields in the map's insertion order. Keys and values are
+// escaped exactly as JSON.stringify escapes strings.
+export function formatJson(
+  level: int,
+  message: string,
+  tsMs: int,
+  fields: Map<string, string>
+): string {
+  let line =
+    "{\"ts\":" + JSON.stringify(toIsoString(tsMs)) +
+    ",\"level\":" + JSON.stringify(levelName(level)) +
+    ",\"msg\":" + JSON.stringify(message);
+  for (const [k, v] of fields) {
+    line += "," + JSON.stringify(k) + ":" + JSON.stringify(v);
+  }
+  return line + "}";
+}
+
+// Emit one message with fields, if its level is enabled.
+export function logFields(
+  level: int,
+  message: string,
+  fields: Map<string, string>
+): void {
+  if (!enabled(level)) {
+    return;
+  }
+  const tsMs = now();
+  const line = jsonMode
+    ? formatJson(level, message, tsMs, fields)
+    : formatText(level, message, tsMs, fields);
+  writeStderr(line + "\n");
+}
+
+// Emit one message without fields, if its level is enabled.
+export function log(level: int, message: string): void {
+  logFields(level, message, new Map<string, string>());
+}
+
+export function trace(message: string): void {
+  log(TRACE, message);
+}
+
+export function debug(message: string): void {
+  log(DEBUG, message);
+}
+
+export function info(message: string): void {
+  log(INFO, message);
+}
+
+export function warn(message: string): void {
+  log(WARN, message);
+}
+
+export function error(message: string): void {
+  log(ERROR, message);
+}
+
+export function traceFields(message: string, fields: Map<string, string>): void {
+  logFields(TRACE, message, fields);
+}
+
+export function debugFields(message: string, fields: Map<string, string>): void {
+  logFields(DEBUG, message, fields);
+}
+
+export function infoFields(message: string, fields: Map<string, string>): void {
+  logFields(INFO, message, fields);
+}
+
+export function warnFields(message: string, fields: Map<string, string>): void {
+  logFields(WARN, message, fields);
+}
+
+export function errorFields(message: string, fields: Map<string, string>): void {
+  logFields(ERROR, message, fields);
+}
