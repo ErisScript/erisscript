@@ -9,7 +9,8 @@ import { env } from "std:process";
 import { generateCHeaderSource, prefetchCHeaders } from "./cheader.ers";
 import { generateWasmImportSource } from "./wasm_import.ers";
 import { detectInstallRoot, resolveBare } from "./pkg.ers";
-import { Span } from "./diag.ers";
+import { Span, diagLang, messageFor, helpFor, renderRich } from "./diag.ers";
+import { LexError } from "./lexer.ers";
 
 function resolveStdModule(sn: string): string {
   const stdEnv = env("ERIS_STD_DIR");
@@ -48,17 +49,19 @@ class ModDep {
 class LoadedMod {
   path: string;
   program: Program;
+  source: string;
   stdName: string;
   cName: string = "";
   prefix: string = "";
   topNames: string[] = [];
   deps: ModDep[] = [];
   exportFinals: Map<string, string> = new Map<string, string>();
-  constructor(path: string, program: Program, stdName: string, cName: string) {
+  constructor(path: string, program: Program, stdName: string, cName: string, source: string) {
     this.path = path;
     this.program = program;
     this.stdName = stdName;
     this.cName = cName;
+    this.source = source;
   }
 }
 
@@ -800,6 +803,17 @@ class Renamer {
   }
 }
 
+// Render a lex/parse error in the rich SPEC \u00a77.5 format, in the
+// language selected with --lang / ERIS_LANG. The loader knows the
+// file and its source, so parse errors are rendered here, at the
+// site, instead of being flattened to a one-line string.
+function renderParseError(display: string, source: string, e: LexError): string {
+  const lang = diagLang();
+  const message = messageFor(e.code, e.args, lang) ?? e.message;
+  const help = helpFor(e.code, e.args, lang) ?? e.help;
+  return renderRich(display, source, e.span, e.code, message, help, e.note);
+}
+
 class ModuleLoader {
   mods: LoadedMod[] = [];
   byPath: Map<string, int> = new Map<string, int>();
@@ -819,12 +833,12 @@ class ModuleLoader {
     const [prog, perrs] = parse(source);
     if (perrs.length > 0 || prog === null) {
       for (const e of perrs) {
-        this.errors.push(`${path}:${e.span.line}:${e.span.col}: ${e.code}: ${e.message}`);
+        this.errors.push(renderParseError(path, source, e));
       }
       return -1;
     }
     const idx = this.mods.length;
-    const mod = new LoadedMod(path, prog, stdName, "");
+    const mod = new LoadedMod(path, prog, stdName, "", source);
     mod.topNames = collectTopNames(prog);
     this.mods.push(mod);
     this.byPath.set(key, idx);
@@ -916,11 +930,12 @@ class ModuleLoader {
       const [prog2, perrs2] = parse(src2);
       if (perrs2.length > 0 || prog2 === null) {
         for (const e of perrs2) {
-          this.errors.push(`c:${header}:${e.span.line}:${e.span.col}: ${e.code}: ${e.message}`);
+          this.errors.push(renderParseError(`c:${header}`, src2, e));
         }
         return -1;
       }
       mod.program = prog2;
+      mod.source = src2;
       mod.topNames = collectTopNames(prog2);
       this.cWanted.set(key, merged);
       return eIdx;
@@ -933,12 +948,12 @@ class ModuleLoader {
     const [prog, perrs] = parse(src);
     if (perrs.length > 0 || prog === null) {
       for (const e of perrs) {
-        this.errors.push(`c:${header}:${e.span.line}:${e.span.col}: ${e.code}: ${e.message}`);
+        this.errors.push(renderParseError(`c:${header}`, src, e));
       }
       return -1;
     }
     const idx = this.mods.length;
-    const mod = new LoadedMod(key, prog, "", header);
+    const mod = new LoadedMod(key, prog, "", header, src);
     mod.topNames = collectTopNames(prog);
     this.mods.push(mod);
     this.byPath.set(key, idx);
@@ -965,12 +980,12 @@ class ModuleLoader {
     const [prog, perrs] = parse(src);
     if (perrs.length > 0 || prog === null) {
       for (const e of perrs) {
-        this.errors.push(`wasm:${wasmPath}:${e.span.line}:${e.span.col}: ${e.code}: ${e.message}`);
+        this.errors.push(renderParseError(`wasm:${wasmPath}`, src, e));
       }
       return -1;
     }
     const idx = this.mods.length;
-    const mod = new LoadedMod(key, prog, "", "");
+    const mod = new LoadedMod(key, prog, "", "", src);
     mod.topNames = collectTopNames(prog);
     this.mods.push(mod);
     this.byPath.set(key, idx);
@@ -988,6 +1003,17 @@ class ModuleLoader {
   }
 }
 
+// The (path, source) of every module loaded by the most recent
+// link, in span-rebase order: a merged span's module index is
+// span.start / 1000000. The CLI uses this to render a diagnostic
+// against the file it actually belongs to (see spanMatchesSource
+// in diag.ers).
+let gLinkedFiles: [string, string][] = [];
+
+export function linkedModuleFiles(): [string, string][] {
+  return gLinkedFiles;
+}
+
 export function linkModules(entryPath: string): [Program?, string[]] {
   const [prog, errs, _deps] = linkModulesWithDeps(entryPath);
   return [prog, errs];
@@ -996,6 +1022,12 @@ export function linkModules(entryPath: string): [Program?, string[]] {
 export function linkModulesWithDeps(entryPath: string): [Program?, string[], string[]] {
   const loader = new ModuleLoader();
   const entryIdx = loader.load(entryPath, "");
+  const linked: [string, string][] = [];
+  for (const idx of loader.order) {
+    const m = loader.mods[idx];
+    linked.push([m.path, m.source]);
+  }
+  gLinkedFiles = linked;
   const deps: string[] = [];
   for (const m of loader.mods) {
     if (m.cName.length === 0 && m.path.length > 0) {

@@ -27,6 +27,9 @@ import { readFileSync } from "std:fs";
 | `std:json` | 型付き JSON パース／シリアライズ・妥当性検査 |
 | `std:test` | 簡易テストヘルパー |
 | `std:datetime` | タイムゾーン（同梱ルール）、ISO 8601、期間、日付演算 |
+| `std:cli` | 型安全な CLI ビルダー：オプション、サブコマンド、ヘルプ、シェル補完 |
+| `std:log` | 構造化ログ：レベル、テキスト/JSON 行を stderr へ |
+| `std:trace` | W3C / OpenTelemetry 互換のトレース・スパン ID とスパン計測 |
 | `std:c` | C 文字列境界ヘルパー（`CString` / `toCString` / `fromCString`） |
 | `std:encoding` | 厳格な UTF-8 `TextEncoder` / `TextDecoder` |
 | `std:regex` | 正規表現（フラグなし・先読み/後方参照なし） |
@@ -114,6 +117,24 @@ import { readFileSync } from "std:fs";
 - ゾーン：`zone(name)` / `zoneNames()` — IANA 名の同梱テーブル（固定オフセット、または US / EU / 南半球 AU・NZ のルール型 DST）。`offsetAt(zone, ms)`、`toLocal(zone, ms)`、`fromLocal(zone, ...)`（重複時刻は最初の出現、空白時刻は標準時読み）
 - ISO 8601 / RFC 3339：`formatIso(ms, zone)`、`parseIso(text)`（オフセット `Z` / `±HH:MM` / `±HHMM`、小数秒）
 - 期間：`parseDurationMs(text)` / `formatDurationMs(ms)`（固定長単位の ISO 8601。年・暦月は対象外）
+### `std:cli` — コマンドラインインターフェースビルダー
+
+- `new Cli(prog, description)` と `.option(spec)` / `.command(name, description)` でインターフェースを一度だけ宣言する。スペックは `flagOption(...)` / `valueOption(...)` / `optionSpec(...)` で作る
+- `parse(args)` — 長短オプション、`--name=value`、短縮フラグのグループ化、`--` ターミネータ、デフォルト値と必須チェック。未知のオプション／コマンドはそのまま表示できる `Error` を投げる
+- `helpText()` / `commandHelpText(name)` — 揃った usage テキスト。`dispatch(args)` は `on(name, handler)` / `onRoot(handler)` で登録したハンドラへ振り分け、`--help` / `--version` も処理する
+- `completions("bash" | "zsh" | "fish" | "powershell")` — 同じ宣言から補完スクリプトを生成する
+### `std:log` — 構造化ログ
+
+- レベル `TRACE` / `DEBUG` / `INFO` / `WARN` / `ERROR` / `OFF` と `levelName(level)` / `parseLevel(name)`
+- `setLevel(level)` / `setLevelByName(name)` — 出力する最小レベル（既定は `INFO`）。`enabled(level)` で出力可否を判定できる
+- `log(level, msg)` / `logFields(level, msg, fields)` と `trace` / `debug` / `info` / `warn` / `error`（および `…Fields`）ヘルパー。出力先は stderr
+- `setJsonMode(true)` で JSON 行に切替。`formatText(level, msg, tsMs, fields)` / `formatJson(...)` は時刻を明示して行をレンダリングする（出力はしない）
+
+### `std:trace` — スパンとトレースコンテキスト
+
+- `newTraceId()`（小文字 hex 32 文字）/ `newSpanId()`（hex 16 文字）を OS CSPRNG から生成 — W3C Trace Context / OpenTelemetry の ID 形式
+- `startSpan(name)` でルート `Span` を開始、`span.child(name)` で同じトレースの子スパンを継続、`span.end(): int` が所要ミリ秒を返す
+- `traceparent(ctx)` は `00-<traceId>-<spanId>-01` を生成。`parseTraceparent(header)` で受信ヘッダを `SpanContext` に変換し、`startSpanWithContext(name, ctx)` で継続する
 
 ### `std:c` — C 境界ヘルパー
 
