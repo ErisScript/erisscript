@@ -983,8 +983,47 @@ function handleInlayHints(text: string): string {
   return `[${hints.join(",")}]`;
 }
 
-function handleCodeAction(): string {
-  return "[]";
+function stdModuleForSymbol(sym: string): string {
+  if (sym === "readFileSync" || sym === "writeFileSync" || sym === "appendFileSync" || sym === "existsSync" || sym === "mkdirSync" || sym === "removeSync" || sym === "removeDirSync" || sym === "copyFileSync" || sym === "renameSync" || sym === "readdirSync" || sym === "readFileBytes" || sym === "writeFileBytes") {
+    return "std:fs";
+  }
+  if (sym === "isAbsolute" || sym === "normalize" || sym === "basename" || sym === "dirname" || sym === "extname" || sym === "canonicalize") {
+    return "std:path";
+  }
+  if (sym === "isValidJson") {
+    return "std:json";
+  }
+  if (sym === "HttpServer" || sym === "HttpRequest" || sym === "HttpResponse" || sym === "httpGet" || sym === "httpPost" || sym === "httpRequest" || sym === "parseHttpRequest" || sym === "formatHttpResponse") {
+    return "std:http";
+  }
+  if (sym === "toIsoString" || sym === "partsNow") {
+    return "std:time";
+  }
+  if (sym === "sha256" || sym === "sha256Hex" || sym === "hmacSha256" || sym === "hmacSha256Hex" || sym === "crc32" || sym === "fnv1a64" || sym === "constantTimeEqual" || sym === "uuidv4" || sym === "uuidv7" || sym === "randomBytes") {
+    return "std:crypto";
+  }
+  if (sym === "assertEqual" || sym === "assertNotEqual" || sym === "assertTrue" || sym === "assertThrows" || sym === "assertApprox" || sym === "assertContains" || sym === "assertSnapshot") {
+    return "std:test";
+  }
+  if (sym === "toHtml" || sym === "fragment") {
+    return "std:dom";
+  }
+  return "";
+}
+
+function handleCodeAction(uri: string, text: string, lineIdx: int, colIdx: int): string {
+  const sym = wordAt(text, lineIdx, colIdx);
+  const modName = stdModuleForSymbol(sym);
+  if (modName.length === 0) {
+    return "[]";
+  }
+  if (text.includes(`"${modName}"`)) {
+    return "[]";
+  }
+  const title = `Import ${sym} from "${modName}"`;
+  const importLine = `import { ${sym} } from "${modName}";\n`;
+  const edit = `{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}},"newText":${jsonStr(importLine)}}`;
+  return `[{"title":${jsonStr(title)},"kind":"quickfix","edit":{"changes":{${jsonStr(uri)}:[${edit}]}}}]`;
 }
 
 function handleSemanticTokens(text: string): string {
@@ -1307,7 +1346,22 @@ export function cmdLsp(): int {
     }
     if (method === "textDocument/codeAction") {
       if (idRawOpt !== null) {
-        sendResponse(idRawOpt, handleCodeAction());
+        const td = jsonGetObj(params, "textDocument");
+        const rng = jsonGetObj(params, "range");
+        let res = "[]";
+        if (td !== null && rng !== null) {
+          const uri = jsonGetString(td, "uri");
+          const start = jsonGetObj(rng, "start");
+          if (uri !== null && start !== null) {
+            const lineIdx = jsonGetInt(start, "line") ?? 0;
+            const colIdx = jsonGetInt(start, "character") ?? 0;
+            const txt = docs.get(uri);
+            if (txt !== null) {
+              res = handleCodeAction(uri, txt, lineIdx, colIdx);
+            }
+          }
+        }
+        sendResponse(idRawOpt, res);
       }
       continue;
     }
