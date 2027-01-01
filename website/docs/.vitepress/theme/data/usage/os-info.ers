@@ -1,0 +1,9 @@
+import { arch, cpuCount, homeDir, platform, tmpDir } from "std:os";
+
+console.log(platform(), arch());   // linux x64
+console.log(cpuCount());
+console.log(tmpDir());             // /tmp
+const home = homeDir();
+if (home !== null) {
+  console.log(home);
+}

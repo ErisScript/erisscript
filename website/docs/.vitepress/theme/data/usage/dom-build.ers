@@ -1,0 +1,11 @@
+import { Element, button, div, h1, p, toHtml } from "std:dom";
+
+function page(title: string): Element {
+  return div()
+    .id("app")
+    .child(h1().text(title))
+    .child(p().text("Built with ErisScript"))
+    .child(button().attr("type", "button").text("Click"));
+}
+
+console.log(toHtml(page("Hello")));

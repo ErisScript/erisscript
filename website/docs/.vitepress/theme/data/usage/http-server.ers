@@ -1,0 +1,26 @@
+import { HttpRequest, HttpResponse, HttpRouter, HttpServer, parseQuery } from "std:http";
+
+const router = new HttpRouter()
+  .get("/ping", (req: HttpRequest): HttpResponse => {
+    return HttpResponse.text("pong");
+  })
+  .get("/api/items", (req: HttpRequest): HttpResponse => {
+    const query = parseQuery(req.path);
+    const limit = query.get("limit") ?? "10";
+    return HttpResponse.json('{"items":["a","b"],"limit":' + limit + '}');
+  })
+  .post("/echo", (req: HttpRequest): HttpResponse => {
+    const contentType = req.header("content-type") ?? "(none)";
+    return HttpResponse.text("body=" + req.body + " type=" + contentType);
+  })
+  .route("DELETE", "/api/items/1", (req: HttpRequest): HttpResponse => {
+    return HttpResponse.text("deleted");
+  });
+
+const server = HttpServer.bind("127.0.0.1", 8080);
+const port = server.localPort().toString();
+console.log("listening on http://127.0.0.1:" + port);
+console.log("try: curl http://127.0.0.1:" + port + "/api/items?limit=3");
+
+// Blocks forever, handling one connection at a time:
+server.serve((req: HttpRequest): HttpResponse => router.handle(req));

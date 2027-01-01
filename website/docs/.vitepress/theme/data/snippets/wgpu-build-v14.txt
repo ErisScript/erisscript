@@ -1,0 +1,12 @@
+# 1. Install eris-wgpu and fetch the prebuilt wgpu-native once per machine
+eris install eris-wgpu
+~/.eris/store/registry/eris-wgpu-0.3.0/scripts/fetch-prebuilt.sh
+
+# 2. Build examples/wgpu_ui_app.ers using the flags printed by fetch-prebuilt
+eris build examples/wgpu_ui_app.ers --release \
+  -L "<prebuilt dir>" --link eris_wgpu --link wgpu_native \
+  -o /tmp/wgpu_ui_app
+
+# 3. Run: no args opens an interactive window; `<exe> out.png` renders headless
+#    The PNG is written by the pure ErisScript PNG encoder in eriten/eris-wgpu.
+LD_LIBRARY_PATH="<prebuilt dir>" /tmp/wgpu_ui_app docs/images/wgpu_ui_demo.png

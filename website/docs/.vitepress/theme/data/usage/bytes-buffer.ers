@@ -1,0 +1,15 @@
+import { ByteBuffer, fromBase64, fromHex, toBase64, toHex } from "std:bytes";
+
+const buf = ByteBuffer.create()
+  .writeU16BE(0x1234)
+  .writeU32LE(7)
+  .writeUtf8("hi");
+
+console.log(buf.length());           // 8
+console.log(buf.hex());              // 1234070000006869
+console.log(buf.asSlice().readU16BE(0)); // 4660
+
+const raw = buf.toBytes();
+console.log(toBase64(raw));
+console.log(fromBase64(toBase64(raw)).length); // 8
+console.log(toHex(fromHex("deadbeef")));       // deadbeef

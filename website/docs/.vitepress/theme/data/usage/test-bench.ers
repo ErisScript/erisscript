@@ -1,0 +1,22 @@
+import { assertSnapshot, bench, finish, test } from "std:test";
+
+let sink = 0;
+
+test("sum", () => {
+  let total = 0;
+  for (let i = 0; i < 100; i++) {
+    total += i;
+  }
+  assertSnapshot("sum-0-99", total.toString());
+});
+
+const result = bench("sum 1000", () => {
+  let total = 0;
+  for (let i = 0; i < 1000; i++) {
+    total += i;
+  }
+  sink = total;
+});
+console.log(result.name, result.iterations, result.nsPerOp);
+console.log("sink:", sink);
+finish();

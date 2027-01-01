@@ -1,0 +1,228 @@
+:root {
+  --vp-c-brand-1: #e11d48;
+  --vp-c-brand-2: #be123c;
+  --vp-c-brand-3: #f43f5e;
+  --vp-c-brand-soft: rgba(244, 63, 94, 0.14);
+  --vp-c-brand-soft-active: rgba(244, 63, 94, 0.22);
+
+  --vp-c-default-soft: rgba(142, 142, 160, 0.12);
+
+  --vp-home-hero-name-color: transparent;
+  --vp-home-hero-name-background: linear-gradient(120deg, #f43f5e 20%, #fb7185 80%);
+  --vp-home-hero-image-background-image: linear-gradient(-45deg, rgba(244, 63, 94, 0.35) 50%, rgba(244, 63, 94, 0.15) 50%);
+  --vp-home-hero-image-filter: blur(56px);
+
+  --vp-code-block-bg: #fafafa;
+}
+
+.dark {
+  --vp-c-brand-1: #fb7185;
+  --vp-c-brand-2: #f43f5e;
+  --vp-c-brand-3: #e11d48;
+  --vp-c-brand-soft: rgba(251, 113, 133, 0.14);
+  --vp-c-brand-soft-active: rgba(251, 113, 133, 0.22);
+
+  --vp-c-bg: #09090b;
+  --vp-c-bg-alt: #0c0c0f;
+  --vp-c-bg-soft: #111113;
+  --vp-c-bg-elv: #18181b;
+
+  --vp-c-divider: #27272a;
+  --vp-c-border: #27272a;
+
+  --vp-code-block-bg: #111113;
+}
+
+/* Nav layout: our custom VersionNav + VersionSwitcher live inside VPNavBarMenu. */
+.VPNavBarMenu {
+  align-items: center;
+}
+
+@media (max-width: 1439px) {
+  .VPNavBarMenu .version-nav .version-nav-link {
+    padding: 0 7px;
+    font-size: 13px;
+  }
+
+  .VPNavBarMenu .version-switcher.version-switcher {
+    padding: 0 4px;
+  }
+}
+
+/* Version switcher when it overflows into VitePress's "More options" menu. */
+.VPNavBarExtra .version-switcher.version-switcher {
+  height: auto;
+  padding: 4px 12px;
+}
+
+.VPNavBarExtra .version-switcher .version-switcher-select {
+  width: 100%;
+  height: 32px;
+}
+
+/* Below 1152px, collapse the desktop link menu into VitePress's screen menu. */
+@media (max-width: 1151px) {
+  .VPNavBarMenu {
+    display: none !important;
+  }
+
+  .VPNavBarHamburger {
+    display: flex !important;
+  }
+
+  .VPNavScreen {
+    display: block !important;
+  }
+}
+
+/* Slightly tighten VitePress home hero on the root landing page. */
+.VPHome .VPHero {
+  padding-bottom: 32px;
+}
+
+.vp-doc h1 {
+  letter-spacing: -0.02em;
+}
+
+.vp-doc h2 {
+  letter-spacing: -0.015em;
+}
+
+/* Wider doc content for API tables. */
+@media (min-width: 960px) {
+  .VPDoc.has-sidebar .content-container {
+    max-width: 860px;
+  }
+}
+
+/* Code blocks: align custom components with VitePress surfaces. */
+.vp-doc div[class*='language-'] {
+  border: 1px solid var(--vp-c-divider);
+  border-radius: 12px;
+}
+
+/* Tables in prose. */
+.vp-doc table {
+  display: table;
+  width: 100%;
+}
+
+/* Pre-highlighted Shiki code inside custom CodeBlock / CodeTabs containers. */
+.code-pre .shiki {
+  margin: 0 !important;
+  padding: 0 !important;
+  overflow: visible !important;
+  background: transparent !important;
+  font-family: var(--vp-font-family-mono);
+  font-size: inherit;
+  line-height: inherit;
+}
+
+.code-pre .shiki code {
+  font-family: inherit;
+  font-size: inherit;
+}
+
+/* Dark mode readability for VitePress custom blocks. */
+.dark .vp-doc .custom-block {
+  border-color: var(--vp-c-divider);
+}
+
+/* Release-notes badges: semantic colors per change type and the latest tag. */
+.vp-doc .VPBadge.latest {
+  border-color: var(--vp-c-brand-2);
+  color: var(--vp-c-brand-1);
+  background-color: var(--vp-c-brand-soft);
+}
+
+.vp-doc .VPBadge.feat {
+  border-color: #bbf7d0;
+  color: #15803d;
+  background-color: #f0fdf4;
+}
+.vp-doc .VPBadge.fix {
+  border-color: #fecdd3;
+  color: #be123c;
+  background-color: #fff1f2;
+}
+.vp-doc .VPBadge.perf {
+  border-color: #bfdbfe;
+  color: #1d4ed8;
+  background-color: #eff6ff;
+}
+.vp-doc .VPBadge.change {
+  border-color: #fde68a;
+  color: #b45309;
+  background-color: #fffbeb;
+}
+.vp-doc .VPBadge.docs {
+  border-color: #ddd6fe;
+  color: #6d28d9;
+  background-color: #f5f3ff;
+}
+.vp-doc .VPBadge.ci {
+  border-color: #cbd5e1;
+  color: #475569;
+  background-color: #f1f5f9;
+}
+.vp-doc .VPBadge.dev {
+  border-color: #a5f3fc;
+  color: #0e7490;
+  background-color: #ecfeff;
+}
+.vp-doc .VPBadge.test {
+  border-color: #99f6e4;
+  color: #0f766e;
+  background-color: #f0fdfa;
+}
+.vp-doc .VPBadge.examples {
+  border-color: #fbcfe8;
+  color: #be185d;
+  background-color: #fdf2f8;
+}
+
+.dark .vp-doc .VPBadge.feat {
+  border-color: rgba(74, 222, 128, 0.35);
+  color: #86efac;
+  background-color: rgba(22, 101, 52, 0.25);
+}
+.dark .vp-doc .VPBadge.fix {
+  border-color: rgba(251, 113, 133, 0.4);
+  color: #fda4af;
+  background-color: rgba(136, 19, 55, 0.28);
+}
+.dark .vp-doc .VPBadge.perf {
+  border-color: rgba(96, 165, 250, 0.35);
+  color: #93c5fd;
+  background-color: rgba(30, 58, 138, 0.25);
+}
+.dark .vp-doc .VPBadge.change {
+  border-color: rgba(245, 158, 11, 0.35);
+  color: #fcd34d;
+  background-color: rgba(120, 53, 15, 0.25);
+}
+.dark .vp-doc .VPBadge.docs {
+  border-color: rgba(167, 139, 250, 0.35);
+  color: #c4b5fd;
+  background-color: rgba(76, 29, 149, 0.25);
+}
+.dark .vp-doc .VPBadge.ci {
+  border-color: rgba(148, 163, 184, 0.35);
+  color: #cbd5e1;
+  background-color: rgba(51, 65, 85, 0.35);
+}
+.dark .vp-doc .VPBadge.dev {
+  border-color: rgba(34, 211, 238, 0.35);
+  color: #67e8f9;
+  background-color: rgba(21, 94, 117, 0.25);
+}
+.dark .vp-doc .VPBadge.test {
+  border-color: rgba(45, 212, 191, 0.35);
+  color: #5eead4;
+  background-color: rgba(19, 78, 74, 0.25);
+}
+.dark .vp-doc .VPBadge.examples {
+  border-color: rgba(244, 114, 182, 0.35);
+  color: #f9a8d4;
+  background-color: rgba(131, 24, 67, 0.25);
+}

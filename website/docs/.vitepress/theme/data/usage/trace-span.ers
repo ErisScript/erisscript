@@ -1,0 +1,12 @@
+import { startSpan, traceparent } from "std:trace";
+
+const root = startSpan("GET /api/items");
+const db = root.child("db.query");
+
+// ... do the work ...
+
+const dbMs = db.end();
+console.log("db took", dbMs, "ms");
+const rootMs = root.end();
+console.log("total took", rootMs, "ms");
+console.log(traceparent(db.context())); // 00-<traceId>-<spanId>-01

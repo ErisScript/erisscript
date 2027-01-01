@@ -1,0 +1,10 @@
+import { crc32, fnv1a64, hmacSha256Hex, randomBytes, sha256, sha256Hex } from "std:crypto";
+
+console.log(sha256Hex("hello")); // 2cf24dba... (64 lowercase hex chars)
+console.log(sha256([104, 101, 108, 108, 111]).length); // 32
+console.log(hmacSha256Hex("secret", "message"));
+console.log(crc32([1, 2, 3]));
+console.log(fnv1a64([1, 2, 3]));
+
+const key = randomBytes(32);
+console.log(key.length); // 32

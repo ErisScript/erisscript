@@ -1,0 +1,10 @@
+# Cloudflare Pages configuration for the official ErisScript website.
+# Project name must match the Cloudflare Pages project you create
+# (e.g. `pnpm exec wrangler pages deploy docs/.vitepress/dist --project-name erisscript`).
+name = "erisscript"
+compatibility_date = "2027-01-01"
+pages_build_output_dir = "docs/.vitepress/dist"
+
+[env.production.vars]
+# Override in the Cloudflare Pages dashboard when using a custom domain.
+SITE_URL = "https://erisscript.pages.dev"

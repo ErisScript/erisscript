@@ -1,0 +1,15 @@
+import { RegExp } from "std:regex";
+
+const date = new RegExp("^(\\d+)-(\\d+)$");
+console.log(date.match("123-45"));     // 123-45
+console.log(date.match("nope"));       // null
+
+const caps = date.captures("123-45");
+console.log(caps.length, caps[0], caps[1], caps[2]); // 3 123-45 123 45
+console.log(date.captures("nope").length);           // 0
+
+const pair = new RegExp("(\\w+)@(\\w+)");
+console.log(pair.replace("user@host", "$2/$1")); // host/user
+
+// Whole-match substitution uses $0:
+console.log(new RegExp("\\d+").replace("a1b22", "[$0]")); // a[1]b[22]
