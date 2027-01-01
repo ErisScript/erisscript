@@ -6744,6 +6744,148 @@ class Codegen {
         this.retainVal(res);
         return res;
       }
+      case OP.ArrayRest: {
+        const src = this.loadRawSlot(this.wLocals[op.a]);
+        let et: Ty = tySimple(TY.Int64);
+        if (dstTy.kind === TY.Array) {
+          et = innerOf(dstTy);
+        } else {
+          const opTy = op.ty;
+          if (opTy !== null) {
+            et = opTy;
+          }
+        }
+        const arr = this.newArray(et);
+        const i64t = this.ll.i64Ty();
+        const len = this.loadU64At(src.v0, ARR_LEN_OFF);
+        const idxSlot = this.entryAlloca(i64t, "rest.i");
+        this.ll.buildStore(this.ll.constInt(i64t, op.num, false), idxSlot);
+        const condBB = this.ll.appendBB(this.currentFn, `rst.c${this.bbCounter++}`);
+        const bodyBB = this.ll.appendBB(this.currentFn, `rst.b${this.bbCounter++}`);
+        const endBB = this.ll.appendBB(this.currentFn, `rst.e${this.bbCounter++}`);
+        this.ll.buildBr(condBB);
+        this.ll.positionAtEnd(condBB);
+        const i = this.ll.buildLoad(i64t, idxSlot, "i");
+        const has = this.ll.buildICmp(ICMP_SLT, i, len, "rst.has");
+        this.ll.buildCondBr(has, bodyBB, endBB);
+        this.ll.positionAtEnd(bodyBB);
+        const ep = this.arrayElemPtr(src.v0, i, et);
+        const piece = this.loadElementAt(et, ep, false, span);
+        this.arrayPushValue(arr, et, piece, true, span);
+        const next = this.ll.buildAdd(i, this.ll.constInt(i64t, 1, false), "i1");
+        this.ll.buildStore(next, idxSlot);
+        this.ll.buildBr(condBB);
+        this.ll.positionAtEnd(endBB);
+        return tvHeap(dstTy, arr);
+      }
+      case OP.TupleRest: {
+        // The fields of the tuple `src` from index `op.num` on,
+        // gathered into a fresh tuple (anonymous struct), built
+        // exactly like OP.ArrayLiteral's tuple path.
+        const src = this.loadRawSlot(this.wLocals[op.a]);
+        let tgtTy: Ty = dstTy;
+        if (dstTy.kind !== TY.Tuple) {
+          const opTy = op.ty;
+          if (opTy !== null) {
+            tgtTy = opTy;
+          }
+        }
+        const pt = this.ll.ptrTy();
+        const i64t = this.ll.i64Ty();
+        const childOffsets: int[] = [];
+        let curOff = STRUCT_FIELDS_OFF;
+        for (let i = 0; i < tgtTy.items.length; i++) {
+          const it = tgtTy.items[i];
+          if (isHeapOwning(it) || (it.kind === TY.Nullable && isHeapOwning(innerOf(it)))) {
+            childOffsets.push(curOff);
+          }
+          curOff += this.leafTypes(it).length * 8;
+        }
+        const cid = this.nextClassId++;
+        const totalSize = alignUp(curOff, 8);
+        const descVals: ptr<void>[] = [
+          this.ll.constInt(i64t, totalSize, false),
+          this.ll.constInt(i64t, cid, false),
+          this.ll.constInt(i64t, childOffsets.length, false),
+        ];
+        for (const co of childOffsets) {
+          descVals.push(this.ll.constInt(i64t, co, false));
+        }
+        const descArr = this.ll.constArray(i64t, descVals);
+        const descTy = this.ll.arrayTy(i64t, descVals.length);
+        const descG = this.ll.addGlobal(descTy, `eris_tup_desc_${cid}`);
+        this.ll.setInitializer(descG, descArr);
+        this.ll.setGlobalConstant(descG, true);
+        this.ll.setLinkage(descG, LINK_INTERNAL);
+        const obj = this.callRuntime("eris_struct_new", pt, [pt], [descG]);
+        let storeOff = STRUCT_FIELDS_OFF;
+        for (let ti = 0; ti < tgtTy.items.length; ti++) {
+          const it = tgtTy.items[ti];
+          const srcIdx = op.num + ti;
+          let srcOff = STRUCT_FIELDS_OFF + srcIdx * 8;
+          if (src.ty.kind === TY.Tuple) {
+            srcOff = STRUCT_FIELDS_OFF;
+            for (let k = 0; k < srcIdx && k < src.ty.items.length; k++) {
+              srcOff += this.leafTypes(src.ty.items[k]).length * 8;
+            }
+          }
+          const p = this.gepBytes(src.v0, srcOff, "tupr.f");
+          const lts = this.leafTypes(it);
+          if (lts.length === 2) {
+            const v0 = this.ll.buildLoad(lts[0], p, "tupr.v0");
+            const v1 = this.ll.buildLoad(lts[1], this.gepBytes(p, 8, "tupr.p1"), "tupr.v1");
+            const fv = it.kind === TY.StringView ? tvStr(it, v0, v1) : tvPair(it, v0, v1);
+            this.retainVal(fv);
+            const leaves = valLeaves(fv);
+            for (let li = 0; li < leaves.length; li++) {
+              this.ll.buildStore(leaves[li], this.gepBytes(obj, storeOff + li * 8, "tupr.s"));
+            }
+          } else {
+            const rawV = this.ll.buildLoad(lts[0], p, "tupr.v");
+            const fv = isHeapOrNullableHeap(it) ? tvHeap(it, rawV) : tvScalar(it, rawV);
+            this.retainVal(fv);
+            this.ll.buildStore(fv.v0, this.gepBytes(obj, storeOff, "tupr.s"));
+          }
+          storeOff += lts.length * 8;
+        }
+        return tvHeap(tgtTy, obj);
+      }
+      case OP.ObjectRest: {
+        // The fields named by the target object type, copied from
+        // the source object (mir_lower has already dropped the
+        // used fields by shaping the target type).
+        const rawTy = op.ty;
+        const objTy: Ty = rawTy !== null ? rawTy : dstTy;
+        if (objTy.kind !== TY.Object) {
+          throw failCG(span, `Stage 5a object rest unsupported for ${typeToString(objTy)}`);
+        }
+        const src = this.loadRawSlot(this.wLocals[op.a]);
+        const cl = this.ensureObjectLayout(objTy, span);
+        const pt = this.ll.ptrTy();
+        const obj = this.callRuntime("eris_struct_new", pt, [pt], [cl.descGlobal]);
+        for (const field of objTy.fields) {
+          const fl = this.fieldLayoutForTy(objTy, field.name, span);
+          const srcFl = this.fieldLayoutForTy(src.ty, field.name, span);
+          const sp = this.gepBytes(src.v0, srcFl.offset, "objr.f");
+          const lts = this.leafTypes(fl.ty);
+          let fv: TVal;
+          if (lts.length === 2) {
+            const v0 = this.ll.buildLoad(lts[0], sp, "objr.v0");
+            const v1 = this.ll.buildLoad(lts[1], this.gepBytes(sp, 8, "objr.p1"), "objr.v1");
+            fv = fl.ty.kind === TY.StringView ? tvStr(fl.ty, v0, v1) : tvPair(fl.ty, v0, v1);
+          } else {
+            const rawV = this.ll.buildLoad(lts[0], sp, "objr.v");
+            fv = isHeapOrNullableHeap(fl.ty) ? tvHeap(fl.ty, rawV) : tvScalar(fl.ty, rawV);
+          }
+          this.retainVal(fv);
+          const leaves = valLeaves(fv);
+          const dp = this.gepBytes(obj, fl.offset, "objr.d");
+          for (let li = 0; li < leaves.length; li++) {
+            this.ll.buildStore(leaves[li], this.gepBytes(dp, li * 8, "objr.s"));
+          }
+        }
+        return tvHeap(objTy, obj);
+      }
       case OP.ObjectLiteral: {
         const rawTy = op.ty;
         const objTy: Ty = rawTy !== null ? rawTy : dstTy;
@@ -7102,6 +7244,9 @@ class Codegen {
           } else if (u.ty.kind === TY.Array && prop.name === "length") {
             const lenV = tvScalar(tySimple(TY.Int64), this.loadU64At(u.v0, ARR_LEN_OFF));
             val = dstTy.kind === TY.Nullable ? this.wrapNullable(lenV, dstTy) : this.convert(lenV, dstTy, span);
+          } else if (u.ty.kind === TY.Tuple && prop.name === "length") {
+            const lenV = tvScalar(tySimple(TY.Int64), this.ll.constInt(this.ll.i64Ty(), u.ty.items.length, false));
+            val = dstTy.kind === TY.Nullable ? this.wrapNullable(lenV, dstTy) : this.convert(lenV, dstTy, span);
           } else if (u.ty.kind === TY.Error && (prop.name === "message" || prop.name === "stack")) {
             const off = prop.name === "stack" ? 56 : 48;
             const s = this.ll.buildLoad(this.ll.ptrTy(), this.gepBytes(u.v0, off, "err.op"), "err.ov");
@@ -7134,6 +7279,9 @@ class Codegen {
         }
         if (obj.ty.kind === TY.Array && prop.name === "length") {
           return tvScalar(tySimple(TY.Int64), this.loadU64At(obj.v0, ARR_LEN_OFF));
+        }
+        if (obj.ty.kind === TY.Tuple && prop.name === "length") {
+          return tvScalar(tySimple(TY.Int64), this.ll.constInt(this.ll.i64Ty(), obj.ty.items.length, false));
         }
         if (obj.ty.kind === TY.Union) {
           const i64t = this.ll.i64Ty();

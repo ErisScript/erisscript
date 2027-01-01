@@ -3403,9 +3403,14 @@ export class Checker {
             this.bindPattern(pattern, declared, SK3.Variable, true, true, iterable.span);
           }
         } else {
-          const e = head.expr;
-          if (e !== null) {
-            this.lvalueType(e, LV.Assign);
+          const headPattern = head.pattern;
+          if (headPattern !== null) {
+            this.checkAssignPattern(headPattern, itemTy, stmt.span);
+          } else {
+            const e = head.expr;
+            if (e !== null) {
+              this.lvalueType(e, LV.Assign);
+            }
           }
         }
         this.loopDepth += 1;
@@ -3770,12 +3775,225 @@ export class Checker {
             const actual = this.checkExprExpected(def, fieldTy);
             this.requireAssignable(actual, fieldTy, def.span, "destructuring default");
           } else {
-            this.checkExpr(def);
+            // The field is absent from the source shape: the
+            // default itself determines the leaf's type.
+            fieldTy = this.checkExpr(def);
           }
         }
         const inner = property.pattern;
         if (inner !== null) {
           this.bindPattern(inner, fieldTy, kind, mutable, assigned, span);
+        }
+      }
+    }
+  }
+
+  // The type a destructuring-assignment RHS literal should be
+  // checked against, derived from the pattern leaves' declared
+  // types; null when any leaf is unknown or a rest element makes
+  // the shape open-ended.
+  assignPatternShape(pattern: Pattern): Ty? {
+    if (pattern.kind === PK.Identifier) {
+      const ident = pattern.ident;
+      if (ident === null) {
+        return null;
+      }
+      const symbol = this.lookup(ident.name);
+      return symbol === null ? null : symbol.ty;
+    }
+    if (pattern.kind === PK.Array) {
+      const items: Ty[] = [];
+      for (const element of pattern.elements) {
+        if (element.kind !== PEK.Pattern) {
+          return null;
+        }
+        const inner = element.pattern;
+        if (inner === null) {
+          return null;
+        }
+        const item = this.assignPatternShape(inner);
+        if (item === null) {
+          return null;
+        }
+        items.push(item);
+      }
+      return tyItems(TY.Tuple, items);
+    }
+    if (pattern.kind === PK.Object) {
+      const fields: TyField[] = [];
+      for (const property of pattern.props) {
+        if (property.kind !== PPK.Field) {
+          return null;
+        }
+        const inner = property.pattern;
+        if (inner === null) {
+          return null;
+        }
+        const field = this.assignPatternShape(inner);
+        if (field === null) {
+          return null;
+        }
+        fields.push(new TyField(property.key, field));
+      }
+      return typeObject(fields);
+    }
+    return null;
+  }
+
+  // Check one leaf of a destructuring assignment: the name must
+  // resolve to an existing variable that may be assigned, and the
+  // piece type must be assignable to its declared type.
+  checkAssignLeaf(ident: Ident, pieceTy: Ty, context: string): void {
+    const symbol = this.lookup(ident.name);
+    if (symbol === null) {
+      this.errorCoded(ident.span, "E3002", [new DiagArg("name", ident.name)]);
+      return;
+    }
+    if (symbol.kind === SK3.Variable && !symbol.mutable) {
+      this.errorCoded(ident.span, "E3010", [new DiagArg("name", ident.name)]);
+      return;
+    }
+    if (symbol.kind === SK3.Builtin) {
+      this.error(ident.span, `cannot assign to the builtin \`${ident.name}\``);
+      return;
+    }
+    if (pieceTy.kind !== TY.Never && symbol.ty.kind !== TY.Never) {
+      this.requireAssignable(pieceTy, symbol.ty, ident.span, context);
+    }
+    this.markAssigned(ident.name);
+  }
+
+  // bindPattern's traversal with declaration replaced by assignment
+  // to existing variables (destructuring assignment).
+  checkAssignPattern(pattern: Pattern, ty: Ty, span: Span): void {
+    if (pattern.kind === PK.Identifier) {
+      const ident = pattern.ident;
+      if (ident === null) {
+        return;
+      }
+      this.checkAssignLeaf(ident, ty, "destructuring assignment");
+      return;
+    }
+    if (pattern.kind === PK.Array) {
+      let elemTy: Ty? = null;
+      if (ty.kind === TY.Array) {
+        elemTy = ty.inner ?? tySimple(TY.Never);
+      }
+      let tupleItems: Ty[]? = null;
+      if (ty.kind === TY.Tuple) {
+        tupleItems = ty.items;
+      }
+      if (elemTy === null && tupleItems === null && ty.kind !== TY.Never) {
+        this.error(span, `cannot destructure \`${typeToString(ty)}\` with an array pattern`);
+      }
+      let index = 0;
+      for (const element of pattern.elements) {
+        if (element.kind === PEK.Hole) {
+          index += 1;
+        } else if (element.kind === PEK.Rest) {
+          let restTy: Ty;
+          if (elemTy !== null) {
+            restTy = tyInner(TY.Array, elemTy);
+          } else if (tupleItems !== null) {
+            restTy = tyItems(TY.Tuple, tupleItems.slice(index));
+          } else {
+            restTy = tySimple(TY.Never);
+          }
+          const inner = element.pattern;
+          if (inner !== null) {
+            this.checkAssignPattern(inner, restTy, span);
+          }
+        } else {
+          let itemTy: Ty;
+          if (elemTy !== null) {
+            itemTy = elemTy;
+          } else if (tupleItems !== null) {
+            if (index < tupleItems.length) {
+              itemTy = tupleItems[index];
+            } else {
+              if (element.def === null) {
+                this.error(span, `tuple has no element at position ${index} to destructure`);
+              }
+              itemTy = tySimple(TY.Never);
+            }
+          } else {
+            itemTy = tySimple(TY.Never);
+          }
+          const def = element.def;
+          if (def !== null) {
+            if (itemTy.kind === TY.Nullable) {
+              const innerTy = itemTy.inner ?? tySimple(TY.Never);
+              const actual = this.checkExprExpected(def, innerTy);
+              this.requireAssignable(actual, innerTy, def.span, "destructuring default");
+              itemTy = innerTy;
+            } else {
+              const actual = this.checkExprExpected(def, itemTy);
+              this.requireAssignable(actual, itemTy, def.span, "destructuring default");
+            }
+          }
+          const inner = element.pattern;
+          if (inner !== null) {
+            this.checkAssignPattern(inner, itemTy, span);
+          }
+          index += 1;
+        }
+      }
+      return;
+    }
+    // Object pattern.
+    let fields: TyField[]? = null;
+    if (ty.kind !== TY.Never) {
+      fields = this.shapeFields(ty);
+    }
+    if (fields === null && ty.kind !== TY.Never) {
+      this.error(span, `cannot destructure \`${typeToString(ty)}\` with an object pattern`);
+    }
+    const fieldList: TyField[] = fields !== null ? fields : [];
+    const taken = new Set<string>();
+    for (const property of pattern.props) {
+      if (property.kind === PPK.Rest) {
+        const ident = property.ident;
+        if (ident === null) {
+          continue;
+        }
+        const remaining: TyField[] = [];
+        for (const f of fieldList) {
+          if (!taken.has(f.name)) {
+            remaining.push(f);
+          }
+        }
+        this.checkAssignLeaf(ident, typeObject(remaining), "destructuring assignment");
+      } else {
+        const key = property.key;
+        taken.add(key);
+        let fieldTy: Ty = tySimple(TY.Never);
+        let foundField = false;
+        for (const f of fieldList) {
+          if (f.name === key) {
+            fieldTy = f.ty;
+            foundField = true;
+          }
+        }
+        if (!foundField && property.def === null) {
+          this.error(property.keySpan, `type \`${typeToString(ty)}\` has no field \`${key}\``);
+        }
+        const def = property.def;
+        if (def !== null) {
+          if (fieldTy.kind === TY.Nullable) {
+            const innerTy = fieldTy.inner ?? tySimple(TY.Never);
+            const actual = this.checkExprExpected(def, innerTy);
+            this.requireAssignable(actual, innerTy, def.span, "destructuring default");
+            fieldTy = innerTy;
+          } else if (fieldTy.kind !== TY.Never) {
+            const actual = this.checkExprExpected(def, fieldTy);
+            this.requireAssignable(actual, fieldTy, def.span, "destructuring default");
+          } else {
+            fieldTy = this.checkExpr(def);
+          }
+        }
+        const inner = property.pattern;
+        if (inner !== null) {
+          this.checkAssignPattern(inner, fieldTy, span);
         }
       }
     }
@@ -5156,6 +5374,21 @@ export class Checker {
         const value = expr.value;
         if (target === null || value === null) {
           return tySimple(TY.Never);
+        }
+        const pattern = expr.pattern;
+        if (expr.op === AOP.Assign && pattern !== null) {
+          // Destructuring assignment: the RHS is contextually typed
+          // by the pattern's shape when it is a literal, then every
+          // leaf is checked against an existing mutable variable.
+          let expected: Ty? = null;
+          if (value.kind === EK.Array || value.kind === EK.Object) {
+            expected = this.assignPatternShape(pattern);
+          }
+          const valueTy = expected !== null
+            ? this.checkExprExpected(value, expected)
+            : this.checkExpr(value);
+          this.checkAssignPattern(pattern, valueTy, expr.span);
+          return valueTy;
         }
         return this.checkAssignment(expr.op, target, value, expr.span);
       }
