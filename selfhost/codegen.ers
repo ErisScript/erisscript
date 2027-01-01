@@ -30,7 +30,7 @@ import {
   MirProp, PRK, BP, PRoot, PStep, MirPlaceRoot, MirPlaceStep,
 } from "./mir.ers";
 import {
-  Llvm, LINK_EXTERNAL, LINK_INTERNAL, LINK_PRIVATE, TLS_INITIAL_EXEC,
+  Llvm, LINK_EXTERNAL, LINK_INTERNAL, LINK_PRIVATE, TLS_INITIAL_EXEC, TLS_GENERAL_DYNAMIC,
   ICMP_EQ, ICMP_NE, ICMP_UGT, ICMP_UGE, ICMP_ULT, ICMP_ULE,
   ICMP_SGT, ICMP_SGE, ICMP_SLT, ICMP_SLE,
   FCMP_OEQ, FCMP_OGT, FCMP_OGE, FCMP_OLT, FCMP_OLE, FCMP_ONE, FCMP_UNE,
@@ -402,6 +402,7 @@ class Codegen {
   sourceName: string;
   checked: bool;
   isWasmTarget: bool;
+  isAndroidTarget: bool;
   wasmImports: Map<string, string> = new Map<string, string>();
   wasmExports: Map<string, string> = new Map<string, string>();
   encoder: TextEncoder = new TextEncoder();
@@ -460,6 +461,7 @@ class Codegen {
     this.sourceName = sourceName;
     this.checked = opts.checked;
     this.isWasmTarget = opts.targetTriple.startsWith("wasm");
+    this.isAndroidTarget = opts.targetTriple.includes("android");
     this.wasmImports = opts.wasmImports;
     this.wasmExports = opts.wasmExports;
     for (const b of mir.bodies) {
@@ -1008,21 +1010,26 @@ class Codegen {
     const i64t = this.ll.i64Ty();
     const i32t = this.ll.i32Ty();
     const recTy = this.ll.structTy([pt, i64t, pt, i64t, i32t], false);
+    // Android loads the app as a dlopen'd shared library, where bionic
+    // rejects initial-exec TLS (the module is not in the static TLS
+    // block). Use general-dynamic TLS there; executables keep
+    // initial-exec.
+    const frameTlsMode = this.isAndroidTarget ? TLS_GENERAL_DYNAMIC : TLS_INITIAL_EXEC;
 
     const buf = this.ll.addGlobal(pt, "eris.frame.buf");
     this.ll.setInitializer(buf, this.ll.constNull(pt));
     this.ll.setLinkage(buf, LINK_INTERNAL);
-    this.ll.setThreadLocalMode(buf, TLS_INITIAL_EXEC);
+    this.ll.setThreadLocalMode(buf, frameTlsMode);
 
     const sp = this.ll.addGlobal(i64t, "eris.frame.sp");
     this.ll.setInitializer(sp, this.ll.constInt(i64t, 0, false));
     this.ll.setLinkage(sp, LINK_INTERNAL);
-    this.ll.setThreadLocalMode(sp, TLS_INITIAL_EXEC);
+    this.ll.setThreadLocalMode(sp, frameTlsMode);
 
     const cap = this.ll.addGlobal(i64t, "eris.frame.cap");
     this.ll.setInitializer(cap, this.ll.constInt(i64t, 0, false));
     this.ll.setLinkage(cap, LINK_INTERNAL);
-    this.ll.setThreadLocalMode(cap, TLS_INITIAL_EXEC);
+    this.ll.setThreadLocalMode(cap, frameTlsMode);
 
     const reallocTy = this.ll.fnTy(pt, [pt, i64t], false);
     let reallocFn = this.ll.getNamedFunction("realloc");
