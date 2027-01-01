@@ -26,6 +26,7 @@ The compiler locates this directory in the following order:
 | `std:time` | Epoch milliseconds, sleep, UTC calendar parts, ISO 8601 |
 | `std:json` | Typed JSON parsing/stringification and validation |
 | `std:test` | Minimal in-program test helper |
+| `std:cli` | Type-safe CLI builder: options, subcommands, help, shell completions |
 | `std:log` | Structured logging: levels, text/JSON lines to stderr |
 | `std:trace` | Span timing with W3C / OpenTelemetry trace & span ids |
 | `std:c` | C string boundary helpers (`CString`, `toCString`, `fromCString`) |
@@ -109,6 +110,12 @@ Minimal test helper usable from any program:
 - `assertTrue` / `assertThrows`
 - `finish(): int` — prints a summary and returns the failure count
 
+### `std:cli` — Command-Line Interface Builder
+
+- `new Cli(prog, description)`, `.option(spec)`, `.command(name, description)` declare the interface once; specs come from `flagOption(...)` / `valueOption(...)` / `optionSpec(...)`
+- `parse(args)` — long/short options, `--name=value`, grouped short flags, `--` terminator, defaults and required checks; unknown options/commands throw a user-facing `Error`
+- `helpText()` / `commandHelpText(name)` — aligned usage text; `dispatch(args)` routes to handlers registered with `on(name, handler)` / `onRoot(handler)` and handles `--help` / `--version`
+- `completions("bash" | "zsh" | "fish" | "powershell")` — completion scripts generated from the same declarations
 ### `std:log` — Structured Logging
 
 - Levels `TRACE` / `DEBUG` / `INFO` / `WARN` / `ERROR` / `OFF` with `levelName(level)` / `parseLevel(name)`
