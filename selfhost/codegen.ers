@@ -6473,8 +6473,9 @@ class Codegen {
         const subst = new Map<string, Ty>();
         let key = `${fnIdx}`;
         for (let ti = 0; ti < decl.typeParams.length && ti < op.typeArgs.length; ti++) {
-          subst.set(decl.typeParams[ti], op.typeArgs[ti]);
-          key += `__${typeToString(op.typeArgs[ti])}`;
+          const argTy = this.wHasTypeSubst ? substTypeMap(op.typeArgs[ti], this.wTypeSubst) : op.typeArgs[ti];
+          subst.set(decl.typeParams[ti], argTy);
+          key += `__${typeToString(argTy)}`;
         }
         let infoOpt = this.genFnInfos.get(key);
         if (infoOpt === null) {
