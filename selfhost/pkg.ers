@@ -159,9 +159,14 @@ function pushUniqueStr(arr: string[], val: string): void {
 export class Manifest {
   name: string = "";
   version: string = "0.0.0";
+  edition: string = "";
   entry: string = "";
   deps: Dep[] = [];
   build: BuildConfig = new BuildConfig();
+}
+
+export function isSupportedEdition(edition: string): bool {
+  return edition === "" || edition === "2027";
 }
 
 export class ResolvedDep {
@@ -500,6 +505,8 @@ export function parseManifest(text: string): Manifest {
         m.version = q;
       } else if (key === "entry" || key === "main") {
         m.entry = q;
+      } else if (key === "edition") {
+        m.edition = q;
       }
     } else if (section === "dependencies") {
       m.deps.push(parseInlineDep(key, val));
