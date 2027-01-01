@@ -22,7 +22,7 @@ import { markShared, transformProgram } from "./mir_async_lower.ers";
 import { optimizeProgram } from "./mir_rc_opt.ers";
 import { CompileOptions, compileToIr, compileToObject } from "./codegen.ers";
 import { setExtraIncludeDirs } from "./cheader.ers";
-import { ERIS_VERSION, erisHome, detectInstallRoot, projectEntry, projectOutput, loadProjectManifest, collectDependencyBuildFlags, cmdPkg, cmdCache, cmdInstall, cmdSearch, cmdUpdate } from "./pkg.ers";
+import { ERIS_VERSION, erisHome, detectInstallRoot, projectEntry, projectOutput, loadProjectManifest, collectDependencyBuildFlags, cmdPkg, cmdCache, cmdInstall, cmdSearch, cmdUpdate, cmdNew } from "./pkg.ers";
 import { cmdFmt } from "./fmt.ers";
 import { cmdLsp } from "./lsp.ers";
 import { parseWitPath, selectWorld } from "./wit_parser.ers";
@@ -42,6 +42,8 @@ function usage(): void {
   writeStderr("  eris fmt [--write|-w] [--check] <file.ers ...>\n");
   writeStderr("  eris lsp\n");
   writeStderr("  eris pkg resolve [<dir>]\n");
+  writeStderr("  eris new <name> [--template <cli|lib|wasm|http|wgpui|eriten>]\n");
+  writeStderr("  eris init [--template <cli|lib|wasm|http|wgpui|eriten>]\n");
   writeStderr("  eris cache <status|prune|clear>\n");
   writeStderr("  eris --version\n");
 }
@@ -1103,6 +1105,14 @@ function main(): void {
       sub.push(rest[i]);
     }
     exit(cmdCache(sub));
+    return;
+  }
+  if (cmd === "new" || cmd === "init") {
+    const sub: string[] = [];
+    for (let i = 1; i < rest.length; i++) {
+      sub.push(rest[i]);
+    }
+    exit(cmdNew(sub, cmd === "init"));
     return;
   }
   if (cmd === "fmt") {
