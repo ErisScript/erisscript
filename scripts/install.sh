@@ -210,6 +210,19 @@ command -v tar >/dev/null 2>&1 || {
 
 detect_platform
 
+# Only platforms with a published release asset can be installed remotely.
+# Fail here, before any download, instead of requesting an asset that cannot
+# exist (detect_platform maps Linux aarch64 to linux-arm64, for which no
+# release asset is published).
+case "$PLATFORM" in
+  linux-x64|linux-x86|macos-x64|macos-arm64|android-arm64|android-x64|android-x86) ;;
+  *)
+    echo "error: no prebuilt release is published for $PLATFORM" >&2
+    echo "Supported platforms: linux-x64, linux-x86, macos-x64, macos-arm64, android-arm64, android-x64, android-x86" >&2
+    exit 1
+    ;;
+esac
+
 case "$VERSION" in
   ""|latest)
     final_url="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "$RELEASES_URL/latest")" || {
