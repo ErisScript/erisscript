@@ -1,0 +1,57 @@
+import {
+  parseHttpRequest, formatHttpResponse, HttpResponse,
+  httpGetBytes, httpPostBytes, httpRequestBytes, httpsGetBytes,
+} from "std:http";
+
+function reject(label: string, fn: () => void): void {
+  try {
+    fn();
+    console.log(label, "ACCEPTED");
+  } catch (e) {
+    console.log(label, "rejected:", e.message);
+  }
+}
+
+const req = parseHttpRequest("POST /items?x=1 HTTP/1.1\r\nHost: example.com\r\nX-Probe: Hello\r\nContent-Length: 3\r\n\r\nabc");
+console.log(req.method, req.path, req.version, req.body);
+console.log(req.header("host"), req.header("x-probe"), req.header("missing") === null);
+
+const resp = new HttpResponse(200, "OK", "text/plain", "hi");
+console.log(formatHttpResponse(resp).replaceAll("\r", "\\r").replaceAll("\n", "\\n"));
+
+const v10 = parseHttpRequest("GET / HTTP/1.0\r\n\r\n");
+console.log(v10.version, v10.body === "");
+
+reject("status-crlf", () => { formatHttpResponse(new HttpResponse(200, "OK\r\nSet-Cookie: x=1", "text/plain", "")); });
+reject("ctype-crlf", () => { formatHttpResponse(new HttpResponse(200, "OK", "text/plain\r\nX: y", "")); });
+reject("status-nul", () => { formatHttpResponse(new HttpResponse(200, "OK\u{0}", "text/plain", "")); });
+reject("no-terminator", () => { parseHttpRequest("GET / HTTP/1.1\r\nHost: x"); });
+reject("bad-request-line", () => { parseHttpRequest("GET / HTTP/1.1 extra\r\n\r\n"); });
+reject("bad-version", () => { parseHttpRequest("GET / HTTP/2.0\r\n\r\n"); });
+reject("obs-fold", () => { parseHttpRequest("GET / HTTP/1.1\r\nHost: x\r\n X-Fold: y\r\n\r\n"); });
+reject("space-before-colon", () => { parseHttpRequest("GET / HTTP/1.1\r\nHost : x\r\n\r\n"); });
+reject("bad-header-name", () => { parseHttpRequest("GET / HTTP/1.1\r\nX@Bad: y\r\n\r\n"); });
+reject("nul-header-value", () => { parseHttpRequest("GET / HTTP/1.1\r\nX-A: v\u{0}w\r\n\r\n"); });
+reject("transfer-encoding", () => { parseHttpRequest("POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"); });
+reject("dup-content-length", () => { parseHttpRequest("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\na"); });
+reject("bad-content-length", () => { parseHttpRequest("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 1x\r\n\r\na"); });
+reject("dup-host", () => { parseHttpRequest("GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n"); });
+
+const empty = new Map<string, string>();
+const badValue = new Map<string, string>();
+badValue.set("X-Test", "v\r\nX: y");
+const badName = new Map<string, string>();
+badName.set("X Bad", "v");
+const managed = new Map<string, string>();
+managed.set("Content-Length", "1");
+const nulValue = new Map<string, string>();
+nulValue.set("X-Test", "v\u{0}--insecure");
+
+reject("path-crlf", () => { httpGetBytes("127.0.0.1", 1, "/a\r\nX: y", empty); });
+reject("method-nul", () => { httpRequestBytes("127.0.0.1", 1, "GET\u{0}x", "/", []); });
+reject("host-nul", () => { httpGetBytes("127.0.0.1\u{0}", 1, "/", empty); });
+reject("header-value-crlf", () => { httpGetBytes("127.0.0.1", 1, "/", badValue); });
+reject("header-name-bad", () => { httpPostBytes("127.0.0.1", 1, "/", [], badName); });
+reject("managed-header", () => { httpPostBytes("127.0.0.1", 1, "/", [], managed); });
+reject("header-value-nul", () => { httpsGetBytes("127.0.0.1", 443, "/", nulValue); });
+reject("https-path-nul", () => { httpsGetBytes("127.0.0.1", 443, "/\u{0}--insecure", empty); });

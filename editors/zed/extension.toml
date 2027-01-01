@@ -1,6 +1,6 @@
 id = "erisscript"
 name = "ErisScript"
-version = "1.3.0"
+version = "1.4.0"
 schema_version = 1
 authors = ["ErisScript Contributors"]
 description = "ErisScript language support and LSP integration (extension written in ErisScript Wasm)"

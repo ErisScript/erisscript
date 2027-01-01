@@ -1,0 +1,19 @@
+import { Cli, ParseResult, flagOption, valueOption } from "std:cli";
+import { args, exit } from "std:process";
+
+const cli = new Cli("demo", "Demo program.");
+cli.setVersion("1.0.0");
+cli.option(flagOption("verbose", "v", "Verbose output"));
+
+const build = cli.command("build", "Build the project");
+build.option(flagOption("release", "r", "Release build"));
+build.option(valueOption("output", "o", "Output file", "FILE"));
+
+cli.on("build", (res: ParseResult): int => {
+  const out = res.value("output") ?? "a.out";
+  console.log("build", out, "release=" + res.flag("release"));
+  return 0;
+});
+
+console.log(cli.helpText());
+exit(cli.dispatch(args));

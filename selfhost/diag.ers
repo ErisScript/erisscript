@@ -251,6 +251,20 @@ export function normalizeLang(raw: string): string {
   return "en";
 }
 
+// The language diagnostics are rendered in. Set once by the CLI
+// from `--lang` / `ERIS_LANG` at startup (module state, the same
+// pattern as cheader's extra include dirs); renderers and error
+// sites read it through `diagLang()`.
+let gDiagLang: string = "en";
+
+export function setDiagLang(lang: string): void {
+  gDiagLang = normalizeLang(lang);
+}
+
+export function diagLang(): string {
+  return gDiagLang;
+}
+
 function repeatStr(s: string, n: int): string {
   let out = "";
   for (let i = 0; i < n; i++) {

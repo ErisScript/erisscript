@@ -1,0 +1,9 @@
+import { TcpStream } from "std:net";
+
+const stream = TcpStream.connect("127.0.0.1", 8080);
+try {
+  stream.writeString("ping\n");
+  console.log(stream.readString(1024)); // pong
+} finally {
+  stream.close();
+}

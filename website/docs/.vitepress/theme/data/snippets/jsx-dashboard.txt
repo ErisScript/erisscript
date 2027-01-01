@@ -1,0 +1,29 @@
+// JSX lowers directly to chained methods (zero VDOM)
+const testsSig = signal(109);
+const statusLabel = computed(() => `TESTS: ${testsSig.get()}/109 PASS`);
+
+function buildJsxDashboard(): UiNode {
+  return (
+    <Window
+      title="ErisScript {{VERSION}}  //  std:ui + eris-wgpu"
+      width={960} height={600} padding={20} gap={12}
+      bg="#0F172A" borderColor="#334155" borderWidth={1} radius={14}
+    >
+      <HStack height={144} gap={14}>
+        <Card flex={3} padding={18} gap={10} bg="#162033" radius={12}>
+          <Text text="ErisScript {{VERSION}}" fontSize={22} color="#F8FAFC" />
+          <Text text="Self-hosted LLVM 18 AOT / Zero Rust / WebGPU UI" fontSize={12} color="#94A3B8" />
+          <HStack height={38} gap={12}>
+            <Button width={196} height={38} text="eris build --release" bg="#F43F5E" color="#FFFFFF" radius={8} />
+            <Badge width={156} height={28} text="ALL-IN-ONE PKG" bg="#2A1626" color="#FB7185" radius={14} />
+          </HStack>
+        </Card>
+        <Card flex={2} padding={16} gap={8} bg="#162033" radius={12}>
+          <Text text="Release Health" fontSize={14} color="#CBD5E1" />
+          <Badge height={26} text={statusLabel.get()} bg="#132A24" color="#34D399" radius={13} />
+          <Badge height={26} text="structs vs Rust: 1.73x" bg="#14233A" color="#60A5FA" radius={13} />
+        </Card>
+      </HStack>
+    </Window>
+  );
+}

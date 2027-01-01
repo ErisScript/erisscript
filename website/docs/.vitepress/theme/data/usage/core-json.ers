@@ -1,0 +1,12 @@
+interface User {
+  name: string;
+  score: int;
+  tags: string[];
+}
+
+const raw = '{"name":"Sofia","score":100,"tags":["eris","llvm"]}';
+const user = JSON.parse<User>(raw);
+console.log(user.name, user.score, user.tags.length);
+
+const out = JSON.stringify(user);
+console.log(out);

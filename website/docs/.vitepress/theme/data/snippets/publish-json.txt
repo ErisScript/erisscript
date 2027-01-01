@@ -1,0 +1,18 @@
+// packages/<first-char>/<name>.json
+{
+  "name": "my_pkg",
+  "description": "Fast utility library for ErisScript",
+  "repository": "https://github.com/your-name/my_pkg",
+  "license": "MIT",
+  "authors": ["Your Name"],
+  "keywords": ["utility"],
+  "latest": "1.0.0",
+  "versions": {
+    "1.0.0": {
+      "tag": "v1.0.0",
+      "tarball": "https://github.com/your-name/my_pkg/archive/refs/tags/v1.0.0.tar.gz",
+      "sha256": "<64-char lowercase hex>",
+      "eris": ">=1.4.0"
+    }
+  }
+}

@@ -657,6 +657,8 @@ export function encodeStandaloneComponent(coreBytes: uint8[]): uint8[] {
     secExp.pushU32Leb(compFnIdx);
     secExp.pushByte(0x00); // no type ascription
     comp.pushSection(SEC_EXPORT, secExp);
+    // An exported function also occupies a new component func index.
+    nextCompFn++;
   }
 
   return comp.bytes;
@@ -737,13 +739,29 @@ class CompTypeEmitter {
       return;
     }
     if (ty.kind === WTY.Named) {
+      // A bare resource name in a value position denotes an owned handle.
+      // A resource type index alone is not a valid component valtype, so
+      // emit an own<resource> defined type and reference that instead.
+      let res = resolveTypeRef(pkg, scopeIface, scopeWorld, ty.name);
+      let hops = 0;
+      while (res !== null && res.def.kind === "alias" && hops < 8) {
+        const at = res.def.aliasTy;
+        if (at === null || at.kind !== WTY.Named) { break; }
+        res = resolveTypeRef(pkg, res.ownerIface, res.ownerWorld, at.name);
+        hops++;
+      }
+      if (res !== null && res.def.kind === "resource") {
+        const ownIdx = this.ensureCompoundType(WitType.wrap(WTY.Own, WitType.named(ty.name)), pkg, scopeIface, scopeWorld);
+        buf.pushS32Leb(ownIdx);
+        return;
+      }
       // Check if it's an alias to a primitive or already registered
       const idx = this.lookupType(pkg, scopeIface, scopeWorld, ty.name);
       if (idx >= 0) {
         buf.pushS32Leb(idx);
         return;
       }
-      const res = resolveTypeRef(pkg, scopeIface, scopeWorld, ty.name);
+      res = resolveTypeRef(pkg, scopeIface, scopeWorld, ty.name);
       if (res !== null && res.def.kind === "alias") {
         const at = res.def.aliasTy;
         if (at !== null) {
@@ -1237,10 +1255,27 @@ export function encodeComponentWithWit(coreBytes: uint8[], pkg: WitPackage, worl
   }
   const sortedIfaces = topoSortInterfaces(pkg, typeNeededIfaces);
 
+  // Full names for world-imported interfaces: when the world spells an
+  // explicit package path (`import wasi:io/streams@0.2.0;`), that path is
+  // authoritative for the import name. Interfaces parsed from a flattened
+  // multi-package WIT directory cannot recover their owning package from
+  // parse-time stamps alone (a file without a `package` statement is
+  // stamped with whichever package was declared most recently), so prefer
+  // the world path and fall back to the parse-time stamp.
+  const worldIfaceFullName: Map<string, string> = new Map<string, string>();
+  for (let i = 0; i < world.items.length; i++) {
+    const wit = world.items[i];
+    if (!wit.isExport && wit.kind === "interface" && wit.ifacePath.includes(":")) {
+      worldIfaceFullName.set(wit.name, wit.ifacePath);
+    }
+  }
+
   // 2. Import each needed interface instance (with its types & funcs) and alias types into top level
   for (let i = 0; i < sortedIfaces.length; i++) {
     const iface = sortedIfaces[i];
-    const fullMod = pkg.ifaceFullName(iface.name);
+    let fullMod = pkg.ifaceFullNameOf(iface);
+    const wfName = worldIfaceFullName.get(iface.name);
+    if (wfName !== null) { fullMod = wfName; }
     const itBuf = new ByteBuf();
     const ite = new CompTypeEmitter(itBuf, true);
 
@@ -1858,10 +1893,12 @@ export function encodeComponentWithWit(coreBytes: uint8[], pkg: WitPackage, worl
       expSec.pushU32Leb(liftedIdx);
       expSec.pushByte(0x00);
       comp.pushSection(SEC_EXPORT, expSec);
+      // An exported function also occupies a new component func index.
+      nextCompFunc++;
     } else if (it.kind === "interface") {
       const ifaceRaw = pkg.findInterface(it.name);
       if (ifaceRaw === null) { continue; }
-      const fullMod = it.ifacePath.includes(":") ? it.ifacePath : pkg.ifaceFullName(ifaceRaw.name);
+      const fullMod = it.ifacePath.includes(":") ? it.ifacePath : pkg.ifaceFullNameOf(ifaceRaw);
       const liftedNames: string[] = [];
       const liftedIdxs: int[] = [];
       for (let f = 0; f < ifaceRaw.funcs.length; f++) {
@@ -1940,6 +1977,8 @@ export function encodeComponentWithWit(coreBytes: uint8[], pkg: WitPackage, worl
       expSec.pushU32Leb(expInstIdx);
       expSec.pushByte(0x00);
       comp.pushSection(SEC_EXPORT, expSec);
+      // An exported instance also occupies a new component instance index.
+      nextCompInst++;
     }
   }
 

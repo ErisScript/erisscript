@@ -1,0 +1,193 @@
+# Unreleased
+
+## General
+- Feat: `std:crypto` にRFC 9562の `uuidv4()` とUnix時刻ベースの `uuidv7()` を追加
+- Feat: `std:net` の `TcpStream.connect` に省略可能なタイムアウト引数と `TcpStream.setTimeout` を追加し、読み書きのタイムアウトを検出できるようにしました
+- Security enhance: `std:crypto` の `constantTimeEqual` をCランタイムの volatile ループに移し、最適化による早期終了・`memcmp` 化を防止（長さ差も早期 return せず結果へ畳み込み）。CRC32 のデータ依存分岐も除去
+- Security fix: `std:http` のヘッダー・リクエストライン検証を強化し、管理ヘッダー（`Host`・`Connection`・`Content-Length`・`Transfer-Encoding`）の `headers` 指定を拒否（CR/LF/NUL、不正なヘッダー名、obs-fold、重複 Content-Length/Host、Transfer-Encoding を拒否）
+- Security fix: `std:http` の HTTPS クライアントが一時ファイルを予測可能なパスに作成する問題を修正（乱数名の 0700 ディレクトリに隔離し、終了時に削除）
+- Security fix: `std:http` の `HttpServer` が分割受信したリクエストと不正リクエストを正しく扱うように修正（Content-Length による本文読み取り、400 応答、切断時のサーバー停止を防止）
+- Security fix: `std:http` の HTTP/HTTPS クライアントと `HttpServer` にタイムアウトとサイズ上限を追加（接続 30 秒・全体 120 秒・本文 64 MiB、サーバーは 15 秒アイドル・30 秒期限・64 KiB 上限）
+- Fix: Linux で v1.2.1 ブートストラップが selfhost のコンパイル中にヒープ破壊で abort する問題を修正（#104）。チャンネル送信のクローズ時 throw 発行を `panicUnless` クロージャから名前付きメソッド `throwSendOnClosed` に移動（発行されるコードは同一）
+- Feat: `install.sh` を `curl | sh` で実行できるようにし、GitHub Releasesからビルド済みアーカイブを取得してインストールするように変更
+- Fix: `install.sh` がダウンロードしたアーカイブをリリースの `SHA256SUMS` と照合し、ペイロードを検証してから既存インストールを置き換えるように変更。リリースアセットのないプラットフォーム（Linux arm64 等）はダウンロード前に明示的に拒否
+- Fix: Linux All-in-One パッケージに libedit / libtinfo / libbsd / libmd を同梱し、最小構成のシステムでも起動できるようにした。あわせてリリースワークフローのパッケージング検証を強化した（必須部品の欠落・依存の未解決・GLIBC フロア超過を CI で失敗扱いにし、スモークテストを hello のビルド＋実行まで拡張）。Linux x64 の動作要件（glibc 2.38 以上）を README / docs に明記
+
+# v1.4.3
+
+## General
+- Feat: wasm32 でデスクトップ/Web 共通メインループ用のライブラリフック `eris_web_frame` をエクスポート
+
+v1.4.2からの全ての変更は[こちら](https://github.com/ErisScript/erisscript/compare/v1.4.2...v1.4.3)を参照してください。
+
+# v1.4.2
+
+## General
+- Feat: wasm32 のフリースタンディングランタイムと VFS を完成
+- Fix: wasm32 の memcpy/memset における size_t の扱いを修正
+- Fix: Windows のスタンドアロンエントリシムに exit と PE TLS ディレクトリを追加
+- Examples: wgpu_ui_app を同梱の eris-wgpu に移植し、カスタム C ブリッジを廃止。引数なしで実行すると対話ウィンドウを開くようにし、uint8→int の戻り値を修正
+- Docs: ErisScript の画像アセットを MIT ライセンスとし、ライセンスメタデータを埋め込み
+
+v1.4.1からの全ての変更は[こちら](https://github.com/ErisScript/erisscript/compare/v1.4.1...v1.4.2)を参照してください。
+
+# v1.4.1
+
+## General
+- Chg: Misskey 関連要素を削除（misskey.systems への負荷を削減）
+- Dev: update_contributors.mjs を ErisScript でリライト
+- Docs: ロードマップ #18 を v1.4.0 リリースに伴い完了として記録
+
+v1.4.0からの全ての変更は[こちら](https://github.com/ErisScript/erisscript/compare/v1.4.0...v1.4.1)を参照してください。
+
+# v1.4.0
+
+## General
+- Feat: Wasm Component Model（WIT）と wasm32-wasip2 をサポート
+- Feat: コントリビューター＆ Special Thanks カードの自動生成（Misskey 対応）
+- Fix: v1.2.1 の CI ブートストラップ互換のため `string.lastIndexOf` の使用を回避
+
+## Tools
+- Fix: Zed 拡張機能でシンタックスハイライトが効くように修正
+
+## Docs
+- Docs: ErisScript Organization の60項目ロードマップを追加
+- Docs: README（日英）・BENCH・ビルド/パッケージ文書を改訂し、examples/ へのリンクを追加
+- Docs: マージ方法を追記
+
+v1.3.3からの全ての変更は[こちら](https://github.com/ErisScript/erisscript/compare/v1.3.3...v1.4.0)を参照してください。
+
+# v1.3.3
+
+## General
+- Add: プロジェクトに Apache License 2.0 を追加
+- Docs: structs ベンチマーク結果を更新
+
+## Compiler
+- Feat: export-from による再エクスポート、非リテラルフィールドの型推論、クラスのクロージャフィールドをサポート
+- Perf: PlaceLoad/PlaceStore に配列要素の TBAA メタデータを付与
+
+## Tools
+- Feat: `eris test` ランナーを追加。LSP でマニフェストの `include_dirs` に対応
+- Fix: パッケージのカスタムインストールディレクトリ検出（#3）、絶対パス依存、推移的な `[build]` フラグを修正
+
+v1.3.2からの全ての変更は[こちら](https://github.com/ErisScript/erisscript/compare/v1.3.2...v1.3.3)を参照してください。
+
+# v1.3.2
+
+## General
+- Fix: 同梱の std/include/runtime の自動解決と、`eris install` での推移的依存の解決
+- Dev: バイリンガルの Issue フォームと PR テンプレートを追加
+- Docs: fib のアセンブリ監査、公平なワークロードへの調整、ばらつきを含む v1.3 のメトリクスで BENCH を更新
+
+## Compiler
+- Fix: exprSpanTypes をスパン全体でキー化し、実装者0件のインターフェースディスパッチを許可
+
+v1.3.1からの全ての変更は[こちら](https://github.com/ErisScript/erisscript/compare/v1.3.1...v1.3.2)を参照してください。
+
+# v1.3.1
+
+## General
+- Fix: Windows の libxml2 用に ICU DLL を同梱
+
+v1.3.0からの全ての変更は[こちら](https://github.com/ErisScript/erisscript/compare/v1.3.0...v1.3.1)を参照してください。
+
+# v1.3.0
+
+## General
+- Perf: ベンチマーク 6/6 で Rust を上回る
+- Fix: Linux のメモリリークを修正
+- Feat: wgpu-native デモを追加
+
+## Standard library
+- Chg: std を完全 ErisScript 化（zero-Rust）
+
+## Tools
+- Feat: パッケージレジストリと `eris install` / `eris update` / config CLI を追加
+
+v1.2.1からの全ての変更は[こちら](https://github.com/ErisScript/erisscript/compare/v1.2.1...v1.3.0)を参照してください。
+
+# v1.2.1
+
+## General
+- Feat: `Error.stack` を追加
+- Feat: コンパイラに `--lang` フラグを追加
+- CI: CI を近代化し、macos-arm64 のクロスコンパイルを追加
+
+## Standard library
+- Fix: std:fs を修正
+- Test: std:sqlite のテストと v1.2.0 の回帰テストを追加
+
+## Tools
+- Feat: パッケージの Git 依存と resolveBare に対応
+
+v1.2.0からの全ての変更は[こちら](https://github.com/ErisScript/erisscript/compare/v1.2.0...v1.2.1)を参照してください。
+
+# v1.2.0
+
+## General
+- CI: macOS のブートストラップを `--emit-ir` + clang 方式に変更し、CI ブートストラップを堅牢化
+
+## Compiler
+- Perf: 借用推論（Rule D）、クラスエスケープ時のスタック割り当て（Rule E）、LLVM noalias、高速な str アロケーション、wasm-opt を導入
+- Feat: SSO（不滅の空文字列/ASCII-1 + TLS プール）、増分サイクル GC、C ヘッダ前処理の並列化
+
+## Standard library
+- Feat: std:bytes / std:crypto / std:sync / std:ui / std:wasm / std:net / std:http / std:sqlite を追加
+- Fix: ジェネリッククラスの単相化を修正
+- Fix: Windows で std:crypto / std:net 用に bcrypt と ws2_32 をリンク
+
+## Tools
+- Feat: `eris fmt` と `eris lsp` を追加
+- Feat: VS Code 拡張機能と Zed 拡張機能（ErisScript を Wasm にコンパイルしたロジック）を追加
+- Feat: 複数のインポータに対応する C ヘッダ取り込みと、Wasm のトップレベルエクスポートに対応
+
+v1.1.0からの全ての変更は[こちら](https://github.com/ErisScript/erisscript/compare/v1.1.0...v1.2.0)を参照してください。
+
+# v1.1.0
+
+## General
+- Feat: ブラウザ向け Wasm ターゲット、仮想DOMなしの JSX、`.wasm` の直接インポートに対応
+- Perf: 大規模な最適化を実施
+- CI: macOS のワークフローを分割
+
+v1.0.2からの全ての変更は[こちら](https://github.com/ErisScript/erisscript/compare/v1.0.2...v1.1.0)を参照してください。
+
+# v1.0.2
+
+## General
+- Fix: ランタイムのメモリリークとデッドロック、Win32 の UTF-16・環境変数・クォート処理、RC の競合、CLI のエッジケースを修正
+- Docs: 日英ドキュメントを整理し、main への push 時の CI を停止
+
+v1.0.1からの全ての変更は[こちら](https://github.com/ErisScript/erisscript/compare/v1.0.1...v1.0.2)を参照してください。
+
+# v1.0.1
+
+## General
+- Feat: Windows で lld-link をスタンドアロン同梱。rt_abi の文字列処理を高速化し、linux-x64 の ubuntu-22.04 対応
+- Perf: コンパイラを最適化し、fib・sieve ベンチマークを改善
+- CI: セルフブートストラップを v1.0.0 リリースのみに切り替え
+- CI: linux-x64 ランナーをブートストラップの GLIBC に合わせて変更
+
+v1.0.0からの全ての変更は[こちら](https://github.com/ErisScript/erisscript/compare/v1.0.0...v1.0.1)を参照してください。
+
+# v1.0.0
+
+## Note
+- 暫定版です。主要な部分は完成していますが、最適化されていません（リリースノートより）
+
+## General
+- Feat: Rust 製ブートストラップコンパイラを撤去し、完全セルフホスト化。CI とリリースも ErisScript 製コンパイラのみに移行
+- Feat: Windows 向け Inno Setup インストーラ（erisscript-windows-x64-setup.exe）を追加
+
+## Compiler
+- Feat: クラッシュ診断、詳細な診断と進捗表示、最適化/タイミング系フラグ、OS パスヘルパーを追加
+- Perf: O0 での LLVMCodeGenLevelNone、字句解析の演算キャッシュ、ランタイムの高速パス、内容アドレス型ビルドキャッシュ
+
+v0.1.0からの全ての変更は[こちら](https://github.com/ErisScript/erisscript/compare/v0.1.0...v1.0.0)を参照してください。
+
+# v0.1.0
+
+## General
+- Feat: 初期リリース（ブートストラップ用）。セルフホストゲートを通過（stage1 と stage2 がビット単位で一致）
+- Feat: LLVM 18 を同梱した自己完結パッケージを Windows / Linux / macOS 向けにビルド

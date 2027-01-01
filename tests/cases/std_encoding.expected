@@ -1,0 +1,7 @@
+ok - ascii encodes one byte per char
+ok - multibyte characters encode as UTF-8
+ok - decode roundtrips encode
+ok - decode rejects invalid UTF-8
+ok - encoder output decodes byte-exactly for mixed text
+failures: 5/5 tests passed
+0

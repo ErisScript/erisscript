@@ -26,12 +26,16 @@ import { readFileSync } from "std:fs";
 | `std:time` | エポックミリ秒・スリープ・UTC カレンダー要素・ISO 8601 |
 | `std:json` | 型付き JSON パース／シリアライズ・妥当性検査 |
 | `std:test` | 簡易テストヘルパー |
+| `std:datetime` | タイムゾーン（同梱ルール）、ISO 8601、期間、日付演算 |
+| `std:cli` | 型安全な CLI ビルダー：オプション、サブコマンド、ヘルプ、シェル補完 |
+| `std:log` | 構造化ログ：レベル、テキスト/JSON 行を stderr へ |
+| `std:trace` | W3C / OpenTelemetry 互換のトレース・スパン ID とスパン計測 |
 | `std:c` | C 文字列境界ヘルパー（`CString` / `toCString` / `fromCString`） |
 | `std:encoding` | 厳格な UTF-8 `TextEncoder` / `TextDecoder` |
 | `std:regex` | 正規表現（フラグなし・先読み/後方参照なし） |
 | `std:channel` | `async` タスク間通信用チャネル |
 | `std:bytes` | ゼロコピー `ByteSlice`、可変長 `ByteBuffer`、Hex/Base64 コーデック |
-| `std:crypto` | SHA-256、HMAC-SHA256、CRC32、FNV-1a 64、定数時間比較、OS CSPRNG |
+| `std:crypto` | SHA-256、HMAC-SHA256、CRC32、FNV-1a 64、定数時間比較、UUID v4/v7、OS CSPRNG |
 | `std:sync` | `Mutex`、`RwLock`、`CancelSource`/`CancelToken`、`TaskGroup`（独自構文なし） |
 | `std:ui` | 外部レンダラ非依存のゼロ VDOM `Signal` と JSX 対応 `UiNode` |
 | `std:wasm` | fuel・メモリ上限および文字列マーシャリング付き `.wasm` サンドボックス実行 |
@@ -108,6 +112,31 @@ import { readFileSync } from "std:fs";
 - `assertTrue` / `assertThrows`
 - `finish(): int` — サマリを表示し、失敗件数を返す
 
+### `std:datetime` — タイムゾーン、ISO 8601、期間
+
+- カレンダー：`isLeapYear`、`daysInMonth`、`weekdayOf`、`dayOfYear`、`addDays`、`addMonths`（日を末日にクランプ）、`daysBetween`、`daysFromCivil`
+- ゾーン：`zone(name)` / `zoneNames()` — IANA 名の同梱テーブル（固定オフセット、または US / EU / 南半球 AU・NZ のルール型 DST）。`offsetAt(zone, ms)`、`toLocal(zone, ms)`、`fromLocal(zone, ...)`（重複時刻は最初の出現、空白時刻は標準時読み）
+- ISO 8601 / RFC 3339：`formatIso(ms, zone)`、`parseIso(text)`（オフセット `Z` / `±HH:MM` / `±HHMM`、小数秒）
+- 期間：`parseDurationMs(text)` / `formatDurationMs(ms)`（固定長単位の ISO 8601。年・暦月は対象外）
+### `std:cli` — コマンドラインインターフェースビルダー
+
+- `new Cli(prog, description)` と `.option(spec)` / `.command(name, description)` でインターフェースを一度だけ宣言する。スペックは `flagOption(...)` / `valueOption(...)` / `optionSpec(...)` で作る
+- `parse(args)` — 長短オプション、`--name=value`、短縮フラグのグループ化、`--` ターミネータ、デフォルト値と必須チェック。未知のオプション／コマンドはそのまま表示できる `Error` を投げる
+- `helpText()` / `commandHelpText(name)` — 揃った usage テキスト。`dispatch(args)` は `on(name, handler)` / `onRoot(handler)` で登録したハンドラへ振り分け、`--help` / `--version` も処理する
+- `completions("bash" | "zsh" | "fish" | "powershell")` — 同じ宣言から補完スクリプトを生成する
+### `std:log` — 構造化ログ
+
+- レベル `TRACE` / `DEBUG` / `INFO` / `WARN` / `ERROR` / `OFF` と `levelName(level)` / `parseLevel(name)`
+- `setLevel(level)` / `setLevelByName(name)` — 出力する最小レベル（既定は `INFO`）。`enabled(level)` で出力可否を判定できる
+- `log(level, msg)` / `logFields(level, msg, fields)` と `trace` / `debug` / `info` / `warn` / `error`（および `…Fields`）ヘルパー。出力先は stderr
+- `setJsonMode(true)` で JSON 行に切替。`formatText(level, msg, tsMs, fields)` / `formatJson(...)` は時刻を明示して行をレンダリングする（出力はしない）
+
+### `std:trace` — スパンとトレースコンテキスト
+
+- `newTraceId()`（小文字 hex 32 文字）/ `newSpanId()`（hex 16 文字）を OS CSPRNG から生成 — W3C Trace Context / OpenTelemetry の ID 形式
+- `startSpan(name)` でルート `Span` を開始、`span.child(name)` で同じトレースの子スパンを継続、`span.end(): int` が所要ミリ秒を返す
+- `traceparent(ctx)` は `00-<traceId>-<spanId>-01` を生成。`parseTraceparent(header)` で受信ヘッダを `SpanContext` に変換し、`startSpanWithContext(name, ctx)` で継続する
+
 ### `std:c` — C 境界ヘルパー
 
 - `toCString(s): CString` — 所有権付きの NUL 終端コピーを返す（`ptr: cstr` フィールドと `.free()` メソッドを持つ値型）
@@ -140,12 +169,14 @@ import { readFileSync } from "std:fs";
 - `ByteSlice` — `uint8[]` 上のゼロコピービュー（`ByteSlice.from`, `length`, `slice`, `readU16LE`, `readU32BE`, `toUtf8` 等）
 - `ByteBuffer` — メソッドチェーン対応の可変長バッファ（`ByteBuffer.create`, `writeU16LE`, `writeU32BE`, `writeUtf8`, `asSlice`, `toBytes`, `hex`）
 
-### `std:crypto` — ハッシュ・HMAC・OS CSPRNG
+### `std:crypto` — ハッシュ・HMAC・UUID・OS CSPRNG
 
 - `sha256(data): uint8[]` / `sha256Hex(text): string`（FIPS 180-4）
 - `hmacSha256(key, data): uint8[]` / `hmacSha256Hex(key, data): string`（RFC 2104）
 - `crc32(data): int` / `fnv1a64(data): int`
-- `constantTimeEqual(a, b): bool`
+- `constantTimeEqual(a, b): bool` — データ依存分岐を持たない C ランタイムの定数時間比較。長さの差も結果に畳み込む（可変長の秘密は先にハッシュするか固定長同士で比較してください）
+- `uuidv4(): string` — RFC 9562 version 4 のランダム UUID
+- `uuidv7(): string` — 現在の Unix 時刻（ミリ秒）を使う RFC 9562 version 7 UUID
 - `randomBytes(n): uint8[]`（POSIX `/dev/urandom`、Win32 `BCryptGenRandom`）
 
 ### `std:sync` — 構造化並行性（独自構文なし）
@@ -172,7 +203,7 @@ import { readFileSync } from "std:fs";
 
 ### `std:net` — クロスプラットフォーム TCP/UDP ソケット
 
-- `TcpStream`（`connect`, `read`, `readAll`, `readString`, `write`, `writeString`, `close`）
+- `TcpStream`（`connect(host, port, timeoutMs?)`, `setTimeout`, `read`, `readAll`, `readString`, `write`, `writeString`, `close`）
 - `TcpListener`（`bind`, `localPort`, `accept`, `close`）
 - `UdpSocket`（`bind`, `localPort`, `sendTo`, `recvFrom`, `close`）
 
@@ -186,6 +217,8 @@ Linux/macOS/Android では POSIX ソケット、Windows では Winsock2（`selfh
 - `httpRequest(host, port, method, path, body)`, `httpGet(host, port, path)`, `httpPost(host, port, path, body)`
 - `HttpBytesResponse`, `httpRequestBytes`, `httpGetBytes`, `httpPostBytes` — バイナリ本文と追加ヘッダーに対応（HTTP は `std:net` の TCP を直接使用）
 - `httpsRequest(host, port, method, path, body, headers?)`, `httpsGet`, `httpsPost`, `httpsRequestBytes`, `httpsGetBytes` — HTTPS クライアント。TLS はシステムの `curl` コマンドに委譲し、`headers` は `Name: Value` の `Map<string, string>`
+- ヘッダー値とリクエストライン要素は CR/LF/NUL および不正なヘッダー名を拒否し、`Host`・`Connection`・`Content-Length`・`Transfer-Encoding` は `std:http` が管理するため `headers` から指定できません
+- クライアントはタイムアウト（接続 30 秒、I/O 30 秒、全体 120 秒）と応答上限（本文 64 MiB、HTTPS ヘッダー 1 MiB）を持ち、`HttpServer` は 15 秒のアイドルタイムアウト、30 秒のリクエスト期限、64 KiB のリクエスト上限を適用します
 
 ### `std:sqlite` — SQLite バインディング（`--link sqlite3`）
 

@@ -150,6 +150,9 @@ export class WitUse {
 
 export class WitInterface {
   name: string = "";
+  pkgNamespace: string = "";
+  pkgName: string = "";
+  pkgVersion: string = "";
   uses: WitUse[] = [];
   typeDefs: WitTypeDef[] = [];
   funcs: WitFunc[] = [];
@@ -212,6 +215,20 @@ export class WitPackage {
       return `${this.namespace}:${this.name}/${ifaceName}@${this.version}`;
     }
     return `${this.namespace}:${this.name}/${ifaceName}`;
+  }
+
+  ifaceFullNameOf(iface: WitInterface): string {
+    // Interfaces keep the identity of the package they were parsed from,
+    // which may differ from this (root) package when dep packages are
+    // merged into one WitPackage (e.g. wasi:io interfaces inside a
+    // wasi:http build must still be named wasi:io/<iface>@<ver>).
+    if (iface.pkgNamespace.length > 0) {
+      if (iface.pkgVersion.length > 0) {
+        return `${iface.pkgNamespace}:${iface.pkgName}/${iface.name}@${iface.pkgVersion}`;
+      }
+      return `${iface.pkgNamespace}:${iface.pkgName}/${iface.name}`;
+    }
+    return this.ifaceFullName(iface.name);
   }
 
   findInterface(name: string): WitInterface? {
@@ -893,7 +910,11 @@ class WitParser {
       }
       if (tok.kind === "ident" && tok.text === "interface") {
         this.pos++;
-        pkg.interfaces.push(this.parseInterface());
+        const parsedIface = this.parseInterface();
+        parsedIface.pkgNamespace = pkg.namespace;
+        parsedIface.pkgName = pkg.name;
+        parsedIface.pkgVersion = pkg.version;
+        pkg.interfaces.push(parsedIface);
         continue;
       }
       if (tok.kind === "ident" && tok.text === "world") {

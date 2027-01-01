@@ -1,0 +1,3 @@
+match_wrong_enum_name.check.ers:12:10: error [E3000]: `Shape.Circle` is a variant of enum `Shape`, but the matched value is of enum `Fruit`
+    when Shape.Circle: 1;
+         ^^^^^^^^^^^^

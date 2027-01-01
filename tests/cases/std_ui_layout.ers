@@ -1,0 +1,63 @@
+// std:ui regression suite (beyond std_ui_jsx_signal): the
+// layout engine (computeLayout geometry for column/row flows,
+// fixed vs flex children, padding, Window title offset, and
+// Fragment/Spacer elision), renderToString, and batch()
+// notification deferral for signals.
+import { Column, Row, Label, Button, Box, Spacer, Fragment, Window, computeLayout, renderToString, signal, batch } from "std:ui";
+
+// --- column flow: padding insets children, labels size to font ---
+const col = Column().padding(10).child(Label().text("one")).child(Label().text("two"));
+const rects = computeLayout(col, 0.0, 0.0, 200.0, 100.0);
+console.log(rects.length);
+console.log(rects[0].kind);
+console.log(rects[0].w === 200.0 && rects[0].h === 100.0);
+console.log(rects[1].kind);
+console.log(rects[1].text);
+console.log(rects[1].x === 10.0 && rects[1].y === 10.0);
+console.log(rects[1].w === 180.0 && rects[1].h === 24.0);
+console.log(rects[2].y === 34.0 && rects[2].h === 24.0);
+
+// --- row flow: fixed width first, flex takes the remainder ---
+const row = Row().child(Box().width(100)).child(Box());
+const rrects = computeLayout(row, 0.0, 0.0, 300.0, 50.0);
+console.log(rrects.length);
+console.log(rrects[1].w === 100.0);
+console.log(rrects[2].x === 100.0 && rrects[2].w === 200.0);
+console.log(rrects[2].h === 50.0);
+
+// --- gap separates row children ---
+const grow = Row().gap(10).child(Box().width(50)).child(Box().width(50));
+const grects = computeLayout(grow, 0.0, 0.0, 200.0, 20.0);
+console.log(grects[2].x === 60.0);
+
+// --- Window title bar pushes content down; Fragment/Spacer emit no rect ---
+const win = Window().title("T").child(Fragment().child(Label().text("x"))).child(Spacer()).child(Button().text("ok"));
+const wrects = computeLayout(win, 0.0, 0.0, 100.0, 100.0);
+console.log(wrects.length);
+console.log(wrects[0].kind);
+console.log(wrects[1].kind);
+console.log(wrects[1].y === 36.0);
+console.log(wrects[2].kind);
+console.log(wrects[2].h === 38.0);
+
+// --- renderToString matches the debug rendering ---
+const tree = Column().padding(8).child(Label().text("Hello"));
+console.log(renderToString(tree) === tree.toDebugString());
+console.log(renderToString(tree));
+
+// --- batch defers signal notifications until the batch ends ---
+const s = signal<int>(0);
+let calls = 0;
+let lastSeen = -1;
+s.subscribe((v: int): void => {
+  calls = calls + 1;
+  lastSeen = v;
+});
+batch(() => {
+  s.set(1);
+  s.set(2);
+});
+console.log(calls > 0);
+console.log(lastSeen);
+s.set(3);
+console.log(lastSeen);

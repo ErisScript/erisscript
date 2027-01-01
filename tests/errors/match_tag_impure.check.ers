@@ -1,0 +1,10 @@
+type Shape =
+  | { kind: "circle", radius: int }
+  | { kind: "rect", w: int, h: int };
+const LIMIT: int = 10;
+function area(s: Shape): int {
+  return match (s) {
+    when { kind: "circle", radius: LIMIT }: 1;
+    when { kind: "rect" }: 2
+  };
+}

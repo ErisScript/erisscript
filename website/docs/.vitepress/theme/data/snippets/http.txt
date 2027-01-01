@@ -1,0 +1,12 @@
+import { HttpServer, HttpRouter, HttpRequest, HttpResponse } from "std:http";
+
+const router = new HttpRouter()
+  .get("/ping", (req: HttpRequest): HttpResponse => HttpResponse.text("pong"))
+  .get("/api/info", (req: HttpRequest): HttpResponse =>
+    HttpResponse.json('{"lang":"ErisScript","version":"{{VERSION}}"}')
+  )
+  .post("/echo", (req: HttpRequest): HttpResponse => HttpResponse.text(req.body));
+
+const server = HttpServer.bind("127.0.0.1", 8080);
+console.log(`listening on :${server.localPort()}`);
+server.serve((req: HttpRequest): HttpResponse => router.handle(req));

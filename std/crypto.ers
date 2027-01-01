@@ -1,8 +1,12 @@
 // std:crypto — SHA-256 (FIPS 180-4), HMAC-SHA256 (RFC 2104), CRC32, FNV-1a 64,
-// constant-time comparison, and OS CSPRNG randomBytes.
+// constant-time comparison, UUID v4/v7, and OS CSPRNG randomBytes.
 import { TextEncoder } from "std:encoding";
 import { toHex, toU8 } from "std:bytes";
-import { eris_os_random_bytes_c } from "c:runtime/rt_os.h";
+import { now } from "std:time";
+import {
+  eris_os_random_bytes_c,
+  eris_crypto_constant_time_equal_c,
+} from "c:runtime/rt_os.h";
 
 const SHA256_K: int[] = [
   0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -22,6 +26,23 @@ function u32(x: int): int {
 function rotr32(x: int, n: int): int {
   const v = x & 0xffffffff;
   return ((v >> n) | (v << (32 - n))) & 0xffffffff;
+}
+
+// h * 1099511628211 (the FNV-1a 64 prime, 0x100000001b3) with
+// explicit mod-2^64 wraparound, in the same explicit-reduction
+// style as u32() above: the multiply is computed in 32-bit halves
+// (prime = 0x100 * 2^32 + 0x1b3) so that no intermediate overflows
+// the checked int64 arithmetic.
+function mulFnvPrime(h: int): int {
+  const lo = h & 0xffffffff;
+  const hi = (h >> 32) & 0xffffffff;
+  const lowProd = lo * 435;
+  const mid = (lo * 256 + hi * 435 + (lowProd >> 32)) & 0xffffffff;
+  const low = lowProd & 0xffffffff;
+  if (mid >= 2147483648) {
+    return (mid - 4294967296) * 4294967296 + low;
+  }
+  return mid * 4294967296 + low;
 }
 
 export function sha256(data: uint8[]): uint8[] {
@@ -157,11 +178,8 @@ export function crc32(data: uint8[]): int {
     const b = data[i] + 0;
     crc = crc ^ b;
     for (let j = 0; j < 8; j++) {
-      if ((crc & 1) !== 0) {
-        crc = ((crc >> 1) & 0x7fffffff) ^ 0xedb88320;
-      } else {
-        crc = (crc >> 1) & 0x7fffffff;
-      }
+      const mask = 0 - (crc & 1);
+      crc = ((crc >> 1) & 0x7fffffff) ^ (0xedb88320 & mask);
     }
   }
   return u32(~crc);
@@ -169,25 +187,47 @@ export function crc32(data: uint8[]): int {
 
 export function fnv1a64(data: uint8[]): int {
   let h: int = -3750763034362895579;
-  const prime: int = 1099511628211;
   for (let i = 0; i < data.length; i++) {
     h = h ^ (data[i] + 0);
-    h = h * prime;
+    h = mulFnvPrime(h);
   }
   return h;
 }
 
 export function constantTimeEqual(a: uint8[], b: uint8[]): bool {
-  if (a.length !== b.length) {
-    return false;
+  let rc: int32 = 0;
+  unsafe {
+    const ap: ptr<uint8> = a.length > 0 ? &a[0] : null;
+    const bp: ptr<uint8> = b.length > 0 ? &b[0] : null;
+    rc = eris_crypto_constant_time_equal_c(ap, a.length, bp, b.length);
   }
-  let diff = 0;
-  for (let i = 0; i < a.length; i++) {
-    const ba = a[i] + 0;
-    const bb = b[i] + 0;
-    diff = diff | (ba ^ bb);
-  }
-  return diff === 0;
+  return rc !== 0;
+}
+
+function formatUuid(bytes: uint8[]): string {
+  const h = toHex(bytes);
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20, 32)}`;
+}
+
+export function uuidv4(): string {
+  const b = randomBytes(16);
+  b[6] = toU8(((b[6] + 0) & 0x0f) | 0x40);
+  b[8] = toU8(((b[8] + 0) & 0x3f) | 0x80);
+  return formatUuid(b);
+}
+
+export function uuidv7(): string {
+  const b = randomBytes(16);
+  const ts = now();
+  b[0] = toU8((ts >> 40) & 0xff);
+  b[1] = toU8((ts >> 32) & 0xff);
+  b[2] = toU8((ts >> 24) & 0xff);
+  b[3] = toU8((ts >> 16) & 0xff);
+  b[4] = toU8((ts >> 8) & 0xff);
+  b[5] = toU8(ts & 0xff);
+  b[6] = toU8(((b[6] + 0) & 0x0f) | 0x70);
+  b[8] = toU8(((b[8] + 0) & 0x3f) | 0x80);
+  return formatUuid(b);
 }
 
 export function randomBytes(n: int): uint8[] {

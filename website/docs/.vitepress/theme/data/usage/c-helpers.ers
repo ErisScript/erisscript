@@ -1,0 +1,6 @@
+import { cstrLength, fromCString, toCString } from "std:c";
+
+const owned = toCString("hello");
+console.log(cstrLength(owned.ptr)); // 5
+console.log(fromCString(owned.ptr)); // hello
+owned.free(); // release the owned buffer exactly once

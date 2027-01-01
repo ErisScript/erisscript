@@ -1,0 +1,13 @@
+import { Cli, flagOption, valueOption } from "std:cli";
+
+const cli = new Cli("mytool", "Example tool.");
+cli.option(valueOption("config", "c", "Config file", "PATH"));
+cli.option(flagOption("verbose", "v", "Verbose output"));
+cli.command("run", "Run the tool");
+
+console.log(cli.helpText());
+console.log(cli.commandHelpText("run"));
+
+// Generate a completion script from the same declarations:
+console.log(cli.completions("bash").slice(0, 80));
+console.log(cli.completions("zsh").includes("#compdef mytool")); // true

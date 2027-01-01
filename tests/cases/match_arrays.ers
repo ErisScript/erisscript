@@ -1,0 +1,47 @@
+// Array and tuple patterns (roadmap #01): exact-length array
+// patterns, holes, rest elements, and irrefutable tuple patterns.
+function sumUpTo2(xs: int[]): int {
+  return match (xs) {
+    when []: 0;
+    when [let a]: a;
+    when [let a, let b]: a + b;
+    default: -1
+  };
+}
+
+function sumEnds(xs: int[]): int {
+  return match (xs) {
+    when [let first, , let third]: first + third;
+    default: -1
+  };
+}
+
+function tailSum(xs: int[]): int {
+  return match (xs) {
+    when [let head, ...let tail]: head + tail.length;
+    default: -1
+  };
+}
+
+function renderPair(p: [int, string]): string {
+  return match (p) {
+    when [let n, let s]: s + n.toString()
+  };
+}
+
+function nestedTotal(v: [[int, int], string]): int {
+  return match (v) {
+    when [[let a, let b], let s]: a + b + s.length
+  };
+}
+
+console.log(sumUpTo2([]));
+console.log(sumUpTo2([5]));
+console.log(sumUpTo2([5, 6]));
+console.log(sumUpTo2([5, 6, 7]));
+console.log(sumEnds([1, 2, 3]));
+console.log(sumEnds([1, 2]));
+console.log(tailSum([10, 1, 2, 3]));
+console.log(tailSum([]));
+console.log(renderPair([7, "x"]));
+console.log(nestedTotal([[1, 2], "abcd"]));

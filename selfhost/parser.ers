@@ -65,6 +65,7 @@ export class EK {
   static Call: int = 17;
   static Member: int = 18;
   static New: int = 19;
+  static Match: int = 20;
 }
 
 // StmtKind.
@@ -89,6 +90,7 @@ export class SK {
   static TypeAliasDeclaration: int = 17;
   static Unsafe: int = 18;
   static Switch: int = 19;
+  static EnumDeclaration: int = 20;
 }
 
 // TypeExprKind.
@@ -121,6 +123,23 @@ export class PEK {
 export class PPK {
   static Field: int = 0;
   static Rest: int = 1;
+}
+
+// MatchPattern variants (patterns of the TC39-shaped `match`
+// expression; distinct from the destructuring `Pattern` above:
+// match patterns test values and structure, not just bind).
+export class MPK {
+  static Literal: int = 0;
+  static Wildcard: int = 1;
+  static Binding: int = 2;
+  static Object: int = 3;
+  static Array: int = 4;
+  static Or: int = 5;
+  static And: int = 6;
+  static Not: int = 7;
+  static Name: int = 8;
+  static Variant: int = 9;
+  static Guard: int = 10;
 }
 
 // Literal variants.
@@ -353,6 +372,7 @@ export class Stmt {
   classDecl: ClassDecl? = null;
   ifaceDecl: InterfaceDecl? = null;
   aliasDecl: TypeAlias? = null;
+  enumDecl: EnumDecl? = null;
   cases: SwitchCase[] = [];
   constructor(kind: int, span: Span) {
     this.kind = kind;
@@ -365,6 +385,80 @@ export class SwitchCase {
   body: Stmt[] = [];
   span: Span;
   constructor(span: Span) {
+    this.span = span;
+  }
+}
+
+
+// One pattern in a `match` expression arm. `kind` is an MPK code.
+export class MatchPattern {
+  kind: int;
+  span: Span;
+  // Literal payload.
+  literal: Literal? = null;
+  // Binding payload (`let` / `const` name; also a rest binding).
+  ident: Ident? = null;
+  bindingMutable: bool = true;
+  // Object payload.
+  props: MatchProp[] = [];
+  // Array payload; a null element is a hole (matches, binds nothing).
+  elements: (MatchPattern?)[] = [];
+  // Or / And payload.
+  alternatives: MatchPattern[] = [];
+  // Not payload.
+  sub: MatchPattern? = null;
+  // Name / Variant payload: the dotted path (`Shape.Circle`).
+  path: Ident[] = [];
+  // Variant payload: the arglist patterns.
+  args: MatchPattern[] = [];
+  // Name payload: the path as an expression (evaluated for a
+  // value pattern).
+  valueExpr: Expr? = null;
+  // Array / Object payload: the `...let name` rest binding, if any.
+  rest: MatchPattern? = null;
+  // Array payload: a rest element (`...` or `...let name`) is present.
+  restPresent: bool = false;
+  // Guard payload (an `if (expr)` pattern; the parser folds a
+  // top-level guard into the arm, so a Guard node never survives
+  // into a checked arm — see parseMatchArm).
+  guardExpr: Expr? = null;
+  // Checker output for Name / Variant patterns. Plain ints only, so
+  // the parser AST stays free of checker types: 0 = unresolved,
+  // 1 = value pattern, 2 = class/interface test, 3 = enum variant
+  // (`variantOrdinal` is then the variant's ordinal).
+  nameClass: int = 0;
+  variantOrdinal: int = -1;
+  constructor(kind: int, span: Span) {
+    this.kind = kind;
+    this.span = span;
+  }
+}
+
+export class MatchProp {
+  key: string = "";
+  keySpan: Span;
+  pattern: MatchPattern;
+  // A bare `key` clause: a presence test only (the proposal's
+  // `key` == `key: void`); `pattern` is then a wildcard.
+  presence: bool = false;
+  constructor(keySpan: Span, pattern: MatchPattern) {
+    this.keySpan = keySpan;
+    this.pattern = pattern;
+  }
+}
+
+// One arm of a `match` expression: `when pattern: expr` or
+// `default: expr`. The body is always an expression (the proposal
+// has no statement arms). A trailing top-level guard — the
+// proposal's `<pattern> and if (expr)` — is folded into `guard`.
+export class MatchArm {
+  pattern: MatchPattern;
+  guard: Expr? = null;
+  bodyExpr: Expr? = null;
+  isDefault: bool = false;
+  span: Span;
+  constructor(pattern: MatchPattern, span: Span) {
+    this.pattern = pattern;
     this.span = span;
   }
 }
@@ -449,6 +543,59 @@ export class TypeAlias {
   constructor(name: Ident, target: TypeExpr, span: Span) {
     this.name = name;
     this.target = target;
+    this.span = span;
+  }
+}
+
+// One payload field of an ADT enum variant: `name: Type` or a
+// bare positional `Type`.
+export class EnumPayloadField {
+  // Field name; "" for a positional (unnamed) field.
+  name: string = "";
+  nameSpan: Span;
+  ty: TypeExpr;
+  span: Span;
+  constructor(ty: TypeExpr, span: Span) {
+    this.ty = ty;
+    this.span = span;
+    this.nameSpan = span;
+  }
+}
+
+// One variant of an enum declaration: a unit variant, a valued
+// variant (`Name = 4` / `Name = "x"`), or a payload variant
+// (`Name(field: Type, ...)`).
+export class EnumVariant {
+  name: Ident;
+  // Explicit value (valued enums only). The integer text is the
+  // literal digits without sign; the string text is the literal
+  // contents.
+  hasValue: bool = false;
+  valueIsString: bool = false;
+  valueNegative: bool = false;
+  valueText: string = "";
+  // Payload fields; `hasPayload` distinguishes `Name(...)` from
+  // a bare `Name` (an empty `()` is a unit variant).
+  hasPayload: bool = false;
+  payload: EnumPayloadField[] = [];
+  span: Span;
+  constructor(name: Ident, span: Span) {
+    this.name = name;
+    this.span = span;
+  }
+}
+
+// `enum Name (: Backing)? { Variant, ... }` — the unified valued /
+// ADT enum declaration (Roadmap #05). The backing annotation
+// (`: int32`, `: string`, ...) is the repr specifier: it fixes the
+// C ABI representation of a valued enum.
+export class EnumDecl {
+  name: Ident;
+  backing: TypeExpr? = null;
+  variants: EnumVariant[] = [];
+  span: Span;
+  constructor(name: Ident, span: Span) {
+    this.name = name;
     this.span = span;
   }
 }
@@ -562,12 +709,19 @@ export class Expr {
   right: Expr? = null;
   target: Expr? = null;
   value: Expr? = null;
+  // Assignment only: the destructuring pattern converted from an
+  // array/object literal target (see exprToPattern); null for
+  // ordinary assignment targets.
+  pattern: Pattern? = null;
   condition: Expr? = null;
   consequent: Expr? = null;
   alternate: Expr? = null;
   callee: Expr? = null;
   typeArgs: TypeExpr[] = [];
   args: CallArgument[] = [];
+  // Match payload: discriminant and arms.
+  matchDisc: Expr? = null;
+  matchArms: MatchArm[] = [];
   // New: whether an argument list was present at all.
   hasArgs: bool = false;
   // Call / Member optional flag.
@@ -756,6 +910,10 @@ function declaredNames(stmt: Stmt): string[] {
   }
   if (stmt.kind === SK.TypeAliasDeclaration) {
     const decl = stmt.aliasDecl;
+    return decl !== null ? [decl.name.name] : [];
+  }
+  if (stmt.kind === SK.EnumDeclaration) {
+    const decl = stmt.enumDecl;
     return decl !== null ? [decl.name.name] : [];
   }
   if (stmt.kind === SK.VariableDeclaration) {
@@ -961,6 +1119,9 @@ export class Parser {
   sourceBytes: uint8[] = [];
   sourceBytesReady: bool = false;
   pos: int = 0;
+  // Set by parseMatchOperand: the operand just parsed was a
+  // bare `not` (its own operand not parenthesized).
+  patternBareNot: bool = false;
   imports: Import[] = [];
   exports: Pair[] = [];
   reexpCounter: int = 0;
@@ -1147,6 +1308,15 @@ export class Parser {
       && this.peekKindIs(2, K.LBrace)) {
       this.bump();
       return this.parseClassDeclaration(true);
+    }
+    // `enum Name { ... }` / `enum Name: int32 { ... }` (Roadmap
+    // #05). `enum` is contextual like `struct`: a declaration only
+    // when followed by a name and `{` or a backing annotation;
+    // everywhere else it stays an ordinary identifier.
+    if (this.atIdent("enum")
+      && this.peekKind(1) === K.Ident
+      && (this.peekKindIs(2, K.LBrace) || this.peekKindIs(2, K.Colon))) {
+      return this.parseEnumDeclaration();
     }
     const kind = this.currentKind();
     if (kind === K.Semicolon) {
@@ -1421,6 +1591,99 @@ export class Parser {
     const stmt = new Stmt(SK.ClassDeclaration, span);
     stmt.classDecl = decl;
     return stmt;
+  }
+
+  // `enum` was not yet consumed (it is a contextual keyword).
+  parseEnumDeclaration(): Stmt {
+    const start = this.currentSpan();
+    this.bump(); // `enum`
+    const name = this.parseBindingIdent();
+    let backing: TypeExpr? = null;
+    if (this.eat(K.Colon)) {
+      backing = this.parseType();
+    }
+    this.expect(K.LBrace, "`{` before enum body");
+    const variants: EnumVariant[] = [];
+    while (!this.at(K.RBrace)) {
+      if (this.at(K.Eof)) {
+        this.fail(this.errorHere("unterminated enum body; expected `}`"));
+      }
+      // Variants are separated by commas, semicolons or newlines
+      // (ASI); each variant's own parse is self-terminating.
+      if (this.eat(K.Comma) || this.eat(K.Semicolon)) {
+        continue;
+      }
+      variants.push(this.parseEnumVariant());
+    }
+    const end = this.bump().span;
+    const span = spanJoin(start, end);
+    const decl = new EnumDecl(name, span);
+    decl.backing = backing;
+    decl.variants = variants;
+    const stmt = new Stmt(SK.EnumDeclaration, span);
+    stmt.enumDecl = decl;
+    return stmt;
+  }
+
+  parseEnumVariant(): EnumVariant {
+    const name = this.parseBindingIdent();
+    const variant = new EnumVariant(name, name.span);
+    if (this.at(K.LParen)) {
+      // Payload variant: `Name(field: Type, Type, ...)`.
+      this.bump();
+      variant.hasPayload = true;
+      if (!this.at(K.RParen)) {
+        while (true) {
+          const fieldStart = this.currentSpan();
+          let fieldName = "";
+          let fieldNameSpan = fieldStart;
+          // A leading `name:` marks a named field; a type can
+          // never begin with `ident :` at this position (object
+          // and function types open with `{` / `(`).
+          const propName = tokenPropertyName(this.current());
+          if (propName !== null && this.peekKindIs(1, K.Colon)) {
+            const tok = this.bump();
+            fieldName = propName;
+            fieldNameSpan = tok.span;
+            this.bump(); // `:`
+          }
+          const ty = this.parseType();
+          const field = new EnumPayloadField(ty, spanJoin(fieldStart, ty.span));
+          field.name = fieldName;
+          field.nameSpan = fieldNameSpan;
+          variant.payload.push(field);
+          if (!this.eat(K.Comma)) {
+            break;
+          }
+        }
+      }
+      const end = this.expect(K.RParen, "`)` after enum variant payload").span;
+      variant.span = spanJoin(name.span, end);
+      return variant;
+    }
+    if (this.eat(K.Assign)) {
+      // Valued variant: `Name = 4`, `Name = -4`, `Name = "x"`.
+      variant.hasValue = true;
+      if (this.eat(K.Minus)) {
+        variant.valueNegative = true;
+        const tok = this.expect(K.IntLit, "an integer literal after `= -` in an enum variant");
+        variant.valueText = tok.text;
+        variant.span = spanJoin(name.span, tok.span);
+        return variant;
+      }
+      if (this.currentKind() === K.StringLit) {
+        const tok = this.bump();
+        variant.valueIsString = true;
+        variant.valueText = tok.text;
+        variant.span = spanJoin(name.span, tok.span);
+        return variant;
+      }
+      const tok = this.expect(K.IntLit, "an integer or string literal after `=` in an enum variant");
+      variant.valueText = tok.text;
+      variant.span = spanJoin(name.span, tok.span);
+      return variant;
+    }
+    return variant;
   }
 
   parseClassMember(): ClassMember {
@@ -1749,6 +2012,463 @@ export class Parser {
     return stmt;
   }
 
+  // `match` is a contextual keyword: it starts a match expression
+  // only when followed by a parenthesized discriminant and a `{`
+  // arm body. A variable or function named `match` keeps working
+  // everywhere else — `match(x)` not followed by `{` is a call.
+  isMatchAhead(): bool {
+    if (!this.peekKindIs(1, K.LParen)) {
+      return false;
+    }
+    let depth = 0;
+    let i = this.pos + 1;
+    while (i < this.tokens.length) {
+      const kind = this.tokens[i].kind;
+      if (kind === K.LParen || kind === K.LBracket || kind === K.LBrace) {
+        depth += 1;
+      } else if (kind === K.RParen || kind === K.RBracket || kind === K.RBrace) {
+        depth -= 1;
+        if (depth === 0) {
+          return kind === K.RParen
+            && i + 1 < this.tokens.length
+            && this.tokens[i + 1].kind === K.LBrace;
+        }
+        if (depth < 0) {
+          return false;
+        }
+      } else if (kind === K.Eof) {
+        return false;
+      }
+      i += 1;
+    }
+    return false;
+  }
+
+  // The TC39 pattern-matching shape (issue #5 redesign):
+  //   match (disc) { when <pattern>: <expr>; ... default: <expr>; }
+  // Arm bodies are expressions only. The proposal grammar
+  // terminates each arm with `;`; ErisScript's ASI makes that `;`
+  // optional, as everywhere else in the language.
+  parseMatchExpr(): Expr {
+    const start = this.bump().span;
+    this.expect(K.LParen, "`(` after `match`");
+    const discriminant = this.parseExpression();
+    this.expect(K.RParen, "`)` after match discriminant");
+    this.expect(K.LBrace, "`{` before match arms");
+    const arms: MatchArm[] = [];
+    let sawDefault = false;
+    while (!this.at(K.RBrace)) {
+      if (this.at(K.Eof)) {
+        this.fail(this.errorHere("unterminated match body; expected `}`"));
+      }
+      const armStart = this.currentSpan();
+      if (this.at(K.Default)) {
+        if (sawDefault) {
+          this.fail(this.errorHere("a match can have only one `default` arm"));
+        }
+        sawDefault = true;
+        this.bump();
+        this.expect(K.Colon, "`:` after `default`");
+        const arm = new MatchArm(new MatchPattern(MPK.Wildcard, armStart), armStart);
+        arm.isDefault = true;
+        const body = this.parseExpression();
+        arm.bodyExpr = body;
+        arm.span = spanJoin(armStart, body.span);
+        arms.push(arm);
+      } else if (this.atIdent("when")) {
+        if (sawDefault) {
+          this.fail(this.errorHere("the `default` arm must be the last arm of a match"));
+        }
+        this.bump();
+        arms.push(this.parseMatchArm(armStart));
+      } else {
+        this.fail(this.errorHere("expected `when` or `default` in match body"));
+      }
+      this.eat(K.Semicolon);
+    }
+    const end = this.bump().span;
+    const expr = new Expr(EK.Match, spanJoin(start, end));
+    expr.matchDisc = discriminant;
+    expr.matchArms = arms;
+    return expr;
+  }
+
+  parseMatchArm(armStart: Span): MatchArm {
+    const pattern = this.parseMatchPattern();
+    const arm = new MatchArm(pattern, armStart);
+    // Fold a trailing top-level guard into the arm: the proposal's
+    // `<pattern> and if (expr)`, or a bare `if (expr)` pattern.
+    // A guard anywhere else is rejected just below.
+    if (pattern.kind === MPK.Guard) {
+      arm.guard = pattern.guardExpr;
+      arm.pattern = new MatchPattern(MPK.Wildcard, pattern.span);
+    } else if (pattern.kind === MPK.And) {
+      const last = pattern.alternatives[pattern.alternatives.length - 1];
+      if (last.kind === MPK.Guard) {
+        arm.guard = last.guardExpr;
+        const rest: MatchPattern[] = [];
+        for (let i = 0; i < pattern.alternatives.length - 1; i++) {
+          rest.push(pattern.alternatives[i]);
+        }
+        if (rest.length === 1) {
+          arm.pattern = rest[0];
+        } else {
+          pattern.alternatives = rest;
+        }
+      }
+    }
+    if (this.matchPatternHasGuard(arm.pattern)) {
+      this.fail(this.errorHere(
+        "guard patterns (`if (...)`) are only supported as the final `and if (...)` of an arm pattern",
+      ));
+    }
+    this.expect(K.Colon, "`:` after match pattern");
+    const body = this.parseExpression();
+    arm.bodyExpr = body;
+    arm.span = spanJoin(armStart, body.span);
+    return arm;
+  }
+
+  matchPatternHasGuard(pattern: MatchPattern): bool {
+    if (pattern.kind === MPK.Guard) {
+      return true;
+    }
+    for (const alt of pattern.alternatives) {
+      if (this.matchPatternHasGuard(alt)) {
+        return true;
+      }
+    }
+    for (const prop of pattern.props) {
+      if (this.matchPatternHasGuard(prop.pattern)) {
+        return true;
+      }
+    }
+    for (let i = 0; i < pattern.elements.length; i++) {
+      const elem = pattern.elements[i];
+      if (elem !== null && this.matchPatternHasGuard(elem)) {
+        return true;
+      }
+    }
+    for (const arg of pattern.args) {
+      if (this.matchPatternHasGuard(arg)) {
+        return true;
+      }
+    }
+    const sub = pattern.sub;
+    if (sub !== null && this.matchPatternHasGuard(sub)) {
+      return true;
+    }
+    const rest = pattern.rest;
+    if (rest !== null && this.matchPatternHasGuard(rest)) {
+      return true;
+    }
+    return false;
+  }
+
+  // Combinator patterns: an `or` chain or an `and` chain of
+  // operands. The proposal gives the combinators no precedence:
+  // mixing `and` and `or` at one level is an error (parenthesize),
+  // and a bare `not` operand cannot join a chain.
+  parseMatchPattern(): MatchPattern {
+    const first = this.parseMatchOperand();
+    if (!this.atIdent("and") && !this.atIdent("or")) {
+      return first;
+    }
+    if (this.patternBareNot) {
+      this.fail(this.errorHere(
+        "a `not` pattern in a combinator chain must be parenthesized",
+      ));
+    }
+    const isOr = this.atIdent("or");
+    const alternatives: MatchPattern[] = [first];
+    while (isOr ? this.atIdent("or") : this.atIdent("and")) {
+      this.bump();
+      alternatives.push(this.parseMatchOperand());
+      if (this.patternBareNot) {
+        this.fail(this.errorHere(
+          "a `not` pattern in a combinator chain must be parenthesized",
+        ));
+      }
+    }
+    if (this.atIdent("and") || this.atIdent("or")) {
+      this.fail(this.errorHere(
+        "`and` and `or` cannot be mixed in one pattern without parentheses",
+      ));
+    }
+    const last = alternatives[alternatives.length - 1];
+    const pattern = new MatchPattern(
+      isOr ? MPK.Or : MPK.And, spanJoin(first.span, last.span),
+    );
+    pattern.alternatives = alternatives;
+    return pattern;
+  }
+
+  // One operand of a combinator chain: an optional `not` over a
+  // primary pattern. Sets `patternBareNot` when the operand was a
+  // `not` whose own operand was not parenthesized.
+  parseMatchOperand(): MatchPattern {
+    if (this.atIdent("not")) {
+      const start = this.bump().span;
+      const parenthesized = this.at(K.LParen);
+      const sub = this.parseMatchPrimary();
+      this.patternBareNot = !parenthesized;
+      const pattern = new MatchPattern(MPK.Not, spanJoin(start, sub.span));
+      pattern.sub = sub;
+      return pattern;
+    }
+    const pattern = this.parseMatchPrimary();
+    // Assigned after the primary returns: a primary operand is
+    // never itself a bare `not`, whatever its sub-patterns did to
+    // the flag while being parsed.
+    this.patternBareNot = false;
+    return pattern;
+  }
+
+  parseMatchPrimary(): MatchPattern {
+    const token = this.current();
+    const start = token.span;
+    const kind = token.kind;
+    if (kind === K.IntLit || kind === K.FloatLit || kind === K.StringLit) {
+      this.bump();
+      const litKind = kind === K.IntLit ? LK.Int : (kind === K.FloatLit ? LK.Float : LK.String);
+      const pattern = new MatchPattern(MPK.Literal, start);
+      pattern.literal = new Literal(litKind, token.text, false);
+      return pattern;
+    }
+    if (kind === K.Minus) {
+      this.bump();
+      const num = this.current();
+      if (num.kind === K.IntLit || num.kind === K.FloatLit) {
+        this.bump();
+        const pattern = new MatchPattern(MPK.Literal, spanJoin(start, num.span));
+        pattern.literal = new Literal(
+          num.kind === K.IntLit ? LK.Int : LK.Float, "-" + num.text, false,
+        );
+        return pattern;
+      }
+      this.fail(this.errorHere("expected a numeric literal after `-` in a match pattern"));
+    }
+    if (kind === K.True || kind === K.False) {
+      this.bump();
+      const pattern = new MatchPattern(MPK.Literal, start);
+      pattern.literal = new Literal(LK.Bool, "", kind === K.True);
+      return pattern;
+    }
+    if (kind === K.Null) {
+      this.bump();
+      const pattern = new MatchPattern(MPK.Literal, start);
+      pattern.literal = new Literal(LK.Null, "", false);
+      return pattern;
+    }
+    if (kind === K.Let || kind === K.Const) {
+      this.bump();
+      const ident = this.parseIdent();
+      const pattern = new MatchPattern(MPK.Binding, ident.span);
+      pattern.ident = ident;
+      pattern.bindingMutable = kind === K.Let;
+      return pattern;
+    }
+    if (kind === K.If) {
+      this.bump();
+      this.expect(K.LParen, "`(` after `if` in a guard pattern");
+      const guardExpr = this.parseExpression();
+      const end = this.expect(K.RParen, "`)` after guard condition").span;
+      const pattern = new MatchPattern(MPK.Guard, spanJoin(start, end));
+      pattern.guardExpr = guardExpr;
+      return pattern;
+    }
+    if (kind === K.LBrace) {
+      return this.parseMatchObjectPattern();
+    }
+    if (kind === K.LBracket) {
+      return this.parseMatchArrayPattern();
+    }
+    if (kind === K.LParen) {
+      this.bump();
+      const inner = this.parseMatchPattern();
+      this.expect(K.RParen, "`)` after match pattern");
+      return inner;
+    }
+    if (kind === K.Ident) {
+      if (token.text === "_") {
+        this.bump();
+        return new MatchPattern(MPK.Wildcard, start);
+      }
+      // A name pattern: a dotted path, optionally applied to an
+      // arglist pattern (the proposal's extractor form, used for
+      // enum variants). The checker classifies the path — value,
+      // class, or enum variant; the equivalent member expression
+      // is built alongside so a value pattern can be evaluated.
+      const path: Ident[] = [this.parseIdent()];
+      while (this.eat(K.Dot)) {
+        path.push(this.parseIdent());
+      }
+      const last = path[path.length - 1];
+      if (this.at(K.LParen)) {
+        this.bump();
+        const args: MatchPattern[] = [];
+        while (!this.at(K.RParen)) {
+          if (this.at(K.Eof)) {
+            this.fail(this.errorHere("unterminated pattern argument list; expected `)`"));
+          }
+          args.push(this.parseMatchPattern());
+          if (!this.eat(K.Comma)) {
+            break;
+          }
+        }
+        const end = this.expect(K.RParen, "`)` after pattern arguments").span;
+        const pattern = new MatchPattern(MPK.Variant, spanJoin(start, end));
+        pattern.path = path;
+        pattern.args = args;
+        return pattern;
+      }
+      const pattern = new MatchPattern(MPK.Name, spanJoin(start, last.span));
+      pattern.path = path;
+      pattern.valueExpr = this.matchNameExpr(path);
+      return pattern;
+    }
+    this.fail(this.errorHere("expected a match pattern"));
+    return new MatchPattern(MPK.Wildcard, start);
+  }
+
+  // The expression a name pattern's path denotes (`a`, `a.b`, ...),
+  // built from the path's own idents and spans.
+  matchNameExpr(path: Ident[]): Expr {
+    let expr = new Expr(EK.Identifier, path[0].span);
+    expr.ident = path[0];
+    for (let i = 1; i < path.length; i++) {
+      const member = new Expr(EK.Member, spanJoin(expr.span, path[i].span));
+      member.object = expr;
+      member.propKind = 0;
+      member.propIdent = path[i];
+      expr = member;
+    }
+    return expr;
+  }
+
+  parseMatchObjectPattern(): MatchPattern {
+    const start = this.expect(K.LBrace, "`{`").span;
+    const props: MatchProp[] = [];
+    let rest: MatchPattern? = null;
+    while (!this.at(K.RBrace)) {
+      if (this.at(K.Eof)) {
+        this.fail(this.errorHere("unterminated object pattern in match; expected `}`"));
+      }
+      if (rest !== null) {
+        this.fail(this.errorHere("a rest pattern must be the last clause of an object pattern"));
+      }
+      if (this.at(K.Spread)) {
+        this.bump();
+        rest = this.parseMatchRestBinding();
+      } else if (this.at(K.Let) || this.at(K.Const)) {
+        // Shorthand binding clause: `let name` == `name: let name`.
+        const mutable = this.currentKind() === K.Let;
+        this.bump();
+        const ident = this.parseIdent();
+        const inner = new MatchPattern(MPK.Binding, ident.span);
+        inner.ident = ident;
+        inner.bindingMutable = mutable;
+        const prop = new MatchProp(ident.span, inner);
+        prop.key = ident.name;
+        props.push(prop);
+      } else {
+        let key = "";
+        let keySpan = this.currentSpan();
+        const tokenKind = this.currentKind();
+        if (tokenKind === K.Ident) {
+          key = this.current().text;
+          keySpan = this.currentSpan();
+          this.bump();
+        } else if (tokenKind === K.StringLit) {
+          key = this.current().text;
+          keySpan = this.currentSpan();
+          this.bump();
+        } else {
+          this.fail(this.errorHere("expected a property name in match object pattern"));
+        }
+        let inner: MatchPattern;
+        let presence = false;
+        if (this.eat(K.Colon)) {
+          inner = this.parseMatchPattern();
+        } else {
+          // A bare key tests that the property exists; it binds
+          // nothing (the proposal's `key` == `key: void` clause).
+          inner = new MatchPattern(MPK.Wildcard, keySpan);
+          presence = true;
+        }
+        const prop = new MatchProp(keySpan, inner);
+        prop.key = key;
+        prop.presence = presence;
+        props.push(prop);
+      }
+      if (!this.eat(K.Comma)) {
+        break;
+      }
+    }
+    const end = this.expect(K.RBrace, "`}` after match object pattern").span;
+    const pattern = new MatchPattern(MPK.Object, spanJoin(start, end));
+    pattern.props = props;
+    pattern.rest = rest;
+    return pattern;
+  }
+
+  parseMatchArrayPattern(): MatchPattern {
+    const start = this.expect(K.LBracket, "`[`").span;
+    const elements: (MatchPattern?)[] = [];
+    let rest: MatchPattern? = null;
+    let restPresent = false;
+    while (!this.at(K.RBracket)) {
+      if (this.at(K.Eof)) {
+        this.fail(this.errorHere("unterminated array pattern in match; expected `]`"));
+      }
+      if (restPresent) {
+        this.fail(this.errorHere("a rest pattern must be the last element of an array pattern"));
+      }
+      if (this.eat(K.Comma)) {
+        elements.push(null);
+        continue;
+      }
+      if (this.at(K.Spread)) {
+        this.bump();
+        restPresent = true;
+        if (this.at(K.Let) || this.at(K.Const)) {
+          rest = this.parseMatchRestBinding();
+        }
+      } else {
+        elements.push(this.parseMatchPattern());
+      }
+      if (!this.eat(K.Comma)) {
+        break;
+      }
+    }
+    const end = this.expect(K.RBracket, "`]` after match array pattern").span;
+    const pattern = new MatchPattern(MPK.Array, spanJoin(start, end));
+    pattern.elements = elements;
+    pattern.rest = rest;
+    pattern.restPresent = restPresent;
+    return pattern;
+  }
+
+  // A `...` rest element in a match pattern must bind a name
+  // (`...let name`); unlike destructuring there is no anonymous
+  // object rest, and an array rest may also be a bare `...`
+  // (handled by the caller, which never reaches here for it).
+  parseMatchRestBinding(): MatchPattern {
+    const token = this.current();
+    if (token.kind !== K.Let && token.kind !== K.Const) {
+      this.fail(this.errorHere(
+        "a rest pattern in a match must bind a name: `...let name`",
+      ));
+    }
+    const mutable = token.kind === K.Let;
+    this.bump();
+    const ident = this.parseIdent();
+    const pattern = new MatchPattern(MPK.Binding, ident.span);
+    pattern.ident = ident;
+    pattern.bindingMutable = mutable;
+    return pattern;
+  }
+
   parseFor(): Stmt {
     const start = this.expect(K.For, "`for`").span;
     this.expect(K.LParen, "`(` after `for`");
@@ -1836,6 +2556,9 @@ export class Parser {
       const body = this.parseStatement();
       const head = new ForEachHead(1);
       head.expr = initial;
+      if (initial.kind === EK.Array || initial.kind === EK.Object) {
+        head.pattern = this.exprToPattern(initial);
+      }
       const stmt = new Stmt(SK.ForEach, spanJoin(start, body.span));
       stmt.eachKind = eachKind2;
       stmt.head = head;
@@ -1925,6 +2648,110 @@ export class Parser {
 
   // Parse a binding pattern: an identifier, an array pattern or an
   // object pattern (with defaults and rest elements).
+  // Convert an array/object literal expression used as an assignment
+  // target into a destructuring Pattern (the cover grammar for
+  // `[a, {b}] = value` and `({x} = value)`). Elements that cannot be
+  // pattern leaves (calls, member access, methods, computed keys)
+  // are parse errors, as in JS. A nested `=` inside the literal
+  // becomes the element's default value.
+  exprToPattern(expr: Expr): Pattern {
+    if (expr.kind === EK.Identifier) {
+      const pattern = new Pattern(PK.Identifier);
+      pattern.ident = expr.ident;
+      return pattern;
+    }
+    if (expr.kind === EK.Array) {
+      const pattern = new Pattern(PK.Array);
+      for (const element of expr.elements) {
+        if (element.kind === 1) {
+          const elem = new PatternElem(PEK.Rest);
+          elem.pattern = this.exprToPattern(element.expr);
+          pattern.elements.push(elem);
+          continue;
+        }
+        let inner = element.expr;
+        let def: Expr? = null;
+        if (inner.kind === EK.Assignment && inner.op === AOP.Assign) {
+          def = inner.value;
+          const t = inner.target;
+          if (t === null) {
+            this.fail(this.errorHere("invalid destructuring assignment target"));
+          } else {
+            inner = t;
+          }
+        }
+        const elem = new PatternElem(PEK.Pattern);
+        elem.pattern = this.exprToPattern(inner);
+        elem.def = def;
+        pattern.elements.push(elem);
+      }
+      return pattern;
+    }
+    if (expr.kind === EK.Object) {
+      const pattern = new Pattern(PK.Object);
+      for (const property of expr.properties) {
+        if (property.kind === 2) {
+          const v = property.value;
+          const vIdent = v === null ? null : v.ident;
+          if (v === null || v.kind !== EK.Identifier || vIdent === null) {
+            this.fail(this.errorHere("an object rest target must be a plain identifier"));
+            continue;
+          }
+          const restProp = new PatternProp(PPK.Rest, v.span);
+          restProp.ident = vIdent;
+          pattern.props.push(restProp);
+          continue;
+        }
+        if (property.kind === 1) {
+          const ident = property.ident;
+          if (ident === null) {
+            this.fail(this.errorHere("invalid destructuring assignment target"));
+            continue;
+          }
+          const prop = new PatternProp(PPK.Field, ident.span);
+          prop.key = ident.name;
+          const inner = new Pattern(PK.Identifier);
+          inner.ident = ident;
+          prop.pattern = inner;
+          pattern.props.push(prop);
+          continue;
+        }
+        if (property.kind !== 0) {
+          this.fail(this.errorHere("methods cannot be destructuring targets"));
+          continue;
+        }
+        const key = property.key;
+        if (key === null || key.kind === 2 || key.kind === 3) {
+          this.fail(this.errorHere("only identifier and string keys can be destructuring targets"));
+          continue;
+        }
+        let inner = property.value;
+        if (inner === null) {
+          this.fail(this.errorHere("invalid destructuring assignment target"));
+          continue;
+        }
+        let def: Expr? = null;
+        if (inner.kind === EK.Assignment && inner.op === AOP.Assign) {
+          def = inner.value;
+          const t = inner.target;
+          if (t === null) {
+            this.fail(this.errorHere("invalid destructuring assignment target"));
+            continue;
+          }
+          inner = t;
+        }
+        const prop = new PatternProp(PPK.Field, key.span);
+        prop.key = key.name;
+        prop.pattern = this.exprToPattern(inner);
+        prop.def = def;
+        pattern.props.push(prop);
+      }
+      return pattern;
+    }
+    this.fail(this.errorHere("invalid destructuring assignment target; use a variable, an array pattern, or an object pattern"));
+    return new Pattern(PK.Identifier);
+  }
+
   parsePattern(): Pattern {
     const kind = this.currentKind();
     if (kind === K.LBracket) {
@@ -2203,6 +3030,9 @@ export class Parser {
       expr.op = operator;
       expr.target = left;
       expr.value = value;
+      if (operator === AOP.Assign && (left.kind === EK.Array || left.kind === EK.Object)) {
+        expr.pattern = this.exprToPattern(left);
+      }
       return expr;
     }
     return left;
@@ -2692,6 +3522,9 @@ export class Parser {
     if (kind === K.This) {
       this.bump();
       return new Expr(EK.This, start);
+    }
+    if (kind === K.Ident && token.text === "match" && this.isMatchAhead()) {
+      return this.parseMatchExpr();
     }
     if (kind === K.Ident) {
       const ident = this.parseIdent();

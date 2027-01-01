@@ -1,0 +1,13 @@
+# Language-less paths: serve the client-side language redirector (200 rewrite,
+# the URL stays intact so the script can prepend the saved language /ja|/en).
+/docs /redirect.html 200
+/docs/* /redirect.html 200
+/guide/* /redirect.html 200
+/api/* /redirect.html 200
+/examples /redirect.html 200
+/benchmarks /redirect.html 200
+/registry /redirect.html 200
+/v1.4.x /redirect.html 200
+/v1.4.x/* /redirect.html 200
+/v1.3.x /redirect.html 200
+/v1.3.x/* /redirect.html 200

@@ -1,0 +1,7 @@
+import { strlen, printf } from "c:string.h";
+import { printf as cprintf } from "c:stdio.h";
+
+unsafe {
+  console.log(strlen("hello, libc")); // 11
+  cprintf("n=%d s=%s\n", 42, "eris");
+}

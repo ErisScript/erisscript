@@ -1,0 +1,15 @@
+import { TcpListener, TcpStream } from "std:net";
+
+const listener = TcpListener.bind("127.0.0.1", 8080);
+console.log("listening on", listener.localPort());
+
+while (true) {
+  const conn: TcpStream = listener.accept();
+  try {
+    const line = conn.readString(1024);
+    console.log("received:", line);
+    conn.writeString("pong\n");
+  } finally {
+    conn.close();
+  }
+}

@@ -462,6 +462,8 @@ function exprDump(expr: Expr): string {
   } else if (kind === EK.New) {
     const argsText = expr.hasArgs ? callArgsDump(expr.args) : "noargs";
     body = `(new ${optExpr(expr.callee)} ${typeArgsDump(expr.typeArgs)} ${argsText})`;
+  } else if (kind === EK.Match) {
+    body = `(match ${optExpr(expr.matchDisc)} arms=${expr.matchArms.length})`;
   }
   return `(expr ${sp(expr.span)} ${body})`;
 }

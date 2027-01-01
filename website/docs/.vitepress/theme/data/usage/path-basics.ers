@@ -1,0 +1,9 @@
+import { basename, dirname, extname, isAbsolute, join, normalize, separator } from "std:path";
+
+const full = join("/srv/app", "data", "..", "logs", "today.log");
+console.log(full);                    // /srv/app/logs/today.log
+console.log(normalize("a/./b/../c")); // a/c
+console.log(basename(full));          // today.log
+console.log(dirname(full));           // /srv/app/logs
+console.log(extname(full));           // .log
+console.log(isAbsolute(full), separator); // true /

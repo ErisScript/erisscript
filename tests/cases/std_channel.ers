@@ -1,0 +1,48 @@
+// std:channel regression suite: the channel() factory, FIFO
+// ordering across a producer task, close + drain semantics
+// (queued values are still delivered, then null), and send on a
+// closed channel throwing. Also covers std:sync's makeChannel.
+import { channel } from "std:channel";
+import { makeChannel } from "std:sync";
+
+async function producer(ch: Channel<int>): void {
+  ch.send(10);
+  ch.send(20);
+  ch.send(30);
+  ch.close();
+}
+
+const ch = channel<int>();
+const done = producer(ch);
+console.log(await ch.receive());
+console.log(await ch.receive());
+console.log(await ch.receive());
+console.log(await ch.receive());
+await done;
+
+// values queued before close are still delivered
+const ch2 = channel<string>();
+ch2.send("queued");
+ch2.close();
+console.log(await ch2.receive());
+console.log(await ch2.receive());
+
+// makeChannel from std:sync behaves the same
+const ch3 = makeChannel<int>();
+ch3.send(7);
+ch3.close();
+console.log(await ch3.receive());
+console.log(await ch3.receive());
+
+// send on a closed channel throws (documented contract, #73);
+// the value is not queued
+const ch4 = channel<int>();
+ch4.close();
+let threw4 = false;
+try {
+  ch4.send(42);
+} catch (e) {
+  threw4 = true;
+}
+console.log(threw4);
+console.log(await ch4.receive());

@@ -1,0 +1,7 @@
+console.log(Math.floor(3.7), Math.ceil(3.2), Math.round(2.5));
+console.log(Math.max(1, 9, 4), Math.sqrt(16), Math.pow(2, 10));
+console.log(Math.PI > 3.14);
+
+const n = parseInt("42px") ?? -1;
+const f = parseFloat("3.5e2x") ?? 0.0;
+console.log(n, f);

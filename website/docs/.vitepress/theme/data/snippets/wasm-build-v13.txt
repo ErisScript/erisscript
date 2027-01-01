@@ -1,0 +1,6 @@
+# Compile pure ErisScript to WebAssembly
+$ eris build core.ers --target wasm32 --release -o core.wasm
+
+# Use the built module from browser, Zed, or VS Code
+$ ls -lh core.wasm
+-rwxr-xr-x 1 user user 2.1K core.wasm

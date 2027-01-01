@@ -21,7 +21,7 @@ import {
 import {
   isStringy, isHeapType, isHeapOwning, isSignedInt, isUnsignedInt,
   isInt, isFloat, isNumeric, intWidth, promoteNumeric, alignUp,
-  resolveTypeExprAs, substTypeMap, fixValueTypes, innerOf, keyOf,
+  resolveTypeExprAs, substTypeMap, fixValueTypes, fixEnumTypes, innerOf, keyOf,
 } from "./mir_types.ers";
 import {
   MirProgram, MirGlobal, MirFnDecl, MirParam, MirClass, MirMember,
@@ -30,7 +30,7 @@ import {
   MirProp, PRK, BP, PRoot, PStep, MirPlaceRoot, MirPlaceStep,
 } from "./mir.ers";
 import {
-  Llvm, LINK_EXTERNAL, LINK_INTERNAL, LINK_PRIVATE, TLS_INITIAL_EXEC,
+  Llvm, LINK_EXTERNAL, LINK_INTERNAL, LINK_PRIVATE, TLS_INITIAL_EXEC, TLS_GENERAL_DYNAMIC,
   ICMP_EQ, ICMP_NE, ICMP_UGT, ICMP_UGE, ICMP_ULT, ICMP_ULE,
   ICMP_SGT, ICMP_SGE, ICMP_SLT, ICMP_SLE,
   FCMP_OEQ, FCMP_OGT, FCMP_OGE, FCMP_OLT, FCMP_OLE, FCMP_ONE, FCMP_UNE,
@@ -315,6 +315,7 @@ class FnInfo {
   retTy: Ty;
   isNative: bool;
   hasRest: bool = false;
+  witExportName: string? = null;
   constructor(
     llvmFn: ptr<void>,
     fnTy: ptr<void>,
@@ -402,6 +403,7 @@ class Codegen {
   sourceName: string;
   checked: bool;
   isWasmTarget: bool;
+  isAndroidTarget: bool;
   wasmImports: Map<string, string> = new Map<string, string>();
   wasmExports: Map<string, string> = new Map<string, string>();
   encoder: TextEncoder = new TextEncoder();
@@ -415,6 +417,7 @@ class Codegen {
   classDecls: Map<string, MirClass> = new Map<string, MirClass>();
   classLayouts: Map<string, ClassLayout> = new Map<string, ClassLayout>();
   aliases: Map<string, TypeAlias> = new Map<string, TypeAlias>();
+  hasEnums: bool = false;
   frameSupport: FrameSupport? = null;
   strCounter: int = 0;
   bbCounter: int = 0;
@@ -427,6 +430,8 @@ class Codegen {
   currentFnName: string = "main";
   retTy: Ty = tySimple(TY.Void);
   isMainPreamble: bool = false;
+  wasmInitFn: ptr<void> = null;
+  wasmInitFlag: ptr<void> = null;
   wLocals: VarSlot[] = [];
   wBlocks: ptr<void>[] = [];
   wExcSlots: Map<int, ptr<void>> = new Map<int, ptr<void>>();
@@ -441,6 +446,9 @@ class Codegen {
   wPollStates: int[] = [];
   wPollLandings: (int?)[] = [];
   wPollRetTy: Ty = tySimple(TY.Void);
+  // True while emitting a poll body that installed the C-level
+  // exception guard (issue #86): exits must pop it exactly once.
+  wPollGuard: bool = false;
   resumeTrampoline: ptr<void>? = null;
   genFnInfos: Map<string, FnInfo> = new Map<string, FnInfo>();
   hasAsync: bool = false;
@@ -457,6 +465,7 @@ class Codegen {
     this.sourceName = sourceName;
     this.checked = opts.checked;
     this.isWasmTarget = opts.targetTriple.startsWith("wasm");
+    this.isAndroidTarget = opts.targetTriple.includes("android");
     this.wasmImports = opts.wasmImports;
     this.wasmExports = opts.wasmExports;
     for (const b of mir.bodies) {
@@ -666,6 +675,7 @@ class Codegen {
       case TY.Object:
       case TY.Named:
       case TY.Union:
+      case TY.Enum:
       case TY.Function:
       case TY.Error:
         return [this.ll.ptrTy()];
@@ -715,6 +725,7 @@ class Codegen {
       case TY.Object:
       case TY.Named:
       case TY.Union:
+      case TY.Enum:
       case TY.Function:
       case TY.Error:
         return tvHeap(ty, this.ll.constNull(this.ll.ptrTy()));
@@ -983,6 +994,27 @@ class Codegen {
     this.ll.positionAtEnd(okBB);
   }
 
+  // Emits the "send on closed channel" throw for a std:channel send
+  // call site. This lives in a named method rather than inline in the
+  // panicUnless closure above: the v1.2.1 bootstrap compiler corrupts
+  // its own heap compiling the inline form (issue #104), while the
+  // one-line closure shape used by every other panicUnless call site
+  // compiles fine. The emitted code is identical.
+  throwSendOnClosed(span: Span): void {
+    const pt = this.ll.ptrTy();
+    const i64t = this.ll.i64Ty();
+    const [mp, ml] = this.stringLiteralBytes("send on closed channel");
+    const loc = `at ${this.currentFnName} (${this.sourceName}:${span.line})`;
+    const [sp, sl] = this.stringLiteralBytes(loc);
+    const errObj = this.callRuntime("eris_error_new_at", pt, [pt, i64t, pt, i64t], [mp, ml, sp, sl]);
+    if (this.wPollFrame !== null && !this.inSplice) {
+      this.emitAsyncThrow(errObj);
+    } else {
+      this.callRuntime("eris_throw", null, [pt], [errObj]);
+      this.ll.buildUnreachable();
+    }
+  }
+
   // ---- Frame stack runtime support (required by liberis_runtime.a) ----
   ensureFrameSupport(): FrameSupport {
     const existing = this.frameSupport;
@@ -993,21 +1025,26 @@ class Codegen {
     const i64t = this.ll.i64Ty();
     const i32t = this.ll.i32Ty();
     const recTy = this.ll.structTy([pt, i64t, pt, i64t, i32t], false);
+    // Android loads the app as a dlopen'd shared library, where bionic
+    // rejects initial-exec TLS (the module is not in the static TLS
+    // block). Use general-dynamic TLS there; executables keep
+    // initial-exec.
+    const frameTlsMode = this.isAndroidTarget ? TLS_GENERAL_DYNAMIC : TLS_INITIAL_EXEC;
 
     const buf = this.ll.addGlobal(pt, "eris.frame.buf");
     this.ll.setInitializer(buf, this.ll.constNull(pt));
     this.ll.setLinkage(buf, LINK_INTERNAL);
-    this.ll.setThreadLocalMode(buf, TLS_INITIAL_EXEC);
+    this.ll.setThreadLocalMode(buf, frameTlsMode);
 
     const sp = this.ll.addGlobal(i64t, "eris.frame.sp");
     this.ll.setInitializer(sp, this.ll.constInt(i64t, 0, false));
     this.ll.setLinkage(sp, LINK_INTERNAL);
-    this.ll.setThreadLocalMode(sp, TLS_INITIAL_EXEC);
+    this.ll.setThreadLocalMode(sp, frameTlsMode);
 
     const cap = this.ll.addGlobal(i64t, "eris.frame.cap");
     this.ll.setInitializer(cap, this.ll.constInt(i64t, 0, false));
     this.ll.setLinkage(cap, LINK_INTERNAL);
-    this.ll.setThreadLocalMode(cap, TLS_INITIAL_EXEC);
+    this.ll.setThreadLocalMode(cap, frameTlsMode);
 
     const reallocTy = this.ll.fnTy(pt, [pt, i64t], false);
     let reallocFn = this.ll.getNamedFunction("realloc");
@@ -2024,6 +2061,9 @@ class Codegen {
         return tyValueStruct(raw.name, flds);
       }
     }
+    if (this.hasEnums) {
+      return fixEnumTypes(raw, this.mir.enumTypes, this.mir.valueTypes, new Set<string>());
+    }
     return raw;
   }
 
@@ -2674,6 +2714,7 @@ class Codegen {
       this.ll.addTargetDependentFnAttr(fn, "wasm-export-name", witExportName);
     }
     const info = new FnInfo(fn, fty, traceName, paramTys, paramNames, paramDefaults, retTy, decl.isNative);
+    info.witExportName = witExportName;
     if (decl.params.length > 0 && decl.params[decl.params.length - 1].rest) {
       info.hasRest = true;
     }
@@ -2689,6 +2730,7 @@ class Codegen {
     for (const a of this.mir.aliases) {
       this.aliases.set(a.name.name, a);
     }
+    this.mir.enumTypes.forEach(() => { this.hasEnums = true; });
     this.ensureFrameSupport();
 
     for (let i = 0; i < this.mir.fnDecls.length; i++) {
@@ -2757,6 +2799,39 @@ class Codegen {
     const mainTy = this.ll.fnTy(i32t, [i32t, pt], false);
     const mainFn = this.ll.addFunction("main", mainTy);
     const mainInfo = new FnInfo(mainFn, mainTy, "main", [], [], [], tySimple(TY.Int32), false);
+
+    if (this.isWasmTarget) {
+      // Issue #97: a wasm component host (e.g. wasmtime serve for
+      // wasi:http) never calls `main` — it only invokes the exported
+      // handlers. The MIR main body holds every top-level statement
+      // (global/static initializers), so without an entry point that
+      // runs it, all module globals stay zero and the first handler
+      // call reads uninitialized state. Emit an init-once guard:
+      // the first exported function call runs the main body exactly
+      // once. Hosts that do call `main` directly (browser JS) set
+      // the same flag in the main entry (see emitMirBodyForce).
+      const flag = this.ll.addGlobal(i32t, "__eris_init_done");
+      this.ll.setLinkage(flag, LINK_INTERNAL);
+      this.ll.setInitializer(flag, this.ll.constInt(i32t, 0, false));
+      this.wasmInitFlag = flag;
+      const initTy = this.ll.fnTy(this.ll.voidTy(), [], false);
+      const initFn = this.ll.addFunction("__eris_ensure_init", initTy);
+      this.ll.setLinkage(initFn, LINK_INTERNAL);
+      this.wasmInitFn = initFn;
+      const entryBB = this.ll.appendBB(initFn, "entry");
+      const runBB = this.ll.appendBB(initFn, "run");
+      const doneBB = this.ll.appendBB(initFn, "done");
+      this.ll.positionAtEnd(entryBB);
+      const flagVal = this.ll.buildLoad(i32t, flag, "init.flag");
+      const already = this.ll.buildICmp(ICMP_NE, flagVal, this.ll.constInt(i32t, 0, false), "init.done");
+      this.ll.buildCondBr(already, doneBB, runBB);
+      this.ll.positionAtEnd(runBB);
+      this.ll.buildStore(this.ll.constInt(i32t, 1, false), flag);
+      this.ll.buildCall(mainTy, mainFn, [this.ll.constInt(i32t, 0, false), this.ll.constNull(pt)], "");
+      this.ll.buildBr(doneBB);
+      this.ll.positionAtEnd(doneBB);
+      this.ll.buildRetVoid();
+    }
 
     this.isMainPreamble = true;
     this.emitMirBody(this.mir.main, mainInfo);
@@ -3585,6 +3660,7 @@ class Codegen {
     const savedSubst = this.wTypeSubst;
     const savedHasSubst = this.wHasTypeSubst;
     const savedPollFrame = this.wPollFrame;
+    const savedPollGuard = this.wPollGuard;
     const savedPollStates = this.wPollStates;
     const savedPollLandings = this.wPollLandings;
     const savedPollRetTy = this.wPollRetTy;
@@ -3635,6 +3711,32 @@ class Codegen {
       this.wLastExcSlot = null;
       this.wCurBlockIdx = -1;
 
+      // Issue #86: every poll invocation runs under a C-level
+      // exception guard so that runtime throws (eris_throw /
+      // eris_throw_error, e.g. bounds checks) longjmp into a
+      // dispatch that routes them to the throwing block's landing
+      // pad, like emitAsyncThrow does for language-level throws.
+      // Bodies without any try region need the guard too: an
+      // uncaught runtime throw must reject the promise (the
+      // dispatch's default case) instead of escaping to the
+      // process-level handler — including a throw from the first
+      // poll of a body that never awaits, and one from a resumed
+      // poll after an await. Only empty bodies skip the guard:
+      // they cannot throw, and their resolve-and-return path has
+      // no pop site. Every exit of a guarded poll pops the
+      // guard exactly once (a throw is already popped by eris_throw
+      // itself before it longjmps into the dispatch).
+      let pollNeedsGuard = body.blocks.length > 0;
+      const savedVolatile = this.ll.volatileMem;
+      if (pollNeedsGuard) {
+        this.ll.volatileMem = true;
+        this.wPollGuard = true;
+      }
+      let guardSlot: ptr<void> = null;
+      let guardBuf: ptr<void> = null;
+      let curBlkSlot: ptr<void> = null;
+      let catchBB: ptr<void> = null;
+
       const pEntry = this.ll.appendBB(pollFn, "entry");
       this.ll.positionAtEnd(pEntry);
       const framePtr = this.ll.getParam(pollFn, 0);
@@ -3657,6 +3759,41 @@ class Codegen {
       }
       for (let i = 0; i < body.blocks.length; i++) {
         this.wBlocks.push(this.ll.appendBB(pollFn, `bb${i}`));
+      }
+      if (pollNeedsGuard) {
+        // Pre-create the exception slot of every landing so the
+        // CatchValue op in a landing block finds it even when no
+        // language-level throw targeted that landing first; the
+        // C-throw dispatch below stores into the same slots.
+        for (let li = 0; li < body.blockLanding.length; li++) {
+          const lndOpt = body.blockLanding[li];
+          if (lndOpt !== null) {
+            const lnd: int = lndOpt;
+            if (lnd >= 0 && lnd < body.blocks.length && this.wExcSlots.get(lnd) === null) {
+              const s = this.entryAlloca(pt, `exc.g${this.tmpCounter++}`);
+              this.ll.buildStore(this.ll.constNull(pt), s);
+              this.wExcSlots.set(lnd, s);
+            }
+          }
+        }
+        catchBB = this.ll.appendBB(pollFn, "catch.c");
+        const dispBB = this.ll.appendBB(pollFn, "poll.disp");
+        guardSlot = this.entryAlloca(pt, "exc.gslot");
+        this.ll.buildStore(this.ll.constNull(pt), guardSlot);
+        curBlkSlot = this.entryAlloca(i32t, "exc.cur");
+        this.ll.buildStore(this.ll.constInt(i32t, 0, false), curBlkSlot);
+        const rawBuf = this.entryAlloca(this.ll.arrayTy(this.ll.i8Ty(), 272), "exc.gbuf");
+        const bufAddr = this.ll.buildPtrToInt(rawBuf, i64t, "gbuf.addr");
+        const bufBump = this.ll.buildAdd(bufAddr, this.ll.constInt(i64t, 15, false), "gbuf.bump");
+        const bufAlign = this.ll.buildAnd(bufBump, this.ll.constInt(i64t, -16, true), "gbuf.align");
+        guardBuf = this.ll.buildIntToPtr(bufAlign, pt, "gbuf.ptr");
+        this.callRuntime("eris_exc_push", null, [pt, pt], [guardBuf, guardSlot]);
+        const sj = platform() === "win32"
+          ? this.callRuntime("_setjmp", i32t, [pt, pt], [guardBuf, this.ll.constNull(pt)])
+          : this.callRuntime("setjmp", i32t, [pt], [guardBuf]);
+        const isNormal = this.ll.buildICmp(ICMP_EQ, sj, this.ll.constInt(i32t, 0, false), "guard.ok");
+        this.ll.buildCondBr(isNormal, dispBB, catchBB);
+        this.ll.positionAtEnd(dispBB);
       }
       if (body.blocks.length > 0) {
         const states = this.wPollStates;
@@ -3684,6 +3821,11 @@ class Codegen {
         this.wCurBlockIdx = i;
         const blk = body.blocks[i];
         this.ll.positionAtEnd(this.wBlocks[i]);
+        if (pollNeedsGuard) {
+          // Record the executing block so the C-throw dispatch can
+          // route a runtime throw to this block's landing pad.
+          this.ll.buildStore(this.ll.constInt(i32t, i, false), curBlkSlot);
+        }
         for (const st of blk.stmts) {
           this.emitStmt(st);
         }
@@ -3693,6 +3835,50 @@ class Codegen {
         }
       }
 
+      if (pollNeedsGuard && catchBB !== null) {
+        // C-throw dispatch: eris_throw popped the guard and wrote
+        // the error object into guardSlot before longjmping here.
+        // Route it to the landing of the block that was executing,
+        // mirroring emitAsyncThrow; without a landing, reject the
+        // promise (the guard is already popped on this path).
+        this.ll.positionAtEnd(catchBB);
+        const err = this.ll.buildLoad(pt, guardSlot, "exc.err");
+        const curBlk = this.ll.buildLoad(i32t, curBlkSlot, "exc.blk");
+        const rejBB = this.ll.appendBB(pollFn, "catch.rej");
+        let nCases = 0;
+        for (let ci = 0; ci < body.blockLanding.length; ci++) {
+          const loOpt = body.blockLanding[ci];
+          if (loOpt !== null) {
+            const lo: int = loOpt;
+            if (lo >= 0 && lo < body.blocks.length) { nCases += 1; }
+          }
+        }
+        const sw = this.ll.buildSwitch(curBlk, rejBB, nCases);
+        for (let ci2 = 0; ci2 < body.blockLanding.length; ci2++) {
+          const lndOpt2 = body.blockLanding[ci2];
+          if (lndOpt2 === null) { continue; }
+          const land: int = lndOpt2;
+          if (land < 0 || land >= body.blocks.length) { continue; }
+          const caseBB = this.ll.appendBB(pollFn, `catch.l${ci2}`);
+          this.ll.addSwitchCase(sw, this.ll.constInt(i32t, ci2, false), caseBB);
+          this.ll.positionAtEnd(caseBB);
+          const slot = this.wExcSlots.get(land);
+          if (slot !== null) {
+            this.ll.buildStore(err, slot);
+          }
+          // Re-install the guard: the rest of this poll invocation
+          // (the catch block included) still needs C-throw coverage,
+          // and the exit paths pop it exactly once.
+          this.callRuntime("eris_exc_push", null, [pt, pt], [guardBuf, guardSlot]);
+          this.ll.buildBr(this.wBlocks[land]);
+        }
+        this.ll.positionAtEnd(rejBB);
+        const prom = this.loadPtrAt(framePtr, FRAME_PROMISE_OFF);
+        this.callRuntime("eris_promise_reject", null, [pt, pt], [prom, err]);
+        this.callRuntime("eris_task_finish", null, [pt], [framePtr]);
+        this.ll.buildRetVoid();
+      }
+
       // Emit wrapper function
       this.wPollFrame = null;
       this.currentFn = info.llvmFn;
@@ -3700,6 +3886,13 @@ class Codegen {
       this.retTy = info.retTy;
       const wEntry = this.ll.appendBB(info.llvmFn, "entry");
       this.ll.positionAtEnd(wEntry);
+      if (this.isWasmTarget && this.wasmInitFn !== null) {
+        if (isMainEntry) {
+          this.ll.buildStore(this.ll.constInt(i32t, 1, false), this.wasmInitFlag);
+        } else if (info.witExportName !== null) {
+          this.ll.buildCall(this.ll.fnTy(this.ll.voidTy(), [], false), this.wasmInitFn, [], "");
+        }
+      }
       const isActualMain = isMainEntry && info.name === "main" && info.retTy.kind === TY.Int32;
       if (isActualMain) {
         const argc = this.ll.getParam(info.llvmFn, 0);
@@ -3825,9 +4018,11 @@ class Codegen {
       this.wTypeSubst = savedSubst;
       this.wHasTypeSubst = savedHasSubst;
       this.wPollFrame = savedPollFrame;
+      this.wPollGuard = savedPollGuard;
       this.wPollStates = savedPollStates;
       this.wPollLandings = savedPollLandings;
       this.wPollRetTy = savedPollRetTy;
+      this.ll.volatileMem = savedVolatile;
       if (savedBB !== null) {
         this.ll.positionAtEnd(savedBB);
       }
@@ -3881,6 +4076,14 @@ class Codegen {
           }
           this.globals.set(g.name, slot);
         }
+      }
+    }
+
+    if (this.isWasmTarget && this.wasmInitFn !== null) {
+      if (isMainEntry) {
+        this.ll.buildStore(this.ll.constInt(this.ll.i32Ty(), 1, false), this.wasmInitFlag);
+      } else if (info.witExportName !== null) {
+        this.ll.buildCall(this.ll.fnTy(this.ll.voidTy(), [], false), this.wasmInitFn, [], "");
       }
     }
 
@@ -3966,6 +4169,10 @@ class Codegen {
       }
     }
 
+    const frName = this.stringLiteralBytes(info.name);
+    const frFile = this.stringLiteralBytes(this.sourceName);
+    this.callRuntime("eris_frame_push", null, [this.ll.ptrTy(), this.ll.i64Ty(), this.ll.ptrTy(), this.ll.i64Ty()], [frName[0], frName[1], frFile[0], frFile[1]]);
+
     for (let i = 0; i < body.blocks.length; i++) {
       this.wBlocks.push(this.ll.appendBB(info.llvmFn, `bb${i}`));
     }
@@ -4035,6 +4242,9 @@ class Codegen {
       const prom = this.loadPtrAt(pf, FRAME_PROMISE_OFF);
       this.callRuntime("eris_promise_reject", null, [pt, pt], [prom, errObj]);
       this.callRuntime("eris_task_finish", null, [pt], [pf]);
+      if (this.wPollGuard) {
+        this.callRuntime("eris_exc_pop", null, [], []);
+      }
       this.ll.buildRetVoid();
       return;
     }
@@ -4042,7 +4252,16 @@ class Codegen {
     this.ll.buildUnreachable();
   }
 
+  emitFrameSetLine(line: int): void {
+    this.callRuntime("eris_frame_set_line", null, [this.ll.i32Ty()], [this.ll.constInt(this.ll.i32Ty(), line, false)]);
+  }
+
+  emitFramePop(): void {
+    this.callRuntime("eris_frame_pop", null, [], []);
+  }
+
   emitEmptyReturn(): void {
+    this.emitFramePop();
     if (this.retTy.kind === TY.Void) {
       this.ll.buildRetVoid();
     } else {
@@ -4173,7 +4392,14 @@ class Codegen {
         break;
       }
       case MSK.HandlerPop:
-        this.callRuntime("eris_exc_pop", null, [], []);
+        // In a poll body there is no per-try C handler to pop (the
+        // Setjmp terminator was lowered away); popping here would
+        // remove the poll guard (issue #86) or an outer frame's
+        // handler. The per-block landing table tracks try scopes
+        // for async code instead.
+        if (this.wPollFrame === null) {
+          this.callRuntime("eris_exc_pop", null, [], []);
+        }
         break;
       case MSK.Unguard:
         this.callRuntime("eris_op_unlock", null, [], []);
@@ -4212,6 +4438,9 @@ class Codegen {
             this.callRuntime("eris_promise_resolve", null, [pt, i64t, i64t, i64t], [prom, z, z, z]);
           }
           this.callRuntime("eris_task_finish", null, [pt], [pf]);
+          if (this.wPollGuard) {
+            this.callRuntime("eris_exc_pop", null, [], []);
+          }
           this.ll.buildRetVoid();
           break;
         }
@@ -4225,6 +4454,7 @@ class Codegen {
           this.ll.buildBr(this.spliceCont);
           break;
         }
+        this.emitFramePop();
         if (this.currentFnName === "main" && this.retTy.kind === TY.Int32 && k.value < 0) {
           this.ll.buildRet(this.ll.constInt(this.ll.i32Ty(), 0, false));
           break;
@@ -4273,7 +4503,7 @@ class Codegen {
         const bufAlign = this.ll.buildAnd(bufBump, this.ll.constInt(i64t, -16, true), "jmpbuf.align");
         const buf = this.ll.buildIntToPtr(bufAlign, pt, "jmpbuf.ptr");
         this.callRuntime("eris_exc_push", null, [pt, pt], [buf, excSlot]);
-        const sj = platform() === "win32"
+        const sj = (!this.isWasmTarget && platform() === "win32")
           ? this.callRuntime("_setjmp", i32t, [pt, pt], [buf, this.ll.constNull(pt)])
           : this.callRuntime("setjmp", i32t, [pt], [buf]);
         const isNormal = this.ll.buildICmp(ICMP_EQ, sj, this.ll.constInt(i32t, 0, false), "try.ok");
@@ -4325,6 +4555,9 @@ class Codegen {
         this.callRuntime("eris_task_frame_retain", null, [pt], [pf]);
         const tramp = this.ensureResumeTrampoline();
         this.callRuntime("eris_promise_on_settle", null, [pt, pt, pt], [pv.v0, tramp, pf]);
+        if (this.wPollGuard) {
+          this.callRuntime("eris_exc_pop", null, [], []);
+        }
         this.ll.buildRetVoid();
         break;
       }
@@ -5609,6 +5842,18 @@ class Codegen {
     }
     if (obj.ty.kind === TY.Named && obj.ty.name === "Channel") {
       if (name === "send") {
+        // std:channel contract: sending on a closed channel throws.
+        // The check is emitted here, at the call site, so the throw
+        // travels the language-level throw path (eris_throw in sync
+        // bodies, emitAsyncThrow in async poll bodies): a C-level
+        // throw from inside eris_channel_send cannot reach the MIR
+        // landing pads of an async try/catch (Setjmp terminators are
+        // lowered away in async bodies), so it would escape try/catch
+        // there. The runtime call keeps its own closed check as a
+        // backstop for the check/act race.
+        const closedRes = this.callRuntime("eris_channel_is_closed", i8t, [pt], [obj.v0]);
+        const chOpen = this.ll.buildICmp(ICMP_EQ, closedRes, this.ll.constInt(i8t, 0, false), "ch.open");
+        this.panicUnless(chOpen, () => { this.throwSendOnClosed(span); });
         const v = this.loadRawSlot(this.wLocals[args[0].local]);
         const elemTy = obj.ty.args.length > 0 ? obj.ty.args[0] : v.ty;
         const payloadTy = elemTy.kind === TY.Nullable ? elemTy : tyInner(TY.Nullable, elemTy);
@@ -6146,6 +6391,7 @@ class Codegen {
         this.callRuntime("eris_print_newline", null, [], []);
         return tvVoid(tySimple(TY.Void));
       case OP.CallPlain: {
+        this.emitFrameSetLine(span.line);
         if (!this.checked && this.wSelfRecBody >= 0 && op.num === this.wSelfRecDecl && this.wSelfRecDepth === 0 && op.args.length === 1) {
           const argV = this.loadRawSlot(this.wLocals[op.args[0].local]);
           return this.emitInlinePureSelfCall(this.wSelfRecBody, argV, dstTy, span);
@@ -6154,6 +6400,7 @@ class Codegen {
         return this.emitCallWithArgs(info, op.args, span);
       }
       case OP.CallC: {
+        this.emitFrameSetLine(span.line);
         const info = this.declareFn(op.num);
         const pt = this.ll.ptrTy();
         const i64t = this.ll.i64Ty();
@@ -6201,6 +6448,7 @@ class Codegen {
         return tvPair(info.retTy, l0, l1);
       }
       case OP.CallGeneric: {
+        this.emitFrameSetLine(span.line);
         let fnIdx = -1;
         for (let fi = 0; fi < this.mir.fnDecls.length; fi++) {
           if (this.mir.fnDecls[fi].span.start === op.num) {
@@ -6262,6 +6510,7 @@ class Codegen {
         return this.emitCallWithArgs(infoOpt, op.args, span);
       }
       case OP.CallNative: {
+        this.emitFrameSetLine(span.line);
         const sym = op.s1;
         const paramTys: ptr<void>[] = [];
         const callArgs: ptr<void>[] = [];
@@ -6595,9 +6844,9 @@ class Codegen {
             msgPtr = mp;
             msgLen = ml;
           }
-          const loc = `at ${this.currentFnName} (${this.sourceName}:${span.line})`;
-          const [stkPtr, stkLen] = this.stringLiteralBytes(loc);
-          const errObj = this.callRuntime("eris_error_new_at", pt, [pt, i64t, pt, i64t], [msgPtr, msgLen, stkPtr, stkLen]);
+          const [fnPtr, fnLen] = this.stringLiteralBytes(this.currentFnName);
+          const [sfPtr, sfLen] = this.stringLiteralBytes(this.sourceName);
+          const errObj = this.callRuntime("eris_error_new_stack", pt, [pt, i64t, pt, i64t, pt, i64t, this.ll.i32Ty()], [msgPtr, msgLen, fnPtr, fnLen, sfPtr, sfLen, this.ll.constInt(this.ll.i32Ty(), span.line, false)]);
           if (hasMsg) { this.releaseConsumedArg(rawMsg, convMsg); }
           return tvHeap(tySimple(TY.Error), errObj);
         }
@@ -6722,6 +6971,7 @@ class Codegen {
         return v;
       }
       case OP.CallStatic: {
+        this.emitFrameSetLine(span.line);
         this.ensureClassLayout(op.s1, span);
         const info = this.methodFns.get(`${op.s1}::${op.s2}`);
         if (info === null) {
@@ -6875,6 +7125,148 @@ class Codegen {
         this.retainVal(res);
         return res;
       }
+      case OP.ArrayRest: {
+        const src = this.loadRawSlot(this.wLocals[op.a]);
+        let et: Ty = tySimple(TY.Int64);
+        if (dstTy.kind === TY.Array) {
+          et = innerOf(dstTy);
+        } else {
+          const opTy = op.ty;
+          if (opTy !== null) {
+            et = opTy;
+          }
+        }
+        const arr = this.newArray(et);
+        const i64t = this.ll.i64Ty();
+        const len = this.loadU64At(src.v0, ARR_LEN_OFF);
+        const idxSlot = this.entryAlloca(i64t, "rest.i");
+        this.ll.buildStore(this.ll.constInt(i64t, op.num, false), idxSlot);
+        const condBB = this.ll.appendBB(this.currentFn, `rst.c${this.bbCounter++}`);
+        const bodyBB = this.ll.appendBB(this.currentFn, `rst.b${this.bbCounter++}`);
+        const endBB = this.ll.appendBB(this.currentFn, `rst.e${this.bbCounter++}`);
+        this.ll.buildBr(condBB);
+        this.ll.positionAtEnd(condBB);
+        const i = this.ll.buildLoad(i64t, idxSlot, "i");
+        const has = this.ll.buildICmp(ICMP_SLT, i, len, "rst.has");
+        this.ll.buildCondBr(has, bodyBB, endBB);
+        this.ll.positionAtEnd(bodyBB);
+        const ep = this.arrayElemPtr(src.v0, i, et);
+        const piece = this.loadElementAt(et, ep, false, span);
+        this.arrayPushValue(arr, et, piece, true, span);
+        const next = this.ll.buildAdd(i, this.ll.constInt(i64t, 1, false), "i1");
+        this.ll.buildStore(next, idxSlot);
+        this.ll.buildBr(condBB);
+        this.ll.positionAtEnd(endBB);
+        return tvHeap(dstTy, arr);
+      }
+      case OP.TupleRest: {
+        // The fields of the tuple `src` from index `op.num` on,
+        // gathered into a fresh tuple (anonymous struct), built
+        // exactly like OP.ArrayLiteral's tuple path.
+        const src = this.loadRawSlot(this.wLocals[op.a]);
+        let tgtTy: Ty = dstTy;
+        if (dstTy.kind !== TY.Tuple) {
+          const opTy = op.ty;
+          if (opTy !== null) {
+            tgtTy = opTy;
+          }
+        }
+        const pt = this.ll.ptrTy();
+        const i64t = this.ll.i64Ty();
+        const childOffsets: int[] = [];
+        let curOff = STRUCT_FIELDS_OFF;
+        for (let i = 0; i < tgtTy.items.length; i++) {
+          const it = tgtTy.items[i];
+          if (isHeapOwning(it) || (it.kind === TY.Nullable && isHeapOwning(innerOf(it)))) {
+            childOffsets.push(curOff);
+          }
+          curOff += this.leafTypes(it).length * 8;
+        }
+        const cid = this.nextClassId++;
+        const totalSize = alignUp(curOff, 8);
+        const descVals: ptr<void>[] = [
+          this.ll.constInt(i64t, totalSize, false),
+          this.ll.constInt(i64t, cid, false),
+          this.ll.constInt(i64t, childOffsets.length, false),
+        ];
+        for (const co of childOffsets) {
+          descVals.push(this.ll.constInt(i64t, co, false));
+        }
+        const descArr = this.ll.constArray(i64t, descVals);
+        const descTy = this.ll.arrayTy(i64t, descVals.length);
+        const descG = this.ll.addGlobal(descTy, `eris_tup_desc_${cid}`);
+        this.ll.setInitializer(descG, descArr);
+        this.ll.setGlobalConstant(descG, true);
+        this.ll.setLinkage(descG, LINK_INTERNAL);
+        const obj = this.callRuntime("eris_struct_new", pt, [pt], [descG]);
+        let storeOff = STRUCT_FIELDS_OFF;
+        for (let ti = 0; ti < tgtTy.items.length; ti++) {
+          const it = tgtTy.items[ti];
+          const srcIdx = op.num + ti;
+          let srcOff = STRUCT_FIELDS_OFF + srcIdx * 8;
+          if (src.ty.kind === TY.Tuple) {
+            srcOff = STRUCT_FIELDS_OFF;
+            for (let k = 0; k < srcIdx && k < src.ty.items.length; k++) {
+              srcOff += this.leafTypes(src.ty.items[k]).length * 8;
+            }
+          }
+          const p = this.gepBytes(src.v0, srcOff, "tupr.f");
+          const lts = this.leafTypes(it);
+          if (lts.length === 2) {
+            const v0 = this.ll.buildLoad(lts[0], p, "tupr.v0");
+            const v1 = this.ll.buildLoad(lts[1], this.gepBytes(p, 8, "tupr.p1"), "tupr.v1");
+            const fv = it.kind === TY.StringView ? tvStr(it, v0, v1) : tvPair(it, v0, v1);
+            this.retainVal(fv);
+            const leaves = valLeaves(fv);
+            for (let li = 0; li < leaves.length; li++) {
+              this.ll.buildStore(leaves[li], this.gepBytes(obj, storeOff + li * 8, "tupr.s"));
+            }
+          } else {
+            const rawV = this.ll.buildLoad(lts[0], p, "tupr.v");
+            const fv = isHeapOrNullableHeap(it) ? tvHeap(it, rawV) : tvScalar(it, rawV);
+            this.retainVal(fv);
+            this.ll.buildStore(fv.v0, this.gepBytes(obj, storeOff, "tupr.s"));
+          }
+          storeOff += lts.length * 8;
+        }
+        return tvHeap(tgtTy, obj);
+      }
+      case OP.ObjectRest: {
+        // The fields named by the target object type, copied from
+        // the source object (mir_lower has already dropped the
+        // used fields by shaping the target type).
+        const rawTy = op.ty;
+        const objTy: Ty = rawTy !== null ? rawTy : dstTy;
+        if (objTy.kind !== TY.Object) {
+          throw failCG(span, `Stage 5a object rest unsupported for ${typeToString(objTy)}`);
+        }
+        const src = this.loadRawSlot(this.wLocals[op.a]);
+        const cl = this.ensureObjectLayout(objTy, span);
+        const pt = this.ll.ptrTy();
+        const obj = this.callRuntime("eris_struct_new", pt, [pt], [cl.descGlobal]);
+        for (const field of objTy.fields) {
+          const fl = this.fieldLayoutForTy(objTy, field.name, span);
+          const srcFl = this.fieldLayoutForTy(src.ty, field.name, span);
+          const sp = this.gepBytes(src.v0, srcFl.offset, "objr.f");
+          const lts = this.leafTypes(fl.ty);
+          let fv: TVal;
+          if (lts.length === 2) {
+            const v0 = this.ll.buildLoad(lts[0], sp, "objr.v0");
+            const v1 = this.ll.buildLoad(lts[1], this.gepBytes(sp, 8, "objr.p1"), "objr.v1");
+            fv = fl.ty.kind === TY.StringView ? tvStr(fl.ty, v0, v1) : tvPair(fl.ty, v0, v1);
+          } else {
+            const rawV = this.ll.buildLoad(lts[0], sp, "objr.v");
+            fv = isHeapOrNullableHeap(fl.ty) ? tvHeap(fl.ty, rawV) : tvScalar(fl.ty, rawV);
+          }
+          this.retainVal(fv);
+          const leaves = valLeaves(fv);
+          const dp = this.gepBytes(obj, fl.offset, "objr.d");
+          for (let li = 0; li < leaves.length; li++) {
+            this.ll.buildStore(leaves[li], this.gepBytes(dp, li * 8, "objr.s"));
+          }
+        }
+        return tvHeap(objTy, obj);
+      }
       case OP.ObjectLiteral: {
         const rawTy = op.ty;
         const objTy: Ty = rawTy !== null ? rawTy : dstTy;
@@ -6954,9 +7346,9 @@ class Codegen {
         const [mp, ml] = this.strBytes(mv, span);
         const pt = this.ll.ptrTy();
         const i64t = this.ll.i64Ty();
-        const loc = `at ${this.currentFnName} (${this.sourceName}:${span.line})`;
-        const [sp, sl] = this.stringLiteralBytes(loc);
-        const errObj = this.callRuntime("eris_error_new_at", pt, [pt, i64t, pt, i64t], [mp, ml, sp, sl]);
+        const [fnPtr, fnLen] = this.stringLiteralBytes(this.currentFnName);
+        const [sfPtr, sfLen] = this.stringLiteralBytes(this.sourceName);
+        const errObj = this.callRuntime("eris_error_new_stack", pt, [pt, i64t, pt, i64t, pt, i64t, this.ll.i32Ty()], [mp, ml, fnPtr, fnLen, sfPtr, sfLen, this.ll.constInt(this.ll.i32Ty(), span.line, false)]);
         if (mv.kind === VK.Heap && (rawM.kind !== VK.Heap || mv.v0 !== rawM.v0)) { this.releaseVal(mv); }
         return tvHeap(tySimple(TY.Error), errObj);
       }
@@ -7151,10 +7543,12 @@ class Codegen {
         return res;
       }
       case OP.CallValue: {
+        this.emitFrameSetLine(span.line);
         const callee = this.loadRawSlot(this.wLocals[op.a]);
         return this.emitCallValue(callee, op.args, dstTy, span);
       }
       case OP.CallMember: {
+        this.emitFrameSetLine(span.line);
         const obj = this.loadRawSlot(this.wLocals[op.a]);
         const prop = op.prop;
         if (prop === null) {
@@ -7224,12 +7618,49 @@ class Codegen {
             const fv = isHeapOrNullableHeap(fl.ty) ? tvHeap(fl.ty, rawV) : tvScalar(fl.ty, rawV);
             this.retainVal(fv);
             val = dstTy.kind === TY.Nullable && fv.ty.kind !== TY.Nullable ? this.wrapNullable(fv, dstTy) : this.convert(fv, dstTy, span);
+          } else if (u.ty.kind === TY.Enum) {
+            const i64t = this.ll.i64Ty();
+            const pt = this.ll.ptrTy();
+            const cid = this.callRuntime("eris_struct_class_id", i64t, [pt], [u.v0]);
+            const eSlot = this.makeVarSlots(dstTy, `oem.r${this.tmpCounter++}`, null);
+            this.storeRawSlot(eSlot, this.zeroVal(dstTy));
+            const eEndBB = this.ll.appendBB(this.currentFn, `oem.e${this.bbCounter++}`);
+            for (const m of u.ty.items) {
+              if (m.kind !== TY.Object) { continue; }
+              const cl = this.ensureObjectLayout(m, span);
+              let found: ClassFieldLayout? = null;
+              for (const f of cl.fields) {
+                if (f.name === prop.name) { found = f; break; }
+              }
+              const fl = found;
+              if (fl === null) { continue; }
+              const hitBB = this.ll.appendBB(this.currentFn, `oem.h${this.bbCounter++}`);
+              const nextBB = this.ll.appendBB(this.currentFn, `oem.n${this.bbCounter++}`);
+              const eq = this.ll.buildICmp(ICMP_EQ, cid, this.ll.constInt(i64t, cl.classId, false), "oem.eq");
+              this.ll.buildCondBr(eq, hitBB, nextBB);
+              this.ll.positionAtEnd(hitBB);
+              const fp = this.gepBytes(u.v0, fl.offset, "oem.fp");
+              const lts = this.leafTypes(fl.ty);
+              const rawV = this.ll.buildLoad(lts[0], fp, "oem.v");
+              const fv = isHeapOrNullableHeap(fl.ty) ? tvHeap(fl.ty, rawV) : tvScalar(fl.ty, rawV);
+              this.retainVal(fv);
+              const conv = dstTy.kind === TY.Nullable && fv.ty.kind !== TY.Nullable ? this.wrapNullable(fv, dstTy) : this.convert(fv, dstTy, span);
+              this.storeRawSlot(eSlot, conv);
+              this.ll.buildBr(eEndBB);
+              this.ll.positionAtEnd(nextBB);
+            }
+            this.ll.buildBr(eEndBB);
+            this.ll.positionAtEnd(eEndBB);
+            val = this.loadRawSlot(eSlot);
           } else if (isStringy(u.ty) && prop.name === "length") {
             const [sptr, slen] = this.strBytes(u, span);
             const lenV = tvScalar(tySimple(TY.Int64), this.callRuntime("eris_str_len_chars", this.ll.i64Ty(), [this.ll.ptrTy(), this.ll.i64Ty()], [sptr, slen]));
             val = dstTy.kind === TY.Nullable ? this.wrapNullable(lenV, dstTy) : this.convert(lenV, dstTy, span);
           } else if (u.ty.kind === TY.Array && prop.name === "length") {
             const lenV = tvScalar(tySimple(TY.Int64), this.loadU64At(u.v0, ARR_LEN_OFF));
+            val = dstTy.kind === TY.Nullable ? this.wrapNullable(lenV, dstTy) : this.convert(lenV, dstTy, span);
+          } else if (u.ty.kind === TY.Tuple && prop.name === "length") {
+            const lenV = tvScalar(tySimple(TY.Int64), this.ll.constInt(this.ll.i64Ty(), u.ty.items.length, false));
             val = dstTy.kind === TY.Nullable ? this.wrapNullable(lenV, dstTy) : this.convert(lenV, dstTy, span);
           } else if (u.ty.kind === TY.Error && (prop.name === "message" || prop.name === "stack")) {
             const off = prop.name === "stack" ? 56 : 48;
@@ -7264,7 +7695,10 @@ class Codegen {
         if (obj.ty.kind === TY.Array && prop.name === "length") {
           return tvScalar(tySimple(TY.Int64), this.loadU64At(obj.v0, ARR_LEN_OFF));
         }
-        if (obj.ty.kind === TY.Union) {
+        if (obj.ty.kind === TY.Tuple && prop.name === "length") {
+          return tvScalar(tySimple(TY.Int64), this.ll.constInt(this.ll.i64Ty(), obj.ty.items.length, false));
+        }
+        if (obj.ty.kind === TY.Union || obj.ty.kind === TY.Enum) {
           const i64t = this.ll.i64Ty();
           const pt = this.ll.ptrTy();
           const cid = this.callRuntime("eris_struct_class_id", i64t, [pt], [obj.v0]);

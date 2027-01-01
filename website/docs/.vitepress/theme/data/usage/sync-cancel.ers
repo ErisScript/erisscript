@@ -1,0 +1,26 @@
+import { CancelSource, TaskGroup } from "std:sync";
+
+async function job(n: int): Promise<int> {
+  return n * 2;
+}
+
+const group = new TaskGroup<int>();
+console.log(group.token().isCancelled()); // false
+group.add(job(21));
+group.add(job(1));
+const results = await group.awaitAll();
+console.log(results[0], results[1]); // 42 2
+group.cancel();
+console.log(group.token().isCancelled()); // true
+group.close();
+
+const src = new CancelSource();
+const token = src.token();
+src.cancel();
+console.log(token.isCancelled()); // true
+try {
+  token.throwIfCancelled();
+} catch (e) {
+  console.log(e.message);         // task cancelled
+}
+src.close();

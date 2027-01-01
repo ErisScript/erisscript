@@ -1,0 +1,60 @@
+// std:sqlite regression suite: in-memory database end to end —
+// DDL, inserts, updates, deletes, queries with column lookup,
+// missing-column nulls, and SQL error reporting. Needs the
+// sqlite3 native library at link time (see std_sqlite.link):
+// Linux CI installs libsqlite3-dev; on Windows put sqlite3.lib
+// on the library search path (LIB or the working directory).
+import { Database } from "std:sqlite";
+
+const db = Database.open(":memory:");
+db.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL)");
+db.exec("INSERT INTO items (id, name) VALUES (1, 'alpha')");
+db.exec("INSERT INTO items (id, name) VALUES (2, 'beta')");
+db.exec("INSERT INTO items (id, name) VALUES (3, 'gamma')");
+
+const rows = db.query("SELECT id, name FROM items ORDER BY id");
+console.log(rows.length);
+console.log(rows[0].get("name") ?? "");
+console.log(rows[1].get("id") ?? "");
+console.log(rows[2].get("name") ?? "");
+console.log(rows[0].get("missing") === null);
+console.log(rows[0].columns.length);
+console.log(rows[0].columns[1]);
+
+db.exec("UPDATE items SET name = 'beta2' WHERE id = 2");
+const updated = db.query("SELECT name FROM items WHERE id = 2");
+console.log(updated[0].get("name") ?? "");
+
+db.exec("DELETE FROM items WHERE id = 3");
+console.log(db.query("SELECT id FROM items").length);
+
+const counted = db.query("SELECT COUNT(*) AS n FROM items");
+console.log(counted[0].get("n") ?? "");
+
+// SQL errors throw with the sqlite message
+let caught = false;
+try {
+  db.exec("SELECT * FROM nonexistent_table");
+} catch (e) {
+  caught = e.message.includes("nonexistent_table");
+}
+console.log(caught);
+
+let queryCaught = false;
+try {
+  db.query("THIS IS NOT SQL");
+} catch (e) {
+  queryCaught = true;
+}
+console.log(queryCaught);
+
+db.close();
+
+// using a closed database throws
+let closedThrew = false;
+try {
+  db.query("SELECT 1");
+} catch (e) {
+  closedThrew = true;
+}
+console.log(closedThrew);
