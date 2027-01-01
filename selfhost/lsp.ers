@@ -4,7 +4,7 @@ import { readLineSync, writeStdout } from "std:io";
 import { dirname, join } from "std:path";
 import { pid } from "std:process";
 import { TextEncoder, TextDecoder } from "std:encoding";
-import { rtIoReadExact } from "./runtime/std_glue.ers";
+import { rtIoReadExact, rtIoSetBinaryMode } from "./runtime/std_glue.ers";
 import { Program, SK, parse } from "./parser.ers";
 import { linkModules } from "./module_link.ers";
 import { checkWithOutput } from "./checker.ers";
@@ -817,6 +817,7 @@ function handleFormatting(text: string): string {
 // ---- Main LSP loop ----
 
 export function cmdLsp(): int {
+  rtIoSetBinaryMode();
   const docs = new Map<string, string>();
   let shutdownRequested = false;
 

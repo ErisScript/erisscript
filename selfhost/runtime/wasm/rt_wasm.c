@@ -1964,4 +1964,6 @@ int64_t eris_os_io_write_c(int32_t fd, const uint8_t *buf, int64_t len) {
     return len;
 }
 
+void eris_os_io_binary_mode_c(void) {}
+
 
