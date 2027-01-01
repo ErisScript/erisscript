@@ -28,6 +28,7 @@ import { cmdLsp } from "./lsp.ers";
 import { parseWitPath, selectWorld } from "./wit_parser.ers";
 import { buildWitSymbolMaps, generateWitBindings } from "./wit_bindgen.ers";
 import { appendCoreCustomSection, decodeHexBytes, encodeComponentWithWit, encodeStandaloneComponent, encodeZedApiVersion } from "./wasm_component.ers";
+import { rtProcessSelfExe } from "./runtime/std_glue.ers";
 
 function usage(): void {
   writeStderr("usage:\n");
@@ -60,6 +61,18 @@ function hashStrPair(s: string): string {
     if (h2 < 0) { h2 += 4294967296; }
   }
   return `${s.length}-${h1}-${h2}`;
+}
+
+function hashBytesPair(data: uint8[]): string {
+  let h1 = 2166136261;
+  let h2 = 5381;
+  for (const b of data) {
+    h1 = ((h1 ^ b) * 16777619) % 4294967296;
+    if (h1 < 0) { h1 += 4294967296; }
+    h2 = ((h2 * 33) + b) % 4294967296;
+    if (h2 < 0) { h2 += 4294967296; }
+  }
+  return `${data.length}-${h1}-${h2}`;
 }
 
 function buildCacheDir(): string {
@@ -128,10 +141,13 @@ function buildCacheKey(inputPath: string, release: bool, optLevel: int, targetTr
   const tgt = targetTriple.length > 0 ? targetTriple : "host";
   let binSig = "";
   try {
-    const argv = args;
-    if (argv.length > 0) {
-      const st = statSync(argv[0]);
-      binSig = `${st.size}:${st.mtimeMs}`;
+    const selfExe = rtProcessSelfExe();
+    if (selfExe.length > 0) {
+      // Content hash of the compiler binary itself. args[0] cannot locate it:
+      // args[0] is the subcommand ("build" / "run"), not the executable path,
+      // so the previous size:mtime signature of args[0] was effectively always
+      // empty and the cache never discriminated the compiler (issue #90).
+      binSig = hashBytesPair(readFileBytes(selfExe));
     }
   } catch (e) {}
   const raw = `${ERIS_VERSION}|${binSig}|${platform()}|${tgt}|${cpu}|${release ? "rel" : "dbg"}|O${optLevel}|${extraInc}|${inc}|${witSig}|${normInput}`;
