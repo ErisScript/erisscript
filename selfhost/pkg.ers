@@ -848,8 +848,10 @@ function resolveRegistryVersion(pkg: RegistryPkg, wantVersion: string): string {
   });
   return bestKey.length > 0 ? bestKey : want;
 }
+let lastRegistrySha256: string = "";
 
 function ensureRegistryDep(name: string, wantVersion: string): [string, string, string, string] {
+  lastRegistrySha256 = "";
   if (name.length === 0) {
     return ["", "", "", "empty package name"];
   }
@@ -878,6 +880,7 @@ function ensureRegistryDep(name: string, wantVersion: string): [string, string, 
   const dest = join(regRoot, `${name}-${resolvedVer}`);
   const srcLabel = `registry+${base}#${name}@${resolvedVer}`;
   if (existsSync(dest)) {
+    lastRegistrySha256 = vinfo.sha256.toLowerCase();
     return [dest, resolvedVer, srcLabel, ""];
   }
   if (vinfo.tarball.length > 0) {
@@ -892,6 +895,7 @@ function ensureRegistryDep(name: string, wantVersion: string): [string, string, 
         try { removeSync(tgzPath); } catch (e) {}
         return ["", "", "", `sha256 mismatch for ${name}@${resolvedVer}: expected ${vinfo.sha256}, got ${digest}`];
       }
+      lastRegistrySha256 = vinfo.sha256.toLowerCase();
     }
     ensureDirRecursive(dest);
     const ex = spawnSync("tar", ["-xzf", tgzPath, "-C", dest, "--strip-components=1"]);
@@ -935,6 +939,7 @@ function resolveDepList(
     let canonEntry = "";
     let ver = "0.0.0";
     let srcLabel = "";
+    let pkgSha256 = "";
     let dm = new Manifest();
     dm.name = dep.name;
     dm.version = dep.version.length > 0 ? dep.version : "0.0.0";
@@ -993,12 +998,14 @@ function resolveDepList(
       canonEntry = canonicalize(entry) ?? entry;
       ver = rver;
       srcLabel = rsrc;
-    } else {
+      pkgSha256 = lastRegistrySha256;
+      } else {
       return `dependency ${dep.name}: missing path, git, or version source`;
     }
 
     resolved.push(new ResolvedDep(dep.name, ver, canon, canonEntry));
-    lockChunks.push(`\n[[package]]\nname = "${dep.name}"\nversion = "${ver}"\nsource = "${srcLabel}"\nentry = "${canonEntry}"\n`);
+    const shaLine = pkgSha256.length > 0 ? `sha256 = "${pkgSha256}"\n` : "";
+    lockChunks.push(`\n[[package]]\nname = "${dep.name}"\nversion = "${ver}"\nsource = "${srcLabel}"\nentry = "${canonEntry}"\n${shaLine}`);
     if (dm.deps.length > 0) {
       const subErr = resolveDepList(canon, dm.deps, visited, resolved, lockChunks);
       if (subErr.length > 0) {
