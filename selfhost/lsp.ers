@@ -1008,6 +1008,9 @@ function stdModuleForSymbol(sym: string): string {
   if (sym === "toHtml" || sym === "fragment") {
     return "std:dom";
   }
+  if (sym === "Result" || sym === "mapResult" || sym === "mapErrResult" || sym === "andThenResult") {
+    return "std:result";
+  }
   return "";
 }
 
