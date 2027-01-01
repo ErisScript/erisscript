@@ -1,0 +1,15 @@
+import { Box, Column, Label, Row, Window, computeLayout } from "std:ui";
+
+const tree = Window()
+  .width(300).height(120)
+  .child(
+    Row().height(40).gap(10)
+      .child(Box().width(100))
+      .child(Box())
+  )
+  .child(Label().text("status: ok"));
+
+const rects = computeLayout(tree, 0.0, 0.0, 300.0, 120.0);
+for (const rect of rects) {
+  console.log(rect.kind, rect.x, rect.y, rect.w, rect.h);
+}

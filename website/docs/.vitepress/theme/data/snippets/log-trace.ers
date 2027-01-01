@@ -1,0 +1,20 @@
+import { setLevel, setJsonMode, info, infoFields, parseLevel } from "std:log";
+import { startSpan, traceparent, parseTraceparent } from "std:trace";
+
+setLevel(parseLevel("info"));
+setJsonMode(true);
+
+const fields = new Map<string, string>();
+fields.set("user", "sofia");
+info("server started");
+infoFields("request done", fields);
+
+const span = startSpan("GET /api/info");
+const child = span.child("db.query");
+console.log(traceparent(child.context()));
+const parsed = parseTraceparent("00-0af7651916cd43dd8448eb211c80319c-b9c7c989b97918e1-01");
+if (parsed !== null) {
+  console.log(parsed.traceId);
+}
+console.log(child.end(), "ms");
+span.end();

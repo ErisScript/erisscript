@@ -1,0 +1,10 @@
+import { formatDurationMs, formatIso, parseDurationMs, parseIso, zone } from "std:datetime";
+
+const ms = parseIso("2025-12-26T17:00:00+09:00");
+console.log(ms);                                          // 1766736000000
+console.log(formatIso(ms, zone("Asia/Tokyo")));           // 2025-12-26T17:00:00.000+09:00
+console.log(formatIso(ms, zone("UTC")));                  // 2025-12-26T08:00:00.000Z
+
+const dur = parseDurationMs("P1DT2H3M4.5S");
+console.log(dur);                                         // 93784500
+console.log(formatDurationMs(dur));                       // P1DT2H3M4.5S

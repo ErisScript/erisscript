@@ -1,0 +1,8 @@
+import { runSync, spawnSync } from "std:process";
+
+const res = spawnSync("echo", ["hello", "from", "child"]);
+console.log(res.status);   // 0
+console.log(res.stdout);   // hello from child
+
+const code = runSync("true", []);
+console.log(code);         // 0

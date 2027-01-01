@@ -1,0 +1,26 @@
+{
+  "name": "erisscript-website",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Official ErisScript website (Cloudflare Pages + VitePress)",
+  "scripts": {
+    "dev": "vitepress dev docs",
+    "build": "pnpm gen && vitepress build docs",
+    "preview": "vitepress preview docs",
+    "gen:pages": "tsx scripts/generate-api-pages.ts",
+    "gen:release": "tsx scripts/generate-release-notes.ts",
+    "gen:highlight": "tsx scripts/highlight-snippets.ts",
+    "gen": "pnpm gen:pages && pnpm gen:release && pnpm gen:highlight",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.7",
+    "shiki": "^4.5.0",
+    "tsx": "^4.19.3",
+    "typescript": "^5.7.3",
+    "vitepress": "2.0.0-alpha.21",
+    "vue": "^3.5.13",
+    "wrangler": "^4.177.0"
+  }
+}

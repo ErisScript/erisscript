@@ -1,0 +1,6 @@
+# Compile pure ErisScript to WebAssembly
+$ eris build core.ers --target wasm32 --release -o core.wasm
+
+# Or build a WASI Preview 2 / Wasm Component with WIT
+$ eris wit wit/ --world extension -o src/wit_bindings.ers
+$ eris build src/lib.ers --target wasm32-wasip2 --wit wit --world extension --release -o extension.wasm

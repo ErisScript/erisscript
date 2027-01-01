@@ -1,0 +1,16 @@
+import { WasmInstance } from "std:wasm";
+
+const mod = WasmInstance.loadFile("./math.wasm");
+try {
+  mod.setFuel(10000);
+  mod.setMaxMemoryPages(1);
+
+  console.log(mod.call("add", [17, 25])); // 42
+  mod.memoryWrite(0, [65, 66, 67]);
+  console.log(mod.memoryRead(0, 3));      // [65, 66, 67]
+  mod.writeString(0, "eris");
+  console.log(mod.readString(0, 4));      // eris
+  console.log(mod.remainingFuel() > 0);   // true
+} finally {
+  mod.close();
+}

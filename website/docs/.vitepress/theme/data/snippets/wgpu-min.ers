@@ -1,0 +1,9 @@
+import { newSurface, wgpuFlush, wgpuShutdown } from "eris-wgpu";
+
+const surf = newSurface(320, 240);
+surf.clear(0.06, 0.09, 0.16, 1.0);
+surf.drawCircle(160.0, 120.0, 44.0, 0.88, 0.11, 0.28, 1.0, 0.0);
+surf.drawText(42.0, 42.0, "Hello eris-wgpu!", 1.4, 0.98, 0.98, 0.99, 1.0);
+wgpuFlush();
+surf.dispose();
+wgpuShutdown();

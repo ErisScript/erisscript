@@ -1,0 +1,12 @@
+import { RegExp, testRegex } from "std:regex";
+
+const ident = new RegExp("^[a-z]+[0-9]+$");
+console.log(ident.test("abc123")); // true
+console.log(ident.test("ABC"));    // false
+
+const num = new RegExp("[0-9]+");
+console.log(num.match("id=42"));        // 42
+console.log(num.replace("a1b22", "N")); // aNbN
+console.log(num.split("a1b22c"));       // ["a","b","","c"]
+
+console.log(testRegex("colou?r", "color")); // true

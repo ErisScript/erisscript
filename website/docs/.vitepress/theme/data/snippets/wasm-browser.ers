@@ -1,0 +1,15 @@
+// Build with: eris build --target wasm32 --release examples/wasm_browser/app.ers -o examples/wasm_browser/app.wasm
+import { Element, div, h1, p, button } from "std:dom";
+
+function renderCard(title: string): Element {
+  return div()
+    .id("card")
+    .className("panel")
+    .child(h1().text(title))
+    .child(p().text("Built with ErisScript + WebAssembly"))
+    .child(button().attr("type", "button").text("OK"));
+}
+
+const tree = renderCard("Hello, Wasm!");
+console.log(tree.tag);
+console.log(tree.children.length);

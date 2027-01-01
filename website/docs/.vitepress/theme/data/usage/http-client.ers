@@ -1,0 +1,15 @@
+import { httpGet, httpPost, httpRequest } from "std:http";
+
+// GET http://127.0.0.1:8080/ping
+const ping = httpGet("127.0.0.1", 8080, "/ping");
+console.log(ping.status, ping.statusText); // 200 OK
+console.log(ping.body);                    // pong
+console.log(ping.contentType);             // text/plain; charset=utf-8
+
+// POST with a text body
+const echo = httpPost("127.0.0.1", 8080, "/echo", "hello");
+console.log(echo.body); // body=hello type=(none)
+
+// Any HTTP method
+const del = httpRequest("127.0.0.1", 8080, "DELETE", "/api/items/1", "");
+console.log(del.body); // deleted

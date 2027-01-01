@@ -1,0 +1,13 @@
+import { addDays, addMonths, daysBetween, daysInMonth, isLeapYear, weekdayOf } from "std:datetime";
+
+console.log(isLeapYear(2024), isLeapYear(2025)); // true false
+console.log(daysInMonth(2025, 2));               // 28
+
+const next = addDays(2025, 12, 31, 1);
+console.log(next.year, next.month, next.day);    // 2026 1 1
+
+const clamped = addMonths(2025, 1, 31, 1);
+console.log(clamped.year, clamped.month, clamped.day); // 2025 2 28
+
+console.log(daysBetween({ year: 2025, month: 1, day: 1 }, { year: 2026, month: 1, day: 1 })); // 365
+console.log(weekdayOf(2025, 12, 26));            // 5 (Friday)

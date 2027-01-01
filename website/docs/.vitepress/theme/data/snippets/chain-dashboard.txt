@@ -1,0 +1,26 @@
+// Fluent chained-method API (produces the EXACT same UiNode tree)
+function buildChainedDashboard(): UiNode {
+  return Window()
+    .title("ErisScript {{VERSION}}  //  std:ui + eris-wgpu")
+    .width(960).height(600).padding(20).gap(12)
+    .bg("#0F172A").borderColor("#334155").borderWidth(1).radius(14)
+    .child(
+      HStack().height(144).gap(14)
+        .child(
+          Card().flex(3).padding(18).gap(10).bg("#162033").radius(12)
+            .child(Text().text("ErisScript {{VERSION}}").fontSize(22).color("#F8FAFC"))
+            .child(Text().text("Self-hosted LLVM 18 AOT / Zero Rust / WebGPU UI").fontSize(12).color("#94A3B8"))
+            .child(
+              HStack().height(38).gap(12)
+                .child(Button().width(196).height(38).text("eris build --release").bg("#F43F5E").color("#FFFFFF").radius(8))
+                .child(Badge().width(156).height(28).text("ALL-IN-ONE PKG").bg("#2A1626").color("#FB7185").radius(14))
+            )
+        )
+        .child(
+          Card().flex(2).padding(16).gap(8).bg("#162033").radius(12)
+            .child(Text().text("Release Health").fontSize(14).color("#CBD5E1"))
+            .child(Badge().height(26).text(statusLabel.get()).bg("#132A24").color("#34D399").radius(13))
+            .child(Badge().height(26).text("structs vs Rust: 1.73x").bg("#14233A").color("#60A5FA").radius(13))
+        )
+    );
+}

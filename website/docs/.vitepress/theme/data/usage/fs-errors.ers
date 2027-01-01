@@ -1,0 +1,7 @@
+import { readFileSync } from "std:fs";
+
+try {
+  readFileSync("/tmp/eris_does_not_exist.txt");
+} catch (e) {
+  console.log(e.message);
+}

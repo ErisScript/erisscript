@@ -1,0 +1,10 @@
+import { parseTraceparent, startSpanWithContext, traceparent } from "std:trace";
+
+const incoming = "00-0af7651916cd43dd8448eb211c80319c-b9c7c989b97918e1-01";
+const ctx = parseTraceparent(incoming);
+if (ctx !== null) {
+  const span = startSpanWithContext("handle-request", ctx);
+  console.log(span.traceId); // 0af7651916cd43dd8448eb211c80319c
+  console.log(traceparent(span.context()));
+  span.end();
+}

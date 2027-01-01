@@ -1,0 +1,6 @@
+import { canonicalize } from "std:path";
+
+const resolved = canonicalize("/tmp/../tmp");
+console.log(resolved);               // "/tmp" on Linux / macOS
+const missing = canonicalize("/tmp/eris_missing_path_xyz");
+console.log(missing === null);       // true
