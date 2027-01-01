@@ -560,7 +560,11 @@ export function loadProjectManifest(startPath: string): [Manifest?, string] {
   }
   const mp = join(root, "eris.toml");
   try {
-    return [parseManifest(readFileSync(mp)), root];
+    const m = parseManifest(readFileSync(mp));
+    if (!isSupportedEdition(m.edition)) {
+      writeStderr(`warning: unsupported edition "${m.edition}" in ${mp} (supported: "2027")\n`);
+    }
+    return [m, root];
   } catch (e) {
     return [null, root];
   }
