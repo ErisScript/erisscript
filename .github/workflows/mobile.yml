@@ -34,7 +34,9 @@ jobs:
           sudo apt-get install -y llvm-18 llvm-18-dev libclang-18-dev clang-18 lld-18
 
       - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
+        with:
+          packages: "platform-tools"
 
       - name: Install Android platform / build-tools
         run: |
