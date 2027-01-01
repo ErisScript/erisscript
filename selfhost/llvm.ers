@@ -122,6 +122,7 @@ import {
   LLVMInternalLinkage,
   LLVMPrivateLinkage,
   LLVMInitialExecTLSModel,
+  LLVMGeneralDynamicTLSModel,
   LLVMIntEQ,
   LLVMIntNE,
   LLVMIntUGT,
@@ -195,6 +196,7 @@ export const LINK_EXTERNAL: int = LLVMExternalLinkage + 0;
 export const LINK_INTERNAL: int = LLVMInternalLinkage + 0;
 export const LINK_PRIVATE: int = LLVMPrivateLinkage + 0;
 export const TLS_INITIAL_EXEC: int = LLVMInitialExecTLSModel + 0;
+export const TLS_GENERAL_DYNAMIC: int = LLVMGeneralDynamicTLSModel + 0;
 
 export const ICMP_EQ: int = LLVMIntEQ + 0;
 export const ICMP_NE: int = LLVMIntNE + 0;
