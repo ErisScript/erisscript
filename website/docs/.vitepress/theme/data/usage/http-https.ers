@@ -1,0 +1,11 @@
+import { httpsGet, httpsPost } from "std:http";
+
+const headers = new Map<string, string>();
+headers.set("User-Agent", "eris-demo/1.0");
+
+const res = httpsGet("example.com", 443, "/", headers);
+console.log(res.status, res.contentType);
+console.log(res.body.length);
+
+const post = httpsPost("httpbin.org", 443, "/post", '{"hello":"eris"}', headers);
+console.log(post.status);

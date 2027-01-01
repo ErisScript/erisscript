@@ -1,0 +1,15 @@
+import { INFO, WARN, info, infoFields, parseLevel, setJsonMode, setLevel, warn } from "std:log";
+
+setLevel(parseLevel("info"));
+
+const fields = new Map<string, string>();
+fields.set("user", "sofia");
+fields.set("route", "/api/items");
+
+info("server started");
+infoFields("request done", fields);
+warn("disk nearly full");
+
+// Switch to JSON lines on stderr:
+setJsonMode(true);
+infoFields("json line", fields);

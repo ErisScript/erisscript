@@ -1,0 +1,18 @@
+import { isValidJson, parse, stringify } from "std:json";
+
+interface Config {
+  name: string;
+  port: int;
+  debug: bool;
+  tags: string[];
+}
+
+const text = '{"name":"api","port":8080,"debug":false,"tags":["eris"]}';
+console.log(isValidJson(text));      // true
+console.log(isValidJson("{oops"));   // false
+
+const cfg = parse<Config>(text);
+console.log(cfg.name, cfg.port, cfg.debug, cfg.tags[0]);
+
+cfg.port = 9090;
+console.log(stringify(cfg));

@@ -1,0 +1,14 @@
+import { Mutex, atomic } from "std:sync";
+
+const counter = new Mutex<int>(0);
+
+async function worker(steps: int): int {
+  let local = 0;
+  for (let i = 0; i < steps; i++) {
+    local += i;
+  }
+  return counter.update((v: int): int => v + local);
+}
+
+const results = await Promise.all([worker(10000), worker(20000)]);
+console.log(atomic(() => counter.get()));

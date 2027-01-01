@@ -1,0 +1,23 @@
+import { HttpRequest, HttpResponse, parseQuery } from "std:http";
+
+function handle(req: HttpRequest): HttpResponse {
+  if (req.method === "GET" && req.path.startsWith("/hello")) {
+    const q = parseQuery(req.path);
+    const name = q.get("name") ?? "world";
+    return HttpResponse.text("Hello, " + name);
+  }
+  if (req.method === "POST" && req.path === "/submit") {
+    if (req.body.length === 0) {
+      return HttpResponse.badRequest("empty body");
+    }
+    const auth = req.header("authorization");
+    if (auth === null) {
+      return HttpResponse.badRequest("missing authorization");
+    }
+    return HttpResponse.json('{"ok":true}');
+  }
+  return HttpResponse.notFound();
+}
+
+const demo = handle(new HttpRequest("GET", "/hello?name=eris", "HTTP/1.1", [], [], ""));
+console.log(demo.status, demo.body); // 200 Hello, eris

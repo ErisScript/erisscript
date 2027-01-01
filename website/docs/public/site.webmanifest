@@ -1,0 +1,22 @@
+{
+  "name": "ErisScript",
+  "short_name": "ErisScript",
+  "description": "JavaScript の書き味を捨てずに、ネイティブの性能と予測可能性を手に入れる。",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#09090b",
+  "theme_color": "#e11d48",
+  "icons": [
+    {
+      "src": "/icon.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}

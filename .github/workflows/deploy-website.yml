@@ -1,0 +1,93 @@
+name: Deploy Website (Cloudflare Pages)
+
+# Deploys the VitePress site in website/ to Cloudflare Pages whenever a push
+# (including PR merges, which arrive as push events on the target branch)
+# changes files under website/ (or CHANGELOG.md, which generates release notes).
+#
+# - main branch  -> production deployment (branch "main")
+# - other branches -> preview deployments (branch = sanitized branch name)
+#
+# Required repository secrets:
+#   CLOUDFLARE_API_TOKEN  - API token with "Cloudflare Pages: Edit"
+#   CLOUDFLARE_ACCOUNT_ID - Cloudflare account ID
+# Optional repository variable:
+#   SITE_URL              - canonical site origin (defaults to https://erisscript.pages.dev)
+
+on:
+  push:
+    branches:
+      - "**"
+    paths:
+      - "website/**"
+      - "CHANGELOG.md"
+      - ".github/workflows/deploy-website.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-website-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      SITE_URL: ${{ vars.SITE_URL }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: website/.node-version
+          cache: pnpm
+          cache-dependency-path: website/pnpm-lock.yaml
+
+      - name: Install dependencies
+        working-directory: website
+        run: pnpm install --frozen-lockfile
+
+      - name: Build website
+        working-directory: website
+        run: pnpm build
+
+      - name: Resolve Pages branch
+        id: pages-branch
+        run: |
+          branch="${GITHUB_REF_NAME//\//-}"
+          branch="$(printf '%s' "$branch" | tr '[:upper:]' '[:lower:]')"
+          echo "name=$branch" >> "$GITHUB_OUTPUT"
+
+      - name: Deploy to Cloudflare Pages
+        id: deploy
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          workingDirectory: website
+          packageManager: pnpm
+          command: >-
+            pages deploy docs/.vitepress/dist
+            --project-name=eris-script
+            --branch=${{ steps.pages-branch.outputs.name }}
+            --commit-hash=${{ github.sha }}
+            --commit-dirty=true
+
+      - name: Write deployment summary
+        run: |
+          {
+            echo "### Cloudflare Pages deployment"
+            echo ""
+            echo "- Branch: \`${{ github.ref_name }}\` (Pages branch: \`${{ steps.pages-branch.outputs.name }}\`)"
+            echo "- Production: ${{ github.ref == 'refs/heads/main' && 'yes' || 'no (preview)' }}"
+            echo "- URL: ${{ steps.deploy.outputs.deployment-url }}"
+            echo "- Alias: ${{ steps.deploy.outputs.pages-deployment-alias-url }}"
+          } >> "$GITHUB_STEP_SUMMARY"

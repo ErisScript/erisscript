@@ -1,0 +1,11 @@
+import { WasmInstance } from "std:wasm";
+
+// Load any .wasm module with deterministic fuel & memory limits
+const mod = WasmInstance.loadFile("./math.wasm");
+mod.setFuel(10000);
+mod.setMaxMemoryPages(1);
+console.log(mod.call("add", [17, 25]));  // 42
+mod.writeString(0, "eris-wasm");
+console.log(mod.readString(0, 9));       // eris-wasm
+console.log(mod.remainingFuel() > 0);    // true
+mod.close();

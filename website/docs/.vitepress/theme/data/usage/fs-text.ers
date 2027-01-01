@@ -1,0 +1,22 @@
+import {
+  appendFileSync, copyFileSync, existsSync, mkdirSync, readdirSync,
+  readFileSync, removeDirSync, removeSync, renameSync, statSync, writeFileSync,
+} from "std:fs";
+
+const dir = "/tmp/eris_fs_demo";
+mkdirSync(dir);
+const a = dir + "/a.txt";
+
+writeFileSync(a, "hello\n");
+appendFileSync(a, "world\n");
+console.log(readFileSync(a));          // hello\nworld\n
+console.log(existsSync(a));            // true
+console.log(statSync(a).size);         // 12
+
+copyFileSync(a, dir + "/b.txt");
+renameSync(dir + "/b.txt", dir + "/c.txt");
+console.log(readdirSync(dir));         // ["a.txt", "c.txt"]
+
+removeSync(dir + "/c.txt");
+removeSync(a);
+removeDirSync(dir);

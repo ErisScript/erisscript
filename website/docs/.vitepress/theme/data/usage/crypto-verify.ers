@@ -1,0 +1,10 @@
+import { constantTimeEqual, hmacSha256 } from "std:crypto";
+import { TextEncoder } from "std:encoding";
+
+const enc = new TextEncoder();
+const mac = hmacSha256(enc.encode("secret"), enc.encode("message"));
+const expected = hmacSha256(enc.encode("secret"), enc.encode("message"));
+
+console.log(mac.length);                     // 32
+console.log(constantTimeEqual(mac, expected)); // true
+console.log(constantTimeEqual(mac, enc.encode("nope"))); // false
