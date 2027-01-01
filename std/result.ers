@@ -53,6 +53,40 @@ export class Result<T, E> {
     }
     return fallback;
   }
+
+  expect(msg: string): T {
+    if (this.isOkValue) {
+      const v = this.okVal;
+      if (v !== null) {
+        return v;
+      }
+    }
+    throw new Error(msg);
+  }
+
+  expectErr(msg: string): E {
+    if (!this.isOkValue) {
+      const e = this.errVal;
+      if (e !== null) {
+        return e;
+      }
+    }
+    throw new Error(msg);
+  }
+
+  unwrapOrElse(fn: (err: E) => T): T {
+    if (this.isOkValue) {
+      const v = this.okVal;
+      if (v !== null) {
+        return v;
+      }
+    }
+    const e = this.errVal;
+    if (e !== null) {
+      return fn(e);
+    }
+    throw new Error("invalid Result state");
+  }
 }
 
 export function ok<T, E>(value: T): Result<T, E> {
