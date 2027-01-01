@@ -21,3 +21,5 @@ console.log(r4.isOk(), r4.isErr(), r4.unwrapOr(99), r4.unwrapErr());
 
 const r5 = mapErrResult<int, string, string>(r4, (e: string) => "ERR:" + e);
 console.log(r5.unwrapErr());
+console.log(r1.expect("should be ok"), r4.expectErr("should be err"));
+console.log(r4.unwrapOrElse((e: string) => e.length));
