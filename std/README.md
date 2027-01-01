@@ -35,7 +35,7 @@ The compiler locates this directory in the following order:
 | `std:regex` | Regular expressions (no flags, no look-around/backreferences) |
 | `std:channel` | Channels for `async` task communication |
 | `std:bytes` | Zero-copy `ByteSlice`, growable `ByteBuffer`, Hex/Base64 codecs |
-| `std:crypto` | SHA-256, HMAC-SHA256, CRC32, FNV-1a 64, constant-time equal, OS CSPRNG |
+| `std:crypto` | SHA-256, HMAC-SHA256, CRC32, FNV-1a 64, constant-time equal, UUID v4/v7, OS CSPRNG |
 | `std:sync` | `Mutex`, `RwLock`, `CancelSource`/`CancelToken`, `TaskGroup` (zero custom syntax) |
 | `std:ui` | Decoupled zero-VDOM reactive `Signal` and fluent JSX `UiNode` tree builders |
 | `std:wasm` | Sandboxed `.wasm` loader with fuel/memory limits and string marshaling |
@@ -168,12 +168,14 @@ No look-around, no backreferences, no flags; matching is case-sensitive and `.` 
 - `ByteSlice` — zero-copy view over `uint8[]` (`ByteSlice.from`, `length`, `slice`, `readU16LE`, `readU32BE`, `toUtf8`, etc.)
 - `ByteBuffer` — growable fluent builder (`ByteBuffer.create`, `writeU16LE`, `writeU32BE`, `writeUtf8`, `asSlice`, `toBytes`, `hex`)
 
-### `std:crypto` — Hashing, HMAC & OS CSPRNG
+### `std:crypto` — Hashing, HMAC, UUID & OS CSPRNG
 
 - `sha256(data): uint8[]` / `sha256Hex(text): string` (FIPS 180-4)
 - `hmacSha256(key, data): uint8[]` / `hmacSha256Hex(key, data): string` (RFC 2104)
 - `crc32(data): int` / `fnv1a64(data): int`
-- `constantTimeEqual(a, b): bool`
+- `constantTimeEqual(a, b): bool` — constant-time byte comparison using a C runtime loop without data-dependent branches; length differences are folded into the result (compare fixed-length secrets or hash variable-length inputs first)
+- `uuidv4(): string` — RFC 9562 version 4 random UUID
+- `uuidv7(): string` — RFC 9562 version 7 UUID using the current Unix time in milliseconds
 - `randomBytes(n): uint8[]` (POSIX `/dev/urandom`, Win32 `BCryptGenRandom`)
 
 ### `std:sync` — Structured Concurrency (Zero Custom Syntax)
@@ -200,7 +202,7 @@ No look-around, no backreferences, no flags; matching is case-sensitive and `.` 
 
 ### `std:net` — Cross-Platform TCP & UDP Sockets
 
-- `TcpStream` (`connect`, `read`, `readAll`, `readString`, `write`, `writeString`, `close`)
+- `TcpStream` (`connect(host, port, timeoutMs?)`, `setTimeout`, `read`, `readAll`, `readString`, `write`, `writeString`, `close`)
 - `TcpListener` (`bind`, `localPort`, `accept`, `close`)
 - `UdpSocket` (`bind`, `localPort`, `sendTo`, `recvFrom`, `close`)
 
@@ -214,6 +216,8 @@ Backed by POSIX sockets on Linux/macOS/Android and Winsock2 on Windows (`selfhos
 - `httpRequest(host, port, method, path, body)`, `httpGet(host, port, path)`, `httpPost(host, port, path, body)`
 - `HttpBytesResponse`, `httpRequestBytes`, `httpGetBytes`, `httpPostBytes` — binary bodies and extra headers over plain HTTP (`std:net`)
 - `httpsRequest(host, port, method, path, body, headers?)`, `httpsGet`, `httpsPost`, `httpsRequestBytes`, `httpsGetBytes` — HTTPS client; TLS is delegated to the system `curl` executable; `headers` is a `Map<string, string>` of `Name: Value` entries
+- Header values and request-line components reject CR, LF, NUL and invalid header names; `Host`, `Connection`, `Content-Length` and `Transfer-Encoding` are managed by `std:http` and cannot be supplied via `headers`
+- Clients use timeouts (30s connect, 30s idle I/O, 120s total) and response limits (64 MiB body, 1 MiB HTTPS headers); `HttpServer` enforces a 15s idle timeout, 30s request deadline and 64 KiB request cap
 
 ### `std:sqlite` — SQLite Bindings (`--link sqlite3`)
 

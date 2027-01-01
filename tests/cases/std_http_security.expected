@@ -1,0 +1,26 @@
+POST /items?x=1 HTTP/1.1 abc
+example.com Hello true
+HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi
+HTTP/1.0 true
+status-crlf rejected: invalid HTTP status text: control characters are not allowed
+ctype-crlf rejected: invalid HTTP Content-Type: CR, LF and NUL are not allowed
+status-nul rejected: invalid HTTP status text: control characters are not allowed
+no-terminator rejected: malformed HTTP request: missing header terminator
+bad-request-line rejected: malformed HTTP request line
+bad-version rejected: unsupported HTTP version
+obs-fold rejected: obsolete HTTP header line folding is not supported
+space-before-colon rejected: invalid HTTP header name
+bad-header-name rejected: invalid HTTP header name
+nul-header-value rejected: invalid HTTP header "X-A": CR, LF and NUL are not allowed
+transfer-encoding rejected: Transfer-Encoding is not supported
+dup-content-length rejected: duplicate Content-Length header
+bad-content-length rejected: invalid Content-Length header
+dup-host rejected: duplicate Host header
+path-crlf rejected: invalid HTTP request path: control characters are not allowed
+method-nul rejected: invalid HTTP method
+host-nul rejected: invalid HTTP host: control characters are not allowed
+header-value-crlf rejected: invalid HTTP header value for "X-Test": CR, LF and NUL are not allowed
+header-name-bad rejected: invalid HTTP header name
+managed-header rejected: HTTP header "Content-Length" is managed by std:http
+header-value-nul rejected: invalid HTTP header value for "X-Test": CR, LF and NUL are not allowed
+https-path-nul rejected: invalid HTTP request path: control characters are not allowed

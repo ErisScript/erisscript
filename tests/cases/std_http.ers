@@ -19,11 +19,20 @@ console.log(req.header("X-TEST") ?? "");
 console.log(req.header("missing") === null);
 console.log(req.body);
 
-const bare = parseHttpRequest("GET /only");
+const bare = parseHttpRequest("GET /only HTTP/1.1\r\n\r\n");
 console.log(bare.method);
 console.log(bare.path);
 console.log(bare.version);
 console.log(bare.body === "");
+
+// The strict parser rejects a request with no header terminator.
+let unterminatedThrew = false;
+try {
+  parseHttpRequest("GET /only HTTP/1.1\r\nHost: x");
+} catch (e) {
+  unterminatedThrew = true;
+}
+console.log(unterminatedThrew);
 
 // --- response formatting ---
 const wire = formatHttpResponse(HttpResponse.text("hello"));

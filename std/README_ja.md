@@ -35,7 +35,7 @@ import { readFileSync } from "std:fs";
 | `std:regex` | 正規表現（フラグなし・先読み/後方参照なし） |
 | `std:channel` | `async` タスク間通信用チャネル |
 | `std:bytes` | ゼロコピー `ByteSlice`、可変長 `ByteBuffer`、Hex/Base64 コーデック |
-| `std:crypto` | SHA-256、HMAC-SHA256、CRC32、FNV-1a 64、定数時間比較、OS CSPRNG |
+| `std:crypto` | SHA-256、HMAC-SHA256、CRC32、FNV-1a 64、定数時間比較、UUID v4/v7、OS CSPRNG |
 | `std:sync` | `Mutex`、`RwLock`、`CancelSource`/`CancelToken`、`TaskGroup`（独自構文なし） |
 | `std:ui` | 外部レンダラ非依存のゼロ VDOM `Signal` と JSX 対応 `UiNode` |
 | `std:wasm` | fuel・メモリ上限および文字列マーシャリング付き `.wasm` サンドボックス実行 |
@@ -168,12 +168,14 @@ import { readFileSync } from "std:fs";
 - `ByteSlice` — `uint8[]` 上のゼロコピービュー（`ByteSlice.from`, `length`, `slice`, `readU16LE`, `readU32BE`, `toUtf8` 等）
 - `ByteBuffer` — メソッドチェーン対応の可変長バッファ（`ByteBuffer.create`, `writeU16LE`, `writeU32BE`, `writeUtf8`, `asSlice`, `toBytes`, `hex`）
 
-### `std:crypto` — ハッシュ・HMAC・OS CSPRNG
+### `std:crypto` — ハッシュ・HMAC・UUID・OS CSPRNG
 
 - `sha256(data): uint8[]` / `sha256Hex(text): string`（FIPS 180-4）
 - `hmacSha256(key, data): uint8[]` / `hmacSha256Hex(key, data): string`（RFC 2104）
 - `crc32(data): int` / `fnv1a64(data): int`
-- `constantTimeEqual(a, b): bool`
+- `constantTimeEqual(a, b): bool` — データ依存分岐を持たない C ランタイムの定数時間比較。長さの差も結果に畳み込む（可変長の秘密は先にハッシュするか固定長同士で比較してください）
+- `uuidv4(): string` — RFC 9562 version 4 のランダム UUID
+- `uuidv7(): string` — 現在の Unix 時刻（ミリ秒）を使う RFC 9562 version 7 UUID
 - `randomBytes(n): uint8[]`（POSIX `/dev/urandom`、Win32 `BCryptGenRandom`）
 
 ### `std:sync` — 構造化並行性（独自構文なし）
@@ -200,7 +202,7 @@ import { readFileSync } from "std:fs";
 
 ### `std:net` — クロスプラットフォーム TCP/UDP ソケット
 
-- `TcpStream`（`connect`, `read`, `readAll`, `readString`, `write`, `writeString`, `close`）
+- `TcpStream`（`connect(host, port, timeoutMs?)`, `setTimeout`, `read`, `readAll`, `readString`, `write`, `writeString`, `close`）
 - `TcpListener`（`bind`, `localPort`, `accept`, `close`）
 - `UdpSocket`（`bind`, `localPort`, `sendTo`, `recvFrom`, `close`）
 
@@ -214,6 +216,8 @@ Linux/macOS/Android では POSIX ソケット、Windows では Winsock2（`selfh
 - `httpRequest(host, port, method, path, body)`, `httpGet(host, port, path)`, `httpPost(host, port, path, body)`
 - `HttpBytesResponse`, `httpRequestBytes`, `httpGetBytes`, `httpPostBytes` — バイナリ本文と追加ヘッダーに対応（HTTP は `std:net` の TCP を直接使用）
 - `httpsRequest(host, port, method, path, body, headers?)`, `httpsGet`, `httpsPost`, `httpsRequestBytes`, `httpsGetBytes` — HTTPS クライアント。TLS はシステムの `curl` コマンドに委譲し、`headers` は `Name: Value` の `Map<string, string>`
+- ヘッダー値とリクエストライン要素は CR/LF/NUL および不正なヘッダー名を拒否し、`Host`・`Connection`・`Content-Length`・`Transfer-Encoding` は `std:http` が管理するため `headers` から指定できません
+- クライアントはタイムアウト（接続 30 秒、I/O 30 秒、全体 120 秒）と応答上限（本文 64 MiB、HTTPS ヘッダー 1 MiB）を持ち、`HttpServer` は 15 秒のアイドルタイムアウト、30 秒のリクエスト期限、64 KiB のリクエスト上限を適用します
 
 ### `std:sqlite` — SQLite バインディング（`--link sqlite3`）
 
