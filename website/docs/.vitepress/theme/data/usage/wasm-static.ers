@@ -1,0 +1,5 @@
+// A .wasm file can be imported statically with compile-time typed bindings.
+import { add, fib } from "./math.wasm";
+
+console.log(add(17, 25)); // 42
+console.log(fib(10));     // 55

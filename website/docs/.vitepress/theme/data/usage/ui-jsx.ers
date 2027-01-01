@@ -1,0 +1,18 @@
+import { Button, Column, Label, UiNode, renderToString } from "std:ui";
+
+const jsxTree: UiNode = (
+  <Column padding={8} gap={4}>
+    <Label text="Hello" />
+    <Button text="Click" />
+  </Column>
+);
+
+const chainTree: UiNode = Column()
+  .padding(8)
+  .gap(4)
+  .child(Label().text("Hello"))
+  .child(Button().text("Click"));
+
+console.log(jsxTree.nodeCount());   // 3
+console.log(renderToString(jsxTree) === renderToString(chainTree)); // true
+console.log(jsxTree.toDebugString());

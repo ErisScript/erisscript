@@ -1,0 +1,14 @@
+import { HttpBytesResponse, httpGetBytes, httpPostBytes } from "std:http";
+import { TextDecoder } from "std:encoding";
+
+const headers = new Map<string, string>();
+headers.set("Accept", "application/octet-stream");
+
+// GET raw bytes with extra request headers
+const file: HttpBytesResponse = httpGetBytes("127.0.0.1", 8080, "/file.bin", headers);
+console.log(file.status, file.contentType, file.body.length);
+
+// POST raw bytes with extra request headers
+const upload = httpPostBytes("127.0.0.1", 8080, "/upload", [1, 2, 3], headers);
+console.log(upload.status);
+console.log(new TextDecoder().decode(upload.body));

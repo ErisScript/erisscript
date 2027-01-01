@@ -1,0 +1,20 @@
+let counter = 0;
+
+async function work(id: int): Promise<int> {
+  let sum = 0;
+  for (let i = 0; i < 1000; i++) {
+    sum += i;
+  }
+  atomic(() => { counter++; });
+  return sum + id;
+}
+
+const results = await Promise.all([work(1), work(2), work(3)]);
+console.log(results);
+console.log(atomic(() => counter));
+
+try {
+  throw new Error("boom");
+} catch (e) {
+  console.log(e.message);
+}

@@ -1,0 +1,23 @@
+import { AtomicInt, Once, WaitGroup } from "std:sync";
+
+const counter = new AtomicInt(0);
+console.log(counter.add(5));                 // 5
+console.log(counter.sub(2));                 // 3
+console.log(counter.compareAndSwap(3, 10));  // true
+console.log(counter.load());                 // 10
+counter.close();
+
+const once = new Once();
+let ran = 0;
+console.log(once.call(() => { ran++; })); // true
+console.log(once.call(() => { ran++; })); // false
+console.log(ran);                         // 1
+once.close();
+
+const wg = new WaitGroup();
+wg.add(2);
+wg.done();
+console.log(wg.pending()); // 1
+wg.done();
+console.log(wg.isDone());  // true
+wg.close();

@@ -1,0 +1,13 @@
+# 1. Compile the thin wgpu-native bridge (WGSL SDF + RGBA readback)
+gcc -O2 -I /path/to/wgpu-native/include -c examples/wgpu_ui_bridge.c -o /tmp/wgpu_ui_bridge.o
+ar rcs /tmp/libwgpu_ui_bridge.a /tmp/wgpu_ui_bridge.o
+
+# 2. Build examples/wgpu_ui_app.ers natively with ErisScript
+eris build examples/wgpu_ui_app.ers --release \
+  -I /path/to/wgpu-native/include -I examples \
+  -L /path/to/wgpu-native/lib -L /tmp \
+  --link wgpu_ui_bridge --link wgpu_native \
+  -o /tmp/wgpu_ui_app
+
+# 3. Render 960x600 PNG using Vulkan + pure ErisScript PNG encoder
+LD_LIBRARY_PATH=/path/to/wgpu-native/lib /tmp/wgpu_ui_app docs/images/wgpu_ui_demo.png

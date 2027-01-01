@@ -1,0 +1,13 @@
+import { Mutex } from "std:sync";
+
+const counter = new Mutex<int>(0);
+
+async function worker(steps: int): Promise<void> {
+  for (let i = 0; i < steps; i++) {
+    counter.update((v: int): int => v + 1);
+  }
+}
+
+await Promise.all([worker(1000), worker(1000)]);
+console.log(counter.get()); // 2000
+counter.close();

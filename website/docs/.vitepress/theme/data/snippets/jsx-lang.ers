@@ -1,0 +1,6 @@
+<Window title="ErisScript" width={960} height={600}>
+  <Card padding={18} bg="#162033" radius={12}>
+    <Text text="Hello" fontSize={22} color="#F8FAFC" />
+    <Button width={196} height={38} text="Build" bg="#F43F5E" />
+  </Card>
+</Window>

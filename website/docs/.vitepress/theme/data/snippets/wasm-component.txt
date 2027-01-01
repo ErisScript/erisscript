@@ -1,0 +1,13 @@
+# Validate a WIT world
+eris wit path/to/wit --world my-world --check
+
+# Generate ErisScript bindings and Canonical ABI helpers
+eris wit path/to/wit --world my-world -o src/wit_bindings.ers
+
+# Build a Wasm Component (WASI Preview 2)
+eris build src/lib.ers --target wasm32-wasip2 --wit path/to/wit --world my-world --release -o dist/ext.wasm
+
+# Embed a custom section such as Zed's api-version
+eris build src/lib.ers --target wasm32-wasip2 --wit path/to/wit --world extension \
+  --zed-api-version 0.7.0 --release -o extension.wasm
+eris build app.ers --target wasm32-wasip2 --wasm-custom-section my:sec=deadbeef --release -o app.wasm

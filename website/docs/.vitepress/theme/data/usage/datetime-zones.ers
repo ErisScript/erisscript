@@ -1,0 +1,10 @@
+import { formatIso, parseIso, toLocal, zone, zoneNames } from "std:datetime";
+
+const tokyo = zone("Asia/Tokyo");
+const berlin = zone("Europe/Berlin");
+const t = parseIso("2026-12-31T15:00:00Z");
+
+const jp = toLocal(tokyo, t);
+console.log(jp.year, jp.month, jp.day, jp.hour, jp.abbrev); // 2027 1 1 0 JST
+console.log(formatIso(t, berlin));                         // 2026-12-31T16:00:00.000+01:00
+console.log(zoneNames().length);                           // 12

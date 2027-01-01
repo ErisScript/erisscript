@@ -1,0 +1,14 @@
+import { TextDecoder, TextEncoder } from "std:encoding";
+
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+
+const bytes = enc.encode("ErisScript 日本語");
+console.log(bytes.length);           // 22 (UTF-8 bytes)
+console.log(dec.decode(bytes));      // ErisScript 日本語
+
+try {
+  dec.decode([0xff]);
+} catch (e) {
+  console.log(e.message);            // invalid UTF-8 at byte 0
+}
