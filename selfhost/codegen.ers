@@ -974,6 +974,27 @@ class Codegen {
     this.ll.positionAtEnd(okBB);
   }
 
+  // Emits the "send on closed channel" throw for a std:channel send
+  // call site. This lives in a named method rather than inline in the
+  // panicUnless closure above: the v1.2.1 bootstrap compiler corrupts
+  // its own heap compiling the inline form (issue #104), while the
+  // one-line closure shape used by every other panicUnless call site
+  // compiles fine. The emitted code is identical.
+  throwSendOnClosed(span: Span): void {
+    const pt = this.ll.ptrTy();
+    const i64t = this.ll.i64Ty();
+    const [mp, ml] = this.stringLiteralBytes("send on closed channel");
+    const loc = `at ${this.currentFnName} (${this.sourceName}:${span.line})`;
+    const [sp, sl] = this.stringLiteralBytes(loc);
+    const errObj = this.callRuntime("eris_error_new_at", pt, [pt, i64t, pt, i64t], [mp, ml, sp, sl]);
+    if (this.wPollFrame !== null && !this.inSplice) {
+      this.emitAsyncThrow(errObj);
+    } else {
+      this.callRuntime("eris_throw", null, [pt], [errObj]);
+      this.ll.buildUnreachable();
+    }
+  }
+
   // ---- Frame stack runtime support (required by liberis_runtime.a) ----
   ensureFrameSupport(): FrameSupport {
     const existing = this.frameSupport;
@@ -5463,18 +5484,7 @@ class Codegen {
         // backstop for the check/act race.
         const closedRes = this.callRuntime("eris_channel_is_closed", i8t, [pt], [obj.v0]);
         const chOpen = this.ll.buildICmp(ICMP_EQ, closedRes, this.ll.constInt(i8t, 0, false), "ch.open");
-        this.panicUnless(chOpen, () => {
-          const [mp, ml] = this.stringLiteralBytes("send on closed channel");
-          const loc = `at ${this.currentFnName} (${this.sourceName}:${span.line})`;
-          const [sp, sl] = this.stringLiteralBytes(loc);
-          const errObj = this.callRuntime("eris_error_new_at", pt, [pt, i64t, pt, i64t], [mp, ml, sp, sl]);
-          if (this.wPollFrame !== null && !this.inSplice) {
-            this.emitAsyncThrow(errObj);
-          } else {
-            this.callRuntime("eris_throw", null, [pt], [errObj]);
-            this.ll.buildUnreachable();
-          }
-        });
+        this.panicUnless(chOpen, () => { this.throwSendOnClosed(span); });
         const v = this.loadRawSlot(this.wLocals[args[0].local]);
         const elemTy = obj.ty.args.length > 0 ? obj.ty.args[0] : v.ty;
         const payloadTy = elemTy.kind === TY.Nullable ? elemTy : tyInner(TY.Nullable, elemTy);
