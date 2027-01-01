@@ -1,0 +1,76 @@
+// std:net regression suite: TCP loopback inside one process
+// (connect completes through the listen backlog before accept is
+// called, so no second task is needed), UDP loopback, ephemeral
+// ports, and closed-socket / refused-connection errors.
+import { TcpListener, TcpStream, UdpSocket } from "std:net";
+import { TextEncoder, TextDecoder } from "std:encoding";
+
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+
+// --- TCP loopback ---
+const listener = TcpListener.bind("127.0.0.1", 0);
+const port = listener.localPort();
+console.log(port > 0);
+
+const client = TcpStream.connect("127.0.0.1", port);
+console.log(client.writeString("ping"));
+const serverSide = listener.accept();
+console.log(serverSide.readString(64));
+console.log(serverSide.writeString("pong"));
+console.log(client.readString(64));
+client.close();
+serverSide.close();
+listener.close();
+console.log(listener.localPort());
+
+// read on a closed stream throws
+let readThrew = false;
+try {
+  client.read(1);
+} catch (e) {
+  readThrew = true;
+}
+console.log(readThrew);
+
+// write on a closed stream throws
+let writeThrew = false;
+try {
+  client.writeString("x");
+} catch (e) {
+  writeThrew = true;
+}
+console.log(writeThrew);
+
+// connecting to a port with no listener throws
+let connThrew = false;
+try {
+  const dead = TcpStream.connect("127.0.0.1", port);
+  dead.close();
+} catch (e) {
+  connThrew = true;
+}
+console.log(connThrew);
+
+// accept on a closed listener throws
+let acceptThrew = false;
+try {
+  listener.accept();
+} catch (e) {
+  acceptThrew = true;
+}
+console.log(acceptThrew);
+
+// --- UDP loopback ---
+const rx = UdpSocket.bind("127.0.0.1", 0);
+const rxPort = rx.localPort();
+console.log(rxPort > 0);
+const tx = UdpSocket.bind("127.0.0.1", 0);
+console.log(tx.sendTo("127.0.0.1", rxPort, enc.encode("hello-udp")));
+console.log(dec.decode(rx.recvFrom(64)));
+console.log(tx.sendTo("127.0.0.1", rxPort, enc.encode("")));
+const empty = rx.recvFrom(64);
+console.log(empty.length);
+tx.close();
+rx.close();
+console.log(rx.localPort());
