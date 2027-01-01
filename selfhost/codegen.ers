@@ -1314,7 +1314,8 @@ class Codegen {
     return tvPair(target, this.ll.constInt(this.ll.i8Ty(), 1, false), val.v0);
   }
 
-  convert(val: TVal, target: Ty, span: Span): TVal {
+  convert(val: TVal, rawTarget: Ty, span: Span): TVal {
+    const target = this.wHasTypeSubst ? substTypeMap(rawTarget, this.wTypeSubst) : rawTarget;
     if (typeEquals(val.ty, target)) {
       return val;
     }
@@ -3889,7 +3890,7 @@ class Codegen {
       this.wPollFrame = null;
       this.currentFn = info.llvmFn;
       this.currentFnName = info.name;
-      this.retTy = info.retTy;
+      this.retTy = this.wHasTypeSubst ? substTypeMap(info.retTy, this.wTypeSubst) : info.retTy;
       const wEntry = this.ll.appendBB(info.llvmFn, "entry");
       this.ll.positionAtEnd(wEntry);
       if (this.isWasmTarget && this.wasmInitFn !== null) {
@@ -4037,7 +4038,7 @@ class Codegen {
 
     this.currentFn = info.llvmFn;
     this.currentFnName = info.name;
-    this.retTy = info.retTy;
+    this.retTy = this.wHasTypeSubst ? substTypeMap(info.retTy, this.wTypeSubst) : info.retTy;
     this.wPollFrame = null;
     this.wPollStates = [];
     this.wPollLandings = [];
@@ -6297,12 +6298,14 @@ class Codegen {
       }
       case OP.UnwrapNullable: {
         const src = this.loadRawSlot(this.wLocals[op.a]);
-        const inner = op.ty ?? dstTy;
+        const rawInner = op.ty ?? dstTy;
+        const inner = this.wHasTypeSubst ? substTypeMap(rawInner, this.wTypeSubst) : rawInner;
         return this.unwrapNullable(src, inner);
       }
       case OP.UnwrapLiteralUnion: {
         const src = this.loadRawSlot(this.wLocals[op.a]);
-        const target = op.ty ?? dstTy;
+        const rawTarget = op.ty ?? dstTy;
+        const target = this.wHasTypeSubst ? substTypeMap(rawTarget, this.wTypeSubst) : rawTarget;
         return this.convert(src, target, span);
       }
       case OP.Binary: {
@@ -6374,7 +6377,8 @@ class Codegen {
           default: throw failCG(span, `Stage 5a compound op unsupported: ${op.op2}`);
         }
         const res = this.emitBinary(binop, l, r, span);
-        const target = op.ty ?? dstTy;
+        const rawTarget = op.ty ?? dstTy;
+        const target = this.wHasTypeSubst ? substTypeMap(rawTarget, this.wTypeSubst) : rawTarget;
         return this.convert(res, target, span);
       }
       case OP.ValuesEqual: {
@@ -6469,8 +6473,9 @@ class Codegen {
         const subst = new Map<string, Ty>();
         let key = `${fnIdx}`;
         for (let ti = 0; ti < decl.typeParams.length && ti < op.typeArgs.length; ti++) {
-          subst.set(decl.typeParams[ti], op.typeArgs[ti]);
-          key += `__${typeToString(op.typeArgs[ti])}`;
+          const argTy = this.wHasTypeSubst ? substTypeMap(op.typeArgs[ti], this.wTypeSubst) : op.typeArgs[ti];
+          subst.set(decl.typeParams[ti], argTy);
+          key += `__${typeToString(argTy)}`;
         }
         let infoOpt = this.genFnInfos.get(key);
         if (infoOpt === null) {

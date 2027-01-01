@@ -1,0 +1,23 @@
+import { Result, ok, err, mapResult, mapErrResult, andThenResult } from "std:result";
+
+function parsePositive(n: int): Result<int, string> {
+  if (n > 0) {
+    return ok<int, string>(n);
+  }
+  return err<int, string>("not positive");
+}
+
+const r1 = parsePositive(21);
+console.log(r1.isOk(), r1.isErr(), r1.unwrap());
+
+const r2 = mapResult<int, string, int>(r1, (v: int) => v * 2);
+console.log(r2.unwrap());
+
+const r3 = andThenResult<int, string, int>(r1, (v: int) => ok<int, string>(v + 9));
+console.log(r3.unwrap());
+
+const r4 = parsePositive(-5);
+console.log(r4.isOk(), r4.isErr(), r4.unwrapOr(99), r4.unwrapErr());
+
+const r5 = mapErrResult<int, string, string>(r4, (e: string) => "ERR:" + e);
+console.log(r5.unwrapErr());
