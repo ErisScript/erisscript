@@ -1,4 +1,4 @@
-// selfhost/lsp.ers — ErisScript Language Server Protocol (LSP 3.17) server over stdio (`eris lsp`).
+// selfhost/lsp.ers  EErisScript Language Server Protocol (LSP 3.17) server over stdio (`eris lsp`).
 import { existsSync, readFileSync, removeSync, writeFileSync } from "std:fs";
 import { readLineSync, writeStdout } from "std:io";
 import { dirname, join } from "std:path";
@@ -690,7 +690,7 @@ function resolveImportedSymbol(
   text: string,
   word: string,
   docs: Map<string, string>,
-): [string, DocSymbol]? {
+): [string, LspSymbol]? {
   const parsed = parse(text);
   const prog = parsed[0];
   if (prog === null) {
@@ -731,7 +731,7 @@ function resolveImportedSymbol(
     const syms = collectSymbols(targetTextOpt);
     for (let k = 0; k < syms.length; k++) {
       if (syms[k].name === exportedName) {
-        const pair: [string, DocSymbol] = [targetUri, syms[k]];
+        const pair: [string, LspSymbol] = [targetUri, syms[k]];
         return pair;
       }
     }
