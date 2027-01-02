@@ -23,7 +23,7 @@ import { markShared, transformProgram } from "./mir_async_lower.ers";
 import { optimizeProgram } from "./mir_rc_opt.ers";
 import { CompileOptions, compileToIr, compileToObject } from "./codegen.ers";
 import { setExtraIncludeDirs } from "./cheader.ers";
-import { ERIS_VERSION, erisHome, detectInstallRoot, projectEntry, projectOutput, loadProjectManifest, collectDependencyBuildFlags, cmdPkg, cmdCache, cmdInstall, cmdSearch, cmdUpdate, cmdNew } from "./pkg.ers";
+import { ERIS_VERSION, erisHome, detectInstallRoot, projectEntry, projectOutput, packageEntryAt, packageOutputAt, resolveWorkspaceMembers, loadProjectManifest, collectDependencyBuildFlags, cmdPkg, cmdCache, cmdInstall, cmdSearch, cmdUpdate, cmdNew } from "./pkg.ers";
 import { cmdFmt } from "./fmt.ers";
 import { cmdDoc } from "./doc.ers";
 import { cmdLint } from "./lint.ers";
@@ -36,11 +36,11 @@ import { rtProcessSelfExe } from "./runtime/std_glue.ers";
 
 function usage(): void {
   writeStderr("usage:\n");
-  writeStderr("  eris check [--lang <en|ja>] [--no-config] [<file.ers>]\n");
-  writeStderr("  eris build [<file.ers>] [-o <out>] [--release|--debug] [-O0..-O3] [--target <triple>] [--cpu <name>] [--wit <path>] [--world <name>] [--zed-api-version <ver>] [--wasm-custom-section <name=hex>] [--emit-ir] [--dump-mir] [--timings] [--link <lib>] [-L <dir>] [-I <dir>] [--no-config]\n");
+  writeStderr("  eris check [--lang <en|ja>] [--no-config] [--workspace] [<file.ers>]\n");
+  writeStderr("  eris build [<file.ers>] [-o <out>] [--release|--debug] [-O0..-O3] [--target <triple>] [--cpu <name>] [--wit <path>] [--world <name>] [--zed-api-version <ver>] [--wasm-custom-section <name=hex>] [--emit-ir] [--dump-mir] [--timings] [--link <lib>] [-L <dir>] [-I <dir>] [--workspace] [--no-config]\n");
   writeStderr("  eris build [<file.ers>] --target android-apk|ios-ipa [-o <out>] [--app-id <id>] [--app-name <name>]  (mobile packaging; see docs/mobile-packaging.md)\n");
   writeStderr("  eris run [<file.ers>] [--release|--debug] [--cpu <name>] [--link <lib>] [-L <dir>] [-I <dir>] [--no-config] [--] [args...]\n");
-  writeStderr("  eris test [<file-or-dir>] [--filter <substr>] [--bench] [--update-snapshots] [--release] [--no-config]\n");
+  writeStderr("  eris test [<file-or-dir>] [--filter <substr>] [--bench] [--update-snapshots] [--release] [--workspace] [--no-config]\n");
   writeStderr("  eris wit <path> [--world <name>] [-o <out.ers>] [--check]\n");
   writeStderr("  eris install [-r [eris.toml]] [<pkg>[@ver] | <git-url> [--name <pkg>] [--rev <rev>]]\n");
   writeStderr("  eris search [<query>]\n");
@@ -1702,6 +1702,7 @@ function main(): void {
   let cliFilter = "";
   let cliBench = false;
   let cliUpdateSnapshots = false;
+  let cliWorkspace = false;
   let cliLang = "";
   let cliEmitIr = false;
   let cliDumpMir = false;
@@ -1792,6 +1793,8 @@ function main(): void {
       cliBench = true;
     } else if (a === "--update-snapshots") {
       cliUpdateSnapshots = true;
+    } else if (a === "--workspace") {
+      cliWorkspace = true;
     } else if (a === "--emit-ir" || a === "--ir") {
       cliEmitIr = true;
     } else if (a === "--dump-mir") {
@@ -1952,16 +1955,33 @@ function main(): void {
   }
 
   if (cmd === "test") {
-    let target = "";
-    if (rest.length >= 2 && rest[1] !== "--") {
-      target = rest[1];
-    } else if (existsSync("tests")) {
-      target = "tests";
-    } else {
-      target = ".";
-    }
     const found: string[] = [];
-    collectTestFiles(target, found);
+    if (cliWorkspace) {
+      const members = resolveWorkspaceMembers(".");
+      if (members.length === 0) {
+        writeStderr("error: no [workspace] members found in eris.toml\n");
+        exit(1);
+        return;
+      }
+      for (let mIdx = 0; mIdx < members.length; mIdx++) {
+        const memTests = join(members[mIdx], "tests");
+        if (existsSync(memTests)) {
+          collectTestFiles(memTests, found);
+        } else {
+          collectTestFiles(members[mIdx], found);
+        }
+      }
+    } else {
+      let target = "";
+      if (rest.length >= 2 && rest[1] !== "--") {
+        target = rest[1];
+      } else if (existsSync("tests")) {
+        target = "tests";
+      } else {
+        target = ".";
+      }
+      collectTestFiles(target, found);
+    }
     found.sort();
     const files: string[] = [];
     for (let i = 0; i < found.length; i++) {
@@ -2043,6 +2063,54 @@ function main(): void {
   }
 
   if (cmd === "check") {
+    if (cliWorkspace) {
+      const members = resolveWorkspaceMembers(".");
+      if (members.length === 0) {
+        writeStderr("error: no [workspace] members found in eris.toml\n");
+        exit(1);
+        return;
+      }
+      let passed = 0;
+      let failed = 0;
+      for (let i = 0; i < members.length; i++) {
+        const memberDir = members[i];
+        const entry = packageEntryAt(memberDir);
+        if (entry === null) {
+          writeStderr(`error: no entry file found for workspace member ${memberDir}\n`);
+          failed++;
+          continue;
+        }
+        if (!noConfig) {
+          const incs: string[] = [];
+          const [m, root] = loadProjectManifest(entry);
+          if (m !== null) {
+            for (let j = 0; j < m.build.includeDirs.length; j++) {
+              pushUnique(incs, resolveFromRoot(root, m.build.includeDirs[j]));
+            }
+          }
+          const depFlags = collectDependencyBuildFlags(entry);
+          for (let j = 0; j < depFlags.includeDirs.length; j++) {
+            pushUnique(incs, depFlags.includeDirs[j]);
+          }
+          for (let j = 0; j < cliIncDirs.length; j++) {
+            pushUnique(incs, cliIncDirs[j]);
+          }
+          setExtraIncludeDirs(incs);
+        } else {
+          setExtraIncludeDirs(cliIncDirs);
+        }
+        if (runCheck(entry)) {
+          passed++;
+          writeStdout(`PASS ${memberDir}\n`);
+        } else {
+          failed++;
+          writeStdout(`FAIL ${memberDir}\n`);
+        }
+      }
+      writeStdout(`${passed} passed; ${failed} failed\n`);
+      exit(failed === 0 ? 0 : 1);
+      return;
+    }
     let file = "";
     if (rest.length >= 2 && rest[1] !== "--") {
       file = rest[1];
@@ -2079,6 +2147,111 @@ function main(): void {
   }
 
   if (cmd === "build") {
+    if (cliWorkspace) {
+      const members = resolveWorkspaceMembers(".");
+      if (members.length === 0) {
+        writeStderr("error: no [workspace] members found in eris.toml\n");
+        exit(1);
+        return;
+      }
+      let passed = 0;
+      let failed = 0;
+      for (let mi = 0; mi < members.length; mi++) {
+        const memberDir = members[mi];
+        const file = packageEntryAt(memberDir);
+        if (file === null) {
+          writeStderr(`error: no entry file found for workspace member ${memberDir}\n`);
+          failed++;
+          continue;
+        }
+        let cfgRelease = false;
+        let hasCfgRelease = false;
+        let cfgOpt = -1;
+        let cfgTarget = "";
+        let cfgCpu = "";
+        let cfgOut = "";
+        let cfgEmitIr = false;
+        let cfgDumpMir = false;
+        let cfgTimings = false;
+        let cfgWit = "";
+        let cfgWorld = "";
+        let cfgZedApiVersion = "";
+        const linkLibs: string[] = [];
+        const linkDirs: string[] = [];
+        const includeDirs: string[] = [];
+        const cSources: string[] = [];
+        const cFlags: string[] = [];
+        if (!noConfig) {
+          const [m, root] = loadProjectManifest(file);
+          if (m !== null) {
+            const b = m.build;
+            cfgRelease = b.release;
+            hasCfgRelease = b.hasRelease;
+            cfgOpt = b.optLevel;
+            cfgTarget = normalizeTarget(b.target);
+            cfgCpu = b.cpu;
+            if (b.out.length > 0) {
+              cfgOut = resolveFromRoot(root, b.out);
+            }
+            if (b.wit.length > 0) {
+              cfgWit = resolveFromRoot(root, b.wit);
+            }
+            cfgWorld = b.world;
+            cfgZedApiVersion = b.zedApiVersion;
+            cfgEmitIr = b.emitIr;
+            cfgDumpMir = b.dumpMir;
+            cfgTimings = b.timings;
+            for (let j = 0; j < b.link.length; j++) { pushUnique(linkLibs, b.link[j]); }
+            for (let j = 0; j < b.libDirs.length; j++) { pushUnique(linkDirs, resolveFromRoot(root, b.libDirs[j])); }
+            for (let j = 0; j < b.includeDirs.length; j++) { pushUnique(includeDirs, resolveFromRoot(root, b.includeDirs[j])); }
+            for (let j = 0; j < b.cSources.length; j++) { pushUnique(cSources, resolveFromRoot(root, b.cSources[j])); }
+            for (let j = 0; j < b.cFlags.length; j++) { pushUnique(cFlags, b.cFlags[j]); }
+          }
+          const depFlags = collectDependencyBuildFlags(file);
+          for (let j = 0; j < depFlags.link.length; j++) { pushUnique(linkLibs, depFlags.link[j]); }
+          for (let j = 0; j < depFlags.libDirs.length; j++) { pushUnique(linkDirs, depFlags.libDirs[j]); }
+          for (let j = 0; j < depFlags.includeDirs.length; j++) { pushUnique(includeDirs, depFlags.includeDirs[j]); }
+          for (let j = 0; j < depFlags.cSources.length; j++) { pushUnique(cSources, depFlags.cSources[j]); }
+          for (let j = 0; j < depFlags.cFlags.length; j++) { pushUnique(cFlags, depFlags.cFlags[j]); }
+        }
+        for (let j = 0; j < cliLinks.length; j++) { pushUnique(linkLibs, cliLinks[j]); }
+        for (let j = 0; j < cliLibDirs.length; j++) { pushUnique(linkDirs, cliLibDirs[j]); }
+        for (let j = 0; j < cliIncDirs.length; j++) { pushUnique(includeDirs, cliIncDirs[j]); }
+        const release = hasCliRelease ? cliRelease : (hasCfgRelease ? cfgRelease : false);
+        const targetTriple = cliTarget.length > 0 ? cliTarget : cfgTarget;
+        const witPath = cliWit.length > 0 ? cliWit : cfgWit;
+        const worldName = cliWorld.length > 0 ? cliWorld : cfgWorld;
+        const zedApiVersion = cliZedApiVersion.length > 0 ? cliZedApiVersion : cfgZedApiVersion;
+        const cpuEnv = env("ERIS_CPU");
+        const cpu = cliCpu.length > 0 ? cliCpu : ((cpuEnv !== null && cpuEnv.length > 0) ? cpuEnv : cfgCpu);
+        const emitIr = cliEmitIr || cfgEmitIr;
+        const doDumpMir = cliDumpMir || cfgDumpMir;
+        const showTimings = cliTimings || env("ERIS_TIMINGS") === "1" || cfgTimings;
+        const optLevel = optOverride >= 0 ? optOverride : (cfgOpt >= 0 ? cfgOpt : (release ? 3 : 0));
+        const isWasm = isWasmTarget(targetTriple);
+        let outPath = "";
+        if (cfgOut.length > 0) {
+          outPath = cfgOut;
+        } else {
+          const pout = packageOutputAt(memberDir);
+          if (pout !== null) {
+            outPath = isWasm ? `${stripErsExt(pout)}.wasm` : pout;
+          } else {
+            outPath = isWasm ? `${stripErsExt(file)}.wasm` : withExeExt(stripErsExt(file));
+          }
+        }
+        if (runBuild(file, outPath, release, optLevel, targetTriple, cpu, emitIr, doDumpMir, showTimings, linkLibs, linkDirs, includeDirs, cSources, cFlags, witPath, worldName, zedApiVersion, cliCustomSections)) {
+          passed++;
+          writeStdout(`BUILT ${memberDir} -> ${outPath}\n`);
+        } else {
+          failed++;
+          writeStdout(`FAIL ${memberDir}\n`);
+        }
+      }
+      writeStdout(`${passed} built; ${failed} failed\n`);
+      exit(failed === 0 ? 0 : 1);
+      return;
+    }
     let file = "";
     let cliOut = "";
     let hasExplicitFile = false;
