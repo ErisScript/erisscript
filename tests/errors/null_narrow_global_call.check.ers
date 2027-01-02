@@ -1,0 +1,7 @@
+class P { n: int = 7; }
+let g: P? = new P();
+function kill(): void { g = null; }
+if (g !== null) {
+  kill();
+  console.log(g.n);
+}

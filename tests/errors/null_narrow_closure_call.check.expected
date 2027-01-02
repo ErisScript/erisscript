@@ -1,0 +1,4 @@
+null_narrow_closure_call.check.ers:7:17: error [E3006]: this value has type `P?` and may be null; use `?.` or narrow it with a null check first
+    console.log(x.s);
+                ^^^
+help: guard it first, e.g. `if (x !== null) { ... }`, or use `x?.member`
