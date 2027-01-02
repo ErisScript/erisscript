@@ -1,0 +1,36 @@
+// std:arena: bump allocation, alignment, slab growth, warm reset, save/restore, and withArena.
+import { Arena, withArena } from "std:arena";
+
+const a = new Arena(64);
+const s1 = a.alloc(10, 8);
+const s2 = a.alloc(12, 8);
+console.log("align:", s1.offset, s2.offset, s1.slabIndex, s2.slabIndex);
+
+const strSlice = a.allocString("hello arena");
+console.log("str:", a.readString(strSlice));
+
+const m = a.save();
+const tmp = a.alloc(50, 8);
+console.log("grown:", a.slabCount(), tmp.slabIndex);
+a.restore(m);
+console.log("restored:", a.bytesUsed() === m.totalUsed, a.slabCount());
+
+const warmSlice = a.allocZeroed(16, 8);
+a.writeByte(warmSlice, 3, 77);
+console.log("byte:", a.readByte(warmSlice, 3));
+
+const peakBeforeReset = a.bytesPeak();
+a.reset();
+console.log("reset:", a.bytesUsed(), a.bytesPeak() === peakBeforeReset, a.slabCount());
+
+const s3 = a.allocZeroed(16, 8);
+console.log("zeroed_reuse:", s3.offset, a.readByte(s3, 3));
+
+a.shrink();
+console.log("shrink:", a.slabCount(), a.bytesCapacity());
+
+const res = withArena<int>(128, (frame: Arena) => {
+  const x = frame.allocString("frame-scoped");
+  return x.length;
+});
+console.log("withArena:", res);
