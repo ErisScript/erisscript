@@ -1,0 +1,36 @@
+name: Benchmark
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 3 * * 1"
+
+jobs:
+  bench-linux-x64:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install LLVM 18 and runtime deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends llvm-18 clang lld build-essential python3
+
+      - name: Download latest release compiler
+        run: |
+          curl -fsSL https://github.com/ErisScript/erisscript/releases/latest/download/erisscript-linux-x64.tar.gz -o /tmp/eris.tar.gz
+          mkdir -p .bench-eris
+          tar -xzf /tmp/eris.tar.gz -C .bench-eris --strip-components=1
+
+      - name: Run benchmarks and record variance JSON
+        env:
+          ERIS: ${{ github.workspace }}/.bench-eris/bin/eris
+          ERIS_STD_DIR: ${{ github.workspace }}/std
+        run: |
+          python3 scripts/bench_check.py --eris "$ERIS" --runs 5 --warmup 1 --out bench-results-linux-x64.json
+
+      - name: Upload benchmark JSON artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-results-linux-x64
+          path: bench-results-linux-x64.json
