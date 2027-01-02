@@ -1155,6 +1155,43 @@ export function linkModulesWithDeps(entryPath: string): [Program?, string[], str
     }
   }
 
+  // Pre-populate exportFinals across all modules (fixed-point so circular
+  // imports and re-exports resolve regardless of post-order traversal).
+  for (const idx of loader.order) {
+    const isEntry = idx === entryIdx;
+    const mod = loader.mods[idx];
+    const finals = new Map<string, string>();
+    for (const pair of mod.program.exports) {
+      if (hasName(mod.topNames, pair.b)) {
+        finals.set(pair.a, isEntry ? pair.b : `${mod.prefix}${pair.b}`);
+      }
+    }
+    mod.exportFinals = finals;
+  }
+  const maxExpIter = loader.order.length + 1;
+  for (let it = 0; it < maxExpIter; it++) {
+    let changed = false;
+    for (const idx of loader.order) {
+      const mod = loader.mods[idx];
+      for (const pair of mod.program.exports) {
+        if (mod.exportFinals.has(pair.a)) { continue; }
+        for (const dep of mod.deps) {
+          const dmod = loader.mods[dep.idx];
+          for (const impPair of dep.imp.names) {
+            if (impPair.b === pair.b) {
+              const fnm = dmod.exportFinals.get(impPair.a);
+              if (fnm !== null) {
+                mod.exportFinals.set(pair.a, fnm);
+                changed = true;
+              }
+            }
+          }
+        }
+      }
+    }
+    if (!changed) { break; }
+  }
+
   const mergedBody: Stmt[] = [];
   let spanOff = 0;
   for (const idx of loader.order) {
@@ -1177,16 +1214,6 @@ export function linkModulesWithDeps(entryPath: string): [Program?, string[], str
         }
       }
     }
-    const finals = new Map<string, string>();
-    for (const pair of mod.program.exports) {
-      const mapped = map.get(pair.b);
-      if (mapped !== null) {
-        finals.set(pair.a, mapped);
-      } else if (hasName(mod.topNames, pair.b)) {
-        finals.set(pair.a, isEntry ? pair.b : `${mod.prefix}${pair.b}`);
-      }
-    }
-    mod.exportFinals = finals;
 
     const renamer = new Renamer(map);
     for (const st of mod.program.body) {
