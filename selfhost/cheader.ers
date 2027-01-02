@@ -2,10 +2,10 @@
 // Preprocesses C headers via `cc -E -P`, extracts typedefs, value structs,
 // and `extern` function prototypes, and emits an ErisScript binding module.
 
-import { canonicalize, existsSync, mkdirSync, readFileSync, removeSync, statSync, writeFileSync } from "std:fs";
+import { existsSync, mkdirSync, readFileSync, removeSync, statSync, writeFileSync } from "std:fs";
 import { env, pid, spawnSync } from "std:process";
 import { platform, tmpDir } from "std:os";
-import { dirname, join, normalize } from "std:path";
+import { canonicalize, dirname, join, normalize } from "std:path";
 import { now } from "std:time";
 import { rtParallelPreprocess } from "./runtime/std_glue.ers";
 import { detectInstallRoot, erisHome } from "./pkg.ers";
@@ -375,7 +375,7 @@ function splitTypeAndName(decl: string): [string, string]? {
 export function generateCHeaderSourceFromFile(headerPath: string, wantedNames: string[]): [string?, string?] {
   const rawNorm = normalize(headerPath);
   if (!existsSync(rawNorm)) {
-    return [null, `cannot find C header '${headerPath}'`];
+    return [null, `cannot find C header '${headerPath}' (tried '${rawNorm}')`];
   }
   const canon = canonicalize(rawNorm);
   const normPath = canon !== null ? canon : rawNorm;
@@ -417,7 +417,7 @@ export function generateCHeaderSourceFromFile(headerPath: string, wantedNames: s
       const res = spawnSync(cc, ccArgs);
       try { removeSync(tmpFile); } catch (e) {}
       if (res.status !== 0) {
-        return [null, `failed to preprocess C header '${headerPath}': ${res.stderr.trim()}`];
+        return [null, `failed to preprocess C header '${normPath}' using '${cc}' (install ${isWin ? "clang" : "gcc/clang"} or pass -I <dir>): ${res.stderr.trim()}`];
       }
       stdoutText = res.stdout;
       gPreprocessCache.set(cacheKey, stdoutText);
@@ -457,7 +457,7 @@ export function generateCHeaderSource(header: string, wantedNames: string[]): [s
       const res = spawnSync(cc, ccArgs);
       try { removeSync(tmpFile); } catch (e) {}
       if (res.status !== 0) {
-        return [null, `failed to preprocess C header '${header}': ${res.stderr.trim()}`];
+        return [null, `failed to preprocess C header '${header}' using '${cc}' (install ${isWin ? "clang" : "gcc/clang"} or set ERIS_C_INCLUDE / -I <dir>): ${res.stderr.trim()}`];
       }
       stdoutText = res.stdout;
       gPreprocessCache.set(header, stdoutText);
