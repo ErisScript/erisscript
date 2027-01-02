@@ -21,3 +21,5 @@ function main(): void {
   console.log(r1);
   console.log(r2);
 }
+
+main();
