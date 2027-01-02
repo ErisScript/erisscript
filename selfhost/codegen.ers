@@ -2429,12 +2429,15 @@ class Codegen {
     const lts = this.leafTypes(fl.ty);
     if (lts.length === 2) {
       const v0 = this.ll.buildLoad(lts[0], p, "fval0");
+      this.ll.setTbaaStructField(v0);
       const v1 = this.ll.buildLoad(lts[1], this.gepBytes(obj.v0, fl.offset + 8, "fld1"), "fval1");
+      this.ll.setTbaaStructField(v1);
       const res = fl.ty.kind === TY.StringView ? tvStr(fl.ty, v0, v1) : tvPair(fl.ty, v0, v1);
       this.retainVal(res);
       return res;
     }
     const val = this.ll.buildLoad(lts[0], p, "fval");
+    this.ll.setTbaaStructField(val);
     const res = isHeapOrNullableHeap(fl.ty) ? tvHeap(fl.ty, val) : tvScalar(fl.ty, val);
     this.retainVal(res);
     return res;
@@ -2446,15 +2449,19 @@ class Codegen {
     if (isHeapOwning(fl.ty) || (fl.ty.kind === TY.Nullable && isHeapOwning(innerOf(fl.ty)))) {
       if (conv.kind === VK.Heap && (val.kind !== VK.Heap || conv.v0 !== val.v0)) { this.releaseVal(val); }
       const old = this.ll.buildLoad(this.ll.ptrTy(), p, "old");
-      this.ll.buildStore(conv.v0, p);
+      this.ll.setTbaaStructField(old);
+      const st = this.ll.buildStore(conv.v0, p);
+      this.ll.setTbaaStructField(st);
       this.callRelease(old);
     } else {
       const lvs = valLeaves(conv);
       if (lvs.length >= 1) {
-        this.ll.buildStore(lvs[0], p);
+        const st0 = this.ll.buildStore(lvs[0], p);
+        this.ll.setTbaaStructField(st0);
       }
       if (lvs.length >= 2) {
-        this.ll.buildStore(lvs[1], this.gepBytes(obj.v0, fl.offset + 8, "fld1"));
+        const st1 = this.ll.buildStore(lvs[1], this.gepBytes(obj.v0, fl.offset + 8, "fld1"));
+        this.ll.setTbaaStructField(st1);
       }
     }
   }
