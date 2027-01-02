@@ -5,7 +5,7 @@ description: "W3C / OpenTelemetry 互換のトレース・スパン ID とスパ
 
 # std:trace
 
-<ApiModule id="trace" version="v1.4.x" />
+<ApiModule id="trace" version="v1.5.x" />
 
 ## 使い方
 

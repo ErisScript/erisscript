@@ -5,7 +5,7 @@ description: "fuel・メモリ上限および文字列マーシャリング付�
 
 # std:wasm
 
-<ApiModule id="wasm" version="v1.4.x" />
+<ApiModule id="wasm" version="v1.5.x" />
 
 ## 使い方
 

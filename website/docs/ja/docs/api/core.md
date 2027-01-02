@@ -7,7 +7,7 @@ description: "console、Math、JSON、parseInt/parseFloat、String/Array/Map/Set
 
 追加の `import` なしで使える言語組み込みの型・オブジェクト・メソッドです。
 
-<ApiCore version="v1.4.x" />
+<ApiCore version="v1.5.x" />
 
 ## 使い方
 

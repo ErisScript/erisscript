@@ -5,7 +5,7 @@ description: "正規表現（フラグなし・先読み/後方参照なし）"
 
 # std:regex
 
-<ApiModule id="regex" version="v1.4.x" />
+<ApiModule id="regex" version="v1.5.x" />
 
 ## 使い方
 

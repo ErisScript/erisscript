@@ -5,7 +5,7 @@ description: "Span timing with W3C / OpenTelemetry trace and span ids"
 
 # std:trace
 
-<ApiModule id="trace" version="v1.4.x" />
+<ApiModule id="trace" version="v1.5.x" />
 
 ## Usage
 

@@ -1,8 +1,8 @@
 ---
 title: "Documentation"
-description: "ErisScript v1.4.x (v1.4.3) documentation: guides, CLI, language reference, std:* API reference, examples, and benchmarks."
+description: "ErisScript v1.5.x (v1.5.0) documentation: guides, CLI, language reference, std:* API reference, examples, and benchmarks."
 ---
 
 # Documentation
 
-<DocsHome version="v1.4.x" />
+<DocsHome version="v1.5.x" />

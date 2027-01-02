@@ -6,7 +6,7 @@ description: ErisScript v1.3.3 の C ヘッダ import、wgpu-native、WebAssembl
 # C / Wasm 相互運用（v1.3.x アーカイブ）
 
 ::: warning アーカイブ
-v1.3.3 時点の内容です。Wasm Component Model（WIT / wasm32-wasip2）は v1.4 以降で追加されました。最新は [v1.4.x の相互運用](../../guide/interop.md) を参照してください。
+v1.3.3 時点の内容です。Wasm Component Model（WIT / wasm32-wasip2）は v1.4 以降で追加されました。最新は [v1.5.x の相互運用](../../guide/interop.md) を参照してください。
 :::
 
 ## C ヘッダの直接 import

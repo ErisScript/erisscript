@@ -5,4 +5,4 @@ description: "ErisScript Linux x64 microbenchmark results (measured on v1.3.3): 
 
 # Microbenchmarks
 
-<BenchmarksPage version="v1.4.x" />
+<BenchmarksPage version="v1.5.x" />

@@ -5,7 +5,7 @@ description: "C 文字列境界ヘルパー（CString / toCString / fromCString�
 
 # std:c
 
-<ApiModule id="c" version="v1.4.x" />
+<ApiModule id="c" version="v1.5.x" />
 
 ## 使い方
 

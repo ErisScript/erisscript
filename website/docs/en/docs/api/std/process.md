@@ -5,7 +5,7 @@ description: "CLI arguments, environment variables, cwd, exit, PID, subprocesses
 
 # std:process
 
-<ApiModule id="process" version="v1.4.x" />
+<ApiModule id="process" version="v1.5.x" />
 
 ## Usage
 

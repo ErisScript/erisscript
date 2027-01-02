@@ -6,10 +6,10 @@ Official ErisScript website built with **VitePress 2 (alpha)** and deployed to *
 - Syntax highlighting: Shiki with a custom **ErisScript TextMate grammar** (`ers` / `ersx` fences) defined in `docs/.vitepress/shiki/eriscript.ts`; component-rendered snippets are pre-highlighted by `scripts/highlight-snippets.ts`
 - URL layout:
   - `/{ja,en}/` — language top page (same content for every docs version)
-  - `/{ja,en}/docs/...` — latest documentation (`v1.4.x`)
+  - `/{ja,en}/docs/...` — latest documentation (`v1.5.x`)
   - `/{ja,en}/docs/v1.3.x/...` — archived `v1.3.x` documentation (version switcher only appears inside docs)
   - `/` and language-less paths such as `/docs/aaa` redirect client-side to `/{lang}/...` using `localStorage` (`eris_lang`, fallback `ja`)
-  - Legacy `/v1.4.x/...` → `/{lang}/docs/...` and `/v1.3.x/...` → `/{lang}/docs/v1.3.x/...` are also redirected
+  - Legacy `/v1.5.x/...` and `/v1.4.x/...` → `/{lang}/docs/...` and `/v1.3.x/...` → `/{lang}/docs/v1.3.x/...` are also redirected
 - Content: versioned documentation in Japanese and English
 - Built-in API reference: `std:*` standard library, built-in globals, and ecosystem libraries (`eris-wgpu` / `wgpui-kit` / `eriten`), with concrete usage examples per std module
 - SEO: per-page canonical + hreflang (`ja` / `en` / `x-default`), OGP/Twitter cards, JSON-LD, `sitemap.xml`, `robots.txt`

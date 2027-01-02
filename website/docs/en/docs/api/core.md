@@ -7,7 +7,7 @@ description: "Built-in APIs available without imports: console, Math, JSON, pars
 
 Language built-in types, objects, and methods available without any import.
 
-<ApiCore version="v1.4.x" />
+<ApiCore version="v1.5.x" />
 
 ## Usage
 

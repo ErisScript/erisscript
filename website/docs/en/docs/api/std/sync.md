@@ -5,7 +5,7 @@ description: "Mutex, RwLock, CancelSource/CancelToken, TaskGroup, atomic values 
 
 # std:sync
 
-<ApiModule id="sync" version="v1.4.x" />
+<ApiModule id="sync" version="v1.5.x" />
 
 ## Usage
 

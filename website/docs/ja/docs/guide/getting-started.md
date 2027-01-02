@@ -24,7 +24,7 @@ ErisScript は JavaScript / TypeScript の構文と書き味を保ったまま�
 
 ## インストール
 
-[GitHub Releases](https://github.com/ErisScript/erisscript/releases/tag/v1.4.3) から All-in-One パッケージを取得できます。既存環境の更新は `eris update @latest` です。
+[GitHub Releases](https://github.com/ErisScript/erisscript/releases/tag/v1.5.0) から All-in-One パッケージを取得できます。既存環境の更新は `eris update @latest` です。
 
 | プラットフォーム | 方法 |
 | --- | --- |

@@ -5,7 +5,7 @@ description: "型付き JSON パース／シリアライズ・妥当性検査"
 
 # std:json
 
-<ApiModule id="json" version="v1.4.x" />
+<ApiModule id="json" version="v1.5.x" />
 
 ## 使い方
 

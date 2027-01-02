@@ -5,7 +5,7 @@ description: "c:sqlite3.h 直接バインディングの SQLite ラッパー（-
 
 # std:sqlite
 
-<ApiModule id="sqlite" version="v1.4.x" />
+<ApiModule id="sqlite" version="v1.5.x" />
 
 ## 使い方
 

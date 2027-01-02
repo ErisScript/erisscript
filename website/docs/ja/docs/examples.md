@@ -7,4 +7,4 @@ description: "std:ui + eris-wgpu の描画キャプチャ、JSX / チェーン�
 
 実機 eris-wgpu 描画キャプチャ、JSX / チェーンメソッド両対応コード、HTTP サーバー、非同期同期プリミティブ、Wasm 連携の例です。
 
-<ExamplesPage version="v1.4.x" />
+<ExamplesPage version="v1.5.x" />

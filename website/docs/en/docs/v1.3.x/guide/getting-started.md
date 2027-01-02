@@ -6,7 +6,7 @@ description: ErisScript v1.3.3 quickstart, installation, minimal example, and ed
 # Getting started (v1.3.x archive)
 
 ::: warning Archived
-This page documents v1.3.x (v1.3.3). See [the v1.4.x documentation](../../guide/getting-started.md) for the latest information.
+This page documents v1.3.x (v1.3.3). See [the v1.5.x documentation](../../guide/getting-started.md) for the latest information.
 :::
 
 Keep JavaScript / TypeScript syntax and ergonomics while compiling AOT to native binaries and WebAssembly with no VM or JIT overhead. Faster than JavaScript (Node, Deno, Bun) — the npm ecosystem is not supported.

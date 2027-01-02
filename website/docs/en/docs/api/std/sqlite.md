@@ -5,7 +5,7 @@ description: "Direct c:sqlite3.h SQLite database wrapper (--link sqlite3)"
 
 # std:sqlite
 
-<ApiModule id="sqlite" version="v1.4.x" />
+<ApiModule id="sqlite" version="v1.5.x" />
 
 ## Usage
 

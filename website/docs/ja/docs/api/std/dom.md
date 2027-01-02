@@ -5,7 +5,7 @@ description: "wasm32 向け軽量 HTML / DOM ビルダー"
 
 # std:dom
 
-<ApiModule id="dom" version="v1.4.x" />
+<ApiModule id="dom" version="v1.5.x" />
 
 ## 使い方
 

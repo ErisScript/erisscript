@@ -7,4 +7,4 @@ description: "Index and cross-search for ErisScript built-in APIs: std:* standar
 
 Cross-search the bundled standard library (`std:*`), built-in globals available without imports, and official ecosystem library APIs. Each module page includes concrete usage examples.
 
-<ApiExplorer version="v1.4.x" />
+<ApiExplorer version="v1.5.x" />

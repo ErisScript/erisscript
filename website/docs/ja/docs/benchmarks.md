@@ -5,4 +5,4 @@ description: "ErisScript の Linux x64 マイクロベンチマーク結果（v1
 
 # マイクロベンチマーク
 
-<BenchmarksPage version="v1.4.x" />
+<BenchmarksPage version="v1.5.x" />

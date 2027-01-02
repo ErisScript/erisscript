@@ -5,7 +5,7 @@ description: "タイムゾーン（同梱ルール）、ISO 8601、期間、日�
 
 # std:datetime
 
-<ApiModule id="datetime" version="v1.4.x" />
+<ApiModule id="datetime" version="v1.5.x" />
 
 ## 使い方
 

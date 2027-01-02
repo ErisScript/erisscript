@@ -6,7 +6,7 @@ description: ErisScript v1.3.3 の言語仕様、型、null 安全、struct、JS
 # 言語仕様・JSX（v1.3.x アーカイブ）
 
 ::: warning アーカイブ
-v1.3.3 時点の言語仕様です。タプルと分割代入、`std:datetime` / `std:cli` / `std:log` / `std:trace` は v1.4 以降で追加されました。最新は [v1.4.x の言語仕様](../../guide/language.md) を参照してください。
+v1.3.3 時点の言語仕様です。タプルと分割代入、`std:datetime` / `std:cli` / `std:log` / `std:trace` は v1.4 以降で追加されました。最新は [v1.5.x の言語仕様](../../guide/language.md) を参照してください。
 :::
 
 ## 特徴

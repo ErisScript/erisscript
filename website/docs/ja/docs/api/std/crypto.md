@@ -5,7 +5,7 @@ description: "SHA-256、HMAC-SHA256、CRC32、FNV-1a 64、定数時間比較、O
 
 # std:crypto
 
-<ApiModule id="crypto" version="v1.4.x" />
+<ApiModule id="crypto" version="v1.5.x" />
 
 ## 使い方
 

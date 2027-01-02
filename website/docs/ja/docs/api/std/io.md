@@ -5,7 +5,7 @@ description: "標準入出力の基本操作"
 
 # std:io
 
-<ApiModule id="io" version="v1.4.x" />
+<ApiModule id="io" version="v1.5.x" />
 
 ## 使い方
 

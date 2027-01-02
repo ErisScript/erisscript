@@ -5,7 +5,7 @@ description: "Zero-copy ByteSlice, growable ByteBuffer, Hex/Base64 codecs"
 
 # std:bytes
 
-<ApiModule id="bytes" version="v1.4.x" />
+<ApiModule id="bytes" version="v1.5.x" />
 
 ## Usage
 

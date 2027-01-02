@@ -5,7 +5,7 @@ description: "Strict UTF-8 TextEncoder / TextDecoder"
 
 # std:encoding
 
-<ApiModule id="encoding" version="v1.4.x" />
+<ApiModule id="encoding" version="v1.5.x" />
 
 ## Usage
 

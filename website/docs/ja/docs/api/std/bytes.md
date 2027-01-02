@@ -5,7 +5,7 @@ description: "ゼロコピー ByteSlice、可変長 ByteBuffer、Hex/Base64 コ�
 
 # std:bytes
 
-<ApiModule id="bytes" version="v1.4.x" />
+<ApiModule id="bytes" version="v1.5.x" />
 
 ## 使い方
 

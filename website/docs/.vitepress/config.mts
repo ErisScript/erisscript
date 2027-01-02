@@ -127,7 +127,7 @@ function buildSidebar(lang: 'ja' | 'en'): Record<string, SidebarItem[]> {
     map[`${prefix}/`] = sidebarFor(prefix, lang, version.id)
   }
   // Keep the docs sidebar on the release-notes page too.
-  map[`${locale}/releases`] = sidebarFor(`${locale}/docs`, lang, 'v1.4.x')
+  map[`${locale}/releases`] = sidebarFor(`${locale}/docs`, lang, 'v1.5.x')
   return map
 }
 
@@ -358,7 +358,7 @@ function createSplitter() {
     yield* defaultSections(html)
     const rel = path.relative(DOCS_DIR, file).split(path.sep).join('/')
     const lang: 'ja' | 'en' = rel.startsWith('en/') ? 'en' : 'ja'
-    const versionId = /\/docs\/v1\.3\.x(?:\/|$)/.test(rel) ? 'v1.3.x' : 'v1.4.x'
+    const versionId = /\/docs\/v1\.3\.x(?:\/|$)/.test(rel) ? 'v1.3.x' : 'v1.5.x'
     yield* extraSections(rel, lang, versionId)
   }
 }

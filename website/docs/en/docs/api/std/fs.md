@@ -5,7 +5,7 @@ description: "Synchronous UTF-8 file system operations"
 
 # std:fs
 
-<ApiModule id="fs" version="v1.4.x" />
+<ApiModule id="fs" version="v1.5.x" />
 
 ## Usage
 

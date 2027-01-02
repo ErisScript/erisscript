@@ -5,7 +5,7 @@ description: "Platform, architecture, home/tmp directories, CPU count"
 
 # std:os
 
-<ApiModule id="os" version="v1.4.x" />
+<ApiModule id="os" version="v1.5.x" />
 
 ## Usage
 

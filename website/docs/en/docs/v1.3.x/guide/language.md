@@ -6,7 +6,7 @@ description: ErisScript v1.3.3 language reference, types, null safety, structs, 
 # Language & JSX (v1.3.x archive)
 
 ::: warning Archived
-This is the v1.3.3 language reference. Tuples and destructuring, plus `std:datetime` / `std:cli` / `std:log` / `std:trace`, were added in v1.4. See [v1.4.x language reference](../../guide/language.md) for the latest.
+This is the v1.3.3 language reference. Tuples and destructuring, plus `std:datetime` / `std:cli` / `std:log` / `std:trace`, were added in v1.4. See [v1.5.x language reference](../../guide/language.md) for the latest.
 :::
 
 ## Features

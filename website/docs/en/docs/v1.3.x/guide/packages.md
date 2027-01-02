@@ -6,7 +6,7 @@ description: ErisScript v1.3.3 eris.toml, shared store, dependency resolution, a
 # Packages & eris.toml (v1.3.x archive)
 
 ::: warning Archived
-This documents v1.3.3. See [v1.4.x packages](../../guide/packages.md) for the latest.
+This documents v1.3.3. See [v1.5.x packages](../../guide/packages.md) for the latest.
 :::
 
 A single Eris home (`$ERIS_HOME`, default `~/.eris`) is shared across the whole machine.

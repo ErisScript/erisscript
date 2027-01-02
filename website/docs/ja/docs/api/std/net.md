@@ -5,7 +5,7 @@ description: "クロスプラットフォーム TCP/UDP ソケット（POSIX + W
 
 # std:net
 
-<ApiModule id="net" version="v1.4.x" />
+<ApiModule id="net" version="v1.5.x" />
 
 ## 使い方
 
