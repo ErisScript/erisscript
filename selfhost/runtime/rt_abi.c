@@ -8,6 +8,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+#include <time.h>
+#endif
 #if defined(__SSE2__)
 #include <emmintrin.h>
 #endif
@@ -581,10 +584,47 @@ static int64_t g_cc_min_threshold = 4096;
 static int64_t g_cc_max_threshold = 262144;
 static int64_t g_cc_threshold = 4096;
 static int64_t g_cc_step_budget = 0;    /* 0 = auto incremental, <0 = legacy full collect, >0 = fixed step budget */
-static int64_t g_cc_target_fps = 0;     /* 0 = disabled, >0 = target FPS for eris_gc_tick_frame */
+static int64_t g_cc_target_fps = 0;     /* 0 = disabled, >0 = target FPS for automatic & eris_gc_tick_frame pacing */
+static int64_t g_cc_max_pause_us = 0;   /* 0 = unlimited, >0 = wall-clock microsecond cap per incremental step */
+static int64_t g_cc_last_pause_us = 0;
+static int64_t g_cc_last_reclaimed = 0;
 static int32_t g_cc_cfg_loaded = 0;
 static int32_t g_cc_abort = 0;
 static ERIS_ABI_TLS int32_t g_cc_in_step = 0;
+
+static int64_t cc_now_us(void) {
+#ifdef _WIN32
+    static LARGE_INTEGER freq = { 0 };
+    LARGE_INTEGER counter;
+    if (freq.QuadPart == 0) {
+        if (!QueryPerformanceFrequency(&freq) || freq.QuadPart <= 0) return 0;
+    }
+    if (!QueryPerformanceCounter(&counter)) return 0;
+    return (int64_t)((counter.QuadPart * 1000000LL) / freq.QuadPart);
+#else
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (int64_t)ts.tv_sec * 1000000LL + (int64_t)(ts.tv_nsec / 1000L);
+#endif
+}
+
+static int64_t cc_effective_step_budget(void) {
+    if (g_cc_step_budget > 0) return g_cc_step_budget;
+    if (g_cc_target_fps >= 120) return 128;
+    if (g_cc_target_fps >= 60) return 256;
+    if (g_cc_target_fps > 0) return 512;
+    return 0;
+}
+
+static int64_t cc_effective_pause_cap_us(void) {
+    int64_t cap = g_cc_max_pause_us;
+    if (g_cc_target_fps > 0) {
+        int64_t fps_cap = (1000000LL / g_cc_target_fps) / 10;
+        if (fps_cap < 250) fps_cap = 250;
+        if (cap <= 0 || fps_cap < cap) cap = fps_cap;
+    }
+    return cap;
+}
 
 static void cc_load_env_config_once(void) {
     if (g_cc_cfg_loaded) return;
@@ -610,6 +650,11 @@ static void cc_load_env_config_once(void) {
     if (s && s[0]) {
         int64_t v = (int64_t)strtoll(s, NULL, 10);
         if (v > 0 && v <= 1000) g_cc_target_fps = v;
+    }
+    s = getenv("ERIS_GC_MAX_PAUSE_US");
+    if (s && s[0]) {
+        int64_t v = (int64_t)strtoll(s, NULL, 10);
+        if (v >= 0) g_cc_max_pause_us = v;
     }
 }
 
@@ -1102,10 +1147,40 @@ int64_t eris_gc_step(int64_t budget) {
     return reclaimed;
 }
 
+int64_t eris_gc_step_paced(int64_t budget, int64_t max_pause_us) {
+    if (budget <= 0) return 0;
+    rt_ensure_init();
+    int64_t t0 = cc_now_us();
+    int64_t total = 0;
+    int64_t rem = budget;
+    while (rem > 0) {
+        int64_t chunk = rem > 64 ? 64 : rem;
+        total += eris_gc_step(chunk);
+        rem -= chunk;
+        eris_rt_mutex_lock(g_cc_mu);
+        int64_t idle = (g_cc_phase == CC_IDLE && g_cc_roots_len <= 0) ? 1 : 0;
+        eris_rt_mutex_unlock(g_cc_mu);
+        if (idle) break;
+        if (max_pause_us > 0 && t0 > 0) {
+            int64_t elapsed = cc_now_us() - t0;
+            if (elapsed >= max_pause_us) break;
+        }
+    }
+    int64_t elapsed_final = t0 > 0 ? (cc_now_us() - t0) : 0;
+    if (elapsed_final < 0) elapsed_final = 0;
+    eris_rt_mutex_lock(g_cc_mu);
+    g_cc_last_pause_us = elapsed_final;
+    g_cc_last_reclaimed = total;
+    eris_rt_mutex_unlock(g_cc_mu);
+    return total;
+}
+
 int64_t eris_gc_collect(void) {
     rt_ensure_init();
+    int64_t t0 = cc_now_us();
     eris_rt_mutex_lock(g_cc_mu);
     cc_load_env_config_once();
+    int32_t paced = (g_cc_step_budget > 0 || g_cc_target_fps > 0 || g_cc_max_pause_us > 0) ? 1 : 0;
     eris_rt_mutex_unlock(g_cc_mu);
     int64_t total = 0;
     g_cc_last_visited = 0;
@@ -1113,14 +1188,23 @@ int64_t eris_gc_collect(void) {
         total += eris_gc_step(65536);
         if (g_cc_phase == CC_IDLE && g_cc_roots_len <= 0) break;
     }
+    int64_t elapsed_final = t0 > 0 ? (cc_now_us() - t0) : 0;
+    if (elapsed_final < 0) elapsed_final = 0;
+    eris_rt_mutex_lock(g_cc_mu);
+    g_cc_last_pause_us = elapsed_final;
+    g_cc_last_reclaimed = total;
     if (total > 0 && total * 4 >= g_cc_last_visited) {
         g_cc_threshold = g_cc_min_threshold;
     } else {
-        int64_t next = g_cc_last_visited > g_cc_threshold ? g_cc_last_visited : (g_cc_threshold * 2);
+        int64_t grown = paced
+            ? (g_cc_threshold + (g_cc_threshold / 4) + 1)
+            : (g_cc_threshold * 2);
+        int64_t next = (!paced && g_cc_last_visited > grown) ? g_cc_last_visited : grown;
         if (next < g_cc_min_threshold) next = g_cc_min_threshold;
         if (next > g_cc_max_threshold) next = g_cc_max_threshold;
         g_cc_threshold = next;
     }
+    eris_rt_mutex_unlock(g_cc_mu);
     return total;
 }
 
@@ -1142,29 +1226,41 @@ static void cc_buffer_root(void *obj) {
     }
     cc_load_env_config_once();
     int64_t step_budget = 0;
+    int64_t pause_cap_us = 0;
     int64_t roots_now = g_cc_roots_len;
+    int64_t eff_budget = cc_effective_step_budget();
+    int64_t eff_pause = cc_effective_pause_cap_us();
+    int32_t paced_mode = (eff_budget > 0 || g_cc_max_pause_us > 0 || g_cc_target_fps > 0) ? 1 : 0;
     if (roots_now >= g_cc_max_threshold * 2) {
-        should_step = 2; /* hard cap fallback to full collect */
-    } else if (roots_now >= g_cc_threshold) {
-        if (g_cc_step_budget > 0) {
+        if (g_cc_max_pause_us > 0 && g_cc_step_budget >= 0) {
             should_step = 1;
-            step_budget = g_cc_step_budget;
-            if (step_budget < 128) step_budget = 128;
-            if (step_budget > 2048) step_budget = 2048;
+            step_budget = eff_budget > 0 ? eff_budget : 512;
+            pause_cap_us = eff_pause;
         } else {
-            should_step = 2; /* default safe synchronous collect until full write barrier */
+            should_step = 2; /* hard cap fallback to full collect */
         }
-    } else if (g_cc_phase != CC_IDLE && (roots_now & 63) == 0 && g_cc_step_budget > 0) {
+    } else if (roots_now >= g_cc_threshold) {
+        if (paced_mode && g_cc_step_budget >= 0) {
+            should_step = 1;
+            step_budget = eff_budget > 0 ? eff_budget : 256;
+            if (step_budget < 64) step_budget = 64;
+            if (step_budget > 2048) step_budget = 2048;
+            pause_cap_us = eff_pause;
+        } else {
+            should_step = 2; /* default safe synchronous collect when pacing disabled */
+        }
+    } else if (g_cc_phase != CC_IDLE && (roots_now & 63) == 0 && paced_mode && g_cc_step_budget >= 0) {
         should_step = 1;
-        step_budget = g_cc_step_budget;
+        step_budget = eff_budget > 0 ? eff_budget : 256;
         if (step_budget < 64) step_budget = 64;
         if (step_budget > 1024) step_budget = 1024;
+        pause_cap_us = eff_pause;
     }
     eris_rt_mutex_unlock(g_cc_mu);
     if (should_step == 2) {
         eris_gc_collect();
     } else if (should_step == 1) {
-        eris_gc_step(step_budget);
+        eris_gc_step_paced(step_budget, pause_cap_us);
     }
 }
 
@@ -1205,6 +1301,36 @@ void eris_gc_set_target_fps(int64_t fps) {
     eris_rt_mutex_unlock(g_cc_mu);
 }
 
+void eris_gc_set_max_pause_us(int64_t max_pause_us) {
+    rt_ensure_init();
+    eris_rt_mutex_lock(g_cc_mu);
+    cc_load_env_config_once();
+    g_cc_max_pause_us = max_pause_us > 0 ? max_pause_us : 0;
+    eris_rt_mutex_unlock(g_cc_mu);
+}
+
+void eris_gc_configure(
+    int64_t min_roots,
+    int64_t max_roots,
+    int64_t step_budget,
+    int64_t target_fps,
+    int64_t max_pause_us
+) {
+    rt_ensure_init();
+    eris_rt_mutex_lock(g_cc_mu);
+    cc_load_env_config_once();
+    if (min_roots < 64) min_roots = 64;
+    if (max_roots < min_roots) max_roots = min_roots;
+    g_cc_min_threshold = min_roots;
+    g_cc_max_threshold = max_roots;
+    if (g_cc_threshold < min_roots) g_cc_threshold = min_roots;
+    if (g_cc_threshold > max_roots) g_cc_threshold = max_roots;
+    g_cc_step_budget = step_budget;
+    g_cc_target_fps = (target_fps > 0 && target_fps <= 1000) ? target_fps : 0;
+    g_cc_max_pause_us = max_pause_us > 0 ? max_pause_us : 0;
+    eris_rt_mutex_unlock(g_cc_mu);
+}
+
 int64_t eris_gc_tick_frame(int64_t frame_time_us) {
     rt_ensure_init();
     eris_rt_mutex_lock(g_cc_mu);
@@ -1212,16 +1338,19 @@ int64_t eris_gc_tick_frame(int64_t frame_time_us) {
     int64_t fps = g_cc_target_fps;
     int64_t pending = (g_cc_phase != CC_IDLE || g_cc_roots_len > 0) ? 1 : 0;
     int64_t roots_now = g_cc_roots_len;
-    int64_t base_budget = g_cc_step_budget > 0 ? g_cc_step_budget : 256;
+    int64_t base_budget = cc_effective_step_budget();
+    if (base_budget <= 0) base_budget = 256;
     int64_t max_thresh = g_cc_max_threshold;
+    int64_t pause_cap = cc_effective_pause_cap_us();
     eris_rt_mutex_unlock(g_cc_mu);
     if (!pending) return 0;
     int64_t budget = base_budget;
     if (fps > 0 && frame_time_us > 0) {
-        int64_t target_us = 1000000 / fps;
+        int64_t target_us = 1000000LL / fps;
         if (frame_time_us >= target_us) {
             if (roots_now < max_thresh) return 0; /* skip non-urgent GC on over-budget frame */
             budget = 64;
+            if (pause_cap <= 0 || pause_cap > 250) pause_cap = 250;
         } else {
             int64_t slack_pct = ((target_us - frame_time_us) * 100) / target_us;
             budget = (base_budget * (slack_pct + 25)) / 100;
@@ -1229,7 +1358,32 @@ int64_t eris_gc_tick_frame(int64_t frame_time_us) {
             if (budget > 2048) budget = 2048;
         }
     }
-    return eris_gc_step(budget);
+    return eris_gc_step_paced(budget, pause_cap);
+}
+
+int64_t eris_gc_get_max_pause_us(void) {
+    rt_ensure_init();
+    eris_rt_mutex_lock(g_cc_mu);
+    cc_load_env_config_once();
+    int64_t v = g_cc_max_pause_us;
+    eris_rt_mutex_unlock(g_cc_mu);
+    return v;
+}
+
+int64_t eris_gc_get_last_pause_us(void) {
+    rt_ensure_init();
+    eris_rt_mutex_lock(g_cc_mu);
+    int64_t v = g_cc_last_pause_us;
+    eris_rt_mutex_unlock(g_cc_mu);
+    return v;
+}
+
+int64_t eris_gc_get_last_reclaimed(void) {
+    rt_ensure_init();
+    eris_rt_mutex_lock(g_cc_mu);
+    int64_t v = g_cc_last_reclaimed;
+    eris_rt_mutex_unlock(g_cc_mu);
+    return v;
 }
 
 int64_t eris_gc_get_roots_len(void) {
