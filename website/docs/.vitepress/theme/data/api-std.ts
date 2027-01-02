@@ -556,7 +556,12 @@ export const STD_MODULES: ApiModule[] = [
           { name: 'crc32', sig: 'crc32(data: uint8[]): int', d: l('CRC32 チェックサム', 'CRC32 checksum') },
           { name: 'fnv1a64', sig: 'fnv1a64(data: uint8[]): int', d: l('FNV-1a 64bit ハッシュ', 'FNV-1a 64-bit hash') },
           { name: 'constantTimeEqual', sig: 'constantTimeEqual(a: uint8[], b: uint8[]): bool', d: l('定数時間バイト比較', 'Constant-time byte comparison') },
+          { name: 'uuidv4', sig: 'uuidv4(): string', d: l('UUID v4 生成（RFC 9562）', 'Generate UUID v4 (RFC 9562)'), since: '1.5' },
+          { name: 'uuidv7', sig: 'uuidv7(): string', d: l('UUID v7 生成（Unix 時刻ベース、RFC 9562）', 'Generate time-ordered UUID v7 (RFC 9562)'), since: '1.5' },
           { name: 'randomBytes', sig: 'randomBytes(n: int): uint8[]', d: l('OS CSPRNG から n バイト生成（/dev/urandom、BCryptGenRandom）', 'Generate n OS-CSPRNG bytes (/dev/urandom, BCryptGenRandom)') },
+          { name: 'chacha20Block', sig: 'chacha20Block(key: uint8[], counter: int, nonce: uint8[]): uint8[]', d: l('ChaCha20 単一ブロック関数（RFC 8439）', 'ChaCha20 single block function (RFC 8439)'), since: '1.5' },
+          { name: 'chacha20Xor', sig: 'chacha20Xor(key: uint8[], counter: int, nonce: uint8[], data: uint8[]): uint8[]', d: l('ChaCha20 ストリーム XOR（RFC 8439）', 'ChaCha20 stream XOR (RFC 8439)'), since: '1.5' },
+          { name: 'poly1305Tag', sig: 'poly1305Tag(key: uint8[], msg: uint8[]): uint8[]', d: l('Poly1305 MAC タグ生成（RFC 8439）', 'Poly1305 MAC tag generation (RFC 8439)'), since: '1.5' },
           { name: 'chacha20Poly1305Seal', sig: 'chacha20Poly1305Seal(key: uint8[], nonce: uint8[], aad: uint8[], plaintext: uint8[]): uint8[]', d: l('ChaCha20-Poly1305 AEAD 暗号化（RFC 8439）', 'ChaCha20-Poly1305 AEAD seal (RFC 8439)'), since: '1.5' },
           { name: 'chacha20Poly1305Open', sig: 'chacha20Poly1305Open(key: uint8[], nonce: uint8[], aad: uint8[], ciphertextAndTag: uint8[]): uint8[]?', d: l('ChaCha20-Poly1305 AEAD 検証・復号（RFC 8439）', 'ChaCha20-Poly1305 AEAD open (RFC 8439)'), since: '1.5' },
           { name: 'x25519', sig: 'x25519(scalar: uint8[], uCoord: uint8[]): uint8[]', d: l('X25519 スカラー倍（RFC 7748）', 'X25519 scalar multiplication (RFC 7748)'), since: '1.5' },
@@ -751,7 +756,8 @@ export const STD_MODULES: ApiModule[] = [
       {
         title: 'TcpStream',
         items: [
-          { name: 'TcpStream.connect', sig: 'TcpStream.connect(host: string, port: int): TcpStream', d: l('TCP 接続を開く', 'Open a TCP connection') },
+          { name: 'TcpStream.connect', sig: 'TcpStream.connect(host: string, port: int, timeoutMs?: int): TcpStream', d: l('TCP 接続を開く（省略可能なタイムアウト ms 指定）', 'Open a TCP connection (optional timeout in ms)') },
+          { name: 'TcpStream.setTimeout', sig: 'setTimeout(timeoutMs: int): void', d: l('送受信タイムアウト（ms）を設定（v1.5+）', 'Set read/write timeout in milliseconds (v1.5+)'), since: '1.5' },
           { name: 'TcpStream.read', sig: 'read(maxBytes: int): uint8[]', d: l('最大 maxBytes 読み取る', 'Read up to maxBytes') },
           { name: 'TcpStream.readAll', sig: 'readAll(): uint8[]', d: l('EOF まで読み取る', 'Read until EOF') },
           { name: 'TcpStream.write', sig: 'write(data: uint8[]): int', d: l('バイト列を書き込む', 'Write bytes') },
@@ -861,7 +867,7 @@ export const STD_MODULES: ApiModule[] = [
     summary: l('Adler-32、DEFLATE、zlib、gzip、POSIX ustar tar（純 ErisScript）', 'Adler-32, DEFLATE, zlib, gzip, and POSIX ustar tar (pure ErisScript)'),
     groups: [
       {
-        title: l('関数', 'Functions'),
+        title: l('関数・クラス', 'Functions & classes'),
         items: [
           { name: 'adler32', sig: 'adler32(data: uint8[]): int', d: l('Adler-32 チェックサム', 'Adler-32 checksum') },
           { name: 'inflate', sig: 'inflate(data: uint8[]): uint8[]', d: l('DEFLATE 展開（block type 0/1/2）', 'DEFLATE inflate (block types 0/1/2)') },
@@ -871,6 +877,7 @@ export const STD_MODULES: ApiModule[] = [
           { name: 'zlibDecompress', sig: 'zlibDecompress(data: uint8[]): uint8[]', d: l('zlib 展開', 'zlib decompress') },
           { name: 'gzipCompress', sig: 'gzipCompress(data: uint8[]): uint8[]', d: l('gzip 圧縮', 'gzip compress') },
           { name: 'gzipDecompress', sig: 'gzipDecompress(data: uint8[]): uint8[]', d: l('gzip 展開', 'gzip decompress') },
+          { name: 'TarEntry', sig: 'class TarEntry { name: string; data: uint8[]; mode: int }', d: l('tar アーカイブエントリ', 'POSIX ustar tar entry') },
           { name: 'tarPack', sig: 'tarPack(entries: TarEntry[]): uint8[]', d: l('POSIX ustar tar パック', 'POSIX ustar tar pack') },
           { name: 'tarUnpack', sig: 'tarUnpack(archive: uint8[]): TarEntry[]', d: l('POSIX ustar tar アンパック', 'POSIX ustar tar unpack') },
         ],
@@ -884,10 +891,33 @@ export const STD_MODULES: ApiModule[] = [
     summary: l('バンプ割り当てアリーナ・スコープ再利用', 'Bump-allocated Arena, ArenaSlice, ArenaMark, and withArena'),
     groups: [
       {
-        title: l('クラス・関数', 'Classes & functions'),
+        title: l('型・関数', 'Types & functions'),
         items: [
-          { name: 'Arena', sig: 'class Arena', d: l('スラブ再利用型アリーナ', 'Slab-reusing bump arena') },
+          { name: 'ArenaSlice', sig: 'struct ArenaSlice { slabIndex: int; offset: int; length: int }', d: l('アリーナ内スライス記述子', 'Slice descriptor within an Arena') },
+          { name: 'ArenaMark', sig: 'struct ArenaMark { slabIndex: int; offset: int; totalUsed: int }', d: l('save/restore 用マーク', 'Saved bump-allocator mark') },
           { name: 'withArena', sig: 'withArena<T>(initialCapacity: int, fn: (a: Arena) => T): T', d: l('スコープ付きアリーナ実行', 'Run callback with scoped Arena') },
+        ],
+      },
+      {
+        title: 'Arena',
+        items: [
+          { name: 'Arena', sig: 'new Arena(initialCapacity: int = 4096)', d: l('スラブ再利用型アリーナを作成', 'Create a slab-reusing bump arena') },
+          { name: 'Arena.alloc', sig: 'alloc(size: int, align: int = 8): ArenaSlice', d: l('アライメント付き領域を確保', 'Allocate aligned slice') },
+          { name: 'Arena.allocZeroed', sig: 'allocZeroed(size: int, align: int = 8): ArenaSlice', d: l('ゼロ初期化領域を確保', 'Allocate zero-filled slice') },
+          { name: 'Arena.allocBytes', sig: 'allocBytes(data: uint8[], align: int = 1): ArenaSlice', d: l('バイト列をコピー確保', 'Copy bytes into arena') },
+          { name: 'Arena.readBytes', sig: 'readBytes(s: ArenaSlice): uint8[]', d: l('スライスをバイト列で読取', 'Read slice as bytes') },
+          { name: 'Arena.allocString', sig: 'allocString(text: string): ArenaSlice', d: l('UTF-8 文字列を格納', 'Store UTF-8 string in arena') },
+          { name: 'Arena.readString', sig: 'readString(s: ArenaSlice): string', d: l('スライスを文字列で読取', 'Read slice as UTF-8 string') },
+          { name: 'Arena.writeByte', sig: 'writeByte(s: ArenaSlice, relOffset: int, val: int): void', d: l('スライス内 1 バイト書込', 'Write byte at relative offset') },
+          { name: 'Arena.readByte', sig: 'readByte(s: ArenaSlice, relOffset: int): int', d: l('スライス内 1 バイト読取', 'Read byte at relative offset') },
+          { name: 'Arena.save', sig: 'save(): ArenaMark', d: l('現在位置を記録', 'Save current allocator mark') },
+          { name: 'Arena.restore', sig: 'restore(mark: ArenaMark): void', d: l('記録位置へ巻き戻し', 'Restore allocator to mark') },
+          { name: 'Arena.reset', sig: 'reset(): void', d: l('全領域を再利用可能に戻す', 'Reset arena for reuse') },
+          { name: 'Arena.shrink', sig: 'shrink(): void', d: l('余剰スラブを解放', 'Release extra slabs') },
+          { name: 'Arena.bytesUsed', sig: 'bytesUsed(): int', d: l('使用中バイト数', 'Bytes currently used') },
+          { name: 'Arena.bytesPeak', sig: 'bytesPeak(): int', d: l('最大使用バイト数', 'Peak bytes used') },
+          { name: 'Arena.bytesCapacity', sig: 'bytesCapacity(): int', d: l('確保済み容量（バイト）', 'Total slab capacity in bytes') },
+          { name: 'Arena.slabCount', sig: 'slabCount(): int', d: l('スラブ数', 'Number of allocated slabs') },
         ],
       },
     ],
@@ -899,11 +929,27 @@ export const STD_MODULES: ApiModule[] = [
     summary: l('CancelToken、CancelSource、TaskGroup、タイムアウト期限', 'CancelToken, CancelSource, TaskGroup, and timeout deadlines'),
     groups: [
       {
-        title: l('クラス', 'Classes'),
+        title: 'CancelToken',
         items: [
-          { name: 'CancelToken', sig: 'class CancelToken', d: l('キャンセル通知トークン', 'Cancellation notification token') },
-          { name: 'CancelSource', sig: 'class CancelSource', d: l('キャンセル発生源', 'Cancellation token source') },
-          { name: 'TaskGroup', sig: 'class TaskGroup', d: l('構造化タスクグループ', 'Structured task group') },
+          { name: 'CancelToken.isCancelled', sig: 'isCancelled(): bool', d: l('キャンセル済みまたは期限超過か判定', 'Check if cancelled or past deadline') },
+          { name: 'CancelToken.reason', sig: 'reason(): string', d: l('キャンセル理由文字列', 'Cancellation reason') },
+          { name: 'CancelToken.remainingMs', sig: 'remainingMs(): int', d: l('期限までの残りミリ秒', 'Remaining time until deadline (ms)') },
+          { name: 'CancelToken.throwIfCancelled', sig: 'throwIfCancelled(): void', d: l('キャンセル時に Error を送出', 'Throw Error if cancelled') },
+          { name: 'CancelToken.onCancel', sig: 'onCancel(cb: () => void): void', d: l('キャンセル時コールバック登録', 'Register cancellation callback') },
+        ],
+      },
+      {
+        title: 'CancelSource / TaskGroup',
+        items: [
+          { name: 'CancelSource', sig: 'new CancelSource(deadlineMs: int)', d: l('キャンセル発生源を作成', 'Create cancellation token source') },
+          { name: 'CancelSource.token', sig: 'token(): CancelToken', d: l('トークンを取得', 'Get associated CancelToken') },
+          { name: 'CancelSource.cancel', sig: 'cancel(reason: string = "cancelled"): void', d: l('キャンセルを発行', 'Trigger cancellation') },
+          { name: 'TaskGroup', sig: 'new TaskGroup()', d: l('構造化タスクグループを作成', 'Create structured task group') },
+          { name: 'TaskGroup.token', sig: 'token(): CancelToken', d: l('グループ共通の CancelToken', 'Group CancelToken') },
+          { name: 'TaskGroup.spawn', sig: 'spawn(fn: (tok: CancelToken) => void): void', d: l('タスクを登録', 'Register task callback') },
+          { name: 'TaskGroup.cancel', sig: 'cancel(reason: string = "group cancelled"): void', d: l('グループ全体をキャンセル', 'Cancel all tasks in group') },
+          { name: 'TaskGroup.runAll', sig: 'runAll(): void', d: l('全タスクを実行', 'Execute all registered tasks') },
+          { name: 'TaskGroup.completedCount', sig: 'completedCount(): int', d: l('完了タスク数', 'Number of completed tasks') },
         ],
       },
     ],
@@ -915,9 +961,17 @@ export const STD_MODULES: ApiModule[] = [
     summary: l('動的ライブラリロード (DynamicLibrary)・ビットフィールド・アライメント', 'Dynamic library loading (DynamicLibrary), bitfields, and alignment'),
     groups: [
       {
-        title: l('クラス・関数', 'Classes & functions'),
+        title: 'DynamicLibrary',
         items: [
-          { name: 'DynamicLibrary', sig: 'class DynamicLibrary', d: l('共有ライブラリローダ', 'Shared library loader') },
+          { name: 'DynamicLibrary', sig: 'new DynamicLibrary(handle: ptr<void>, path: string, owned: bool)', d: l('共有ライブラリラッパ', 'Shared library wrapper') },
+          { name: 'DynamicLibrary.symbol', sig: 'symbol(name: string): ptr<void>?', d: l('シンボルアドレスを取得', 'Resolve exported symbol pointer') },
+          { name: 'DynamicLibrary.isOpen', sig: 'isOpen(): bool', d: l('オープン状態か確認', 'Check if library handle is open') },
+          { name: 'DynamicLibrary.close', sig: 'close(): void', d: l('ハンドルを解放', 'Close library handle') },
+        ],
+      },
+      {
+        title: l('ビット・アライメント関数', 'Bitfield & alignment helpers'),
+        items: [
           { name: 'bitMask', sig: 'bitMask(width: int): int', d: l('ビットマスク生成', 'Generate bit mask') },
           { name: 'getBitfield', sig: 'getBitfield(word: int, offset: int, width: int): int', d: l('ビットフィールド抽出', 'Extract bitfield') },
           { name: 'setBitfield', sig: 'setBitfield(word: int, offset: int, width: int, value: int): int', d: l('ビットフィールド更新', 'Update bitfield') },
@@ -934,11 +988,31 @@ export const STD_MODULES: ApiModule[] = [
     summary: l('push 型遅延イテレータパイプライン（早期終了対応）', 'Push-based lazy Iter<T> pipelines with early termination'),
     groups: [
       {
-        title: l('クラス・関数', 'Classes & functions'),
+        title: 'Iter<T>',
         items: [
-          { name: 'Iter', sig: 'class Iter<T>', d: l('push 型遅延イテレータ', 'Push-based lazy iterator') },
-          { name: 'mapIter', sig: 'mapIter<T, U>(it: Iter<T>, f: (v: T) => U): Iter<U>', d: l('遅延 map 変換', 'Lazy map transform') },
-          { name: 'foldIter', sig: 'foldIter<T, U>(it: Iter<T>, init: U, f: (acc: U, v: T) => U): U', d: l('畳み込み', 'Fold iterator into accumulator') },
+          { name: 'Iter', sig: 'new Iter<T>(drive: (emit: (v: T) => bool) => void)', d: l('push 型遅延イテレータを作成', 'Create push-based lazy iterator') },
+          { name: 'Iter.filter', sig: 'filter(pred: (v: T) => bool): Iter<T>', d: l('条件でフィルタ', 'Filter items lazily') },
+          { name: 'Iter.take', sig: 'take(n: int): Iter<T>', d: l('先頭 n 件を取得（早期終了）', 'Take first n items') },
+          { name: 'Iter.skip', sig: 'skip(n: int): Iter<T>', d: l('先頭 n 件を読み飛ばし', 'Skip first n items') },
+          { name: 'Iter.chain', sig: 'chain(other: Iter<T>): Iter<T>', d: l('2 つのイテレータを連結', 'Chain two iterators') },
+          { name: 'Iter.forEach', sig: 'forEach(fn: (v: T) => void): void', d: l('全要素に処理を実行', 'Consume iterator with callback') },
+          { name: 'Iter.any', sig: 'any(pred: (v: T) => bool): bool', d: l('いずれかが一致するか判定', 'Return true if any item matches') },
+          { name: 'Iter.all', sig: 'all(pred: (v: T) => bool): bool', d: l('すべてが一致するか判定', 'Return true if all items match') },
+          { name: 'Iter.count', sig: 'count(): int', d: l('要素数をカウント', 'Count emitted items') },
+          { name: 'Iter.collect', sig: 'collect(): T[]', d: l('配列へ収集', 'Collect items into array') },
+        ],
+      },
+      {
+        title: l('ヘルパー関数', 'Helper functions'),
+        items: [
+          { name: 'mapIter', sig: 'mapIter<T, U>(it: Iter<T>, fn: (v: T) => U): Iter<U>', d: l('遅延 map 変換', 'Lazy map transform') },
+          { name: 'foldIter', sig: 'foldIter<T, Acc>(it: Iter<T>, init: Acc, fn: (acc: Acc, v: T) => Acc): Acc', d: l('畳み込み', 'Fold iterator into accumulator') },
+          { name: 'fromArray', sig: 'fromArray<T>(arr: T[]): Iter<T>', d: l('配列から Iter を作成', 'Create Iter from array') },
+          { name: 'range', sig: 'range(start: int, end: int, step: int = 1): Iter<int>', d: l('整数範囲イテレータ', 'Integer range iterator') },
+          { name: 'repeat', sig: 'repeat<T>(value: T, times: int): Iter<T>', d: l('指定回数の繰り返し', 'Repeat value times') },
+          { name: 'findOr', sig: 'findOr<T>(it: Iter<T>, pred: (v: T) => bool, fallback: T): T', d: l('最初の一致要素または既定値', 'First matching item or fallback') },
+          { name: 'sumInts', sig: 'sumInts(it: Iter<int>): int', d: l('整数合計', 'Sum int items') },
+          { name: 'sumNumbers', sig: 'sumNumbers(it: Iter<number>): number', d: l('浮動小数合計', 'Sum number items') },
         ],
       },
     ],
@@ -950,13 +1024,35 @@ export const STD_MODULES: ApiModule[] = [
     summary: l('Vec2/Vec3/Vec4、Mat4、Quat、決定論的 Xoshiro256++ PRNG', 'Vec2/Vec3/Vec4, Mat4, Quat, and deterministic Xoshiro256PlusPlus PRNG'),
     groups: [
       {
-        title: l('型・クラス', 'Types & classes'),
+        title: l('定数・スカラー', 'Constants & scalars'),
+        items: [
+          { name: 'PI', sig: 'const PI: number', d: l('円周率', 'Pi constant') },
+          { name: 'TAU', sig: 'const TAU: number', d: l('2π', 'Tau (2*pi) constant') },
+          { name: 'degToRad', sig: 'degToRad(deg: number): number', d: l('度→ラジアン変換', 'Degrees to radians') },
+          { name: 'radToDeg', sig: 'radToDeg(rad: number): number', d: l('ラジアン→度変換', 'Radians to degrees') },
+          { name: 'clamp', sig: 'clamp(v: number, lo: number, hi: number): number', d: l('範囲クランプ', 'Clamp value') },
+          { name: 'lerp', sig: 'lerp(a: number, b: number, t: number): number', d: l('線形補間', 'Linear interpolation') },
+          { name: 'approxEq', sig: 'approxEq(a: number, b: number, eps: number = 1e-6): bool', d: l('近似等価判定', 'Approximate equality') },
+        ],
+      },
+      {
+        title: l('ベクトル', 'Vectors'),
         items: [
           { name: 'Vec2', sig: 'struct Vec2 { x: number; y: number }', d: l('2次元ベクトル', '2D vector') },
+          { name: 'vec2Add / vec2Sub / vec2Scale / vec2Dot / vec2Length / vec2Normalize / vec2Lerp', sig: 'vec2*(...)', d: l('Vec2 演算群', 'Vec2 operations') },
           { name: 'Vec3', sig: 'struct Vec3 { x: number; y: number; z: number }', d: l('3次元ベクトル', '3D vector') },
+          { name: 'vec3Add / vec3Sub / vec3Scale / vec3Dot / vec3Cross / vec3Length / vec3Normalize / vec3Lerp', sig: 'vec3*(...)', d: l('Vec3 演算群', 'Vec3 operations') },
           { name: 'Vec4', sig: 'struct Vec4 { x: number; y: number; z: number; w: number }', d: l('4次元ベクトル', '4D vector') },
-          { name: 'Mat4', sig: 'class Mat4', d: l('4x4 変換行列', '4x4 transformation matrix') },
-          { name: 'Xoshiro256PlusPlus', sig: 'class Xoshiro256PlusPlus', d: l('決定論的 PRNG', 'Deterministic PRNG') },
+          { name: 'vec4Dot', sig: 'vec4Dot(a: Vec4, b: Vec4): number', d: l('Vec4 内積', 'Vec4 dot product') },
+        ],
+      },
+      {
+        title: l('行列・四元数・PRNG', 'Matrix, Quaternion & PRNG'),
+        items: [
+          { name: 'Mat4', sig: 'class Mat4 { m: number[]; mul(other: Mat4): Mat4; mulVec4(v: Vec4): Vec4 }', d: l('4x4 変換行列', '4x4 transformation matrix') },
+          { name: 'Quat', sig: 'struct Quat { x: number; y: number; z: number; w: number }', d: l('四元数', 'Quaternion') },
+          { name: 'quatIdentity / quatFromAxisAngle / quatNormalize / quatMul / quatRotateVec3', sig: 'quat*(...)', d: l('Quat 演算群', 'Quaternion operations') },
+          { name: 'Xoshiro256PlusPlus', sig: 'class Xoshiro256PlusPlus { nextInt(): int; nextFloat(): number }', d: l('決定論的 PRNG', 'Deterministic PRNG') },
         ],
       },
     ],
@@ -968,11 +1064,30 @@ export const STD_MODULES: ApiModule[] = [
     summary: l('128-bit 固定レーン SIMD ベクタ型（F32x4 / F64x2 / I32x4）', 'Explicit 128-bit SIMD vector structs (F32x4 / F64x2 / I32x4)'),
     groups: [
       {
-        title: l('型・関数', 'Types & functions'),
+        title: 'F32x4',
         items: [
           { name: 'F32x4', sig: 'struct F32x4 { x: float32; y: float32; z: float32; w: float32 }', d: l('4レーン float32 ベクタ', '4-lane float32 vector') },
+          { name: 'f32x4 / f32x4Splat', sig: 'f32x4(x, y, z, w) / f32x4Splat(v): F32x4', d: l('生成・スプラット', 'Construct or splat F32x4') },
+          { name: 'f32x4Add / Sub / Mul / Div / Fma', sig: 'f32x4*(a, b[, c]): F32x4', d: l('レーン算術演算・FMA', 'Lane arithmetic and FMA') },
+          { name: 'f32x4Dot / Sum / Min / Max / Clamp', sig: 'f32x4*(...)', d: l('内積・総和・最小/最大・クランプ', 'Dot, sum, min/max, clamp') },
+        ],
+      },
+      {
+        title: 'F64x2',
+        items: [
           { name: 'F64x2', sig: 'struct F64x2 { x: number; y: number }', d: l('2レーン float64 ベクタ', '2-lane float64 vector') },
+          { name: 'f64x2 / f64x2Splat', sig: 'f64x2(x, y) / f64x2Splat(v): F64x2', d: l('生成・スプラット', 'Construct or splat F64x2') },
+          { name: 'f64x2Add / Sub / Mul / Div / Fma', sig: 'f64x2*(a, b[, c]): F64x2', d: l('レーン算術演算・FMA', 'Lane arithmetic and FMA') },
+          { name: 'f64x2Dot / Min / Max', sig: 'f64x2*(...)', d: l('内積・最小/最大', 'Dot, min/max') },
+        ],
+      },
+      {
+        title: 'I32x4',
+        items: [
           { name: 'I32x4', sig: 'struct I32x4 { x: int32; y: int32; z: int32; w: int32 }', d: l('4レーン int32 ベクタ', '4-lane int32 vector') },
+          { name: 'i32x4 / i32x4Splat', sig: 'i32x4(x, y, z, w) / i32x4Splat(v): I32x4', d: l('生成・スプラット', 'Construct or splat I32x4') },
+          { name: 'i32x4Add / Sub / Mul / And / Or / Xor', sig: 'i32x4*(a, b): I32x4', d: l('整数・ビット演算', 'Integer and bitwise lane ops') },
+          { name: 'i32x4Sum / Min / Max', sig: 'i32x4*(...)', d: l('総和・最小/最大', 'Sum, min/max') },
         ],
       },
     ],
@@ -986,8 +1101,13 @@ export const STD_MODULES: ApiModule[] = [
       {
         title: l('関数', 'Functions'),
         items: [
+          { name: 'isCombining', sig: 'isCombining(cp: int): bool', d: l('結合文字判定', 'Check combining character') },
+          { name: 'isWideChar', sig: 'isWideChar(cp: int): bool', d: l('全角文字判定', 'Check East Asian wide char') },
+          { name: 'charWidth', sig: 'charWidth(cp: int): int', d: l('単一文字の表示幅', 'Display width of code point') },
           { name: 'stringWidth', sig: 'stringWidth(s: string): int', d: l('端末表示幅を計算', 'Compute terminal display width') },
           { name: 'truncateWidth', sig: 'truncateWidth(s: string, maxCols: int): string', d: l('表示幅で切詰', 'Truncate to display width') },
+          { name: 'padEndWidth', sig: 'padEndWidth(s: string, targetCols: int): string', d: l('末尾を空白パディング', 'Right-pad to display width') },
+          { name: 'padStartWidth', sig: 'padStartWidth(s: string, targetCols: int): string', d: l('先頭を空白パディング', 'Left-pad to display width') },
           { name: 'wrapWidth', sig: 'wrapWidth(s: string, maxCols: int): string[]', d: l('表示幅で折返し', 'Wrap text to display width') },
         ],
       },
@@ -1000,10 +1120,10 @@ export const STD_MODULES: ApiModule[] = [
     summary: l('軽量 HTTP ルータ・ミドルウェア・Req/Res ヘルパー', 'Lightweight HTTP router, middleware, and request/response helpers'),
     groups: [
       {
-        title: l('クラス', 'Classes'),
+        title: l('クラス・関数', 'Classes & functions'),
         items: [
-          { name: 'WebApp', sig: 'class WebApp', d: l('HTTP ルータ / アプリ', 'HTTP router / app') },
-          { name: 'WebRequest', sig: 'class WebRequest', d: l('HTTP リクエストラッパー', 'HTTP request wrapper') },
+          { name: 'WebApp', sig: 'class WebApp { use(mw); route(method, pattern, handler); get/post/put/del(pattern, handler); handle(req): HttpResponse; dispatch(method, rawPath, body): HttpResponse }', d: l('HTTP ルータ / アプリ', 'HTTP router / app') },
+          { name: 'WebRequest', sig: 'class WebRequest { method; path; body; param(name): string; queryParam(name): string; header(name): string }', d: l('HTTP リクエストラッパー', 'HTTP request wrapper') },
           { name: 'parseQueryString', sig: 'parseQueryString(qs: string): Map<string, string>', d: l('クエリ文字列をパース', 'Parse query string') },
           { name: 'textResponse', sig: 'textResponse(status: int, body: string): HttpResponse', d: l('テキストレスポンス生成', 'Create text response') },
           { name: 'jsonResponse', sig: 'jsonResponse(status: int, jsonBody: string): HttpResponse', d: l('JSON レスポンス生成', 'Create JSON response') },
@@ -1019,9 +1139,12 @@ export const STD_MODULES: ApiModule[] = [
     summary: l('RESP2 / RESP3 プロトコルコーデックとコマンドビルダー', 'RESP2 / RESP3 protocol codec and command builders'),
     groups: [
       {
-        title: l('関数', 'Functions'),
+        title: l('型・関数', 'Types & functions'),
         items: [
+          { name: 'RespValue', sig: 'class RespValue { kind: string; text: string; num: int; items: RespValue[] }', d: l('RESP 値ノード', 'RESP value node') },
+          { name: 'encodeResp', sig: 'encodeResp(val: RespValue): string', d: l('RESP 値をワイヤ形式へエンコード', 'Encode RespValue to wire format') },
           { name: 'encodeCommand', sig: 'encodeCommand(args: string[]): string', d: l('RESP コマンド配列をエンコード', 'Encode RESP command array') },
+          { name: 'decodeResp', sig: 'decodeResp(wire: string): RespValue', d: l('ワイヤ形式から RESP 値をデコード', 'Decode RESP wire string') },
         ],
       },
     ],
@@ -1033,9 +1156,10 @@ export const STD_MODULES: ApiModule[] = [
     summary: l('JSON-RPC 2.0 / Model Context Protocol (MCP) ヘルパー', 'JSON-RPC 2.0 / Model Context Protocol (MCP) helpers'),
     groups: [
       {
-        title: l('型・関数', 'Types & functions'),
+        title: l('クラス', 'Classes'),
         items: [
-          { name: 'McpServer', sig: 'class McpServer', d: l('MCP サーバヘルパー', 'MCP server helper') },
+          { name: 'McpTool', sig: 'class McpTool { name: string; description: string; inputSchemaJson: string; handler: (argsJson: string) => string }', d: l('MCP ツール定義', 'MCP tool definition') },
+          { name: 'McpServer', sig: 'class McpServer { registerTool(tool: McpTool): void; listToolsJson(): string; handleRequest(requestJson: string): string }', d: l('MCP サーバヘルパー', 'MCP server helper') },
         ],
       },
     ],
@@ -1047,9 +1171,15 @@ export const STD_MODULES: ApiModule[] = [
     summary: l('RFC 6455 WebSocket ハンドシェイク・フレーミング・マスキング', 'RFC 6455 WebSocket handshake, framing, and masking'),
     groups: [
       {
-        title: l('関数', 'Functions'),
+        title: l('定数・型・関数', 'Constants, types & functions'),
         items: [
+          { name: 'WS_OPCODE_*', sig: 'WS_OPCODE_CONT (0x0), TEXT (0x1), BINARY (0x2), CLOSE (0x8), PING (0x9), PONG (0xA)', d: l('WebSocket オペコード定数', 'WebSocket frame opcode constants') },
+          { name: 'sha1', sig: 'sha1(data: uint8[]): uint8[]', d: l('SHA-1 ハッシュ（ハンドシェイク用）', 'SHA-1 digest for handshake') },
           { name: 'wsAcceptKey', sig: 'wsAcceptKey(clientKey: string): string', d: l('Sec-WebSocket-Accept 値を計算', 'Compute Sec-WebSocket-Accept header value') },
+          { name: 'WsFrame', sig: 'class WsFrame { fin: bool; opcode: int; masked: bool; payload: uint8[]; text(): string }', d: l('WebSocket フレーム', 'Decoded WebSocket frame') },
+          { name: 'encodeWsFrame', sig: 'encodeWsFrame(opcode: int, payload: uint8[], fin: bool = true, maskKey: uint8[] = []): uint8[]', d: l('フレームをエンコード', 'Encode WebSocket frame') },
+          { name: 'encodeWsText', sig: 'encodeWsText(text: string, maskKey: uint8[] = []): uint8[]', d: l('テキストフレームをエンコード', 'Encode UTF-8 text frame') },
+          { name: 'decodeWsFrame', sig: 'decodeWsFrame(data: uint8[]): [WsFrame, int]', d: l('フレームと消費バイト数を返す', 'Decode frame and bytes consumed') },
         ],
       },
     ],
@@ -1061,9 +1191,23 @@ export const STD_MODULES: ApiModule[] = [
     summary: l('明示的エラー値ワークフロー向けヘルパー', 'Helpers for explicit error-value workflows'),
     groups: [
       {
-        title: l('型', 'Types'),
+        title: 'Result<T, E>',
         items: [
-          { name: 'Result', sig: 'class Result<T, E>', d: l('成功値またはエラー値', 'Ok value or error value') },
+          { name: 'Result', sig: 'class Result<T, E> { isOkValue: bool; okVal: T?; errVal: E? }', d: l('成功値またはエラー値', 'Ok value or error value') },
+          { name: 'Result.isOk / isErr', sig: 'isOk(): bool / isErr(): bool', d: l('状態判定', 'Check Ok/Err state') },
+          { name: 'Result.unwrap / unwrapErr', sig: 'unwrap(): T / unwrapErr(): E', d: l('値を取り出す（不一致時 throw）', 'Unwrap Ok or Err value') },
+          { name: 'Result.unwrapOr / unwrapOrElse', sig: 'unwrapOr(fallback: T): T / unwrapOrElse(fn: (err: E) => T): T', d: l('既定値付き取り出し', 'Unwrap with fallback') },
+          { name: 'Result.expect / expectErr', sig: 'expect(msg: string): T / expectErr(msg: string): E', d: l('メッセージ付き取り出し', 'Unwrap with custom message') },
+        ],
+      },
+      {
+        title: l('関数', 'Functions'),
+        items: [
+          { name: 'ok', sig: 'ok<T, E>(value: T): Result<T, E>', d: l('成功 Result を生成', 'Construct Ok Result') },
+          { name: 'err', sig: 'err<T, E>(error: E): Result<T, E>', d: l('エラー Result を生成', 'Construct Err Result') },
+          { name: 'mapResult', sig: 'mapResult<T, E, U>(r: Result<T, E>, fn: (val: T) => U): Result<U, E>', d: l('成功値を変換', 'Map Ok value') },
+          { name: 'mapErrResult', sig: 'mapErrResult<T, E, F>(r: Result<T, E>, fn: (err: E) => F): Result<T, F>', d: l('エラー値を変換', 'Map Err value') },
+          { name: 'andThenResult', sig: 'andThenResult<T, E, U>(r: Result<T, E>, fn: (val: T) => Result<U, E>): Result<U, E>', d: l('Result を返す関数を連結', 'Chain Result-returning function') },
         ],
       },
     ],

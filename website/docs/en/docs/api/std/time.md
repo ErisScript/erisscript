@@ -5,7 +5,7 @@ description: "Epoch milliseconds, sleep, UTC calendar parts, ISO 8601"
 
 # std:time
 
-<ApiModule id="time" version="v1.4.x" />
+<ApiModule id="time" version="v1.5.x" />
 
 ## Usage
 

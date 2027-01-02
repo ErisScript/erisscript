@@ -5,7 +5,7 @@ description: "構造化ログ：レベル、テキスト/JSON 行を stderr へ"
 
 # std:log
 
-<ApiModule id="log" version="v1.4.x" />
+<ApiModule id="log" version="v1.5.x" />
 
 ## 使い方
 

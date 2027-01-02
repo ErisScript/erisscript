@@ -5,7 +5,7 @@ description: "POSIX パス文字列操作（純粋な ErisScript 実装）"
 
 # std:path
 
-<ApiModule id="path" version="v1.4.x" />
+<ApiModule id="path" version="v1.5.x" />
 
 ## 使い方
 

@@ -5,7 +5,7 @@ description: "Minimal test helpers (cases, assertions, benches, snapshots)"
 
 # std:test
 
-<ApiModule id="test" version="v1.4.x" />
+<ApiModule id="test" version="v1.5.x" />
 
 ## Usage
 

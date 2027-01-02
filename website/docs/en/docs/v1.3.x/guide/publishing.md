@@ -6,7 +6,7 @@ description: Publishing packages to the official registry as of ErisScript v1.3.
 # Publishing packages (v1.3.x archive)
 
 ::: warning Archived
-This documents v1.3.3. See [v1.4.x publishing](../../guide/publishing.md) for the latest.
+This documents v1.3.3. See [v1.5.x publishing](../../guide/publishing.md) for the latest.
 :::
 
 Host your package source in your own GitHub Releases and submit metadata via Pull Request to [ErisScript/eris-registry](https://github.com/ErisScript/eris-registry).

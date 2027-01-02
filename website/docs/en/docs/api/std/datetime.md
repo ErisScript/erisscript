@@ -5,7 +5,7 @@ description: "Time zones (bundled rules), ISO 8601, durations, date arithmetic"
 
 # std:datetime
 
-<ApiModule id="datetime" version="v1.4.x" />
+<ApiModule id="datetime" version="v1.5.x" />
 
 ## Usage
 

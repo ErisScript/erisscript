@@ -5,7 +5,7 @@ description: "Lightweight HTTP/1.1 client and server built on std:net, plus an H
 
 # std:http
 
-<ApiModule id="http" version="v1.4.x" />
+<ApiModule id="http" version="v1.5.x" />
 
 ## Usage
 

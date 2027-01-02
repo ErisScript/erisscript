@@ -5,7 +5,7 @@ description: "std:net 上の軽量 HTTP/1.1 クライアント・サーバーと
 
 # std:http
 
-<ApiModule id="http" version="v1.4.x" />
+<ApiModule id="http" version="v1.5.x" />
 
 ## 使い方
 

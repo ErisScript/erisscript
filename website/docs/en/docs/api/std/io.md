@@ -5,7 +5,7 @@ description: "Standard input/output basics"
 
 # std:io
 
-<ApiModule id="io" version="v1.4.x" />
+<ApiModule id="io" version="v1.5.x" />
 
 ## Usage
 

@@ -6,7 +6,7 @@ description: ErisScript v1.3.3 のクイックスタート、インストール�
 # はじめる（v1.3.x アーカイブ）
 
 ::: warning アーカイブ
-このページは v1.3.x（v1.3.3）のアーカイブです。最新の情報は [v1.4.x のドキュメント](../../guide/getting-started.md) を参照してください。
+このページは v1.3.x（v1.3.3）のアーカイブです。最新の情報は [v1.5.x のドキュメント](../../guide/getting-started.md) を参照してください。
 :::
 
 JavaScript / TypeScript の構文と書き味を捨てずに、VM や JIT のオーバーヘッドなしでネイティブバイナリや WebAssembly を得るための言語です。JavaScript（Node / Deno / Bun）より高速に動作します（Node 資産 / npm は使用不可）。

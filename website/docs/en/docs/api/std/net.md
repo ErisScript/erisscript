@@ -5,7 +5,7 @@ description: "Cross-platform TCP and UDP sockets (POSIX + Win32)"
 
 # std:net
 
-<ApiModule id="net" version="v1.4.x" />
+<ApiModule id="net" version="v1.5.x" />
 
 ## Usage
 

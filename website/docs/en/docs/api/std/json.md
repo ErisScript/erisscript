@@ -5,7 +5,7 @@ description: "Typed JSON parsing/stringification and validation"
 
 # std:json
 
-<ApiModule id="json" version="v1.4.x" />
+<ApiModule id="json" version="v1.5.x" />
 
 ## Usage
 

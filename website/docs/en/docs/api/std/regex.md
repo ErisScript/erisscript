@@ -5,7 +5,7 @@ description: "Regular expressions (no flags, no look-around/backreferences)"
 
 # std:regex
 
-<ApiModule id="regex" version="v1.4.x" />
+<ApiModule id="regex" version="v1.5.x" />
 
 ## Usage
 

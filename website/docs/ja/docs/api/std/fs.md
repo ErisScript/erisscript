@@ -5,7 +5,7 @@ description: "同期 UTF-8 ファイルシステム操作"
 
 # std:fs
 
-<ApiModule id="fs" version="v1.4.x" />
+<ApiModule id="fs" version="v1.5.x" />
 
 ## 使い方
 

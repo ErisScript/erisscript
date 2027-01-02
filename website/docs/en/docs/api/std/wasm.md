@@ -5,7 +5,7 @@ description: "Sandboxed .wasm loader with fuel/memory limits and string marshali
 
 # std:wasm
 
-<ApiModule id="wasm" version="v1.4.x" />
+<ApiModule id="wasm" version="v1.5.x" />
 
 ## Usage
 

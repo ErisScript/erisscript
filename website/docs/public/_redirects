@@ -7,6 +7,8 @@
 /examples /redirect.html 200
 /benchmarks /redirect.html 200
 /registry /redirect.html 200
+/v1.5.x /redirect.html 200
+/v1.5.x/* /redirect.html 200
 /v1.4.x /redirect.html 200
 /v1.4.x/* /redirect.html 200
 /v1.3.x /redirect.html 200

@@ -12,14 +12,14 @@ export interface SiteVersion {
 
 export const VERSIONS: SiteVersion[] = [
   {
-    id: 'v1.4.x',
-    label: 'v1.4.x',
-    tag: 'v1.4.3',
+    id: 'v1.5.x',
+    label: 'v1.5.x',
+    tag: 'v1.5.0',
     status: 'current',
     statusLabel: '最新',
-    released: '2026-12-31',
+    released: '2027-01-02',
     description:
-      '最新の ErisScript ドキュメント。std:datetime / std:cli / std:log / std:trace、タプルと分割代入、Wasm Component Model（WASI Preview 2）に対応。',
+      '最新の ErisScript ドキュメント。新標準ライブラリ 14 モジュール（std:compress / std:arena / std:concurrency / std:ffi / std:iter / std:math / std:simd / std:unicode / std:web / std:redis / std:mcp / std:ws / std:result / std:gc）、値構造体演算子オーバーロード、eris derive / eris dap、増分 GC ペーシング、--target js|ejs|ts|jsx に対応。',
   },
   {
     id: 'v1.3.x',

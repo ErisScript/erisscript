@@ -5,7 +5,7 @@ description: "外部レンダラ非依存のゼロ VDOM Signal と JSX 対応 Ui
 
 # std:ui
 
-<ApiModule id="ui" version="v1.4.x" />
+<ApiModule id="ui" version="v1.5.x" />
 
 ## 使い方
 

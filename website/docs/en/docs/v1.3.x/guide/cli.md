@@ -6,7 +6,7 @@ description: ErisScript v1.3.3 CLI subcommands, build modes, linking, cross-comp
 # CLI & flags (v1.3.x archive)
 
 ::: warning Archived
-This is the v1.3.3 CLI. `eris wit` / `eris new` / `eris init` and `eris test --bench` / `--update-snapshots` were added in v1.4. See [v1.4.x CLI](../../guide/cli.md) for the latest.
+This is the v1.3.3 CLI. `eris wit` / `eris new` / `eris init` and `eris test --bench` / `--update-snapshots` were added in v1.4. See [v1.5.x CLI](../../guide/cli.md) for the latest.
 :::
 
 ## Build modes

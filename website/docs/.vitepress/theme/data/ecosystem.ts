@@ -11,10 +11,10 @@ export interface RepoCard {
 export const ECOSYSTEM_REPOS: RepoCard[] = [
   {
     name: 'erisscript',
-    version: 'v1.4.3',
+    version: 'v1.5.0',
     desc: l(
-      'セルフホストコンパイラ・C11 ランタイム・25 標準モジュール',
-      'Self-hosted compiler, C11 runtime, and 25 standard modules',
+      'セルフホストコンパイラ・C11 ランタイム・40 標準モジュール',
+      'Self-hosted compiler, C11 runtime, and 40 standard modules',
     ),
     href: 'https://github.com/ErisScript/erisscript',
   },

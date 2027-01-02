@@ -6,7 +6,7 @@ description: ErisScript v1.3.3 時点の公式レジストリへのパッケー�
 # パッケージ公開（v1.3.x アーカイブ）
 
 ::: warning アーカイブ
-v1.3.3 時点の内容です。最新は [v1.4.x のパッケージ公開](../../guide/publishing.md) を参照してください。
+v1.3.3 時点の内容です。最新は [v1.5.x のパッケージ公開](../../guide/publishing.md) を参照してください。
 :::
 
 パッケージ本体は各作者の GitHub リポジトリ（Release tarball）で管理し、インデックスのみ [ErisScript/eris-registry](https://github.com/ErisScript/eris-registry) へ PR 送信します。

@@ -5,7 +5,7 @@ description: "プラットフォーム・アーキテクチャ・ホーム/一�
 
 # std:os
 
-<ApiModule id="os" version="v1.4.x" />
+<ApiModule id="os" version="v1.5.x" />
 
 ## 使い方
 

@@ -5,7 +5,7 @@ description: "SHA-256, HMAC-SHA256, CRC32, FNV-1a 64, constant-time equal, OS CS
 
 # std:crypto
 
-<ApiModule id="crypto" version="v1.4.x" />
+<ApiModule id="crypto" version="v1.5.x" />
 
 ## Usage
 

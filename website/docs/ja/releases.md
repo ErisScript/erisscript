@@ -6,9 +6,38 @@ outline: [2, 2]
 
 # リリースノート
 
-リポジトリの [CHANGELOG.md](https://github.com/ErisScript/erisscript/blob/dev/CHANGELOG.md) から自動生成しています。最新バージョンは **v1.4.3** です。
+リポジトリの [CHANGELOG.md](https://github.com/ErisScript/erisscript/blob/dev/CHANGELOG.md) から自動生成しています。最新バージョンは **v1.5.0** です。
 
-## v1.4.3 <Badge type="latest" text="最新" />
+## v1.5.0 <Badge type="latest" text="最新" />
+
+### 一般
+
+- <Badge type="feat" text="新機能" /> モバイルパッケージング基盤を追加（`eris build --target android-apk` / `ios-ipa`）。Android は NativeActivity 方式で署名済み APK を生成（arm64-v8a + x86_64、要 Android SDK/NDK）。iOS は Xcode プロジェクトを生成し、macOS では未署名 IPA までビルド（署名はオーナーの Apple Developer アカウントで実施）。詳細は docs/mobile-packaging_ja.md
+- <Badge type="feat" text="新機能" /> `std:crypto` にRFC 9562の `uuidv4()` とUnix時刻ベースの `uuidv7()` を追加
+- <Badge type="feat" text="新機能" /> `std:net` の `TcpStream.connect` に省略可能なタイムアウト引数と `TcpStream.setTimeout` を追加し、読み書きのタイムアウトを検出できるようにしました
+- <Badge type="feat" text="セキュリティ改善" /> `std:crypto` の `constantTimeEqual` をCランタイムの volatile ループに移し、最適化による早期終了・`memcmp` 化を防止（長さ差も早期 return せず結果へ畳み込み）。CRC32 のデータ依存分岐も除去
+- <Badge type="fix" text="セキュリティ修正" /> `std:http` のヘッダー・リクエストライン検証を強化し、管理ヘッダー（`Host`・`Connection`・`Content-Length`・`Transfer-Encoding`）の `headers` 指定を拒否（CR/LF/NUL、不正なヘッダー名、obs-fold、重複 Content-Length/Host、Transfer-Encoding を拒否）
+- <Badge type="fix" text="セキュリティ修正" /> `std:http` の HTTPS クライアントが一時ファイルを予測可能なパスに作成する問題を修正（乱数名の 0700 ディレクトリに隔離し、終了時に削除）
+- <Badge type="fix" text="セキュリティ修正" /> `std:http` の `HttpServer` が分割受信したリクエストと不正リクエストを正しく扱うように修正（Content-Length による本文読み取り、400 応答、切断時のサーバー停止を防止）
+- <Badge type="fix" text="セキュリティ修正" /> `std:http` の HTTP/HTTPS クライアントと `HttpServer` にタイムアウトとサイズ上限を追加（接続 30 秒・全体 120 秒・本文 64 MiB、サーバーは 15 秒アイドル・30 秒期限・64 KiB 上限）
+- <Badge type="fix" text="修正" /> Linux で v1.2.1 ブートストラップが selfhost のコンパイル中にヒープ破壊で abort する問題を修正（#104）。チャンネル送信のクローズ時 throw 発行を `panicUnless` クロージャから名前付きメソッド `throwSendOnClosed` に移動（発行されるコードは同一）
+- <Badge type="feat" text="新機能" /> `install.sh` を `curl | sh` で実行できるようにし、GitHub Releasesからビルド済みアーカイブを取得してインストールするように変更
+- <Badge type="fix" text="修正" /> `install.sh` がダウンロードしたアーカイブをリリースの `SHA256SUMS` と照合し、ペイロードを検証してから既存インストールを置き換えるように変更。リリースアセットのないプラットフォーム（Linux arm64 等）はダウンロード前に明示的に拒否
+- <Badge type="fix" text="修正" /> Linux All-in-One パッケージに libedit / libtinfo / libbsd / libmd を同梱し、最小構成のシステムでも起動できるようにした。あわせてリリースワークフローのパッケージング検証を強化した（必須部品の欠落・依存の未解決・GLIBC フロア超過を CI で失敗扱いにし、スモークテストを hello のビルド＋実行まで拡張）。Linux x64 の動作要件（glibc 2.38 以上）を README / docs に明記
+- <Badge type="feat" text="新機能" /> 新標準ライブラリ群を追加（`std:compress` / `std:arena` / `std:concurrency` / `std:ffi` / `std:iter` / `std:math` / `std:simd` / `std:unicode` / `std:web` / `std:redis` / `std:mcp` / `std:ws` / `std:result` / `std:gc`）
+- <Badge type="feat" text="新機能" /> `std:crypto` に ChaCha20-Poly1305・X25519・AES-256-GCM・SHA-512・Ed25519・BLAKE2b・Argon2id を追加
+- <Badge type="feat" text="新機能" /> 値構造体の演算子オーバーロード（`__op_<Struct>_<add|sub|mul|div|rem>`、`TY.ValueStruct` 対応）と `eris derive`・`eris dap`（stdio DAP サーバ）・`--target <triple> --sysroot <dir>`・`--workspace` ビルドを追加
+- <Badge type="feat" text="新機能" /> `--target js|ejs|ts|jsx` 出力および `.js` / `.ejs` / `.ts` / `.jsx` 静的解析インポートを追加（`packages/create-eris-app` 同梱）
+- <Badge type="feat" text="新機能" /> `ERIS_DEBUG_INFO=1` 時に LLVM 18 DIBuilder で DWARF v4 / CodeView デバッグ情報を出力
+- <Badge type="feat" text="新機能" /> 増分サイクル GC のポーズ上限・閾値安定化・FPS 自動連動ペーシング（`ERIS_GC_MAX_PAUSE_US` / `std:gc` / `rt_gc.h`）を実装
+- <Badge type="perf" text="性能" /> 分岐レンジ伝播 BCE・構造体フィールド TBAA・MIR 定数畳み込み・多ブロック脱出解析（`stk.cls` `OFF_RC=-1` 修正込み）・前処理済み C ヘッダディスクキャッシュ・リンク済みバイナリキャッシュ・`ERIS_LTO=thin`/`ERIS_PGO=gen` を追加
+- <Badge type="perf" text="性能" /> リリースビルドの純粋リーフ／純粋自己再帰関数でフレーム追跡呼出を省略し、`fib(40)` を `1.2745s → 0.0070s`（Rust 比 36.93x）・`stage2` ビルド時間を `-43.5%` 高速化
+- <Badge type="perf" text="性能" /> `codegen` に早期到達可能性 DCE（`computeLiveFnDecls()`、`ERIS_NO_DCE=1` で無効化可能）を導入し、未使用インポート関数の IR 生成をスキップ
+- <Badge type="docs" text="ドキュメント" /> `AGENTS.md` および `website/` の v1.5 API 定義を同期
+
+[v1.4.3 → v1.5.0 の全変更を GitHub で見る ↗](https://github.com/ErisScript/erisscript/compare/v1.4.3...v1.5.0)
+
+## v1.4.3
 
 ### 一般
 

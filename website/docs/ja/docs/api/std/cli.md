@@ -5,7 +5,7 @@ description: "型安全な CLI ビルダー：オプション、サブコマン�
 
 # std:cli
 
-<ApiModule id="cli" version="v1.4.x" />
+<ApiModule id="cli" version="v1.5.x" />
 
 ## 使い方
 

@@ -5,7 +5,7 @@ description: "Decoupled zero-VDOM reactive Signal and fluent JSX UiNode tree bui
 
 # std:ui
 
-<ApiModule id="ui" version="v1.4.x" />
+<ApiModule id="ui" version="v1.5.x" />
 
 ## Usage
 

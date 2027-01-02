@@ -5,7 +5,7 @@ description: "Lightweight HTML/DOM builder for wasm32"
 
 # std:dom
 
-<ApiModule id="dom" version="v1.4.x" />
+<ApiModule id="dom" version="v1.5.x" />
 
 ## Usage
 

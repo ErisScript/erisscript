@@ -19,7 +19,9 @@ export function languageRedirectTarget(pathname: string, lang: 'ja' | 'en'): str
   let p = pathname || '/'
   if (/^\/(ja|en)(\/|$)/.test(p)) return null
   if (p === '/') return `/${lang}/`
-  if (p === '/v1.4.x' || p.startsWith('/v1.4.x/')) {
+  if (p === '/v1.5.x' || p.startsWith('/v1.5.x/')) {
+    p = '/docs' + (p.slice('/v1.5.x'.length) || '/')
+  } else if (p === '/v1.4.x' || p.startsWith('/v1.4.x/')) {
     p = '/docs' + (p.slice('/v1.4.x'.length) || '/')
   } else if (p === '/v1.3.x' || p.startsWith('/v1.3.x/')) {
     p = '/docs/v1.3.x' + (p.slice('/v1.3.x'.length) || '/')

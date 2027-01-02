@@ -5,7 +5,7 @@ description: "C string boundary helpers (CString, toCString, fromCString)"
 
 # std:c
 
-<ApiModule id="c" version="v1.4.x" />
+<ApiModule id="c" version="v1.5.x" />
 
 ## Usage
 

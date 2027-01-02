@@ -5,7 +5,7 @@ description: "async タスク間通信用チャネル"
 
 # std:channel
 
-<ApiModule id="channel" version="v1.4.x" />
+<ApiModule id="channel" version="v1.5.x" />
 
 ## 使い方
 

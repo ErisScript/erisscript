@@ -5,7 +5,7 @@ description: "コマンドライン引数・環境変数・カレントディレ
 
 # std:process
 
-<ApiModule id="process" version="v1.4.x" />
+<ApiModule id="process" version="v1.5.x" />
 
 ## 使い方
 

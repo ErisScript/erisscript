@@ -5,7 +5,7 @@ description: "簡易テストヘルパー（テスト登録・アサーション
 
 # std:test
 
-<ApiModule id="test" version="v1.4.x" />
+<ApiModule id="test" version="v1.5.x" />
 
 ## 使い方
 

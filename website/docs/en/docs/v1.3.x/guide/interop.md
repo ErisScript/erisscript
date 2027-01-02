@@ -6,7 +6,7 @@ description: ErisScript v1.3.3 C header imports, wgpu-native, and WebAssembly ou
 # C / Wasm interop (v1.3.x archive)
 
 ::: warning Archived
-This documents v1.3.3. The Wasm Component Model (WIT / wasm32-wasip2) was added in v1.4. See [v1.4.x interop](../../guide/interop.md) for the latest.
+This documents v1.3.3. The Wasm Component Model (WIT / wasm32-wasip2) was added in v1.4. See [v1.5.x interop](../../guide/interop.md) for the latest.
 :::
 
 ## Direct C header import

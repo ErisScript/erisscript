@@ -5,7 +5,7 @@ description: "Structured logging: levels, text/JSON lines to stderr"
 
 # std:log
 
-<ApiModule id="log" version="v1.4.x" />
+<ApiModule id="log" version="v1.5.x" />
 
 ## Usage
 

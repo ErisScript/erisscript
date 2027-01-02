@@ -6,7 +6,7 @@ description: ErisScript v1.3.3 の CLI サブコマンド、ビルドモード�
 # CLI & オプション（v1.3.x アーカイブ）
 
 ::: warning アーカイブ
-v1.3.3 時点の CLI です。`eris wit` / `eris new` / `eris init` や `eris test --bench` / `--update-snapshots` は v1.4 以降で追加されました。最新は [v1.4.x の CLI](../../guide/cli.md) を参照してください。
+v1.3.3 時点の CLI です。`eris wit` / `eris new` / `eris init` や `eris test --bench` / `--update-snapshots` は v1.4 以降で追加されました。最新は [v1.5.x の CLI](../../guide/cli.md) を参照してください。
 :::
 
 ## ビルドモード

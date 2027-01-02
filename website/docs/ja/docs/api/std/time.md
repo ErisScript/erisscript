@@ -5,7 +5,7 @@ description: "エポックミリ秒・スリープ・UTC カレンダー要素�
 
 # std:time
 
-<ApiModule id="time" version="v1.4.x" />
+<ApiModule id="time" version="v1.5.x" />
 
 ## 使い方
 

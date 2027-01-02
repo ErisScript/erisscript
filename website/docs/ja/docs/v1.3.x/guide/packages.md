@@ -6,7 +6,7 @@ description: ErisScript v1.3.3 の eris.toml、共有ストア、依存解決、
 # パッケージと eris.toml（v1.3.x アーカイブ）
 
 ::: warning アーカイブ
-v1.3.3 時点の内容です。最新は [v1.4.x のパッケージ](../../guide/packages.md) を参照してください。
+v1.3.3 時点の内容です。最新は [v1.5.x のパッケージ](../../guide/packages.md) を参照してください。
 :::
 
 マシン全体で 1 つの Eris ホーム（`$ERIS_HOME`、既定 `~/.eris`）を共有します。

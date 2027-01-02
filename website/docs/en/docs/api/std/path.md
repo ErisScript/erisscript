@@ -5,7 +5,7 @@ description: "POSIX path string helpers (pure ErisScript)"
 
 # std:path
 
-<ApiModule id="path" version="v1.4.x" />
+<ApiModule id="path" version="v1.5.x" />
 
 ## Usage
 

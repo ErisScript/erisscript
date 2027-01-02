@@ -5,7 +5,7 @@ description: "Type-safe CLI builder: options, subcommands, help, shell completio
 
 # std:cli
 
-<ApiModule id="cli" version="v1.4.x" />
+<ApiModule id="cli" version="v1.5.x" />
 
 ## Usage
 
