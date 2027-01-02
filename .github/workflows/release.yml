@@ -107,6 +107,7 @@ jobs:
             cp -L /usr/lib/llvm-18/bin/ld.lld "$PKG/bin/ld.lld"
             chmod +x "$PKG/bin/ld.lld"
             ln -sf ld.lld "$PKG/bin/lld"
+            ln -sf ld.lld "$PKG/bin/wasm-ld"
             # Copy libLLVM once and symlink aliases so we don't duplicate ~117 MB.
             llvm_real=""
             for cand in /usr/lib/llvm-18/lib/libLLVM.so.18.1 /usr/lib/x86_64-linux-gnu/libLLVM.so.18.1 /usr/lib/llvm-18/lib/libLLVM-18.so /usr/lib/x86_64-linux-gnu/libLLVM-18.so; do
@@ -214,6 +215,9 @@ jobs:
               smoke_out="$(./hello)"
               echo "smoke output: $smoke_out"
               [ "$smoke_out" = "hello from eris smoke" ]
+              env -i PATH="$PKG_ABS/bin:/usr/bin:/bin" ERIS_NO_CACHE=1 "$PKG_ABS/bin/eris" build hello.ers --target wasm32 -o hello.wasm
+              [ -s hello.wasm ]
+              echo "wasm32 smoke size: $(wc -c < hello.wasm) bytes"
             )
             "$PKG/bin/eris" --version
           fi
