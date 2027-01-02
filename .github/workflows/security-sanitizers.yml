@@ -1,0 +1,91 @@
+name: Security & Sanitizers (ASan/UBSan)
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [dev]
+    paths:
+      - 'selfhost/runtime/**'
+      - '.github/workflows/security-sanitizers.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  asan-ubsan-runtime:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compile C runtime with ASan/UBSan
+        run: |
+          mkdir -p /tmp/eris-san
+          cc -std=gnu11 -O1 -g -fno-omit-frame-pointer \
+            -fsanitize=address,undefined \
+            -Wall -Wextra -Wno-unused-parameter -Wno-unused-function \
+            -c selfhost/runtime/rt_abi.c -o /tmp/eris-san/rt_abi.o
+          cc -std=gnu11 -O1 -g -fno-omit-frame-pointer \
+            -fsanitize=address,undefined \
+            -Wall -Wextra -Wno-unused-parameter -Wno-unused-function \
+            -c selfhost/runtime/rt_os.c -o /tmp/eris-san/rt_os.o
+          cc -std=gnu11 -O1 -g -fno-omit-frame-pointer \
+            -fsanitize=address,undefined \
+            -Wall -Wextra -Wno-unused-parameter -Wno-unused-function \
+            -c selfhost/runtime/sync_shim.c -o /tmp/eris-san/sync_shim.o
+          cc -std=gnu11 -O1 -g -fno-omit-frame-pointer \
+            -fsanitize=address,undefined \
+            -Wall -Wextra -Wno-unused-parameter -Wno-unused-function \
+            -c selfhost/runtime/wasm_host.c -o /tmp/eris-san/wasm_host.o
+          cc -std=gnu11 -O1 -g -fno-omit-frame-pointer \
+            -fsanitize=address,undefined \
+            -Wall -Wextra -Wno-unused-parameter -Wno-unused-function \
+            -c selfhost/runtime/rt_net.c -o /tmp/eris-san/rt_net.o
+
+      - name: Run runtime GC control & ABI sanitizer smoke test
+        env:
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: |
+          cat <<'EOF' > /tmp/eris-san/smoke_gc.c
+          #include <assert.h>
+          #include <stdint.h>
+          #include <stdio.h>
+
+          void eris_gc_set_threshold(int64_t min_roots, int64_t max_roots);
+          void eris_gc_set_step_budget(int64_t budget);
+          void eris_gc_set_target_fps(int64_t fps);
+          int64_t eris_gc_tick_frame(int64_t frame_time_us);
+          int64_t eris_gc_get_roots_len(void);
+          int64_t eris_gc_get_threshold(void);
+          int64_t eris_gc_step(int64_t budget);
+          int64_t eris_gc_collect(void);
+
+          int main(void) {
+            eris_gc_set_threshold(128, 8192);
+            assert(eris_gc_get_threshold() >= 128);
+            assert(eris_gc_get_threshold() <= 8192);
+            eris_gc_set_threshold(1024, 256); /* max < min clamp */
+            assert(eris_gc_get_threshold() == 1024);
+            eris_gc_set_step_budget(0);
+            eris_gc_set_target_fps(60);
+            assert(eris_gc_tick_frame(8000) == 0);
+            assert(eris_gc_tick_frame(20000) == 0);
+            assert(eris_gc_get_roots_len() == 0);
+            assert(eris_gc_step(256) == 0);
+            assert(eris_gc_collect() == 0);
+            puts("ASAN/UBSAN runtime GC smoke OK");
+            return 0;
+          }
+          EOF
+          cc -std=gnu11 -O1 -g -fno-omit-frame-pointer \
+            -fsanitize=address,undefined \
+            /tmp/eris-san/smoke_gc.c \
+            /tmp/eris-san/rt_abi.o \
+            /tmp/eris-san/rt_os.o \
+            /tmp/eris-san/sync_shim.o \
+            /tmp/eris-san/wasm_host.o \
+            /tmp/eris-san/rt_net.o \
+            -lpthread -ldl -lm \
+            -o /tmp/eris-san/smoke_gc
+          /tmp/eris-san/smoke_gc
