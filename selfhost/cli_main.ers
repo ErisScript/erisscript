@@ -28,6 +28,7 @@ import { ERIS_VERSION, erisHome, detectInstallRoot, projectEntry, projectOutput,
 import { cmdFmt } from "./fmt.ers";
 import { cmdDoc } from "./doc.ers";
 import { cmdLint } from "./lint.ers";
+import { cmdDerive } from "./derive.ers";
 import { cmdLsp } from "./lsp.ers";
 import { cmdDap } from "./dap.ers";
 import { Cli, flagOption, valueOption } from "std:cli";
@@ -50,6 +51,7 @@ function usage(): void {
   writeStderr("  eris fmt [--write|-w] [--check] <file.ers ...>\n");
   writeStderr("  eris doc [--format md|json|html] [-o <out>] <file-or-dir ...>\n");
   writeStderr("  eris lint [--fix] [--json] <file-or-dir ...>\n");
+  writeStderr("  eris derive <file.ers> [--traits Eq,Clone,Debug,Hash,Json] [--type <Name>] [-o <out.ers>]\n");
   writeStderr("  eris completions <bash|zsh|fish|powershell>\n");
   writeStderr("  eris lsp\n");
   writeStderr("  eris dap\n");
@@ -2025,6 +2027,14 @@ function main(): void {
       sub.push(rest[i]);
     }
     exit(cmdLint(sub));
+    return;
+  }
+  if (cmd === "derive") {
+    const sub: string[] = [];
+    for (let i = 1; i < rest.length; i++) {
+      sub.push(rest[i]);
+    }
+    exit(cmdDerive(sub));
     return;
   }
   if (cmd === "completions") {
