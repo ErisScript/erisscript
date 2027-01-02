@@ -45,6 +45,7 @@ console.log(m.get("miss") ?? -1);
 
 const r1 = mapResult<int, string, int>(parsePositive("12"), (x: int): int => x + 8);
 const r2 = andThenResult<int, string, int>(parsePositive("-5"), (x: int): Result<int, string> => ok<int, string>(x * 2));
+console.log(r1.isOk(), r1.unwrap());
 console.log(toNullable<int>(r1) ?? -1);
 console.log(toNullable<int>(r2) ?? -1);
 console.log(r2.isErr());
