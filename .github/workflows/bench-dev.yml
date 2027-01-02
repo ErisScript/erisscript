@@ -1,0 +1,68 @@
+name: Measure Dev Full Metrics
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [dev]
+    paths:
+      - ".github/workflows/bench-dev.yml"
+      - "scripts/measure_all.py"
+
+env:
+  ERIS_BOOTSTRAP_TAG: v1.2.1
+
+jobs:
+  measure-linux-x64:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install LLVM-18, gcc, rustc
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            llvm-18 llvm-18-dev clang-18 lld-18 libclang-18-dev libzstd-dev libxml2-dev \
+            build-essential curl binutils python3
+          which rustc || (curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal)
+          if [ -d "$HOME/.cargo/bin" ]; then echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"; fi
+      - name: Build self-hosted C ABI runtime & Wasm32 runtime
+        run: |
+          bash ./selfhost/runtime/build.sh "selfhost/runtime/build/liberis_rt_self.a"
+          bash ./selfhost/runtime/wasm/build_wasm.sh "selfhost/runtime/wasm/build/liberis_rt_wasm.a"
+      - name: Download ErisScript bootstrap (${{ env.ERIS_BOOTSTRAP_TAG }})
+        run: |
+          mkdir -p .bootstrap
+          curl -fSL "https://github.com/${{ github.repository }}/releases/download/${{ env.ERIS_BOOTSTRAP_TAG }}/erisscript-linux-x64.tar.gz" -o .bootstrap/eris.tar.gz
+          tar -xzf .bootstrap/eris.tar.gz -C .bootstrap
+          chmod +x .bootstrap/erisscript-linux-x64/bin/eris
+      - name: Build stage1 & stage2 from dev (measure compiler build time)
+        env:
+          ERIS_RUNTIME: ${{ github.workspace }}/selfhost/runtime/build/liberis_rt_self.a
+          ERIS_STD_DIR: ${{ github.workspace }}/std
+          ERIS_WASM_RUNTIME: ${{ github.workspace }}/selfhost/runtime/wasm/build/liberis_rt_wasm.a
+          ERIS_WASM_COMPONENT_RUNTIME: ${{ github.workspace }}/selfhost/runtime/wasm/build/liberis_rt_wasm_component.a
+          ERIS_C_INCLUDE: ${{ github.workspace }}/selfhost:/usr/lib/llvm-18/include:/usr/include
+        run: |
+          BOOTSTRAP="./.bootstrap/erisscript-linux-x64/bin/eris"
+          t0=$(date +%s%3N)
+          "$BOOTSTRAP" build selfhost/cli_main.ers -L /usr/lib/llvm-18/lib --link LLVM-18 --release -o ./eris_stage1
+          t1=$(date +%s%3N)
+          ERIS_TIMINGS=1 ./eris_stage1 build selfhost/cli_main.ers -L /usr/lib/llvm-18/lib --link LLVM-18 --release -o ./eris_stage2
+          t2=$(date +%s%3N)
+          echo "STAGE1_BUILD_MS=$((t1 - t0))"
+          echo "STAGE2_BUILD_MS=$((t2 - t1))"
+          ls -lh ./eris_stage1 ./eris_stage2 "$BOOTSTRAP"
+      - name: Run full metrics harness
+        env:
+          ERIS: ${{ github.workspace }}/eris_stage2
+          ERIS_RUNTIME: ${{ github.workspace }}/selfhost/runtime/build/liberis_rt_self.a
+          ERIS_STD_DIR: ${{ github.workspace }}/std
+          ERIS_WASM_RUNTIME: ${{ github.workspace }}/selfhost/runtime/wasm/build/liberis_rt_wasm.a
+          ERIS_WASM_COMPONENT_RUNTIME: ${{ github.workspace }}/selfhost/runtime/wasm/build/liberis_rt_wasm_component.a
+          ERIS_C_INCLUDE: ${{ github.workspace }}/selfhost:/usr/lib/llvm-18/include:/usr/include
+        run: |
+          python3 scripts/measure_all.py dev-full-metrics.json
+      - name: Upload full metrics JSON artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dev-full-metrics-linux-x64
+          path: dev-full-metrics.json
