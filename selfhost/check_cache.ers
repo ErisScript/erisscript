@@ -66,7 +66,7 @@ function sigType(tyOpt: TypeExpr?): string {
   if (ty.kind === TK.Literal) {
     const lit = ty.literal;
     if (lit === null) { return "lit:null"; }
-    return `lit:${lit.kind}:${lit.valueText}`;
+    return `lit:${lit.kind}:${lit.text}:${lit.boolValue ? "1" : "0"}`;
   }
   if (ty.kind === TK.Array) {
     return `[${sigType(ty.inner)}]`;
@@ -240,8 +240,9 @@ export function computeLocalApiHash(prog: Program, source: string): string {
     const st = prog.body[i];
     if (st.kind === SK.FunctionDeclaration) {
       const fn = st.func;
-      if (fn !== null && fn.name !== null) {
-        const pub = expMap.get(fn.name.name);
+      const fnName = fn !== null ? fn.name : null;
+      if (fn !== null && fnName !== null) {
+        const pub = expMap.get(fnName.name);
         if (pub !== null) {
           entries.push(sigFunction(fn, pub));
         }
@@ -255,15 +256,15 @@ export function computeLocalApiHash(prog: Program, source: string): string {
         }
       }
     } else if (st.kind === SK.InterfaceDeclaration) {
-      const itf = st.interfaceDecl;
+      const itf = st.ifaceDecl;
       if (itf !== null) {
         const pub = expMap.get(itf.name.name);
         if (pub !== null) {
           entries.push(sigInterface(itf, pub));
         }
       }
-    } else if (st.kind === SK.TypeAlias) {
-      const ta = st.typeAlias;
+    } else if (st.kind === SK.TypeAliasDeclaration) {
+      const ta = st.aliasDecl;
       if (ta !== null) {
         const pub = expMap.get(ta.name.name);
         if (pub !== null) {
