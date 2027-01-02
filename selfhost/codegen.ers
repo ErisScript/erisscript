@@ -1660,6 +1660,14 @@ class Codegen {
       }
     }
 
+    // Unwrap narrowed nullable operands before arithmetic, bitwise, ordering,
+    // and string operations so comparisons/ops never read the i8 presence tag!
+    if ((lRaw.ty.kind === TY.Nullable || rRaw.ty.kind === TY.Nullable) && lRaw.ty.kind !== TY.Null && rRaw.ty.kind !== TY.Null) {
+      const lu = lRaw.ty.kind === TY.Nullable ? this.unwrapNullable(lRaw, innerOf(lRaw.ty)) : lRaw;
+      const ru = rRaw.ty.kind === TY.Nullable ? this.unwrapNullable(rRaw, innerOf(rRaw.ty)) : rRaw;
+      return this.emitBinary(op, lu, ru, span);
+    }
+
     // Numeric arithmetic
     if (op === BOP.Add || op === BOP.Subtract || op === BOP.Multiply || op === BOP.Divide || op === BOP.Remainder || op === BOP.Exponent) {
       const target = typeEquals(lRaw.ty, rRaw.ty) ? lRaw.ty : (promoteNumeric(lRaw.ty, rRaw.ty) ?? lRaw.ty);
@@ -1733,6 +1741,9 @@ class Codegen {
   }
 
   emitUnary(op: int, arg: TVal, span: Span): TVal {
+    if (arg.ty.kind === TY.Nullable) {
+      return this.emitUnary(op, this.unwrapNullable(arg, innerOf(arg.ty)), span);
+    }
     switch (op) {
       case UOP.Negate:
         if (isFloat(arg.ty)) {

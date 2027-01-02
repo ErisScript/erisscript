@@ -4,7 +4,7 @@
 
 import { existsSync, readFileSync, writeFileSync } from "std:fs";
 import { writeStdout, writeStderr } from "std:io";
-import { SK, ClassDecl, parse } from "./parser.ers";
+import { SK, TK, ClassDecl, TypeExpr, parse } from "./parser.ers";
 
 function collectFieldNames(decl: ClassDecl): string[] {
   const fields: string[] = [];
@@ -78,6 +78,57 @@ function genHash(name: string, fields: string[]): string {
   return lines.join("\n") + "\n";
 }
 
+function defaultExprForType(tyOpt: TypeExpr?): string? {
+  if (tyOpt === null) { return null; }
+  if (tyOpt.kind === TK.Nullable) { return "null"; }
+  if (tyOpt.kind === TK.Array) { return "[]"; }
+  if (tyOpt.kind === TK.Named) {
+    const n = tyOpt.name;
+    if (n === "int" || n === "int64" || n === "int32" || n === "int16" || n === "int8"
+      || n === "uint" || n === "uint64" || n === "uint32" || n === "uint16" || n === "uint8") {
+      return "0";
+    }
+    if (n === "float" || n === "float64" || n === "float32" || n === "number") {
+      return "0.0";
+    }
+    if (n === "bool") {
+      return "false";
+    }
+    if (n === "string" || n === "str") {
+      return "\"\"";
+    }
+  }
+  return null;
+}
+
+function genDefault(decl: ClassDecl): [string?, string?] {
+  const name = decl.name.name;
+  const pairs: string[] = [];
+  const assigns: string[] = [];
+  for (let i = 0; i < decl.members.length; i++) {
+    const m = decl.members[i];
+    if (m.kind !== 0 || m.isStatic) { continue; }
+    const nm = m.name;
+    if (nm === null) { continue; }
+    const defExpr = defaultExprForType(m.ty);
+    if (defExpr === null) {
+      return [null, `cannot derive Default for \`${name}.${nm.name}\`: provide a supported primitive, nullable, or array type`];
+    }
+    pairs.push(`${nm.name}: ${defExpr}`);
+    assigns.push(`  out.${nm.name} = ${defExpr};`);
+  }
+  if (decl.isValue) {
+    return [`export function ${name}Default(): ${name} {\n  return { ${pairs.join(", ")} };\n}\n`, null];
+  }
+  const lines: string[] = [`export function ${name}Default(): ${name} {`, `  const out = new ${name}();`];
+  for (let i = 0; i < assigns.length; i++) {
+    lines.push(assigns[i]);
+  }
+  lines.push(`  return out;`);
+  lines.push(`}`);
+  return [lines.join("\n") + "\n", null];
+}
+
 function genJson(name: string): string {
   const lines: string[] = [];
   lines.push(`export function ${name}ToJson(a: ${name}): string {`);
@@ -112,7 +163,14 @@ export function deriveForSource(source: string, traits: string[], targetType: st
       else if (tr === "Debug") { chunks.push(genDebug(nm, fields)); }
       else if (tr === "Hash") { chunks.push(genHash(nm, fields)); }
       else if (tr === "Json") { chunks.push(genJson(nm)); }
-      else { return [null, `unknown derive trait '${tr}' (expected Eq, Clone, Debug, Hash, Json)`]; }
+      else if (tr === "Default") {
+        const [defCode, defErr] = genDefault(decl);
+        if (defErr !== null || defCode === null) {
+          return [null, defErr !== null ? defErr : "failed to derive Default"];
+        }
+        chunks.push(defCode);
+      }
+      else { return [null, `unknown derive trait '${tr}' (expected Eq, Clone, Debug, Hash, Json, Default)`]; }
     }
     count++;
   }
@@ -147,7 +205,7 @@ export function cmdDerive(sub: string[]): int {
     }
   }
   if (file.length === 0 || !existsSync(file)) {
-    writeStderr("usage: eris derive <file.ers> [--traits Eq,Clone,Debug,Hash,Json] [--type <Name>] [-o <out.ers>]\n");
+    writeStderr("usage: eris derive <file.ers> [--traits Eq,Clone,Debug,Hash,Json,Default] [--type <Name>] [-o <out.ers>]\n");
     return 1;
   }
   const traits: string[] = [];
