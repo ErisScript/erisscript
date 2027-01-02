@@ -1,0 +1,29 @@
+name: Macrobenchmarks (GC Pacing / JSON Pipeline)
+
+on:
+  workflow_dispatch:
+    inputs:
+      runs:
+        description: "Runs per workload"
+        required: false
+        default: "5"
+
+permissions:
+  contents: read
+
+jobs:
+  macrobench-linux-x64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ErisScript (v1.5.0)
+        run: |
+          mkdir -p /tmp/eris-macro-bin
+          curl -fSL "https://github.com/${{ github.repository }}/releases/download/v1.5.0/erisscript-linux-x64.tar.gz" -o /tmp/eris.tar.gz
+          tar -xzf /tmp/eris.tar.gz -C /tmp/eris-macro-bin
+      - name: Run macrobenchmark suite
+        env:
+          ERIS: /tmp/eris-macro-bin/erisscript-linux-x64/bin/eris
+          ERIS_STD_DIR: /tmp/eris-macro-bin/erisscript-linux-x64/std
+        run: python3 scripts/bench_macro.py "$ERIS" "${{ github.event.inputs.runs || '5' }}"
