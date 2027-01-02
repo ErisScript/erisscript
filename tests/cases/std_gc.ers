@@ -1,0 +1,40 @@
+// Verification test for incremental GC pacing, pause caps, and FPS-driven ticking (#123).
+import {
+  gcConfigure,
+  gcThreshold,
+  gcMaxPauseUs,
+  gcTickFrame,
+  gcStepPaced,
+  gcCollect,
+  gcRootsLen,
+  gcLastPauseUs,
+} from "std:gc";
+
+class Node {
+  next: Node? = null;
+}
+
+function makeCycle(): void {
+  const a = new Node();
+  const b = new Node();
+  a.next = b;
+  b.next = a;
+}
+
+function main(): void {
+  gcConfigure(128, 2048, 256, 60, 1500);
+  console.log("threshold_ok:", gcThreshold() >= 128 && gcThreshold() <= 2048);
+  console.log("max_pause_us:", gcMaxPauseUs());
+
+  for (let i = 0; i < 64; i++) {
+    makeCycle();
+  }
+  const ticked = gcTickFrame(8000);
+  const stepped = gcStepPaced(256, 1500);
+  const total = gcCollect();
+  console.log("reclaimed_positive:", (ticked + stepped + total) > 0);
+  console.log("roots_drained:", gcRootsLen() === 0);
+  console.log("pause_nonneg:", gcLastPauseUs() >= 0);
+}
+
+main();

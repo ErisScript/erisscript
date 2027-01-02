@@ -2,6 +2,7 @@
 // Usage:
 //   eris check <file.ers>
 //   eris build [<file.ers>] [-o <out>] [--release] [--target <triple>] [--emit-ir] [--dump-mir] [--link <lib>] [-L <dir>]
+//   eris build [<file.ers>] --target android-apk|ios-ipa [--app-id <id>] [--app-name <name>]  (mobile packaging)
 //   eris run <file.ers> [--release] [--link <lib>] [-L <dir>] [args...]
 //   eris pkg resolve [<dir>]
 //   eris cache <status|prune|clear>
@@ -13,34 +14,51 @@ import { platform, tmpDir } from "std:os";
 import { basename, canonicalize, dirname, join, normalize } from "std:path";
 import { args, env, exit, pid, spawnSync, runSync } from "std:process";
 import { now } from "std:time";
-import { linkModules, linkModulesWithDeps } from "./module_link.ers";
-import { checkWithOutput } from "./checker.ers";
+import { linkModules, linkModulesWithDeps, linkedModuleFiles } from "./module_link.ers";
+import { checkWithOutput, CheckError } from "./checker.ers";
+import { Span, diagLang, setDiagLang, messageFor, helpFor, renderRich, renderOneline, spanMatchesSource } from "./diag.ers";
 import { dumpProgram } from "./mir.ers";
 import { lowerProgramRaw } from "./mir_lower.ers";
 import { markShared, transformProgram } from "./mir_async_lower.ers";
 import { optimizeProgram } from "./mir_rc_opt.ers";
+import { foldConstantsProgram } from "./mir_const_eval.ers";
 import { CompileOptions, compileToIr, compileToObject } from "./codegen.ers";
 import { setExtraIncludeDirs } from "./cheader.ers";
-import { ERIS_VERSION, erisHome, detectInstallRoot, projectEntry, projectOutput, loadProjectManifest, collectDependencyBuildFlags, cmdPkg, cmdCache, cmdInstall, cmdSearch, cmdUpdate } from "./pkg.ers";
+import { ERIS_VERSION, erisHome, detectInstallRoot, projectEntry, projectOutput, packageEntryAt, packageOutputAt, resolveWorkspaceMembers, loadProjectManifest, collectDependencyBuildFlags, cmdPkg, cmdCache, cmdInstall, cmdSearch, cmdUpdate, cmdNew } from "./pkg.ers";
 import { cmdFmt } from "./fmt.ers";
+import { cmdDoc } from "./doc.ers";
+import { cmdLint } from "./lint.ers";
+import { cmdDerive } from "./derive.ers";
 import { cmdLsp } from "./lsp.ers";
+import { cmdDap } from "./dap.ers";
+import { emitJsTargetFile, isJsOutputTarget } from "./js_codegen.ers";
+import { Cli, flagOption, valueOption } from "std:cli";
 import { parseWitPath, selectWorld } from "./wit_parser.ers";
 import { buildWitSymbolMaps, generateWitBindings } from "./wit_bindgen.ers";
 import { appendCoreCustomSection, decodeHexBytes, encodeComponentWithWit, encodeStandaloneComponent, encodeZedApiVersion } from "./wasm_component.ers";
+import { rtProcessSelfExe } from "./runtime/std_glue.ers";
 
 function usage(): void {
   writeStderr("usage:\n");
-  writeStderr("  eris check [--lang <en|ja>] [--no-config] [<file.ers>]\n");
-  writeStderr("  eris build [<file.ers>] [-o <out>] [--release|--debug] [-O0..-O3] [--target <triple>] [--cpu <name>] [--wit <path>] [--world <name>] [--zed-api-version <ver>] [--wasm-custom-section <name=hex>] [--emit-ir] [--dump-mir] [--timings] [--link <lib>] [-L <dir>] [-I <dir>] [--no-config]\n");
+  writeStderr("  eris check [--lang <en|ja>] [--no-config] [--workspace] [<file.ers>]\n");
+  writeStderr("  eris build [<file.ers>] [-o <out>] [--release|--debug] [-O0..-O3] [--target <triple>] [--sysroot <dir>] [--cpu <name>] [--wit <path>] [--world <name>] [--zed-api-version <ver>] [--wasm-custom-section <name=hex>] [--emit-ir] [--dump-mir] [--timings] [--link <lib>] [-L <dir>] [-I <dir>] [--workspace] [--no-config]\n");
+  writeStderr("  eris build [<file.ers>] --target android-apk|ios-ipa [-o <out>] [--app-id <id>] [--app-name <name>]  (mobile packaging; see docs/mobile-packaging.md)\n");
   writeStderr("  eris run [<file.ers>] [--release|--debug] [--cpu <name>] [--link <lib>] [-L <dir>] [-I <dir>] [--no-config] [--] [args...]\n");
-  writeStderr("  eris test [<file-or-dir>] [--filter <substr>] [--release] [--no-config]\n");
+  writeStderr("  eris test [<file-or-dir>] [--filter <substr>] [--bench] [--update-snapshots] [--release] [--workspace] [--no-config]\n");
   writeStderr("  eris wit <path> [--world <name>] [-o <out.ers>] [--check]\n");
   writeStderr("  eris install [-r [eris.toml]] [<pkg>[@ver] | <git-url> [--name <pkg>] [--rev <rev>]]\n");
   writeStderr("  eris search [<query>]\n");
   writeStderr("  eris update [@latest | vX.Y.Z | --check | --force | --dir <path>]\n");
   writeStderr("  eris fmt [--write|-w] [--check] <file.ers ...>\n");
+  writeStderr("  eris doc [--format md|json|html] [-o <out>] <file-or-dir ...>\n");
+  writeStderr("  eris lint [--fix] [--json] <file-or-dir ...>\n");
+  writeStderr("  eris derive <file.ers> [--traits Eq,Clone,Debug,Hash,Json] [--type <Name>] [-o <out.ers>]\n");
+  writeStderr("  eris completions <bash|zsh|fish|powershell>\n");
   writeStderr("  eris lsp\n");
+  writeStderr("  eris dap\n");
   writeStderr("  eris pkg resolve [<dir>]\n");
+  writeStderr("  eris new <name> [--template <cli|lib|wasm|http|wgpui|eriten>]\n");
+  writeStderr("  eris init [--template <cli|lib|wasm|http|wgpui|eriten>]\n");
   writeStderr("  eris cache <status|prune|clear>\n");
   writeStderr("  eris --version\n");
 }
@@ -57,6 +75,18 @@ function hashStrPair(s: string): string {
     if (h2 < 0) { h2 += 4294967296; }
   }
   return `${s.length}-${h1}-${h2}`;
+}
+
+function hashBytesPair(data: uint8[]): string {
+  let h1 = 2166136261;
+  let h2 = 5381;
+  for (const b of data) {
+    h1 = ((h1 ^ b) * 16777619) % 4294967296;
+    if (h1 < 0) { h1 += 4294967296; }
+    h2 = ((h2 * 33) + b) % 4294967296;
+    if (h2 < 0) { h2 += 4294967296; }
+  }
+  return `${data.length}-${h1}-${h2}`;
 }
 
 function buildCacheDir(): string {
@@ -110,7 +140,8 @@ function isHostTarget(triple: string): bool {
   if (p === "darwin" && triple.includes("apple-darwin")) {
     return true;
   }
-  if (p === "linux" && triple.includes("linux")) {
+  if (p === "linux" && triple.includes("linux") && !triple.includes("android")) {
+    // Android triples contain "linux" but are never the host target.
     return true;
   }
   return false;
@@ -125,10 +156,13 @@ function buildCacheKey(inputPath: string, release: bool, optLevel: int, targetTr
   const tgt = targetTriple.length > 0 ? targetTriple : "host";
   let binSig = "";
   try {
-    const argv = args;
-    if (argv.length > 0) {
-      const st = statSync(argv[0]);
-      binSig = `${st.size}:${st.mtimeMs}`;
+    const selfExe = rtProcessSelfExe();
+    if (selfExe.length > 0) {
+      // Content hash of the compiler binary itself. args[0] cannot locate it:
+      // args[0] is the subcommand ("build" / "run"), not the executable path,
+      // so the previous size:mtime signature of args[0] was effectively always
+      // empty and the cache never discriminated the compiler (issue #90).
+      binSig = hashBytesPair(readFileBytes(selfExe));
     }
   } catch (e) {}
   const raw = `${ERIS_VERSION}|${binSig}|${platform()}|${tgt}|${cpu}|${release ? "rel" : "dbg"}|O${optLevel}|${extraInc}|${inc}|${witSig}|${normInput}`;
@@ -545,6 +579,30 @@ function linkBinary(objPath: string, rtLib: string, outBin: string, release: boo
   return true;
 }
 
+// Report checker errors in the rich SPEC \u00a77.5 format (diag.ers),
+// in the language selected with --lang / ERIS_LANG. The error's
+// module is recovered from its rebased span (module index =
+// span.start / 1000000, see module_link.ers); when the span does
+// not match that module's source, fall back to the one-line format.
+function reportCheckErrors(fallbackPath: string, errors: CheckError[]): void {
+  const lang = diagLang();
+  const files = linkedModuleFiles();
+  for (const e of errors) {
+    const message = messageFor(e.code, e.args, lang) ?? e.message;
+    const help = helpFor(e.code, e.args, lang) ?? e.help;
+    let rendered = renderOneline(fallbackPath, e.span, e.code, message, help);
+    const idx = (e.span.start - (e.span.start % 1000000)) / 1000000;
+    if (idx >= 0 && idx < files.length) {
+      const pair = files[idx];
+      const local = new Span(e.span.start - idx * 1000000, e.span.end - idx * 1000000, e.span.line, e.span.col);
+      if (spanMatchesSource(pair[1], local)) {
+        rendered = renderRich(pair[0], pair[1], local, e.code, message, help, e.note);
+      }
+    }
+    writeStderr(rendered);
+  }
+}
+
 function runCheck(inputPath: string): bool {
   const [program, linkErrs] = linkModules(inputPath);
   if (linkErrs.length > 0 || program === null) {
@@ -555,9 +613,7 @@ function runCheck(inputPath: string): bool {
   }
   const checkOut = checkWithOutput(program);
   if (checkOut.errors.length > 0) {
-    for (const e of checkOut.errors) {
-      writeStderr(`${inputPath}:${e.span.line}:${e.span.col}: ${e.code}: ${e.message}\n`);
-    }
+    reportCheckErrors(inputPath, checkOut.errors);
     return false;
   }
   return true;
@@ -603,6 +659,86 @@ function emitWasmComponentFromCore(
   }
 }
 
+let gSysroot: string = "";
+
+function linkCrossWithSysroot(
+  objPath: string,
+  targetTriple: string,
+  sysroot: string,
+  outPath: string,
+  release: bool,
+  linkLibs: string[],
+  linkDirs: string[],
+  includeDirs: string[],
+  cSources: string[],
+  cFlags: string[],
+): bool {
+  const rtDir = findMobileRuntimeSrcDir();
+  if (rtDir.length === 0) {
+    writeStderr("error: --sysroot cross-linking requires runtime C sources (selfhost/runtime) in the working tree or ErisScript install\n");
+    return false;
+  }
+  const workDir = join(tmpDir(), `eris-cross-${pid()}`);
+  if (!ensureDir(workDir)) {
+    return false;
+  }
+  const optFlag = release ? "-O3" : "-O0";
+  const objs: string[] = [objPath];
+  const rtNames = mobileRuntimeSources();
+  for (let i = 0; i < rtNames.length; i++) {
+    const src = join(rtDir, `${rtNames[i]}.c`);
+    if (!existsSync(src)) {
+      writeStderr(`error: runtime source not found: ${src}\n`);
+      return false;
+    }
+    const obj = join(workDir, `${rtNames[i]}.o`);
+    if (!runTool("clang", [`--target=${targetTriple}`, `--sysroot=${sysroot}`, optFlag, "-c", src, "-o", obj], `compile ${rtNames[i]}.c for ${targetTriple}`)) {
+      return false;
+    }
+    objs.push(obj);
+  }
+  for (let i = 0; i < cSources.length; i++) {
+    const cArgs: string[] = [`--target=${targetTriple}`, `--sysroot=${sysroot}`, optFlag];
+    for (let j = 0; j < includeDirs.length; j++) {
+      cArgs.push(`-I${includeDirs[j]}`);
+    }
+    for (let j = 0; j < cFlags.length; j++) {
+      cArgs.push(cFlags[j]);
+    }
+    const obj = join(workDir, `user_${i}.o`);
+    cArgs.push("-c");
+    cArgs.push(cSources[i]);
+    cArgs.push("-o");
+    cArgs.push(obj);
+    if (!runTool("clang", cArgs, `compile ${cSources[i]} for ${targetTriple}`)) {
+      return false;
+    }
+    objs.push(obj);
+  }
+  const lArgs: string[] = [`--target=${targetTriple}`, `--sysroot=${sysroot}`];
+  for (let i = 0; i < objs.length; i++) {
+    lArgs.push(objs[i]);
+  }
+  for (let i = 0; i < linkDirs.length; i++) {
+    lArgs.push(`-L${linkDirs[i]}`);
+  }
+  for (let i = 0; i < linkLibs.length; i++) {
+    lArgs.push(`-l${linkLibs[i]}`);
+  }
+  if (targetTriple.includes("windows")) {
+    lArgs.push("-lws2_32");
+    lArgs.push("-lbcrypt");
+    lArgs.push("-ladvapi32");
+  } else {
+    lArgs.push("-lm");
+    lArgs.push("-lpthread");
+    lArgs.push("-ldl");
+  }
+  lArgs.push("-o");
+  lArgs.push(outPath);
+  return runTool("clang", lArgs, `link cross binary for ${targetTriple}`);
+}
+
 function runBuild(
   inputPath: string,
   outPath: string,
@@ -625,6 +761,14 @@ function runBuild(
 ): bool {
   setExtraIncludeDirs(includeDirs);
   const useCache = !emitIr && !doDumpMir && env("ERIS_NO_CACHE") !== "1";
+  if (isJsOutputTarget(targetTriple)) {
+    const jsErr = emitJsTargetFile(inputPath, outPath, targetTriple);
+    if (jsErr !== null) {
+      writeStderr(`error: ${jsErr}\n`);
+      return false;
+    }
+    return true;
+  }
   const isWasm = isWasmTarget(targetTriple);
   const isComp = isWasmComponentTarget(targetTriple);
   const isForeignObj = targetTriple.length > 0 && !isWasm && !isHostTarget(targetTriple);
@@ -634,9 +778,14 @@ function runBuild(
   const cKey = buildCacheKey(inputPath, release, optLevel, targetTriple, cpu, includeDirs, witSig);
   const cManifest = join(cDir, `${cKey}.manifest`);
   const cObj = join(cDir, `${cKey}.obj`);
+  const cBin = withExeExt(join(cDir, `${cKey}.bin`));
+  const cBinMeta = join(cDir, `${cKey}.bin.meta`);
+  const canCacheBin = !isComp && !isWasm && !isForeignObj && cSources.length === 0;
+  let lastLinkSig = "";
   if (useCache && checkBuildCache(cManifest, cObj)) {
     const tCache = now();
     let okCached = false;
+    let binHit = false;
     if (isComp) {
       const coreTmp = join(tmpDir(), `eris-core-${pid()}.wasm`);
       okCached = linkWasmBinary(cObj, findWasmComponentRuntimeLib(), coreTmp, release, true, witPath.length === 0);
@@ -649,19 +798,48 @@ function runBuild(
     } else if (isWasm) {
       okCached = linkWasmBinary(cObj, findWasmRuntimeLib(), outPath, release, false, true);
     } else if (isForeignObj) {
-      copyFileSync(cObj, outPath);
-      okCached = true;
-    } else {
-      const [extraObjs, cOk] = compileCSources(cSources, includeDirs, cFlags, release);
-      if (!cOk) {
-        return false;
+      if (gSysroot.length > 0) {
+        okCached = linkCrossWithSysroot(cObj, targetTriple, gSysroot, outPath, release, linkLibs, linkDirs, includeDirs, cSources, cFlags);
+      } else {
+        copyFileSync(cObj, outPath);
+        okCached = true;
       }
+    } else {
       const rtLibCached = findRuntimeLib(release, platform() === "win32");
-      okCached = linkBinary(cObj, rtLibCached, outPath, release, linkLibs, linkDirs, extraObjs);
+      if (canCacheBin && existsSync(cBin) && existsSync(cBinMeta)) {
+        try {
+          const stRt = statSync(rtLibCached);
+          const wantSig = `v1|${rtLibCached}|${stRt.size}:${stRt.mtimeMs}|${linkLibs.join(",")}|${linkDirs.join(",")}`;
+          if (readFileSync(cBinMeta) === wantSig) {
+            copyFileSync(cBin, outPath);
+            if (platform() !== "win32") {
+              runSync("chmod", ["+x", outPath], "", []);
+            }
+            okCached = true;
+            binHit = true;
+          }
+        } catch (e) {}
+      }
+      if (!binHit) {
+        const [extraObjs, cOk] = compileCSources(cSources, includeDirs, cFlags, release);
+        if (!cOk) {
+          return false;
+        }
+        okCached = linkBinary(cObj, rtLibCached, outPath, release, linkLibs, linkDirs, extraObjs);
+        if (okCached && canCacheBin) {
+          try {
+            const stRt2 = statSync(rtLibCached);
+            const sig2 = `v1|${rtLibCached}|${stRt2.size}:${stRt2.mtimeMs}|${linkLibs.join(",")}|${linkDirs.join(",")}`;
+            copyFileSync(outPath, cBin);
+            writeFileSync(cBinMeta, sig2);
+          } catch (e) {}
+        }
+      }
     }
     const tDoneCached = now();
     if (showTimings) {
-      writeStderr(`[eris build] load=0ms check=0ms mir=0ms codegen=0ms cache_check=${tCache - tStart}ms link=${tDoneCached - tCache}ms total=${tDoneCached - tStart}ms (O${optLevel}, cached)\n`);
+      const tag = binHit ? "cached-bin" : "cached";
+      writeStderr(`[eris build] load=0ms check=0ms mir=0ms codegen=0ms cache_check=${tCache - tStart}ms link=${tDoneCached - tCache}ms total=${tDoneCached - tStart}ms (O${optLevel}, ${tag})\n`);
     }
     return okCached;
   }
@@ -676,9 +854,7 @@ function runBuild(
   const checkOut = checkWithOutput(program);
   const tCheck = now();
   if (checkOut.errors.length > 0) {
-    for (const e of checkOut.errors) {
-      writeStderr(`${inputPath}:${e.span.line}:${e.span.col}: ${e.code}: ${e.message}\n`);
-    }
+    reportCheckErrors(inputPath, checkOut.errors);
     return false;
   }
   const [mir, mirErrs] = lowerProgramRaw(program, checkOut);
@@ -690,6 +866,7 @@ function runBuild(
   }
   markShared(mir);
   transformProgram(mir);
+  foldConstantsProgram(mir);
   optimizeProgram(mir);
   const tMir = now();
 
@@ -747,8 +924,12 @@ function runBuild(
   } else if (isWasm) {
     ok = linkWasmBinary(objPath, findWasmRuntimeLib(), outPath, release, false, true);
   } else if (isForeignObj) {
-    copyFileSync(objPath, outPath);
-    ok = true;
+    if (gSysroot.length > 0) {
+      ok = linkCrossWithSysroot(objPath, targetTriple, gSysroot, outPath, release, linkLibs, linkDirs, includeDirs, cSources, cFlags);
+    } else {
+      copyFileSync(objPath, outPath);
+      ok = true;
+    }
   } else {
     const [extraObjs, cOk] = compileCSources(cSources, includeDirs, cFlags, release);
     if (!cOk) {
@@ -761,10 +942,22 @@ function runBuild(
     }
     const rtLib = findRuntimeLib(release, platform() === "win32");
     ok = linkBinary(objPath, rtLib, outPath, release, linkLibs, linkDirs, extraObjs);
+    if (ok && useCache && canCacheBin) {
+      try {
+        const stRtCold = statSync(rtLib);
+        lastLinkSig = `v1|${rtLib}|${stRtCold.size}:${stRtCold.mtimeMs}|${linkLibs.join(",")}|${linkDirs.join(",")}`;
+      } catch (e) {}
+    }
   }
   const tLink = now();
   if (ok && useCache) {
     saveBuildCache(cDir, cManifest, cObj, objPath, depFiles);
+    if (canCacheBin && lastLinkSig.length > 0) {
+      try {
+        copyFileSync(outPath, cBin);
+        writeFileSync(cBinMeta, lastLinkSig);
+      } catch (e) {}
+    }
   }
   try {
     if (existsSync(objPath)) {
@@ -775,6 +968,698 @@ function runBuild(
     writeStderr(`[eris build] load=${tLinkMods - tStart}ms check=${tCheck - tLinkMods}ms mir=${tMir - tCheck}ms codegen=${tCodegen - tMir}ms link=${tLink - tCodegen}ms total=${tLink - tStart}ms (O${optLevel})\n`);
   }
   return ok;
+}
+
+// ---- Mobile packaging targets: android-apk / ios-ipa ----
+// `eris build --target android-apk` cross-compiles the program for Android,
+// links it into a NativeActivity shared library (liberis_app.so) and packages
+// a signed APK with the Android SDK build-tools. `--target ios-ipa` generates
+// an Xcode project for the program (and, on macOS with Xcode, also builds an
+// unsigned .ipa; distribution signing stays with the owner's Apple account).
+
+function isMobileTarget(t: string): bool {
+  return t === "android-apk" || t === "ios-ipa";
+}
+
+function ensureDir(path: string): bool {
+  if (path.length === 0) {
+    return false;
+  }
+  if (existsSync(path)) {
+    return true;
+  }
+  try {
+    mkdirSync(path);
+  } catch (e) {}
+  return existsSync(path);
+}
+
+function runTool(cmd: string, toolArgs: string[], what: string): bool {
+  let status = -1;
+  let out = "";
+  let err = "";
+  try {
+    const res = spawnSync(cmd, toolArgs);
+    status = res.status;
+    out = res.stdout;
+    err = res.stderr;
+  } catch (e) {
+    writeStderr(`error: could not run ${cmd} (${what}): ${e.message}\n`);
+    return false;
+  }
+  if (status !== 0) {
+    writeStderr(`error: ${what} failed (${cmd}):\n${out}${err}\n`);
+    return false;
+  }
+  return true;
+}
+
+function exeFile(name: string): string {
+  return platform() === "win32" ? `${name}.exe` : name;
+}
+
+function javaBin(name: string): string {
+  const jh = env("JAVA_HOME");
+  if (jh !== null && jh.length > 0) {
+    return join(jh, "bin", exeFile(name));
+  }
+  return exeFile(name);
+}
+
+// Highest-named subdirectory of `dir` ("" when none). Used to pick the newest
+// installed SDK build-tools / platform / NDK directory.
+function highestSubdir(dir: string): string {
+  if (!existsSync(dir)) {
+    return "";
+  }
+  let names: string[] = [];
+  try {
+    names = readdirSync(dir);
+  } catch (e) {
+    return "";
+  }
+  names.sort();
+  for (let i = names.length - 1; i >= 0; i--) {
+    const p = join(dir, names[i]);
+    let isDir = false;
+    try {
+      isDir = statSync(p).isDirectory;
+    } catch (e) {}
+    if (isDir) {
+      return p;
+    }
+  }
+  return "";
+}
+
+function replaceAllStr(s: string, needle: string, repl: string): string {
+  return s.split(needle).join(repl);
+}
+
+function xmlEscape(s: string): string {
+  let out = replaceAllStr(s, "&", "&amp;");
+  out = replaceAllStr(out, "<", "&lt;");
+  out = replaceAllStr(out, ">", "&gt;");
+  out = replaceAllStr(out, "\"", "&quot;");
+  out = replaceAllStr(out, "'", "&apos;");
+  return out;
+}
+
+function sanitizeIdPart(name: string): string {
+  const low = name.toLowerCase();
+  let out = "";
+  for (const ch of low) {
+    const cp = ch.codePoint();
+    if ((cp >= 97 && cp <= 122) || (cp >= 48 && cp <= 57) || cp === 95) {
+      out += ch;
+    } else {
+      out += "_";
+    }
+  }
+  if (out.length === 0) {
+    return "app";
+  }
+  if ("0123456789".includes(out.slice(0, 1))) {
+    return `app_${out}`;
+  }
+  return out;
+}
+
+function defaultAppId(appName: string): string {
+  return `app.eris.${sanitizeIdPart(appName)}`;
+}
+
+function versionCodeFrom(version: string): int {
+  const parts = version.split(".");
+  const nums: int[] = [0, 0, 0];
+  for (let i = 0; i < parts.length && i < 3; i++) {
+    const v = parseInt(parts[i]);
+    nums[i] = v !== null && v > 0 ? v : 0;
+  }
+  const code = nums[0] * 10000 + nums[1] * 100 + nums[2];
+  return code > 0 ? code : 1;
+}
+
+// Directory holding the mobile packaging assets (selfhost/mobile), either in
+// the working tree or in an installed ErisScript bundle.
+function findMobileDir(): string {
+  const local = join("selfhost", "mobile");
+  if (existsSync(join(local, "android", "eris_android_bridge.c"))) {
+    return local;
+  }
+  const root = detectInstallRoot();
+  if (root !== null) {
+    const p = join(root, "selfhost", "mobile");
+    if (existsSync(join(p, "android", "eris_android_bridge.c"))) {
+      return p;
+    }
+  }
+  return "";
+}
+
+// Directory holding the runtime C sources (selfhost/runtime), or "" when only
+// a binary install is present (the release bundles ship headers, not .c files).
+function findMobileRuntimeSrcDir(): string {
+  const local = join("selfhost", "runtime");
+  if (existsSync(join(local, "rt_abi.c"))) {
+    return local;
+  }
+  const root = detectInstallRoot();
+  if (root !== null) {
+    const p = join(root, "selfhost", "runtime");
+    if (existsSync(join(p, "rt_abi.c"))) {
+      return p;
+    }
+  }
+  return "";
+}
+
+function findAndroidSdk(): string {
+  const home = env("ANDROID_HOME");
+  if (home !== null && home.length > 0 && existsSync(home)) {
+    return home;
+  }
+  const root = env("ANDROID_SDK_ROOT");
+  if (root !== null && root.length > 0 && existsSync(root)) {
+    return root;
+  }
+  return "";
+}
+
+function findAndroidNdk(sdk: string): string {
+  const ndkHome = env("ANDROID_NDK_HOME");
+  if (ndkHome !== null && ndkHome.length > 0 && existsSync(ndkHome)) {
+    return ndkHome;
+  }
+  const erisNdk = env("ERIS_NDK");
+  if (erisNdk !== null && erisNdk.length > 0 && existsSync(erisNdk)) {
+    return erisNdk;
+  }
+  if (sdk.length > 0) {
+    return highestSubdir(join(sdk, "ndk"));
+  }
+  return "";
+}
+
+function ndkHostTag(): string {
+  const p = platform();
+  if (p === "win32") {
+    return "windows-x86_64";
+  }
+  if (p === "darwin") {
+    return "darwin-x86_64";
+  }
+  return "linux-x86_64";
+}
+
+// The NDK clang driver is invoked as plain clang + --target=<triple>
+// everywhere: the per-target <triple>-clang drivers are .cmd wrappers on
+// Windows hosts, which cannot be spawned directly.
+
+// The runtime C sources, in the same set/order the release workflow uses for
+// the Android (Termux) bundles.
+function mobileRuntimeSources(): string[] {
+  return ["sync_shim", "rt_abi", "rt_os", "wasm_host", "rt_net"];
+}
+
+function buildAndroidRuntime(ndkBin: string, triple: string, rtDir: string, outA: string): bool {
+  const clang = join(ndkBin, exeFile("clang"));
+  const ar = join(ndkBin, exeFile("llvm-ar"));
+  const objDir = join(tmpDir(), `eris-android-rt-${pid()}`);
+  if (!ensureDir(objDir)) {
+    return false;
+  }
+  const objs: string[] = [];
+  for (const n of mobileRuntimeSources()) {
+    const src = join(rtDir, `${n}.c`);
+    if (!existsSync(src)) {
+      writeStderr(`error: android runtime source not found: ${src}\n`);
+      return false;
+    }
+    const obj = join(objDir, `${n}.o`);
+    if (!runTool(clang, [`--target=${triple}`, "-O3", "-Wall", "-c", src, "-o", obj], `compile ${n}.c for ${triple}`)) {
+      return false;
+    }
+    objs.push(obj);
+  }
+  const arArgs: string[] = ["rcs", outA];
+  for (const o of objs) {
+    arArgs.push(o);
+  }
+  return runTool(ar, arArgs, "archive the android runtime");
+}
+
+function findAndroidRuntimePrebuilt(abi: string): string {
+  const envRt = env("ERIS_ANDROID_RUNTIME");
+  if (envRt !== null && envRt.length > 0 && existsSync(envRt)) {
+    return envRt;
+  }
+  const homeRt = join(erisHome(), "lib", "android", abi, "liberis_rt_self.a");
+  if (existsSync(homeRt)) {
+    return homeRt;
+  }
+  const root = detectInstallRoot();
+  if (root !== null) {
+    const p = join(root, "lib", "android", abi, "liberis_rt_self.a");
+    if (existsSync(p)) {
+      return p;
+    }
+  }
+  return "";
+}
+
+function ensureDebugKeystore(): string {
+  const homeEnv = env("HOME");
+  const home = homeEnv !== null && homeEnv.length > 0 ? homeEnv : (env("USERPROFILE") ?? "");
+  if (home.length === 0) {
+    writeStderr("error: could not locate a home directory for the debug keystore (~/.android/debug.keystore)\n");
+    return "";
+  }
+  const dir = join(home, ".android");
+  const ks = join(dir, "debug.keystore");
+  if (existsSync(ks)) {
+    return ks;
+  }
+  if (!ensureDir(dir)) {
+    return "";
+  }
+  const ok = runTool(javaBin("keytool"), [
+    "-genkeypair", "-keystore", ks, "-alias", "androiddebugkey",
+    "-keyalg", "RSA", "-keysize", "2048", "-validity", "10000",
+    "-storepass", "android", "-keypass", "android",
+    "-dname", "CN=Android Debug,O=Android,C=US",
+  ], "generate the debug keystore");
+  return ok && existsSync(ks) ? ks : "";
+}
+
+function runAndroidApk(
+  inputPath: string,
+  outPath: string,
+  release: bool,
+  optLevel: int,
+  cpu: string,
+  appId: string,
+  appName: string,
+  appVersion: string,
+  linkLibs: string[],
+  linkDirs: string[],
+  includeDirs: string[],
+  cSources: string[],
+  cFlags: string[],
+): bool {
+  const sdk = findAndroidSdk();
+  const ndk = findAndroidNdk(sdk);
+  if (ndk.length === 0) {
+    writeStderr("error: --target android-apk needs an Android NDK. Set ANDROID_NDK_HOME, ERIS_NDK, or install an ndk/ directory under ANDROID_HOME.\n");
+    return false;
+  }
+  if (sdk.length === 0) {
+    writeStderr("error: --target android-apk needs an Android SDK (build-tools and a platform) for aapt2/apksigner. Set ANDROID_HOME or ANDROID_SDK_ROOT.\n");
+    return false;
+  }
+  const btDir = highestSubdir(join(sdk, "build-tools"));
+  const platDir = highestSubdir(join(sdk, "platforms"));
+  if (btDir.length === 0 || platDir.length === 0) {
+    writeStderr(`error: Android SDK build-tools / platforms not found under ${sdk}\n`);
+    return false;
+  }
+  const aapt2 = join(btDir, exeFile("aapt2"));
+  const zipalign = join(btDir, exeFile("zipalign"));
+  const apksignerJar = join(btDir, "lib", "apksigner.jar");
+  const androidJar = join(platDir, "android.jar");
+  const required: string[] = [aapt2, zipalign, apksignerJar, androidJar];
+  for (const p of required) {
+    if (!existsSync(p)) {
+      writeStderr(`error: required Android SDK file not found: ${p}\n`);
+      return false;
+    }
+  }
+  const ndkBin = join(ndk, "toolchains", "llvm", "prebuilt", ndkHostTag(), "bin");
+  const mobileDir = findMobileDir();
+  if (mobileDir.length === 0) {
+    writeStderr("error: mobile packaging assets (selfhost/mobile) not found in the working tree or the ErisScript install.\n");
+    return false;
+  }
+  const bridgeSrc = join(mobileDir, "android", "eris_android_bridge.c");
+  const glueDir = join(ndk, "sources", "android", "native_app_glue");
+  const glueSrc = join(glueDir, "android_native_app_glue.c");
+  if (!existsSync(glueSrc)) {
+    writeStderr(`error: android_native_app_glue.c not found in the NDK: ${glueSrc}\n`);
+    return false;
+  }
+  const rtDir = findMobileRuntimeSrcDir();
+
+  const work = join(tmpDir(), `eris-apk-${pid()}`);
+  if (!ensureDir(work) || !ensureDir(join(work, "stage")) || !ensureDir(join(work, "stage", "lib")) || !ensureDir(join(work, "obj")) || !ensureDir(join(work, "gen"))) {
+    writeStderr(`error: could not create the packaging work directory: ${work}\n`);
+    return false;
+  }
+  const stageDir = join(work, "stage");
+
+  const triples: string[] = ["aarch64-linux-android24", "x86_64-linux-android24"];
+  const abis: string[] = ["arm64-v8a", "x86_64"];
+  for (let ai = 0; ai < triples.length; ai++) {
+    const triple = triples[ai];
+    const abi = abis[ai];
+    const clang = join(ndkBin, exeFile("clang"));
+    if (!existsSync(clang)) {
+      writeStderr(`error: NDK clang not found: ${clang}\n`);
+      return false;
+    }
+    // 1. Cross-compile the program to an object file for this ABI.
+    const appObj = join(work, "obj", `app-${abi}.o`);
+    if (!runBuild(inputPath, appObj, release, optLevel, triple, cpu, false, false, false, linkLibs, linkDirs, includeDirs, cSources, cFlags, "", "", "", [])) {
+      writeStderr(`error: cross-compile for ${triple} failed\n`);
+      return false;
+    }
+    // 2. Runtime library for this ABI: build it from the bundled C sources
+    //    when they are at hand, else use a prebuilt archive.
+    let rtA = "";
+    if (rtDir.length > 0) {
+      rtA = join(work, "obj", `liberis_rt_self-${abi}.a`);
+      if (!buildAndroidRuntime(ndkBin, triple, rtDir, rtA)) {
+        return false;
+      }
+    } else {
+      rtA = findAndroidRuntimePrebuilt(abi);
+      if (rtA.length === 0) {
+        writeStderr(`error: no Android runtime library for ${abi}: the runtime C sources (selfhost/runtime) were not found and no prebuilt liberis_rt_self.a was located. Set ERIS_ANDROID_RUNTIME to a prebuilt Android runtime archive.\n`);
+        return false;
+      }
+    }
+    // 3. NativeActivity glue + entry bridge + the project's own C sources.
+    const linkObjs: string[] = [appObj];
+    const glueObj = join(work, "obj", `glue-${abi}.o`);
+    if (!runTool(clang, [`--target=${triple}`, "-O2", "-c", glueSrc, `-I${glueDir}`, "-o", glueObj], "compile android_native_app_glue.c")) {
+      return false;
+    }
+    linkObjs.push(glueObj);
+    const bridgeObj = join(work, "obj", `bridge-${abi}.o`);
+    if (!runTool(clang, [`--target=${triple}`, "-O2", "-c", bridgeSrc, `-I${glueDir}`, "-o", bridgeObj], "compile eris_android_bridge.c")) {
+      return false;
+    }
+    linkObjs.push(bridgeObj);
+    for (let ci = 0; ci < cSources.length; ci++) {
+      const src = cSources[ci];
+      const obj = join(work, "obj", `cs-${abi}-${ci}.o`);
+      const cArgs: string[] = [`--target=${triple}`, "-O2", "-c"];
+      for (const d of includeDirs) {
+        cArgs.push(`-I${d}`);
+      }
+      for (const f of cFlags) {
+        cArgs.push(f);
+      }
+      cArgs.push(src);
+      cArgs.push("-o");
+      cArgs.push(obj);
+      if (!runTool(clang, cArgs, `compile C source ${src}`)) {
+        return false;
+      }
+      linkObjs.push(obj);
+    }
+    // 4. Link the NativeActivity shared library.
+    const abiDir = join(stageDir, "lib", abi);
+    if (!ensureDir(abiDir)) {
+      return false;
+    }
+    const soPath = join(abiDir, "liberis_app.so");
+    const linkArgs: string[] = [`--target=${triple}`, "-shared", "-Wl,-soname,liberis_app.so", "-Wl,-u,ANativeActivity_onCreate", "-Wl,-z,max-page-size=16384"];
+    for (const o of linkObjs) {
+      linkArgs.push(o);
+    }
+    linkArgs.push(rtA);
+    for (const d of linkDirs) {
+      const perAbi = join(d, abi);
+      linkArgs.push(`-L${existsSync(perAbi) ? perAbi : d}`);
+    }
+    for (const l of linkLibs) {
+      linkArgs.push(`-l${l}`);
+    }
+    linkArgs.push("-llog");
+    linkArgs.push("-landroid");
+    linkArgs.push("-ldl");
+    linkArgs.push("-lm");
+    linkArgs.push("-o");
+    linkArgs.push(soPath);
+    if (!runTool(clang, linkArgs, `link liberis_app.so (${abi})`)) {
+      return false;
+    }
+    writeStdout(`[android-apk] built lib/${abi}/liberis_app.so\n`);
+  }
+
+  // 5. Manifest + resources -> base APK.
+  const genDir = join(work, "gen");
+  if (!ensureDir(join(genDir, "res")) || !ensureDir(join(genDir, "res", "values"))) {
+    return false;
+  }
+  const manifestXml = `<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="${appId}"
+    android:versionCode="${versionCodeFrom(appVersion)}"
+    android:versionName="${appVersion}">
+    <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="34" />
+    <application android:label="@string/app_name" android:hasCode="false" android:extractNativeLibs="false">
+        <activity android:name="android.app.NativeActivity"
+            android:exported="true"
+            android:configChanges="orientation|keyboardHidden|screenSize">
+            <meta-data android:name="android.app.lib_name" android:value="eris_app" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
+`;
+  writeFileSync(join(genDir, "AndroidManifest.xml"), manifestXml);
+  writeFileSync(join(genDir, "res", "values", "strings.xml"), `<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <string name="app_name">${xmlEscape(appName)}</string>\n</resources>\n`);
+  const resZip = join(work, "res.zip");
+  if (!runTool(aapt2, ["compile", "--dir", join(genDir, "res"), "-o", resZip], "aapt2 compile")) {
+    return false;
+  }
+  const unsignedApk = join(work, "unsigned.apk");
+  if (!runTool(aapt2, ["link", "-o", unsignedApk, "-I", androidJar, "--manifest", join(genDir, "AndroidManifest.xml"), resZip], "aapt2 link")) {
+    return false;
+  }
+  // 6. Add the native libraries to the APK.
+  const jarArgs: string[] = ["uf0", unsignedApk];
+  for (const abi of abis) {
+    jarArgs.push("-C");
+    jarArgs.push(stageDir);
+    jarArgs.push(`lib/${abi}/liberis_app.so`);
+  }
+  if (!runTool(javaBin("jar"), jarArgs, "add the native libraries to the APK")) {
+    return false;
+  }
+  // 7. Align, sign with the standard debug key, and verify the signature.
+  const alignedApk = join(work, "aligned.apk");
+  if (!runTool(zipalign, ["-f", "-p", "4", unsignedApk, alignedApk], "zipalign")) {
+    return false;
+  }
+  const ks = ensureDebugKeystore();
+  if (ks.length === 0) {
+    return false;
+  }
+  const java = javaBin("java");
+  if (!runTool(java, ["-jar", apksignerJar, "sign", "--ks", ks, "--ks-pass", "pass:android", "--key-pass", "pass:android", "--out", outPath, alignedApk], "apksigner sign")) {
+    return false;
+  }
+  if (!runTool(java, ["-jar", apksignerJar, "verify", "--print-certs", outPath], "apksigner verify")) {
+    writeStderr(`error: the signed APK failed verification: ${outPath}\n`);
+    return false;
+  }
+  let size = 0;
+  try {
+    size = statSync(outPath).size;
+  } catch (e) {}
+  writeStdout(`[android-apk] wrote ${outPath} (${size} bytes; abis: arm64-v8a, x86_64; signed with the Android debug key)\n`);
+  writeStdout("[android-apk] note: release distribution needs your own keystore; sign the aligned APK with apksigner and your release key instead of the debug key.\n");
+  return true;
+}
+
+function iosBuildingMd(inputPath: string, appName: string): string {
+  const lines: string[] = [
+    `# Building ${appName} for iOS`,
+    "",
+    "This project was generated by `eris build --target ios-ipa`.",
+    "Building and signing an iOS app requires macOS with Xcode; App Store /",
+    "device signing uses the owner's Apple Developer account.",
+    "",
+    "## 1. Build liberis_app.a (runtime + program) on a Mac",
+    "",
+    "Run from the erisscript repository root (needs LLVM 18 for llvm-objcopy):",
+    "",
+    "    mkdir -p /tmp/eris-ios && cd /tmp/eris-ios",
+    "    for f in sync_shim rt_abi rt_os wasm_host rt_net; do",
+    "      xcrun -sdk iphoneos clang -target arm64-apple-ios13.0 -O3 -c \\",
+    "        /path/to/erisscript/selfhost/runtime/$f.c -o $f.o",
+    "    done",
+    `    eris build ${inputPath} --target arm64-apple-ios --release -o app.o`,
+    "    llvm-objcopy --redefine-sym main=eris_program_main app.o",
+    "    xcrun -sdk iphoneos ar rcs liberis_app.a *.o",
+    "",
+    "Copy liberis_app.a next to this project's Info.plist. The ErisScript entry",
+    "symbol is renamed to eris_program_main because an iOS executable's own",
+    "main() must call UIApplicationMain (see eris_ios_main.m).",
+    "",
+    "On macOS, `eris build <file> --target ios-ipa` performs this step (and an",
+    "unsigned xcodebuild + .ipa zip) automatically.",
+    "",
+    "## 2. Build in Xcode",
+    "",
+    `Open ${appName}.xcodeproj, select the target, and under Signing &`,
+    "Capabilities choose your Team (your Apple Developer account). Then",
+    "Product > Archive for a signed .ipa, or Run for a development build.",
+    "",
+  ];
+  return lines.join("\n");
+}
+
+function runIosIpa(
+  inputPath: string,
+  outDir: string,
+  release: bool,
+  optLevel: int,
+  cpu: string,
+  appId: string,
+  appName: string,
+  appVersion: string,
+): bool {
+  const mobileDir = findMobileDir();
+  if (mobileDir.length === 0) {
+    writeStderr("error: mobile packaging assets (selfhost/mobile) not found in the working tree or the ErisScript install.\n");
+    return false;
+  }
+  const iosDir = join(mobileDir, "ios");
+  const plistTmplPath = join(iosDir, "Info.plist.tmpl");
+  const pbxTmplPath = join(iosDir, "project.pbxproj.tmpl");
+  const bridgeSrc = join(iosDir, "eris_ios_main.m");
+  const tmplFiles: string[] = [plistTmplPath, pbxTmplPath, bridgeSrc];
+  for (const p of tmplFiles) {
+    if (!existsSync(p)) {
+      writeStderr(`error: iOS packaging template not found: ${p}\n`);
+      return false;
+    }
+  }
+  const projDir = join(outDir, `${appName}.xcodeproj`);
+  if (!ensureDir(outDir) || !ensureDir(projDir)) {
+    writeStderr(`error: could not create the iOS project directory: ${outDir}\n`);
+    return false;
+  }
+  let plist = readFileSync(plistTmplPath);
+  plist = replaceAllStr(plist, "{{APP_NAME}}", appName);
+  plist = replaceAllStr(plist, "{{BUNDLE_ID}}", appId);
+  plist = replaceAllStr(plist, "{{VERSION}}", appVersion);
+  writeFileSync(join(outDir, "Info.plist"), plist);
+  let pbx = readFileSync(pbxTmplPath);
+  pbx = replaceAllStr(pbx, "{{APP_NAME}}", appName);
+  pbx = replaceAllStr(pbx, "{{BUNDLE_ID}}", appId);
+  writeFileSync(join(projDir, "project.pbxproj"), pbx);
+  copyFileSync(bridgeSrc, join(outDir, "eris_ios_main.m"));
+  writeFileSync(join(outDir, "BUILDING.md"), iosBuildingMd(inputPath, appName));
+  writeStdout(`[ios-ipa] generated the Xcode project in ${outDir}\n`);
+  if (platform() !== "darwin") {
+    writeStdout("[ios-ipa] note: building an .ipa requires macOS with Xcode, and signing requires the owner's Apple Developer account. See BUILDING.md in the generated project.\n");
+    return true;
+  }
+  // macOS: build liberis_app.a, then an unsigned .app via xcodebuild, zipped
+  // into an unsigned .ipa (Payload layout). Distribution signing is left to
+  // the owner's Apple Developer account in Xcode.
+  const rtDir = findMobileRuntimeSrcDir();
+  if (rtDir.length === 0) {
+    writeStderr("error: the iOS library build needs the runtime C sources (selfhost/runtime) from a source checkout.\n");
+    return false;
+  }
+  const work = join(tmpDir(), `eris-ios-${pid()}`);
+  if (!ensureDir(work)) {
+    return false;
+  }
+  const objs: string[] = [];
+  for (const n of mobileRuntimeSources()) {
+    const obj = join(work, `${n}.o`);
+    if (!runTool("xcrun", ["-sdk", "iphoneos", "clang", "-target", "arm64-apple-ios13.0", "-O3", "-c", join(rtDir, `${n}.c`), "-o", obj], `compile ${n}.c for iOS`)) {
+      return false;
+    }
+    objs.push(obj);
+  }
+  const appObj = join(work, "app.o");
+  if (!runBuild(inputPath, appObj, release, optLevel, "arm64-apple-ios", cpu, false, false, false, [], [], [], [], [], "", "", "", [])) {
+    writeStderr("error: cross-compile for arm64-apple-ios failed\n");
+    return false;
+  }
+  const renamedObj = join(work, "app-renamed.o");
+  copyFileSync(appObj, renamedObj);
+  if (!runTool("llvm-objcopy", ["--redefine-sym", "main=eris_program_main", renamedObj], "rename the program entry (llvm-objcopy)")) {
+    return false;
+  }
+  objs.push(renamedObj);
+  const arArgs: string[] = ["-sdk", "iphoneos", "ar", "rcs", join(outDir, "liberis_app.a")];
+  for (const o of objs) {
+    arArgs.push(o);
+  }
+  if (!runTool("xcrun", arArgs, "archive liberis_app.a")) {
+    return false;
+  }
+  const symRoot = join(work, "build");
+  if (!runTool("xcodebuild", ["-project", projDir, "-scheme", appName, "-sdk", "iphoneos", "-configuration", "Release", "CODE_SIGNING_ALLOWED=NO", `SYMROOT=${symRoot}`, "build"], "xcodebuild (unsigned)")) {
+    return false;
+  }
+  const appPath = join(symRoot, "Release-iphoneos", `${appName}.app`);
+  if (!existsSync(appPath)) {
+    writeStderr(`error: xcodebuild did not produce ${appPath}\n`);
+    return false;
+  }
+  const payloadDir = join(work, "Payload");
+  if (!ensureDir(payloadDir)) {
+    return false;
+  }
+  if (!runTool("cp", ["-R", appPath, join(payloadDir, `${appName}.app`)], "stage the Payload directory")) {
+    return false;
+  }
+  const ipaPath = join(dirname(outDir), `${appName}-unsigned.ipa`);
+  if (existsSync(ipaPath)) {
+    try {
+      removeSync(ipaPath);
+    } catch (e) {}
+  }
+  let zipOk = false;
+  try {
+    const zres = spawnSync("zip", ["-r", ipaPath, "Payload"], work);
+    zipOk = zres.status === 0;
+    if (!zipOk) {
+      writeStderr(`error: zip failed:\n${zres.stdout}${zres.stderr}\n`);
+    }
+  } catch (e) {
+    writeStderr(`error: could not run zip: ${e.message}\n`);
+    return false;
+  }
+  if (!zipOk) {
+    return false;
+  }
+  writeStdout(`[ios-ipa] wrote unsigned ${ipaPath} (distribution signing requires the owner's Apple Developer account)\n`);
+  return true;
+}
+
+function runMobileBuild(
+  target: string,
+  inputPath: string,
+  outPath: string,
+  release: bool,
+  optLevel: int,
+  cpu: string,
+  appId: string,
+  appName: string,
+  appVersion: string,
+  linkLibs: string[],
+  linkDirs: string[],
+  includeDirs: string[],
+  cSources: string[],
+  cFlags: string[],
+): bool {
+  if (target === "android-apk") {
+    return runAndroidApk(inputPath, outPath, release, optLevel, cpu, appId, appName, appVersion, linkLibs, linkDirs, includeDirs, cSources, cFlags);
+  }
+  return runIosIpa(inputPath, outPath, release, optLevel, cpu, appId, appName, appVersion);
 }
 
 function cmdWit(sub: string[]): int {
@@ -895,19 +1780,84 @@ function collectTestFiles(target: string, out: string[]): void {
   }
 }
 
+function buildErisCli(): Cli {
+  const cli = new Cli("eris", "ErisScript compiler and toolchain");
+  cli.setVersion(ERIS_VERSION);
+  cli.command("check", "Type-check a source file")
+    .option(valueOption("lang", "", "Diagnostic language (en|ja)", "LANG"))
+    .option(flagOption("no-config", "", "Ignore eris.toml"));
+  cli.command("build", "Compile to native binary or Wasm")
+    .option(valueOption("output", "o", "Output file path", "PATH"))
+    .option(flagOption("release", "", "Build with optimizations"))
+    .option(flagOption("debug", "", "Build with debug checks"))
+    .option(valueOption("target", "", "Target triple", "TRIPLE"))
+    .option(flagOption("emit-ir", "", "Emit LLVM IR"));
+  cli.command("run", "Build and execute a program")
+    .option(flagOption("release", "", "Run with optimizations"))
+    .option(flagOption("debug", "", "Run with debug checks"));
+  cli.command("test", "Run test suite")
+    .option(valueOption("filter", "", "Filter tests by substring", "SUBSTR"))
+    .option(flagOption("bench", "", "Run benchmarks"))
+    .option(flagOption("update-snapshots", "", "Update snapshot golden files"));
+  cli.command("fmt", "Format source files")
+    .option(flagOption("write", "w", "Write formatted output in place"))
+    .option(flagOption("check", "", "Exit non-zero if formatting differs"));
+  cli.command("doc", "Generate API documentation")
+    .option(valueOption("format", "", "Output format (md|json|html)", "FORMAT"))
+    .option(valueOption("out", "o", "Output file path", "PATH"));
+  cli.command("lint", "Run static analysis linter")
+    .option(flagOption("fix", "", "Apply safe automatic fixes"))
+    .option(flagOption("json", "", "Emit JSON diagnostics"));
+  cli.command("completions", "Print shell completion script");
+  cli.command("lsp", "Start Language Server Protocol server");
+  cli.command("wit", "Generate bindings from WIT files");
+  cli.command("install", "Install dependencies")
+    .option(flagOption("frozen", "", "Fail if eris.lock would change"));
+  cli.command("search", "Search the package registry");
+  cli.command("update", "Update the ErisScript toolchain");
+  cli.command("pkg", "Package manifest utilities");
+  cli.command("new", "Create a new project")
+    .option(valueOption("template", "", "Template name", "TEMPLATE"));
+  cli.command("init", "Initialize a project in the current directory")
+    .option(valueOption("template", "", "Template name", "TEMPLATE"));
+  cli.command("cache", "Manage the shared build cache");
+  return cli;
+}
+
+function cmdCompletions(sub: string[]): int {
+  if (sub.length !== 1) {
+    writeStderr("usage: eris completions <bash|zsh|fish|powershell>\n");
+    return 1;
+  }
+  const sh = sub[0];
+  if (sh !== "bash" && sh !== "zsh" && sh !== "fish" && sh !== "powershell") {
+    writeStderr(`error: unsupported shell '${sh}' (expected bash, zsh, fish, or powershell)\n`);
+    return 1;
+  }
+  writeStdout(buildErisCli().completions(sh));
+  return 0;
+}
+
 function main(): void {
   let cliRelease = false;
   let hasCliRelease = false;
   let optOverride = -1;
   let cliTarget = "";
+  let cliSysroot = "";
   let cliCpu = "";
   let cliFilter = "";
+  let cliBench = false;
+  let cliUpdateSnapshots = false;
+  let cliWorkspace = false;
+  let cliLang = "";
   let cliEmitIr = false;
   let cliDumpMir = false;
   let cliTimings = false;
   let cliWit = "";
   let cliWorld = "";
   let cliZedApiVersion = "";
+  let cliAppId = "";
+  let cliAppName = "";
   const cliCustomSections: string[] = [];
   let noConfig = false;
   let versionFlag = false;
@@ -945,6 +1895,11 @@ function main(): void {
       cliTarget = normalizeTarget(args[i]);
     } else if (a.startsWith("--target=")) {
       cliTarget = normalizeTarget(a.slice(9));
+    } else if (a === "--sysroot" && i + 1 < args.length) {
+      i++;
+      cliSysroot = args[i];
+    } else if (a.startsWith("--sysroot=")) {
+      cliSysroot = a.slice(10);
     } else if (a === "--cpu" && i + 1 < args.length) {
       i++;
       cliCpu = args[i];
@@ -965,6 +1920,16 @@ function main(): void {
       cliZedApiVersion = args[i];
     } else if (a.startsWith("--zed-api-version=")) {
       cliZedApiVersion = a.slice(18);
+    } else if (a === "--app-id" && i + 1 < args.length) {
+      i++;
+      cliAppId = args[i];
+    } else if (a.startsWith("--app-id=")) {
+      cliAppId = a.slice(9);
+    } else if (a === "--app-name" && i + 1 < args.length) {
+      i++;
+      cliAppName = args[i];
+    } else if (a.startsWith("--app-name=")) {
+      cliAppName = a.slice(11);
     } else if (a === "--wasm-custom-section" && i + 1 < args.length) {
       i++;
       cliCustomSections.push(args[i]);
@@ -975,6 +1940,12 @@ function main(): void {
       cliFilter = args[i];
     } else if (a.startsWith("--filter=")) {
       cliFilter = a.slice(9);
+    } else if (a === "--bench") {
+      cliBench = true;
+    } else if (a === "--update-snapshots") {
+      cliUpdateSnapshots = true;
+    } else if (a === "--workspace") {
+      cliWorkspace = true;
     } else if (a === "--emit-ir" || a === "--ir") {
       cliEmitIr = true;
     } else if (a === "--dump-mir") {
@@ -1000,16 +1971,16 @@ function main(): void {
       cliIncDirs.push(a.slice(2));
     } else if (a === "--lang" && i + 1 < args.length) {
       i++;
-      const _lang = args[i];
-      if (_lang !== "en" && _lang !== "ja") {
-        writeStderr(`error: unsupported --lang value '${_lang}' (expected en or ja)\n`);
+      cliLang = args[i];
+      if (cliLang !== "en" && cliLang !== "ja") {
+        writeStderr(`error: unsupported --lang value '${cliLang}' (expected en or ja)\n`);
         exit(1);
         return;
       }
     } else if (a.startsWith("--lang=")) {
-      const _lang = a.slice(7);
-      if (_lang !== "en" && _lang !== "ja") {
-        writeStderr(`error: unsupported --lang value '${_lang}' (expected en or ja)\n`);
+      cliLang = a.slice(7);
+      if (cliLang !== "en" && cliLang !== "ja") {
+        writeStderr(`error: unsupported --lang value '${cliLang}' (expected en or ja)\n`);
         exit(1);
         return;
       }
@@ -1017,6 +1988,8 @@ function main(): void {
       rest.push(a);
     }
   }
+
+  setDiagLang(cliLang.length > 0 ? cliLang : (env("ERIS_LANG") ?? "en"));
 
   if (versionFlag) {
     writeStdout(`eris ${ERIS_VERSION}\n`);
@@ -1075,6 +2048,14 @@ function main(): void {
     exit(cmdCache(sub));
     return;
   }
+  if (cmd === "new" || cmd === "init") {
+    const sub: string[] = [];
+    for (let i = 1; i < rest.length; i++) {
+      sub.push(rest[i]);
+    }
+    exit(cmdNew(sub, cmd === "init"));
+    return;
+  }
   if (cmd === "fmt") {
     const sub: string[] = [];
     for (let i = 1; i < rest.length; i++) {
@@ -1083,8 +2064,44 @@ function main(): void {
     exit(cmdFmt(sub));
     return;
   }
+  if (cmd === "doc") {
+    const sub: string[] = [];
+    for (let i = 1; i < rest.length; i++) {
+      sub.push(rest[i]);
+    }
+    exit(cmdDoc(sub));
+    return;
+  }
+  if (cmd === "lint") {
+    const sub: string[] = [];
+    for (let i = 1; i < rest.length; i++) {
+      sub.push(rest[i]);
+    }
+    exit(cmdLint(sub));
+    return;
+  }
+  if (cmd === "derive") {
+    const sub: string[] = [];
+    for (let i = 1; i < rest.length; i++) {
+      sub.push(rest[i]);
+    }
+    exit(cmdDerive(sub));
+    return;
+  }
+  if (cmd === "completions") {
+    const sub: string[] = [];
+    for (let i = 1; i < rest.length; i++) {
+      sub.push(rest[i]);
+    }
+    exit(cmdCompletions(sub));
+    return;
+  }
   if (cmd === "lsp") {
     exit(cmdLsp());
+    return;
+  }
+  if (cmd === "dap") {
+    exit(cmdDap());
     return;
   }
   if (cmd === "wit") {
@@ -1101,16 +2118,33 @@ function main(): void {
   }
 
   if (cmd === "test") {
-    let target = "";
-    if (rest.length >= 2 && rest[1] !== "--") {
-      target = rest[1];
-    } else if (existsSync("tests")) {
-      target = "tests";
-    } else {
-      target = ".";
-    }
     const found: string[] = [];
-    collectTestFiles(target, found);
+    if (cliWorkspace) {
+      const members = resolveWorkspaceMembers(".");
+      if (members.length === 0) {
+        writeStderr("error: no [workspace] members found in eris.toml\n");
+        exit(1);
+        return;
+      }
+      for (let mIdx = 0; mIdx < members.length; mIdx++) {
+        const memTests = join(members[mIdx], "tests");
+        if (existsSync(memTests)) {
+          collectTestFiles(memTests, found);
+        } else {
+          collectTestFiles(members[mIdx], found);
+        }
+      }
+    } else {
+      let target = "";
+      if (rest.length >= 2 && rest[1] !== "--") {
+        target = rest[1];
+      } else if (existsSync("tests")) {
+        target = "tests";
+      } else {
+        target = ".";
+      }
+      collectTestFiles(target, found);
+    }
     found.sort();
     const files: string[] = [];
     for (let i = 0; i < found.length; i++) {
@@ -1161,7 +2195,15 @@ function main(): void {
       const built = runBuild(f, binPath, release, optLevel, "", cpu, false, false, false, linkLibs, linkDirs, includeDirs, cSources, cFlags, "", "", "", []);
       let ok = false;
       if (built) {
-        const rc = runSync(binPath, []);
+        const testEnv: string[] = [];
+        testEnv.push("ERIS_SNAPSHOT_DIR=" + join(dirname(f), "snapshots"));
+        if (cliBench) {
+          testEnv.push("ERIS_BENCH=1");
+        }
+        if (cliUpdateSnapshots) {
+          testEnv.push("ERIS_UPDATE_SNAPSHOTS=1");
+        }
+        const rc = runSync(binPath, [], "", testEnv);
         ok = rc === 0;
         try {
           if (existsSync(binPath)) {
@@ -1184,6 +2226,54 @@ function main(): void {
   }
 
   if (cmd === "check") {
+    if (cliWorkspace) {
+      const members = resolveWorkspaceMembers(".");
+      if (members.length === 0) {
+        writeStderr("error: no [workspace] members found in eris.toml\n");
+        exit(1);
+        return;
+      }
+      let passed = 0;
+      let failed = 0;
+      for (let i = 0; i < members.length; i++) {
+        const memberDir = members[i];
+        const entry = packageEntryAt(memberDir);
+        if (entry === null) {
+          writeStderr(`error: no entry file found for workspace member ${memberDir}\n`);
+          failed++;
+          continue;
+        }
+        if (!noConfig) {
+          const incs: string[] = [];
+          const [m, root] = loadProjectManifest(entry);
+          if (m !== null) {
+            for (let j = 0; j < m.build.includeDirs.length; j++) {
+              pushUnique(incs, resolveFromRoot(root, m.build.includeDirs[j]));
+            }
+          }
+          const depFlags = collectDependencyBuildFlags(entry);
+          for (let j = 0; j < depFlags.includeDirs.length; j++) {
+            pushUnique(incs, depFlags.includeDirs[j]);
+          }
+          for (let j = 0; j < cliIncDirs.length; j++) {
+            pushUnique(incs, cliIncDirs[j]);
+          }
+          setExtraIncludeDirs(incs);
+        } else {
+          setExtraIncludeDirs(cliIncDirs);
+        }
+        if (runCheck(entry)) {
+          passed++;
+          writeStdout(`PASS ${memberDir}\n`);
+        } else {
+          failed++;
+          writeStdout(`FAIL ${memberDir}\n`);
+        }
+      }
+      writeStdout(`${passed} passed; ${failed} failed\n`);
+      exit(failed === 0 ? 0 : 1);
+      return;
+    }
     let file = "";
     if (rest.length >= 2 && rest[1] !== "--") {
       file = rest[1];
@@ -1220,6 +2310,111 @@ function main(): void {
   }
 
   if (cmd === "build") {
+    if (cliWorkspace) {
+      const members = resolveWorkspaceMembers(".");
+      if (members.length === 0) {
+        writeStderr("error: no [workspace] members found in eris.toml\n");
+        exit(1);
+        return;
+      }
+      let passed = 0;
+      let failed = 0;
+      for (let mi = 0; mi < members.length; mi++) {
+        const memberDir = members[mi];
+        const file = packageEntryAt(memberDir);
+        if (file === null) {
+          writeStderr(`error: no entry file found for workspace member ${memberDir}\n`);
+          failed++;
+          continue;
+        }
+        let cfgRelease = false;
+        let hasCfgRelease = false;
+        let cfgOpt = -1;
+        let cfgTarget = "";
+        let cfgCpu = "";
+        let cfgOut = "";
+        let cfgEmitIr = false;
+        let cfgDumpMir = false;
+        let cfgTimings = false;
+        let cfgWit = "";
+        let cfgWorld = "";
+        let cfgZedApiVersion = "";
+        const linkLibs: string[] = [];
+        const linkDirs: string[] = [];
+        const includeDirs: string[] = [];
+        const cSources: string[] = [];
+        const cFlags: string[] = [];
+        if (!noConfig) {
+          const [m, root] = loadProjectManifest(file);
+          if (m !== null) {
+            const b = m.build;
+            cfgRelease = b.release;
+            hasCfgRelease = b.hasRelease;
+            cfgOpt = b.optLevel;
+            cfgTarget = normalizeTarget(b.target);
+            cfgCpu = b.cpu;
+            if (b.out.length > 0) {
+              cfgOut = resolveFromRoot(root, b.out);
+            }
+            if (b.wit.length > 0) {
+              cfgWit = resolveFromRoot(root, b.wit);
+            }
+            cfgWorld = b.world;
+            cfgZedApiVersion = b.zedApiVersion;
+            cfgEmitIr = b.emitIr;
+            cfgDumpMir = b.dumpMir;
+            cfgTimings = b.timings;
+            for (let j = 0; j < b.link.length; j++) { pushUnique(linkLibs, b.link[j]); }
+            for (let j = 0; j < b.libDirs.length; j++) { pushUnique(linkDirs, resolveFromRoot(root, b.libDirs[j])); }
+            for (let j = 0; j < b.includeDirs.length; j++) { pushUnique(includeDirs, resolveFromRoot(root, b.includeDirs[j])); }
+            for (let j = 0; j < b.cSources.length; j++) { pushUnique(cSources, resolveFromRoot(root, b.cSources[j])); }
+            for (let j = 0; j < b.cFlags.length; j++) { pushUnique(cFlags, b.cFlags[j]); }
+          }
+          const depFlags = collectDependencyBuildFlags(file);
+          for (let j = 0; j < depFlags.link.length; j++) { pushUnique(linkLibs, depFlags.link[j]); }
+          for (let j = 0; j < depFlags.libDirs.length; j++) { pushUnique(linkDirs, depFlags.libDirs[j]); }
+          for (let j = 0; j < depFlags.includeDirs.length; j++) { pushUnique(includeDirs, depFlags.includeDirs[j]); }
+          for (let j = 0; j < depFlags.cSources.length; j++) { pushUnique(cSources, depFlags.cSources[j]); }
+          for (let j = 0; j < depFlags.cFlags.length; j++) { pushUnique(cFlags, depFlags.cFlags[j]); }
+        }
+        for (let j = 0; j < cliLinks.length; j++) { pushUnique(linkLibs, cliLinks[j]); }
+        for (let j = 0; j < cliLibDirs.length; j++) { pushUnique(linkDirs, cliLibDirs[j]); }
+        for (let j = 0; j < cliIncDirs.length; j++) { pushUnique(includeDirs, cliIncDirs[j]); }
+        const release = hasCliRelease ? cliRelease : (hasCfgRelease ? cfgRelease : false);
+        const targetTriple = cliTarget.length > 0 ? cliTarget : cfgTarget;
+        const witPath = cliWit.length > 0 ? cliWit : cfgWit;
+        const worldName = cliWorld.length > 0 ? cliWorld : cfgWorld;
+        const zedApiVersion = cliZedApiVersion.length > 0 ? cliZedApiVersion : cfgZedApiVersion;
+        const cpuEnv = env("ERIS_CPU");
+        const cpu = cliCpu.length > 0 ? cliCpu : ((cpuEnv !== null && cpuEnv.length > 0) ? cpuEnv : cfgCpu);
+        const emitIr = cliEmitIr || cfgEmitIr;
+        const doDumpMir = cliDumpMir || cfgDumpMir;
+        const showTimings = cliTimings || env("ERIS_TIMINGS") === "1" || cfgTimings;
+        const optLevel = optOverride >= 0 ? optOverride : (cfgOpt >= 0 ? cfgOpt : (release ? 3 : 0));
+        const isWasm = isWasmTarget(targetTriple);
+        let outPath = "";
+        if (cfgOut.length > 0) {
+          outPath = cfgOut;
+        } else {
+          const pout = packageOutputAt(memberDir);
+          if (pout !== null) {
+            outPath = isWasm ? `${stripErsExt(pout)}.wasm` : pout;
+          } else {
+            outPath = isWasm ? `${stripErsExt(file)}.wasm` : withExeExt(stripErsExt(file));
+          }
+        }
+        if (runBuild(file, outPath, release, optLevel, targetTriple, cpu, emitIr, doDumpMir, showTimings, linkLibs, linkDirs, includeDirs, cSources, cFlags, witPath, worldName, zedApiVersion, cliCustomSections)) {
+          passed++;
+          writeStdout(`BUILT ${memberDir} -> ${outPath}\n`);
+        } else {
+          failed++;
+          writeStdout(`FAIL ${memberDir}\n`);
+        }
+      }
+      writeStdout(`${passed} built; ${failed} failed\n`);
+      exit(failed === 0 ? 0 : 1);
+      return;
+    }
     let file = "";
     let cliOut = "";
     let hasExplicitFile = false;
@@ -1252,6 +2447,8 @@ function main(): void {
     let cfgEmitIr = false;
     let cfgDumpMir = false;
     let cfgTimings = false;
+    let cfgName = "";
+    let cfgVersion = "";
     let cfgWit = "";
     let cfgWorld = "";
     let cfgZedApiVersion = "";
@@ -1264,6 +2461,8 @@ function main(): void {
       const [m, root] = loadProjectManifest(file);
       if (m !== null) {
         const b = m.build;
+        cfgName = m.name;
+        cfgVersion = m.version;
         cfgRelease = b.release;
         hasCfgRelease = b.hasRelease;
         cfgOpt = b.optLevel;
@@ -1346,6 +2545,20 @@ function main(): void {
       outPath = isWasm ? `${stripErsExt(file)}.wasm` : withExeExt(stripErsExt(file));
     }
 
+    if (isMobileTarget(targetTriple)) {
+      let mOut = outPath;
+      if (cliOut.length === 0 && !(cfgOut.length > 0 && !hasExplicitFile)) {
+        mOut = targetTriple === "android-apk" ? `${stripErsExt(file)}.apk` : `${stripErsExt(file)}-ios`;
+      }
+      const appName = cliAppName.length > 0 ? cliAppName : (cfgName.length > 0 ? cfgName : basename(stripErsExt(file)));
+      const appId = cliAppId.length > 0 ? cliAppId : defaultAppId(appName);
+      const appVersion = cfgVersion.length > 0 ? cfgVersion : "1.0";
+      exit(runMobileBuild(targetTriple, file, mOut, release, optLevel, cpu, appId, appName, appVersion, linkLibs, linkDirs, includeDirs, cSources, cFlags) ? 0 : 1);
+      return;
+    }
+
+    const sysrootEnv = env("ERIS_SYSROOT");
+    gSysroot = cliSysroot.length > 0 ? cliSysroot : ((sysrootEnv !== null && sysrootEnv.length > 0) ? sysrootEnv : "");
     exit(runBuild(file, outPath, release, optLevel, targetTriple, cpu, emitIr, doDumpMir, showTimings, linkLibs, linkDirs, includeDirs, cSources, cFlags, witPath, worldName, zedApiVersion, cliCustomSections) ? 0 : 1);
     return;
   }

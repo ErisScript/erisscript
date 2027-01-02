@@ -1,0 +1,4 @@
+enum_switch_non_exhaustive.check.ers:3:11: error [E3018]: non-exhaustive switch: missing Blue
+  switch (c) {
+          ^
+help: add the missing cases or a `default` case

@@ -1,0 +1,45 @@
+// std:collections - the Comparable interface and generic
+// ordering helpers built on bounded type parameters
+// (issue #6). A type joins the ordering world by implementing
+// Comparable<itself>; the derived comparisons are interface
+// default implementations, so implementors only write
+// compareTo.
+
+export interface Comparable<T> {
+  compareTo(other: T): int;
+  isLessThan(other: T): bool {
+    return this.compareTo(other) < 0;
+  }
+  isGreaterThan(other: T): bool {
+    return this.compareTo(other) > 0;
+  }
+  isLessOrEqual(other: T): bool {
+    return this.compareTo(other) <= 0;
+  }
+  isGreaterOrEqual(other: T): bool {
+    return this.compareTo(other) >= 0;
+  }
+}
+
+// Sorts in place by compareTo and returns the array.
+export function sort<T extends Comparable<T>>(arr: T[]): T[] {
+  return arr.sort((a, b) => a.compareTo(b));
+}
+
+export function max<T extends Comparable<T>>(a: T, b: T): T {
+  return a.compareTo(b) >= 0 ? a : b;
+}
+
+export function min<T extends Comparable<T>>(a: T, b: T): T {
+  return a.compareTo(b) <= 0 ? a : b;
+}
+
+export function clamp<T extends Comparable<T>>(v: T, lo: T, hi: T): T {
+  if (v.compareTo(lo) < 0) {
+    return lo;
+  }
+  if (v.compareTo(hi) > 0) {
+    return hi;
+  }
+  return v;
+}

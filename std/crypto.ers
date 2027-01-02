@@ -1,8 +1,12 @@
 // std:crypto — SHA-256 (FIPS 180-4), HMAC-SHA256 (RFC 2104), CRC32, FNV-1a 64,
-// constant-time comparison, and OS CSPRNG randomBytes.
+// constant-time comparison, UUID v4/v7, and OS CSPRNG randomBytes.
 import { TextEncoder } from "std:encoding";
 import { toHex, toU8 } from "std:bytes";
-import { eris_os_random_bytes_c } from "c:runtime/rt_os.h";
+import { now } from "std:time";
+import {
+  eris_os_random_bytes_c,
+  eris_crypto_constant_time_equal_c,
+} from "c:runtime/rt_os.h";
 
 const SHA256_K: int[] = [
   0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -22,6 +26,23 @@ function u32(x: int): int {
 function rotr32(x: int, n: int): int {
   const v = x & 0xffffffff;
   return ((v >> n) | (v << (32 - n))) & 0xffffffff;
+}
+
+// h * 1099511628211 (the FNV-1a 64 prime, 0x100000001b3) with
+// explicit mod-2^64 wraparound, in the same explicit-reduction
+// style as u32() above: the multiply is computed in 32-bit halves
+// (prime = 0x100 * 2^32 + 0x1b3) so that no intermediate overflows
+// the checked int64 arithmetic.
+function mulFnvPrime(h: int): int {
+  const lo = h & 0xffffffff;
+  const hi = (h >> 32) & 0xffffffff;
+  const lowProd = lo * 435;
+  const mid = (lo * 256 + hi * 435 + (lowProd >> 32)) & 0xffffffff;
+  const low = lowProd & 0xffffffff;
+  if (mid >= 2147483648) {
+    return (mid - 4294967296) * 4294967296 + low;
+  }
+  return mid * 4294967296 + low;
 }
 
 export function sha256(data: uint8[]): uint8[] {
@@ -157,11 +178,8 @@ export function crc32(data: uint8[]): int {
     const b = data[i] + 0;
     crc = crc ^ b;
     for (let j = 0; j < 8; j++) {
-      if ((crc & 1) !== 0) {
-        crc = ((crc >> 1) & 0x7fffffff) ^ 0xedb88320;
-      } else {
-        crc = (crc >> 1) & 0x7fffffff;
-      }
+      const mask = 0 - (crc & 1);
+      crc = ((crc >> 1) & 0x7fffffff) ^ (0xedb88320 & mask);
     }
   }
   return u32(~crc);
@@ -169,25 +187,47 @@ export function crc32(data: uint8[]): int {
 
 export function fnv1a64(data: uint8[]): int {
   let h: int = -3750763034362895579;
-  const prime: int = 1099511628211;
   for (let i = 0; i < data.length; i++) {
     h = h ^ (data[i] + 0);
-    h = h * prime;
+    h = mulFnvPrime(h);
   }
   return h;
 }
 
 export function constantTimeEqual(a: uint8[], b: uint8[]): bool {
-  if (a.length !== b.length) {
-    return false;
+  let rc: int32 = 0;
+  unsafe {
+    const ap: ptr<uint8> = a.length > 0 ? &a[0] : null;
+    const bp: ptr<uint8> = b.length > 0 ? &b[0] : null;
+    rc = eris_crypto_constant_time_equal_c(ap, a.length, bp, b.length);
   }
-  let diff = 0;
-  for (let i = 0; i < a.length; i++) {
-    const ba = a[i] + 0;
-    const bb = b[i] + 0;
-    diff = diff | (ba ^ bb);
-  }
-  return diff === 0;
+  return rc !== 0;
+}
+
+function formatUuid(bytes: uint8[]): string {
+  const h = toHex(bytes);
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20, 32)}`;
+}
+
+export function uuidv4(): string {
+  const b = randomBytes(16);
+  b[6] = toU8(((b[6] + 0) & 0x0f) | 0x40);
+  b[8] = toU8(((b[8] + 0) & 0x3f) | 0x80);
+  return formatUuid(b);
+}
+
+export function uuidv7(): string {
+  const b = randomBytes(16);
+  const ts = now();
+  b[0] = toU8((ts >> 40) & 0xff);
+  b[1] = toU8((ts >> 32) & 0xff);
+  b[2] = toU8((ts >> 24) & 0xff);
+  b[3] = toU8((ts >> 16) & 0xff);
+  b[4] = toU8((ts >> 8) & 0xff);
+  b[5] = toU8(ts & 0xff);
+  b[6] = toU8(((b[6] + 0) & 0x0f) | 0x70);
+  b[8] = toU8(((b[8] + 0) & 0x3f) | 0x80);
+  return formatUuid(b);
 }
 
 export function randomBytes(n: int): uint8[] {
@@ -206,4 +246,1591 @@ export function randomBytes(n: int): uint8[] {
     throw new Error("randomBytes: OS CSPRNG failed");
   }
   return out;
+}
+
+// ---- RFC 8439: ChaCha20, Poly1305, and ChaCha20-Poly1305 AEAD ----
+
+function u32LoadLE(b: uint8[], off: int): int {
+  return ((b[off] + 0)
+    | ((b[off + 1] + 0) << 8)
+    | ((b[off + 2] + 0) << 16)
+    | ((b[off + 3] + 0) << 24)) & 0xffffffff;
+}
+
+function u32StoreLE(out: uint8[], off: int, v: int): void {
+  out[off] = toU8(v & 0xff);
+  out[off + 1] = toU8((v >> 8) & 0xff);
+  out[off + 2] = toU8((v >> 16) & 0xff);
+  out[off + 3] = toU8((v >> 24) & 0xff);
+}
+
+function rotl32(v: int, n: int): int {
+  const u = v & 0xffffffff;
+  return ((u << n) | (u >> (32 - n))) & 0xffffffff;
+}
+
+function chachaQuarter(s: int[], a: int, b: int, c: int, d: int): void {
+  s[a] = (s[a] + s[b]) & 0xffffffff;
+  s[d] = rotl32(s[d] ^ s[a], 16);
+  s[c] = (s[c] + s[d]) & 0xffffffff;
+  s[b] = rotl32(s[b] ^ s[c], 12);
+  s[a] = (s[a] + s[b]) & 0xffffffff;
+  s[d] = rotl32(s[d] ^ s[a], 8);
+  s[c] = (s[c] + s[d]) & 0xffffffff;
+  s[b] = rotl32(s[b] ^ s[c], 7);
+}
+
+// Compute a single 64-byte ChaCha20 keystream block (RFC 8439 §2.3).
+export function chacha20Block(key: uint8[], counter: int, nonce: uint8[]): uint8[] {
+  if (key.length !== 32) {
+    throw new Error("chacha20Block: key must be 32 bytes");
+  }
+  if (nonce.length !== 12) {
+    throw new Error("chacha20Block: nonce must be 12 bytes");
+  }
+  const init: int[] = [
+    0x61707865, 0x3320646e, 0x79622d32, 0x6b206574,
+    u32LoadLE(key, 0), u32LoadLE(key, 4), u32LoadLE(key, 8), u32LoadLE(key, 12),
+    u32LoadLE(key, 16), u32LoadLE(key, 20), u32LoadLE(key, 24), u32LoadLE(key, 28),
+    counter & 0xffffffff,
+    u32LoadLE(nonce, 0), u32LoadLE(nonce, 4), u32LoadLE(nonce, 8),
+  ];
+  const st: int[] = [];
+  for (let i = 0; i < 16; i++) {
+    st.push(init[i]);
+  }
+  for (let i = 0; i < 10; i++) {
+    chachaQuarter(st, 0, 4, 8, 12);
+    chachaQuarter(st, 1, 5, 9, 13);
+    chachaQuarter(st, 2, 6, 10, 14);
+    chachaQuarter(st, 3, 7, 11, 15);
+    chachaQuarter(st, 0, 5, 10, 15);
+    chachaQuarter(st, 1, 6, 11, 12);
+    chachaQuarter(st, 2, 7, 8, 13);
+    chachaQuarter(st, 3, 4, 9, 14);
+  }
+  const out: uint8[] = [];
+  for (let i = 0; i < 64; i++) {
+    out.push(0);
+  }
+  for (let i = 0; i < 16; i++) {
+    u32StoreLE(out, i * 4, (st[i] + init[i]) & 0xffffffff);
+  }
+  return out;
+}
+
+// Encrypt or decrypt arbitrary data using ChaCha20 (RFC 8439 §2.4).
+export function chacha20Xor(key: uint8[], counter: int, nonce: uint8[], data: uint8[]): uint8[] {
+  if (key.length !== 32) {
+    throw new Error("chacha20Xor: key must be 32 bytes");
+  }
+  if (nonce.length !== 12) {
+    throw new Error("chacha20Xor: nonce must be 12 bytes");
+  }
+  const out: uint8[] = [];
+  let off = 0;
+  let ctr = counter;
+  while (off < data.length) {
+    const block = chacha20Block(key, ctr, nonce);
+    ctr = (ctr + 1) & 0xffffffff;
+    const rem = data.length - off;
+    const take = rem < 64 ? rem : 64;
+    for (let i = 0; i < take; i++) {
+      out.push(toU8((data[off + i] + 0) ^ (block[i] + 0)));
+    }
+    off = off + take;
+  }
+  return out;
+}
+
+// Compute a 16-byte Poly1305 authentication tag (RFC 8439 §2.5) using 26-bit limbs.
+export function poly1305Tag(key: uint8[], msg: uint8[]): uint8[] {
+  if (key.length !== 32) {
+    throw new Error("poly1305Tag: key must be 32 bytes");
+  }
+  const t0 = u32LoadLE(key, 0);
+  const t1 = u32LoadLE(key, 4);
+  const t2 = u32LoadLE(key, 8);
+  const t3 = u32LoadLE(key, 12);
+  const r0 = t0 & 0x03ffffff;
+  const r1 = ((t0 >> 26) | (t1 << 6)) & 0x03ffff03;
+  const r2 = ((t1 >> 20) | (t2 << 12)) & 0x03ffc0ff;
+  const r3 = ((t2 >> 14) | (t3 << 18)) & 0x03f03fff;
+  const r4 = (t3 >> 8) & 0x000fffff;
+  const s1 = r1 * 5;
+  const s2 = r2 * 5;
+  const s3 = r3 * 5;
+  const s4 = r4 * 5;
+
+  let h0 = 0;
+  let h1 = 0;
+  let h2 = 0;
+  let h3 = 0;
+  let h4 = 0;
+
+  let off = 0;
+  while (off < msg.length) {
+    const rem = msg.length - off;
+    const n = rem < 16 ? rem : 16;
+    const blk: uint8[] = [];
+    for (let i = 0; i < 17; i++) {
+      blk.push(0);
+    }
+    for (let i = 0; i < n; i++) {
+      blk[i] = msg[off + i];
+    }
+    blk[n] = 1;
+    const m0 = u32LoadLE(blk, 0);
+    const m1 = u32LoadLE(blk, 4);
+    const m2 = u32LoadLE(blk, 8);
+    const m3 = u32LoadLE(blk, 12);
+    const m4 = blk[16] + 0;
+
+    h0 = h0 + (m0 & 0x03ffffff);
+    h1 = h1 + (((m0 >> 26) | (m1 << 6)) & 0x03ffffff);
+    h2 = h2 + (((m1 >> 20) | (m2 << 12)) & 0x03ffffff);
+    h3 = h3 + (((m2 >> 14) | (m3 << 18)) & 0x03ffffff);
+    h4 = h4 + ((m3 >> 8) | (m4 << 24));
+
+    const d0 = h0 * r0 + h1 * s4 + h2 * s3 + h3 * s2 + h4 * s1;
+    let d1 = h0 * r1 + h1 * r0 + h2 * s4 + h3 * s3 + h4 * s2;
+    let d2 = h0 * r2 + h1 * r1 + h2 * r0 + h3 * s4 + h4 * s3;
+    let d3 = h0 * r3 + h1 * r2 + h2 * r1 + h3 * r0 + h4 * s4;
+    let d4 = h0 * r4 + h1 * r3 + h2 * r2 + h3 * r1 + h4 * r0;
+
+    let c = d0 >> 26;
+    h0 = d0 & 0x03ffffff;
+    d1 = d1 + c;
+    c = d1 >> 26;
+    h1 = d1 & 0x03ffffff;
+    d2 = d2 + c;
+    c = d2 >> 26;
+    h2 = d2 & 0x03ffffff;
+    d3 = d3 + c;
+    c = d3 >> 26;
+    h3 = d3 & 0x03ffffff;
+    d4 = d4 + c;
+    c = d4 >> 26;
+    h4 = d4 & 0x03ffffff;
+    h0 = h0 + c * 5;
+    c = h0 >> 26;
+    h0 = h0 & 0x03ffffff;
+    h1 = h1 + c;
+
+    off = off + n;
+  }
+
+  // Final full carry and conditional subtraction of p = 2^130 - 5.
+  let c = h1 >> 26;
+  h1 = h1 & 0x03ffffff;
+  h2 = h2 + c;
+  c = h2 >> 26;
+  h2 = h2 & 0x03ffffff;
+  h3 = h3 + c;
+  c = h3 >> 26;
+  h3 = h3 & 0x03ffffff;
+  h4 = h4 + c;
+  c = h4 >> 26;
+  h4 = h4 & 0x03ffffff;
+  h0 = h0 + c * 5;
+  c = h0 >> 26;
+  h0 = h0 & 0x03ffffff;
+  h1 = h1 + c;
+
+  let g0 = h0 + 5;
+  c = g0 >> 26;
+  g0 = g0 & 0x03ffffff;
+  let g1 = h1 + c;
+  c = g1 >> 26;
+  g1 = g1 & 0x03ffffff;
+  let g2 = h2 + c;
+  c = g2 >> 26;
+  g2 = g2 & 0x03ffffff;
+  let g3 = h3 + c;
+  c = g3 >> 26;
+  g3 = g3 & 0x03ffffff;
+  const g4 = h4 + c - (1 << 26);
+
+  const nmask = g4 >> 63;
+  const mask = nmask ^ -1;
+  h0 = (h0 & nmask) | (g0 & mask);
+  h1 = (h1 & nmask) | (g1 & mask);
+  h2 = (h2 & nmask) | (g2 & mask);
+  h3 = (h3 & nmask) | (g3 & mask);
+  h4 = (h4 & nmask) | (g4 & mask);
+
+  // Convert 5 x 26-bit limbs to 4 x 32-bit words and add s (key[16..32]).
+  const f0 = (h0 | (h1 << 26)) & 0xffffffff;
+  const f1 = ((h1 >> 6) | (h2 << 20)) & 0xffffffff;
+  const f2 = ((h2 >> 12) | (h3 << 14)) & 0xffffffff;
+  const f3 = ((h3 >> 18) | (h4 << 8)) & 0xffffffff;
+
+  let acc = f0 + u32LoadLE(key, 16);
+  const w0 = acc & 0xffffffff;
+  acc = f1 + u32LoadLE(key, 20) + (acc >> 32);
+  const w1 = acc & 0xffffffff;
+  acc = f2 + u32LoadLE(key, 24) + (acc >> 32);
+  const w2 = acc & 0xffffffff;
+  acc = f3 + u32LoadLE(key, 28) + (acc >> 32);
+  const w3 = acc & 0xffffffff;
+
+  const tag: uint8[] = [];
+  for (let i = 0; i < 16; i++) {
+    tag.push(0);
+  }
+  u32StoreLE(tag, 0, w0);
+  u32StoreLE(tag, 4, w1);
+  u32StoreLE(tag, 8, w2);
+  u32StoreLE(tag, 12, w3);
+  return tag;
+}
+
+function pushPad16(out: uint8[], len: int): void {
+  const rem = len & 15;
+  if (rem !== 0) {
+    const pad = 16 - rem;
+    for (let i = 0; i < pad; i++) {
+      out.push(0);
+    }
+  }
+}
+
+function pushU64LE(out: uint8[], v: int): void {
+  for (let i = 0; i < 8; i++) {
+    out.push(toU8((v >> (i * 8)) & 0xff));
+  }
+}
+
+function buildAeadMacInput(aad: uint8[], ct: uint8[]): uint8[] {
+  const mac: uint8[] = [];
+  for (let i = 0; i < aad.length; i++) {
+    mac.push(aad[i]);
+  }
+  pushPad16(mac, aad.length);
+  for (let i = 0; i < ct.length; i++) {
+    mac.push(ct[i]);
+  }
+  pushPad16(mac, ct.length);
+  pushU64LE(mac, aad.length);
+  pushU64LE(mac, ct.length);
+  return mac;
+}
+
+function poly1305KeyGen(key: uint8[], nonce: uint8[]): uint8[] {
+  const blk = chacha20Block(key, 0, nonce);
+  const otk: uint8[] = [];
+  for (let i = 0; i < 32; i++) {
+    otk.push(blk[i]);
+  }
+  return otk;
+}
+
+// Encrypt and authenticate with ChaCha20-Poly1305 (RFC 8439 §2.8).
+// Returns ciphertext || 16-byte authentication tag.
+export function chacha20Poly1305Seal(
+  key: uint8[],
+  nonce: uint8[],
+  aad: uint8[],
+  plaintext: uint8[],
+): uint8[] {
+  const otk = poly1305KeyGen(key, nonce);
+  const ct = chacha20Xor(key, 1, nonce, plaintext);
+  const tag = poly1305Tag(otk, buildAeadMacInput(aad, ct));
+  const out: uint8[] = [];
+  for (let i = 0; i < ct.length; i++) {
+    out.push(ct[i]);
+  }
+  for (let i = 0; i < 16; i++) {
+    out.push(tag[i]);
+  }
+  return out;
+}
+
+// Verify and decrypt ChaCha20-Poly1305 ciphertext || 16-byte tag (RFC 8439 §2.8).
+// Returns null if authentication fails (verified in constant time).
+export function chacha20Poly1305Open(
+  key: uint8[],
+  nonce: uint8[],
+  aad: uint8[],
+  ciphertextAndTag: uint8[],
+): uint8[]? {
+  if (ciphertextAndTag.length < 16) {
+    return null;
+  }
+  const ctLen = ciphertextAndTag.length - 16;
+  const ct: uint8[] = [];
+  for (let i = 0; i < ctLen; i++) {
+    ct.push(ciphertextAndTag[i]);
+  }
+  const givenTag: uint8[] = [];
+  for (let i = 0; i < 16; i++) {
+    givenTag.push(ciphertextAndTag[ctLen + i]);
+  }
+  const otk = poly1305KeyGen(key, nonce);
+  const expectedTag = poly1305Tag(otk, buildAeadMacInput(aad, ct));
+  if (!constantTimeEqual(givenTag, expectedTag)) {
+    return null;
+  }
+  return chacha20Xor(key, 1, nonce, ct);
+}
+
+// ---- RFC 7748: X25519 Elliptic Curve Diffie-Hellman (Curve25519) ----
+
+function gfZero(): int[] {
+  const o: int[] = [];
+  for (let i = 0; i < 16; i++) {
+    o.push(0);
+  }
+  return o;
+}
+
+function gfOne(): int[] {
+  const o = gfZero();
+  o[0] = 1;
+  return o;
+}
+
+function gf121665(): int[] {
+  const o = gfZero();
+  o[0] = 0xdb41;
+  o[1] = 1;
+  return o;
+}
+
+function gfCar(o: int[]): void {
+  for (let i = 0; i < 16; i++) {
+    o[i] = o[i] + 65536;
+    const c = o[i] >> 16;
+    const carry = c - 1;
+    if (i < 15) {
+      o[i + 1] = o[i + 1] + carry;
+    } else {
+      o[0] = o[0] + carry * 38;
+    }
+    o[i] = o[i] - (c << 16);
+  }
+}
+
+function gfSel(p: int[], q: int[], b: int): void {
+  const mask = ~(b - 1);
+  for (let i = 0; i < 16; i++) {
+    const t = mask & (p[i] ^ q[i]);
+    p[i] = p[i] ^ t;
+    q[i] = q[i] ^ t;
+  }
+}
+
+function gfAdd(o: int[], a: int[], b: int[]): void {
+  for (let i = 0; i < 16; i++) {
+    o[i] = a[i] + b[i];
+  }
+}
+
+function gfSub(o: int[], a: int[], b: int[]): void {
+  for (let i = 0; i < 16; i++) {
+    o[i] = a[i] - b[i];
+  }
+}
+
+function gfMul(o: int[], a: int[], b: int[]): void {
+  const t: int[] = [];
+  for (let i = 0; i < 31; i++) {
+    t.push(0);
+  }
+  for (let i = 0; i < 16; i++) {
+    for (let j = 0; j < 16; j++) {
+      t[i + j] = t[i + j] + a[i] * b[j];
+    }
+  }
+  for (let i = 0; i < 15; i++) {
+    t[i] = t[i] + 38 * t[i + 16];
+  }
+  for (let i = 0; i < 16; i++) {
+    o[i] = t[i];
+  }
+  gfCar(o);
+  gfCar(o);
+}
+
+function gfSqr(o: int[], a: int[]): void {
+  gfMul(o, a, a);
+}
+
+function gfInv(o: int[], i: int[]): void {
+  const c: int[] = [];
+  for (let a = 0; a < 16; a++) {
+    c.push(i[a]);
+  }
+  for (let a = 253; a >= 0; a--) {
+    gfSqr(c, c);
+    if (a !== 2 && a !== 4) {
+      gfMul(c, c, i);
+    }
+  }
+  for (let a = 0; a < 16; a++) {
+    o[a] = c[a];
+  }
+}
+
+function gfUnpack(n: uint8[]): int[] {
+  const o = gfZero();
+  for (let i = 0; i < 16; i++) {
+    o[i] = (n[2 * i] + 0) + ((n[2 * i + 1] + 0) << 8);
+  }
+  // Mask high bit of 255-bit u-coordinate per RFC 7748 §5.
+  o[15] = o[15] & 0x7fff;
+  return o;
+}
+
+function gfPack(n: int[]): uint8[] {
+  const m = gfZero();
+  const t: int[] = [];
+  for (let i = 0; i < 16; i++) {
+    t.push(n[i]);
+  }
+  gfCar(t);
+  gfCar(t);
+  gfCar(t);
+  for (let j = 0; j < 2; j++) {
+    m[0] = t[0] - 0xffed;
+    for (let i = 1; i < 15; i++) {
+      m[i] = t[i] - 0xffff - ((m[i - 1] >> 16) & 1);
+      m[i - 1] = m[i - 1] & 0xffff;
+    }
+    m[15] = t[15] - 0x7fff - ((m[14] >> 16) & 1);
+    const b = (m[15] >> 16) & 1;
+    m[14] = m[14] & 0xffff;
+    gfSel(t, m, 1 - b);
+  }
+  const out: uint8[] = [];
+  for (let i = 0; i < 16; i++) {
+    out.push(toU8(t[i] & 0xff));
+    out.push(toU8((t[i] >> 8) & 0xff));
+  }
+  return out;
+}
+
+// Compute X25519 scalar multiplication: scalar (32 bytes) * uCoord (32 bytes).
+export function x25519(scalar: uint8[], uCoord: uint8[]): uint8[] {
+  const z: uint8[] = [];
+  for (let i = 0; i < 32; i++) {
+    z.push(scalar[i]);
+  }
+  z[31] = toU8(((z[31] + 0) & 127) | 64);
+  z[0] = toU8((z[0] + 0) & 248);
+
+  const x = gfUnpack(uCoord);
+  const a = gfOne();
+  const b: int[] = [];
+  for (let i = 0; i < 16; i++) {
+    b.push(x[i]);
+  }
+  const c = gfZero();
+  const d = gfOne();
+  const e = gfZero();
+  const f = gfZero();
+  const c121665 = gf121665();
+
+  for (let i = 254; i >= 0; i--) {
+    const r = ((z[i >> 3] + 0) >> (i & 7)) & 1;
+    gfSel(a, b, r);
+    gfSel(c, d, r);
+    gfAdd(e, a, c);
+    gfSub(a, a, c);
+    gfAdd(c, b, d);
+    gfSub(b, b, d);
+    gfSqr(d, e);
+    gfSqr(f, a);
+    gfMul(a, c, a);
+    gfMul(c, b, e);
+    gfAdd(e, a, c);
+    gfSub(a, a, c);
+    gfSqr(b, a);
+    gfSub(c, d, f);
+    gfMul(a, c, c121665);
+    gfAdd(a, a, d);
+    gfMul(c, c, a);
+    gfMul(a, d, f);
+    gfMul(d, b, x);
+    gfSqr(b, e);
+    gfSel(a, b, r);
+    gfSel(c, d, r);
+  }
+  gfInv(c, c);
+  gfMul(a, a, c);
+  return gfPack(a);
+}
+
+// Derive the 32-byte X25519 public key from a 32-byte secret scalar (basepoint u = 9).
+export function x25519PublicKey(secretKey: uint8[]): uint8[] {
+  const base: uint8[] = [];
+  base.push(toU8(9));
+  for (let i = 1; i < 32; i++) {
+    base.push(0);
+  }
+  return x25519(secretKey, base);
+}
+
+// ---- FIPS 197 + NIST SP 800-38D: AES-256-GCM ----
+
+function aesHexToBytes(hex: string): uint8[] {
+  const out: uint8[] = [];
+  const digits = "0123456789abcdef";
+  for (let i = 0; i < hex.length; i += 2) {
+    const hi = digits.indexOf(hex.slice(i, i + 1));
+    const lo = digits.indexOf(hex.slice(i + 1, i + 2));
+    out.push(toU8((hi << 4) | lo));
+  }
+  return out;
+}
+
+function aesSboxTable(): int[] {
+  const h =
+    "637c777bf26b6fc53001672bfed7ab76ca82c97dfa5947f0add4a2af9ca472c0" +
+    "b7fd9326363ff7cc34a5e5f171d8311504c723c31896059a071280e2eb27b275" +
+    "09832c1a1b6e5aa0523bd6b329e32f8453d100ed20fcb15b6acbbe394a4c58cf" +
+    "d0efaafb434d338545f9027f503c9fa851a3408f929d38f5bcb6da2110fff3d2" +
+    "cd0c13ec5f974417c4a77e3d645d197360814fdc222a908846eeb814de5e0bdb" +
+    "e0323a0a4906245cc2d3ac629195e479e7c8376d8dd54ea96c56f4ea657aae08" +
+    "ba78252e1ca6b4c6e8dd741f4bbd8b8a703eb5664803f60e613557b986c11d9e" +
+    "e1f8981169d98e949b1e87e9ce5528df8ca1890dbfe6426841992d0fb054bb16";
+  const bs = aesHexToBytes(h);
+  const out: int[] = [];
+  for (let i = 0; i < bs.length; i++) {
+    out.push(bs[i] + 0);
+  }
+  return out;
+}
+
+function gfMul2(x: int): int {
+  const y = (x << 1) & 0xff;
+  return (x & 0x80) !== 0 ? (y ^ 0x1b) : y;
+}
+
+function aes256KeySchedule(key: uint8[], sbox: int[]): int[] {
+  const rk: int[] = [];
+  for (let i = 0; i < 32; i++) {
+    rk.push(key[i] + 0);
+  }
+  let rcon = 1;
+  let bytes = 32;
+  while (bytes < 240) {
+    let t0 = rk[bytes - 4];
+    let t1 = rk[bytes - 3];
+    let t2 = rk[bytes - 2];
+    let t3 = rk[bytes - 1];
+    const mod = bytes & 31;
+    if (mod === 0) {
+      const old0 = t0;
+      t0 = sbox[t1] ^ rcon;
+      t1 = sbox[t2];
+      t2 = sbox[t3];
+      t3 = sbox[old0];
+      rcon = gfMul2(rcon);
+    } else if (mod === 16) {
+      t0 = sbox[t0];
+      t1 = sbox[t1];
+      t2 = sbox[t2];
+      t3 = sbox[t3];
+    }
+    rk.push(rk[bytes - 32] ^ t0);
+    rk.push(rk[bytes - 31] ^ t1);
+    rk.push(rk[bytes - 30] ^ t2);
+    rk.push(rk[bytes - 29] ^ t3);
+    bytes = bytes + 4;
+  }
+  return rk;
+}
+
+function aes256EncryptWithSchedule(rk: int[], sbox: int[], block: uint8[]): uint8[] {
+  const s: int[] = [];
+  for (let i = 0; i < 16; i++) {
+    s.push((block[i] + 0) ^ rk[i]);
+  }
+  for (let round = 1; round <= 14; round++) {
+    for (let i = 0; i < 16; i++) {
+      s[i] = sbox[s[i]];
+    }
+    let tmp = s[1];
+    s[1] = s[5]; s[5] = s[9]; s[9] = s[13]; s[13] = tmp;
+    tmp = s[2]; s[2] = s[10]; s[10] = tmp;
+    tmp = s[6]; s[6] = s[14]; s[14] = tmp;
+    tmp = s[15];
+    s[15] = s[11]; s[11] = s[7]; s[7] = s[3]; s[3] = tmp;
+    if (round < 14) {
+      for (let c = 0; c < 4; c++) {
+        const o = c * 4;
+        const a0 = s[o];
+        const a1 = s[o + 1];
+        const a2 = s[o + 2];
+        const a3 = s[o + 3];
+        const xr = a0 ^ a1 ^ a2 ^ a3;
+        s[o] = a0 ^ xr ^ gfMul2(a0 ^ a1);
+        s[o + 1] = a1 ^ xr ^ gfMul2(a1 ^ a2);
+        s[o + 2] = a2 ^ xr ^ gfMul2(a2 ^ a3);
+        s[o + 3] = a3 ^ xr ^ gfMul2(a3 ^ a0);
+      }
+    }
+    const base = round * 16;
+    for (let i = 0; i < 16; i++) {
+      s[i] = s[i] ^ rk[base + i];
+    }
+  }
+  const out: uint8[] = [];
+  for (let i = 0; i < 16; i++) {
+    out.push(toU8(s[i] & 0xff));
+  }
+  return out;
+}
+
+// Encrypt a single 16-byte block with AES-256 (FIPS 197).
+export function aes256EncryptBlock(key: uint8[], block: uint8[]): uint8[] {
+  const sbox = aesSboxTable();
+  const rk = aes256KeySchedule(key, sbox);
+  return aes256EncryptWithSchedule(rk, sbox, block);
+}
+
+function ghashMul(x: uint8[], h: uint8[]): uint8[] {
+  const z: int[] = [];
+  const v: int[] = [];
+  for (let i = 0; i < 16; i++) {
+    z.push(0);
+    v.push(h[i] + 0);
+  }
+  for (let i = 0; i < 128; i++) {
+    const bit = ((x[i >> 3] + 0) >> (7 - (i & 7))) & 1;
+    const mask = 0 - bit;
+    for (let k = 0; k < 16; k++) {
+      z[k] = z[k] ^ (v[k] & mask);
+    }
+    const lsb = v[15] & 1;
+    for (let k = 15; k > 0; k--) {
+      v[k] = ((v[k] >> 1) | ((v[k - 1] & 1) << 7)) & 0xff;
+    }
+    v[0] = (v[0] >> 1) & 0xff;
+    if (lsb !== 0) {
+      v[0] = v[0] ^ 0xe1;
+    }
+  }
+  const out: uint8[] = [];
+  for (let i = 0; i < 16; i++) {
+    out.push(toU8(z[i] & 0xff));
+  }
+  return out;
+}
+
+function ghashUpdateBlocks(state: uint8[], h: uint8[], data: uint8[]): uint8[] {
+  let y = state;
+  let off = 0;
+  while (off < data.length) {
+    const blk: uint8[] = [];
+    for (let i = 0; i < 16; i++) {
+      const db = (off + i < data.length) ? (data[off + i] + 0) : 0;
+      blk.push(toU8((y[i] + 0) ^ db));
+    }
+    y = ghashMul(blk, h);
+    off = off + 16;
+  }
+  return y;
+}
+
+function ghash(h: uint8[], aad: uint8[], ct: uint8[]): uint8[] {
+  let y: uint8[] = [];
+  for (let i = 0; i < 16; i++) {
+    y.push(0);
+  }
+  y = ghashUpdateBlocks(y, h, aad);
+  y = ghashUpdateBlocks(y, h, ct);
+  const lens: uint8[] = [];
+  const aadBits = aad.length * 8;
+  const ctBits = ct.length * 8;
+  for (let i = 7; i >= 0; i--) {
+    lens.push(toU8((aadBits >> (i * 8)) & 0xff));
+  }
+  for (let i = 7; i >= 0; i--) {
+    lens.push(toU8((ctBits >> (i * 8)) & 0xff));
+  }
+  return ghashUpdateBlocks(y, h, lens);
+}
+
+function gcmInc32(ctr: uint8[]): void {
+  let carry = 1;
+  for (let i = 15; i >= 12; i--) {
+    const sum = (ctr[i] + 0) + carry;
+    ctr[i] = toU8(sum & 0xff);
+    carry = sum >> 8;
+  }
+}
+
+function gcmInitJ0(iv: uint8[], h: uint8[]): uint8[] {
+  const j0: uint8[] = [];
+  if (iv.length === 12) {
+    for (let i = 0; i < 12; i++) {
+      j0.push(iv[i]);
+    }
+    j0.push(0);
+    j0.push(0);
+    j0.push(0);
+    j0.push(toU8(1));
+    return j0;
+  }
+  const empty: uint8[] = [];
+  return ghash(h, empty, iv);
+}
+
+function gcmCrypt(rk: int[], sbox: int[], j0: uint8[], input: uint8[]): uint8[] {
+  const ctr: uint8[] = [];
+  for (let i = 0; i < 16; i++) {
+    ctr.push(j0[i]);
+  }
+  const out: uint8[] = [];
+  let off = 0;
+  while (off < input.length) {
+    gcmInc32(ctr);
+    const ks = aes256EncryptWithSchedule(rk, sbox, ctr);
+    for (let i = 0; i < 16 && off + i < input.length; i++) {
+      out.push(toU8((input[off + i] + 0) ^ (ks[i] + 0)));
+    }
+    off = off + 16;
+  }
+  return out;
+}
+
+// Encrypt and authenticate with AES-256-GCM (NIST SP 800-38D).
+// Returns ciphertext || 16-byte authentication tag.
+export function aes256GcmSeal(
+  key: uint8[],
+  iv: uint8[],
+  aad: uint8[],
+  plaintext: uint8[],
+): uint8[] {
+  const sbox = aesSboxTable();
+  const rk = aes256KeySchedule(key, sbox);
+  const zero: uint8[] = [];
+  for (let i = 0; i < 16; i++) {
+    zero.push(0);
+  }
+  const h = aes256EncryptWithSchedule(rk, sbox, zero);
+  const j0 = gcmInitJ0(iv, h);
+  const ct = gcmCrypt(rk, sbox, j0, plaintext);
+  const s = ghash(h, aad, ct);
+  const ej0 = aes256EncryptWithSchedule(rk, sbox, j0);
+  const out: uint8[] = [];
+  for (let i = 0; i < ct.length; i++) {
+    out.push(ct[i]);
+  }
+  for (let i = 0; i < 16; i++) {
+    out.push(toU8((s[i] + 0) ^ (ej0[i] + 0)));
+  }
+  return out;
+}
+
+// Verify and decrypt AES-256-GCM ciphertext || 16-byte tag (NIST SP 800-38D).
+// Returns null if authentication fails (verified in constant time).
+export function aes256GcmOpen(
+  key: uint8[],
+  iv: uint8[],
+  aad: uint8[],
+  ciphertextAndTag: uint8[],
+): uint8[]? {
+  if (ciphertextAndTag.length < 16) {
+    return null;
+  }
+  const sbox = aesSboxTable();
+  const rk = aes256KeySchedule(key, sbox);
+  const zero: uint8[] = [];
+  for (let i = 0; i < 16; i++) {
+    zero.push(0);
+  }
+  const h = aes256EncryptWithSchedule(rk, sbox, zero);
+  const j0 = gcmInitJ0(iv, h);
+  const ctLen = ciphertextAndTag.length - 16;
+  const ct: uint8[] = [];
+  for (let i = 0; i < ctLen; i++) {
+    ct.push(ciphertextAndTag[i]);
+  }
+  const givenTag: uint8[] = [];
+  for (let i = 0; i < 16; i++) {
+    givenTag.push(ciphertextAndTag[ctLen + i]);
+  }
+  const s = ghash(h, aad, ct);
+  const ej0 = aes256EncryptWithSchedule(rk, sbox, j0);
+  const expectedTag: uint8[] = [];
+  for (let i = 0; i < 16; i++) {
+    expectedTag.push(toU8((s[i] + 0) ^ (ej0[i] + 0)));
+  }
+  if (!constantTimeEqual(givenTag, expectedTag)) {
+    return null;
+  }
+  return gcmCrypt(rk, sbox, j0, ct);
+}
+
+// ---- FIPS 180-4: SHA-512 (overflow-safe hi/lo 32-bit word pairs) ----
+
+class U64Word {
+  hi: int = 0;
+  lo: int = 0;
+  constructor(hi: int, lo: int) {
+    this.hi = hi & 0xffffffff;
+    this.lo = lo & 0xffffffff;
+  }
+}
+
+function u64wAdd(a: U64Word, b: U64Word): U64Word {
+  const lo = a.lo + b.lo;
+  const carry = (lo >> 32) & 1;
+  const hi = (a.hi + b.hi + carry) & 0xffffffff;
+  return new U64Word(hi, lo & 0xffffffff);
+}
+
+function u64wXor(a: U64Word, b: U64Word): U64Word {
+  return new U64Word(a.hi ^ b.hi, a.lo ^ b.lo);
+}
+
+function u64wAnd(a: U64Word, b: U64Word): U64Word {
+  return new U64Word(a.hi & b.hi, a.lo & b.lo);
+}
+
+function u64wNot(a: U64Word): U64Word {
+  return new U64Word(a.hi ^ 0xffffffff, a.lo ^ 0xffffffff);
+}
+
+function u64wRotr(a: U64Word, n: int): U64Word {
+  if (n < 32) {
+    const hi = ((a.hi >> n) | (a.lo << (32 - n))) & 0xffffffff;
+    const lo = ((a.lo >> n) | (a.hi << (32 - n))) & 0xffffffff;
+    return new U64Word(hi, lo);
+  }
+  const m = n - 32;
+  const hi = ((a.lo >> m) | (a.hi << (32 - m))) & 0xffffffff;
+  const lo = ((a.hi >> m) | (a.lo << (32 - m))) & 0xffffffff;
+  return new U64Word(hi, lo);
+}
+
+function u64wShr(a: U64Word, n: int): U64Word {
+  const hi = (a.hi >> n) & 0xffffffff;
+  const lo = ((a.lo >> n) | (a.hi << (32 - n))) & 0xffffffff;
+  return new U64Word(hi, lo);
+}
+
+function u32LoadBE(b: uint8[], off: int): int {
+  return (((b[off] + 0) << 24)
+    | ((b[off + 1] + 0) << 16)
+    | ((b[off + 2] + 0) << 8)
+    | (b[off + 3] + 0)) & 0xffffffff;
+}
+
+function sha512KTable(): U64Word[] {
+  const hex =
+    "428a2f98d728ae227137449123ef65cdb5c0fbcfec4d3b2fe9b5dba58189dbbc" +
+    "3956c25bf348b53859f111f1b605d019923f82a4af194f9bab1c5ed5da6d8118" +
+    "d807aa98a303024212835b0145706fbe243185be4ee4b28c550c7dc3d5ffb4e2" +
+    "72be5d74f27b896f80deb1fe3b1696b19bdc06a725c71235c19bf174cf692694" +
+    "e49b69c19ef14ad2efbe4786384f25e30fc19dc68b8cd5b5240ca1cc77ac9c65" +
+    "2de92c6f592b02754a7484aa6ea6e4835cb0a9dcbd41fbd476f988da831153b5" +
+    "983e5152ee66dfaba831c66d2db43210b00327c898fb213fbf597fc7beef0ee4" +
+    "c6e00bf33da88fc2d5a79147930aa72506ca6351e003826f142929670a0e6e70" +
+    "27b70a8546d22ffc2e1b21385c26c9264d2c6dfc5ac42aed53380d139d95b3df" +
+    "650a73548baf63de766a0abb3c77b2a881c2c92e47edaee692722c851482353b" +
+    "a2bfe8a14cf10364a81a664bbc423001c24b8b70d0f89791c76c51a30654be30" +
+    "d192e819d6ef5218d69906245565a910f40e35855771202a106aa07032bbd1b8" +
+    "19a4c116b8d2d0c81e376c085141ab532748774cdf8eeb9934b0bcb5e19b48a8" +
+    "391c0cb3c5c95a634ed8aa4ae3418acb5b9cca4f7763e373682e6ff3d6b2b8a3" +
+    "748f82ee5defb2fc78a5636f43172f6084c87814a1f0ab728cc702081a6439ec" +
+    "90befffa23631e28a4506cebde82bde9bef9a3f7b2c67915c67178f2e372532b" +
+    "ca273eceea26619cd186b8c721c0c207eada7dd6cde0eb1ef57d4f7fee6ed178" +
+    "06f067aa72176fba0a637dc5a2c898a6113f9804bef90dae1b710b35131c471b" +
+    "28db77f523047d8432caab7b40c724933c9ebe0a15c9bebc431d67c49c100d4c" +
+    "4cc5d4becb3e42b6597f299cfc657e2a5fcb6fab3ad6faec6c44198c4a475817";
+  const bs = aesHexToBytes(hex);
+  const out: U64Word[] = [];
+  for (let i = 0; i < 80; i++) {
+    out.push(new U64Word(u32LoadBE(bs, i * 8), u32LoadBE(bs, i * 8 + 4)));
+  }
+  return out;
+}
+
+// Compute SHA-512 digest (64 bytes, FIPS 180-4).
+export function sha512(data: uint8[]): uint8[] {
+  const k = sha512KTable();
+  const h: U64Word[] = [
+    new U64Word(0x6a09e667, 0xf3bcc908),
+    new U64Word(0xbb67ae85, 0x84caa73b),
+    new U64Word(0x3c6ef372, 0xfe94f82b),
+    new U64Word(0xa54ff53a, 0x5f1d36f1),
+    new U64Word(0x510e527f, 0xade682d1),
+    new U64Word(0x9b05688c, 0x2b3e6c1f),
+    new U64Word(0x1f83d9ab, 0xfb41bd6b),
+    new U64Word(0x5be0cd19, 0x137e2179),
+  ];
+  const msg: uint8[] = [];
+  for (let i = 0; i < data.length; i++) {
+    msg.push(data[i]);
+  }
+  const bitLenLo = (data.length * 8) & 0xffffffff;
+  const bitLenHi = ((data.length * 8) >> 32) & 0xffffffff;
+  msg.push(toU8(0x80));
+  while ((msg.length % 128) !== 112) {
+    msg.push(0);
+  }
+  for (let i = 0; i < 8; i++) {
+    msg.push(0);
+  }
+  for (let i = 3; i >= 0; i--) {
+    msg.push(toU8((bitLenHi >> (i * 8)) & 0xff));
+  }
+  for (let i = 3; i >= 0; i--) {
+    msg.push(toU8((bitLenLo >> (i * 8)) & 0xff));
+  }
+
+  let off = 0;
+  while (off < msg.length) {
+    const w: U64Word[] = [];
+    for (let i = 0; i < 16; i++) {
+      w.push(new U64Word(u32LoadBE(msg, off + i * 8), u32LoadBE(msg, off + i * 8 + 4)));
+    }
+    for (let i = 16; i < 80; i++) {
+      const s0 = u64wXor(u64wXor(u64wRotr(w[i - 15], 1), u64wRotr(w[i - 15], 8)), u64wShr(w[i - 15], 7));
+      const s1 = u64wXor(u64wXor(u64wRotr(w[i - 2], 19), u64wRotr(w[i - 2], 61)), u64wShr(w[i - 2], 6));
+      w.push(u64wAdd(u64wAdd(w[i - 16], s0), u64wAdd(w[i - 7], s1)));
+    }
+    let a = h[0]; let b = h[1]; let c = h[2]; let d = h[3];
+    let e = h[4]; let f = h[5]; let g = h[6]; let hh = h[7];
+    for (let i = 0; i < 80; i++) {
+      const S1 = u64wXor(u64wXor(u64wRotr(e, 14), u64wRotr(e, 18)), u64wRotr(e, 41));
+      const ch = u64wXor(u64wAnd(e, f), u64wAnd(u64wNot(e), g));
+      const t1 = u64wAdd(u64wAdd(u64wAdd(hh, S1), ch), u64wAdd(k[i], w[i]));
+      const S0 = u64wXor(u64wXor(u64wRotr(a, 28), u64wRotr(a, 34)), u64wRotr(a, 39));
+      const maj = u64wXor(u64wXor(u64wAnd(a, b), u64wAnd(a, c)), u64wAnd(b, c));
+      const t2 = u64wAdd(S0, maj);
+      hh = g; g = f; f = e; e = u64wAdd(d, t1);
+      d = c; c = b; b = a; a = u64wAdd(t1, t2);
+    }
+    h[0] = u64wAdd(h[0], a); h[1] = u64wAdd(h[1], b);
+    h[2] = u64wAdd(h[2], c); h[3] = u64wAdd(h[3], d);
+    h[4] = u64wAdd(h[4], e); h[5] = u64wAdd(h[5], f);
+    h[6] = u64wAdd(h[6], g); h[7] = u64wAdd(h[7], hh);
+    off = off + 128;
+  }
+
+  const out: uint8[] = [];
+  for (let i = 0; i < 8; i++) {
+    for (let j = 3; j >= 0; j--) { out.push(toU8((h[i].hi >> (j * 8)) & 0xff)); }
+    for (let j = 3; j >= 0; j--) { out.push(toU8((h[i].lo >> (j * 8)) & 0xff)); }
+  }
+  return out;
+}
+
+// ---- RFC 8032: Ed25519 Signatures ----
+
+function gfCopy(a: int[]): int[] {
+  const o: int[] = [];
+  for (let i = 0; i < 16; i++) { o.push(a[i]); }
+  return o;
+}
+
+function gfUnpackRaw(n: uint8[]): int[] {
+  const o = gfZero();
+  for (let i = 0; i < 16; i++) {
+    o[i] = (n[2 * i] + 0) + ((n[2 * i + 1] + 0) << 8);
+  }
+  return o;
+}
+
+function gfFromBytesLE(hex: string): int[] {
+  return gfUnpackRaw(aesHexToBytes(hex));
+}
+
+function gfEdD(): int[] { return gfFromBytesLE("a3785913ca4deb75abd841414d0a700098e879777940c78c73fe6f2bee6c0352"); }
+function gfEdD2(): int[] { return gfFromBytesLE("59f1b226949bd6eb56b183829a14e00030d1f3eef2808e19e7fcdf56dcd90624"); }
+function gfEdSqrtM1(): int[] { return gfFromBytesLE("b0a00e4a271beec478e42fad0618432fa7d7fb3d99004d2b0bdfc14f8024832b"); }
+function gfEdBaseX(): int[] { return gfFromBytesLE("1ad5258f602d56c9b2a7259560c72c695cdcd6fd31e2a4c0fe536ecdd3366921"); }
+function gfEdBaseY(): int[] { return gfFromBytesLE("5866666666666666666666666666666666666666666666666666666666666666"); }
+
+function gfPow2523(o: int[], i: int[]): void {
+  const c = gfCopy(i);
+  for (let a = 250; a >= 0; a--) {
+    gfSqr(c, c);
+    if (a !== 1) { gfMul(c, c, i); }
+  }
+  for (let a = 0; a < 16; a++) { o[a] = c[a]; }
+}
+
+function gfNeq(a: int[], b: int[]): bool {
+  const c = gfPack(a);
+  const d = gfPack(b);
+  let diff = 0;
+  for (let i = 0; i < 32; i++) { diff = diff | ((c[i] + 0) ^ (d[i] + 0)); }
+  return diff !== 0;
+}
+
+function edPar25519(a: int[]): int {
+  const p = gfPack(a);
+  return (p[0] + 0) & 1;
+}
+
+function edPackPoint(p: int[][]): uint8[] {
+  const zi = gfZero();
+  const tx = gfZero();
+  const ty = gfZero();
+  gfInv(zi, p[2]);
+  gfMul(tx, p[0], zi);
+  gfMul(ty, p[1], zi);
+  const r = gfPack(ty);
+  r[31] = toU8((r[31] + 0) ^ (edPar25519(tx) << 7));
+  return r;
+}
+
+function edUnpackNeg(s: uint8[]): int[][]? {
+  const r0 = gfZero();
+  const r1 = gfUnpackRaw(s);
+  const r2 = gfOne();
+  const r3 = gfZero();
+  const t = gfZero();
+  const chk = gfZero();
+  const num = gfZero();
+  const den = gfZero();
+  const den2 = gfZero();
+  const den4 = gfZero();
+  const den6 = gfZero();
+  const d = gfEdD();
+  const sM1 = gfEdSqrtM1();
+
+  gfSqr(num, r1);
+  gfMul(den, num, d);
+  gfSub(num, num, r2);
+  gfAdd(den, r2, den);
+  gfSqr(den2, den);
+  gfSqr(den4, den2);
+  gfMul(den6, den4, den2);
+  gfMul(t, den6, num);
+  gfMul(t, t, den);
+  gfPow2523(t, t);
+  gfMul(t, t, num);
+  gfMul(t, t, den);
+  gfMul(t, t, den);
+  gfMul(r0, t, den);
+
+  gfSqr(chk, r0);
+  gfMul(chk, chk, den);
+  if (gfNeq(chk, num)) { gfMul(r0, r0, sM1); }
+  gfSqr(chk, r0);
+  gfMul(chk, chk, den);
+  if (gfNeq(chk, num)) { return null; }
+  if (edPar25519(r0) === (((s[31] + 0) >> 7) & 1)) {
+    gfSub(r0, gfZero(), r0);
+  }
+  gfMul(r3, r0, r1);
+  return [r0, r1, r2, r3];
+}
+
+function edAdd(p: int[][], q: int[][]): void {
+  const a = gfZero(); const b = gfZero(); const c = gfZero(); const d = gfZero();
+  const e = gfZero(); const f = gfZero(); const g = gfZero(); const h = gfZero();
+  const t = gfZero();
+  const d2 = gfEdD2();
+
+  gfSub(a, p[1], p[0]);
+  gfSub(t, q[1], q[0]);
+  gfMul(a, a, t);
+  gfAdd(b, p[0], p[1]);
+  gfAdd(t, q[0], q[1]);
+  gfMul(b, b, t);
+  gfMul(c, p[3], q[3]);
+  gfMul(c, c, d2);
+  gfMul(d, p[2], q[2]);
+  gfAdd(d, d, d);
+  gfSub(e, b, a);
+  gfSub(f, d, c);
+  gfAdd(g, d, c);
+  gfAdd(h, b, a);
+  gfMul(p[0], e, f);
+  gfMul(p[1], h, g);
+  gfMul(p[2], g, f);
+  gfMul(p[3], e, h);
+}
+
+function edCswap(p: int[][], q: int[][], b: int): void {
+  for (let i = 0; i < 4; i++) { gfSel(p[i], q[i], b); }
+}
+
+function edScalarMult(q: int[][], s: uint8[]): int[][] {
+  const p: int[][] = [gfZero(), gfOne(), gfOne(), gfZero()];
+  const qc: int[][] = [gfCopy(q[0]), gfCopy(q[1]), gfCopy(q[2]), gfCopy(q[3])];
+  for (let i = 255; i >= 0; i--) {
+    const b = ((s[i >> 3] + 0) >> (i & 7)) & 1;
+    edCswap(p, qc, b);
+    edAdd(qc, p);
+    edAdd(p, p);
+    edCswap(p, qc, b);
+  }
+  return p;
+}
+
+function edBasePoint(): int[][] {
+  const bx = gfEdBaseX();
+  const by = gfEdBaseY();
+  const bt = gfZero();
+  gfMul(bt, bx, by);
+  return [bx, by, gfOne(), bt];
+}
+
+function edModL(x: int[]): uint8[] {
+  const L = aesHexToBytes("edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010");
+  for (let i = 63; i >= 32; i--) {
+    let carry = 0;
+    for (let j = i - 32; j < i - 12; j++) {
+      x[j] = x[j] + carry - 16 * x[i] * (L[j - (i - 32)] + 0);
+      carry = (x[j] + 128) >> 8;
+      x[j] = x[j] - (carry << 8);
+    }
+    x[i - 12] = x[i - 12] + carry;
+    x[i] = 0;
+  }
+  let carry = 0;
+  for (let j = 0; j < 32; j++) {
+    x[j] = x[j] + carry - (x[31] >> 4) * (L[j] + 0);
+    carry = x[j] >> 8;
+    x[j] = x[j] & 255;
+  }
+  for (let j = 0; j < 32; j++) {
+    x[j] = x[j] - carry * (L[j] + 0);
+  }
+  const r: uint8[] = [];
+  for (let i = 0; i < 32; i++) {
+    x[i + 1] = x[i + 1] + (x[i] >> 8);
+    r.push(toU8(x[i] & 255));
+  }
+  return r;
+}
+
+function edReduce(r64: uint8[]): uint8[] {
+  const x: int[] = [];
+  for (let i = 0; i < 64; i++) { x.push(r64[i] + 0); }
+  return edModL(x);
+}
+
+// Derive 32-byte Ed25519 public key from 32-byte secret seed (RFC 8032).
+export function ed25519PublicKey(seed: uint8[]): uint8[] {
+  const d = sha512(seed);
+  d[0] = toU8((d[0] + 0) & 248);
+  d[31] = toU8(((d[31] + 0) & 127) | 64);
+  return edPackPoint(edScalarMult(edBasePoint(), d));
+}
+
+// Sign message with 32-byte Ed25519 seed, returning 64-byte signature (RFC 8032).
+export function ed25519Sign(seed: uint8[], msg: uint8[]): uint8[] {
+  const d = sha512(seed);
+  d[0] = toU8((d[0] + 0) & 248);
+  d[31] = toU8(((d[31] + 0) & 127) | 64);
+  const pk = edPackPoint(edScalarMult(edBasePoint(), d));
+
+  const rIn: uint8[] = [];
+  for (let i = 32; i < 64; i++) { rIn.push(d[i]); }
+  for (let i = 0; i < msg.length; i++) { rIn.push(msg[i]); }
+  const r = edReduce(sha512(rIn));
+  const R = edPackPoint(edScalarMult(edBasePoint(), r));
+
+  const kIn: uint8[] = [];
+  for (let i = 0; i < 32; i++) { kIn.push(R[i]); }
+  for (let i = 0; i < 32; i++) { kIn.push(pk[i]); }
+  for (let i = 0; i < msg.length; i++) { kIn.push(msg[i]); }
+  const h = edReduce(sha512(kIn));
+
+  const x: int[] = [];
+  for (let i = 0; i < 64; i++) { x.push(0); }
+  for (let i = 0; i < 32; i++) { x[i] = r[i] + 0; }
+  for (let i = 0; i < 32; i++) {
+    for (let j = 0; j < 32; j++) {
+      x[i + j] = x[i + j] + (h[i] + 0) * (d[j] + 0);
+    }
+  }
+  const S = edModL(x);
+
+  const sig: uint8[] = [];
+  for (let i = 0; i < 32; i++) { sig.push(R[i]); }
+  for (let i = 0; i < 32; i++) { sig.push(S[i]); }
+  return sig;
+}
+
+// Verify 64-byte Ed25519 signature against 32-byte public key and message (RFC 8032).
+export function ed25519Verify(pubKey: uint8[], msg: uint8[], sig: uint8[]): bool {
+  if (pubKey.length !== 32 || sig.length !== 64) { return false; }
+  const q = edUnpackNeg(pubKey);
+  if (q === null) { return false; }
+  const s32: uint8[] = [];
+  for (let i = 0; i < 32; i++) { s32.push(sig[32 + i]); }
+  const kIn: uint8[] = [];
+  for (let i = 0; i < 32; i++) { kIn.push(sig[i]); }
+  for (let i = 0; i < 32; i++) { kIn.push(pubKey[i]); }
+  for (let i = 0; i < msg.length; i++) { kIn.push(msg[i]); }
+  const h = edReduce(sha512(kIn));
+  const p = edScalarMult(q, h);
+  const g = edScalarMult(edBasePoint(), s32);
+  edAdd(p, g);
+  const t = edPackPoint(p);
+  const givenR: uint8[] = [];
+  for (let i = 0; i < 32; i++) { givenR.push(sig[i]); }
+  return constantTimeEqual(t, givenR);
+}
+
+// ---- RFC 7693 BLAKE2b & RFC 9106 Argon2id ----
+
+function u64wMulLo(a: int, b: int): U64Word {
+  const aLo = a & 0xffff;
+  const aHi = (a >> 16) & 0xffff;
+  const bLo = b & 0xffff;
+  const bHi = (b >> 16) & 0xffff;
+  const p0 = aLo * bLo;
+  const p1 = aLo * bHi;
+  const p2 = aHi * bLo;
+  const p3 = aHi * bHi;
+  const mid = (p0 >> 16) + (p1 & 0xffff) + (p2 & 0xffff);
+  const lo = (p0 & 0xffff) | ((mid & 0xffff) << 16);
+  const hi = p3 + (p1 >> 16) + (p2 >> 16) + (mid >> 16);
+  return new U64Word(hi & 0xffffffff, lo & 0xffffffff);
+}
+
+function u64wArgonMul(a: U64Word, b: U64Word): U64Word {
+  const p = u64wMulLo(a.lo, b.lo);
+  const twoP = new U64Word(((p.hi << 1) | ((p.lo >> 31) & 1)) & 0xffffffff, (p.lo << 1) & 0xffffffff);
+  return u64wAdd(u64wAdd(a, b), twoP);
+}
+
+function u64wLoadLE(b: uint8[], off: int): U64Word {
+  const lo = u32LoadLE(b, off);
+  const hi = u32LoadLE(b, off + 4);
+  return new U64Word(hi, lo);
+}
+
+function u64wStoreLE(out: uint8[], off: int, v: U64Word): void {
+  u32StoreLE(out, off, v.lo);
+  u32StoreLE(out, off + 4, v.hi);
+}
+
+function b2bIV(): U64Word[] {
+  return [
+    new U64Word(0x6a09e667, 0xf3bcc908),
+    new U64Word(0xbb67ae85, 0x84caa73b),
+    new U64Word(0x3c6ef372, 0xfe94f82b),
+    new U64Word(0xa54ff53a, 0x5f1d36f1),
+    new U64Word(0x510e527f, 0xade682d1),
+    new U64Word(0x9b05688c, 0x2b3e6c1f),
+    new U64Word(0x1f83d9ab, 0xfb41bd6b),
+    new U64Word(0x5be0cd19, 0x137e2179),
+  ];
+}
+
+function b2bSigma(): int[] {
+  const hex =
+    "0123456789abcdef" +
+    "ea489fd61c02b753" +
+    "b8c052fdae367194" +
+    "7931dcbe265a40f8" +
+    "905724afe1bc683d" +
+    "2c6a0b834d75fe19" +
+    "c51fed4a0763928b" +
+    "db7ec13950f4862a" +
+    "6fe9b308c2d714a5" +
+    "a2847615fb9e3cd0";
+  const digits = "0123456789abcdef";
+  const out: int[] = [];
+  for (let i = 0; i < hex.length; i++) {
+    out.push(digits.indexOf(hex.slice(i, i + 1)));
+  }
+  return out;
+}
+
+function b2bG(v: U64Word[], a: int, b: int, c: int, d: int, x: U64Word, y: U64Word): void {
+  v[a] = u64wAdd(u64wAdd(v[a], v[b]), x);
+  v[d] = u64wRotr(u64wXor(v[d], v[a]), 32);
+  v[c] = u64wAdd(v[c], v[d]);
+  v[b] = u64wRotr(u64wXor(v[b], v[c]), 24);
+  v[a] = u64wAdd(u64wAdd(v[a], v[b]), y);
+  v[d] = u64wRotr(u64wXor(v[d], v[a]), 16);
+  v[c] = u64wAdd(v[c], v[d]);
+  v[b] = u64wRotr(u64wXor(v[b], v[c]), 63);
+}
+
+function b2bCompress(h: U64Word[], block: uint8[], tLo: int, tHi: int, isLast: bool, sigma: int[]): void {
+  const iv = b2bIV();
+  const v: U64Word[] = [];
+  for (let i = 0; i < 8; i++) { v.push(h[i]); }
+  for (let i = 0; i < 8; i++) { v.push(iv[i]); }
+  v[12] = u64wXor(v[12], new U64Word(tHi, tLo));
+  if (isLast) { v[14] = u64wXor(v[14], new U64Word(0xffffffff, 0xffffffff)); }
+  const m: U64Word[] = [];
+  for (let i = 0; i < 16; i++) { m.push(u64wLoadLE(block, i * 8)); }
+  for (let r = 0; r < 12; r++) {
+    const sr = (r % 10) * 16;
+    b2bG(v, 0, 4, 8, 12, m[sigma[sr + 0]], m[sigma[sr + 1]]);
+    b2bG(v, 1, 5, 9, 13, m[sigma[sr + 2]], m[sigma[sr + 3]]);
+    b2bG(v, 2, 6, 10, 14, m[sigma[sr + 4]], m[sigma[sr + 5]]);
+    b2bG(v, 3, 7, 11, 15, m[sigma[sr + 6]], m[sigma[sr + 7]]);
+    b2bG(v, 0, 5, 10, 15, m[sigma[sr + 8]], m[sigma[sr + 9]]);
+    b2bG(v, 1, 6, 11, 12, m[sigma[sr + 10]], m[sigma[sr + 11]]);
+    b2bG(v, 2, 7, 8, 13, m[sigma[sr + 12]], m[sigma[sr + 13]]);
+    b2bG(v, 3, 4, 9, 14, m[sigma[sr + 14]], m[sigma[sr + 15]]);
+  }
+  for (let i = 0; i < 8; i++) { h[i] = u64wXor(h[i], u64wXor(v[i], v[i + 8])); }
+}
+
+// Compute unkeyed BLAKE2b digest (1..64 bytes, RFC 7693).
+export function blake2b(data: uint8[], outLen: int): uint8[] {
+  const sigma = b2bSigma();
+  const h = b2bIV();
+  h[0] = u64wXor(h[0], new U64Word(0, 0x01010000 ^ (outLen & 0xff)));
+  let off = 0;
+  let tLo = 0;
+  while (off + 128 < data.length) {
+    const blk: uint8[] = [];
+    for (let i = 0; i < 128; i++) { blk.push(data[off + i]); }
+    tLo = tLo + 128;
+    b2bCompress(h, blk, tLo, 0, false, sigma);
+    off = off + 128;
+  }
+  const last: uint8[] = [];
+  const rem = data.length - off;
+  for (let i = 0; i < 128; i++) { last.push(i < rem ? data[off + i] : toU8(0)); }
+  tLo = tLo + rem;
+  b2bCompress(h, last, tLo, 0, true, sigma);
+  const full: uint8[] = [];
+  for (let i = 0; i < 64; i++) { full.push(0); }
+  for (let i = 0; i < 8; i++) { u64wStoreLE(full, i * 8, h[i]); }
+  const out: uint8[] = [];
+  for (let i = 0; i < outLen; i++) { out.push(full[i]); }
+  return out;
+}
+
+function pushU32LE(out: uint8[], v: int): void {
+  out.push(toU8(v & 0xff));
+  out.push(toU8((v >> 8) & 0xff));
+  out.push(toU8((v >> 16) & 0xff));
+  out.push(toU8((v >> 24) & 0xff));
+}
+
+function argon2Blake2bLong(input: uint8[], outLen: int): uint8[] {
+  const p: uint8[] = [];
+  pushU32LE(p, outLen);
+  for (let i = 0; i < input.length; i++) { p.push(input[i]); }
+  if (outLen <= 64) { return blake2b(p, outLen); }
+  let v = blake2b(p, 64);
+  const out: uint8[] = [];
+  for (let i = 0; i < 32; i++) { out.push(v[i]); }
+  let rem = outLen - 32;
+  while (rem > 64) {
+    v = blake2b(v, 64);
+    for (let i = 0; i < 32; i++) { out.push(v[i]); }
+    rem = rem - 32;
+  }
+  const tail = blake2b(v, rem);
+  for (let i = 0; i < tail.length; i++) { out.push(tail[i]); }
+  return out;
+}
+
+function argon2GB(v: U64Word[], a: int, b: int, c: int, d: int): void {
+  v[a] = u64wArgonMul(v[a], v[b]);
+  v[d] = u64wRotr(u64wXor(v[d], v[a]), 32);
+  v[c] = u64wArgonMul(v[c], v[d]);
+  v[b] = u64wRotr(u64wXor(v[b], v[c]), 24);
+  v[a] = u64wArgonMul(v[a], v[b]);
+  v[d] = u64wRotr(u64wXor(v[d], v[a]), 16);
+  v[c] = u64wArgonMul(v[c], v[d]);
+  v[b] = u64wRotr(u64wXor(v[b], v[c]), 63);
+}
+
+function argon2PermuteRow(s: U64Word[], base: int): void {
+  const v: U64Word[] = [];
+  for (let i = 0; i < 16; i++) { v.push(s[base + i]); }
+  argon2GB(v, 0, 4, 8, 12);
+  argon2GB(v, 1, 5, 9, 13);
+  argon2GB(v, 2, 6, 10, 14);
+  argon2GB(v, 3, 7, 11, 15);
+  argon2GB(v, 0, 5, 10, 15);
+  argon2GB(v, 1, 6, 11, 12);
+  argon2GB(v, 2, 7, 8, 13);
+  argon2GB(v, 3, 4, 9, 14);
+  for (let i = 0; i < 16; i++) { s[base + i] = v[i]; }
+}
+
+function argon2BlockNew(): U64Word[] {
+  const b: U64Word[] = [];
+  for (let i = 0; i < 128; i++) { b.push(new U64Word(0, 0)); }
+  return b;
+}
+
+function argon2BlockFromBytes(bs: uint8[]): U64Word[] {
+  const b: U64Word[] = [];
+  for (let i = 0; i < 128; i++) { b.push(u64wLoadLE(bs, i * 8)); }
+  return b;
+}
+
+function argon2BlockToBytes(b: U64Word[]): uint8[] {
+  const out: uint8[] = [];
+  for (let i = 0; i < 1024; i++) { out.push(0); }
+  for (let i = 0; i < 128; i++) { u64wStoreLE(out, i * 8, b[i]); }
+  return out;
+}
+
+function argon2Compress(x: U64Word[], y: U64Word[], prev: U64Word[]?): U64Word[] {
+  const r: U64Word[] = [];
+  const z: U64Word[] = [];
+  for (let i = 0; i < 128; i++) {
+    const w = u64wXor(x[i], y[i]);
+    r.push(w);
+    z.push(w);
+  }
+  for (let row = 0; row < 8; row++) {
+    argon2PermuteRow(z, row * 16);
+  }
+  for (let col = 0; col < 8; col++) {
+    const idx: int[] = [];
+    const v: U64Word[] = [];
+    for (let row = 0; row < 8; row++) {
+      idx.push(row * 16 + col * 2);
+      idx.push(row * 16 + col * 2 + 1);
+      v.push(z[row * 16 + col * 2]);
+      v.push(z[row * 16 + col * 2 + 1]);
+    }
+    argon2GB(v, 0, 4, 8, 12);
+    argon2GB(v, 1, 5, 9, 13);
+    argon2GB(v, 2, 6, 10, 14);
+    argon2GB(v, 3, 7, 11, 15);
+    argon2GB(v, 0, 5, 10, 15);
+    argon2GB(v, 1, 6, 11, 12);
+    argon2GB(v, 2, 7, 8, 13);
+    argon2GB(v, 3, 4, 9, 14);
+    for (let i = 0; i < 16; i++) { z[idx[i]] = v[i]; }
+  }
+  const out: U64Word[] = [];
+  for (let i = 0; i < 128; i++) {
+    let w = u64wXor(z[i], r[i]);
+    if (prev !== null) { w = u64wXor(w, prev[i]); }
+    out.push(w);
+  }
+  return out;
+}
+
+function argon2GenAddresses(passIdx: int, lane: int, slice: int, memBlocks: int, passes: int, counter: int): U64Word[] {
+  const inp = argon2BlockNew();
+  inp[0] = new U64Word(0, passIdx);
+  inp[1] = new U64Word(0, lane);
+  inp[2] = new U64Word(0, slice);
+  inp[3] = new U64Word(0, memBlocks);
+  inp[4] = new U64Word(0, passes);
+  inp[5] = new U64Word(0, 2);
+  inp[6] = new U64Word(0, counter);
+  const zero = argon2BlockNew();
+  return argon2Compress(zero, argon2Compress(zero, inp, null), null);
+}
+
+function argon2IndexAlpha(j1: int, passIdx: int, slice: int, idx: int, laneLen: int, segLen: int, sameLane: bool): int {
+  let refSize = 0;
+  if (passIdx === 0) {
+    if (slice === 0) { refSize = idx - 1; }
+    else if (sameLane) { refSize = slice * segLen + idx - 1; }
+    else { refSize = slice * segLen - (idx === 0 ? 1 : 0); }
+  } else {
+    if (sameLane) { refSize = laneLen - segLen + idx - 1; }
+    else { refSize = laneLen - segLen - (idx === 0 ? 1 : 0); }
+  }
+  const x = u64wMulLo(j1, j1).hi;
+  const y = u64wMulLo(refSize, x).hi;
+  const rel = refSize - 1 - y;
+  let startPos = 0;
+  if (passIdx !== 0 && slice !== 3) { startPos = (slice + 1) * segLen; }
+  return (startPos + rel) % laneLen;
+}
+
+// Compute Argon2id (v=19, RFC 9106) derived key tag.
+export function argon2id(
+  password: uint8[],
+  salt: uint8[],
+  secret: uint8[],
+  ad: uint8[],
+  timeCost: int,
+  memKiB: int,
+  parallelism: int,
+  tagLen: int,
+): uint8[] {
+  const lanes = parallelism;
+  let q = memKiB / (4 * lanes);
+  if (q < 2) { q = 2; }
+  const laneLen = q * 4;
+  const memBlocks = laneLen * lanes;
+
+  const h0In: uint8[] = [];
+  pushU32LE(h0In, lanes);
+  pushU32LE(h0In, tagLen);
+  pushU32LE(h0In, memKiB);
+  pushU32LE(h0In, timeCost);
+  pushU32LE(h0In, 0x13);
+  pushU32LE(h0In, 2);
+  pushU32LE(h0In, password.length);
+  for (let i = 0; i < password.length; i++) { h0In.push(password[i]); }
+  pushU32LE(h0In, salt.length);
+  for (let i = 0; i < salt.length; i++) { h0In.push(salt[i]); }
+  pushU32LE(h0In, secret.length);
+  for (let i = 0; i < secret.length; i++) { h0In.push(secret[i]); }
+  pushU32LE(h0In, ad.length);
+  for (let i = 0; i < ad.length; i++) { h0In.push(ad[i]); }
+  const h0 = blake2b(h0In, 64);
+
+  const mem: U64Word[][] = [];
+  for (let i = 0; i < memBlocks; i++) { mem.push(argon2BlockNew()); }
+  for (let l = 0; l < lanes; l++) {
+    for (let j = 0; j < 2; j++) {
+      const seed: uint8[] = [];
+      for (let i = 0; i < 64; i++) { seed.push(h0[i]); }
+      pushU32LE(seed, j);
+      pushU32LE(seed, l);
+      mem[l * laneLen + j] = argon2BlockFromBytes(argon2Blake2bLong(seed, 1024));
+    }
+  }
+
+  for (let r = 0; r < timeCost; r++) {
+    for (let s = 0; s < 4; s++) {
+      for (let l = 0; l < lanes; l++) {
+        const dataIndep = r === 0 && s < 2;
+        let addrCounter = 0;
+        let addrBlk = argon2BlockNew();
+        if (dataIndep) {
+          addrCounter = 1;
+          addrBlk = argon2GenAddresses(r, l, s, memBlocks, timeCost, addrCounter);
+        }
+        const startIdx = (r === 0 && s === 0) ? 2 : 0;
+        for (let idx = startIdx; idx < q; idx++) {
+          const curOffset = l * laneLen + s * q + idx;
+          const prevOffset = (s === 0 && idx === 0) ? (l * laneLen + laneLen - 1) : (curOffset - 1);
+          let j1 = 0;
+          let j2 = 0;
+          if (dataIndep) {
+            const slot = idx % 128;
+            if (slot === 0 && idx > 0) {
+              addrCounter = addrCounter + 1;
+              addrBlk = argon2GenAddresses(r, l, s, memBlocks, timeCost, addrCounter);
+            }
+            j1 = addrBlk[slot].lo;
+            j2 = addrBlk[slot].hi;
+          } else {
+            j1 = mem[prevOffset][0].lo;
+            j2 = mem[prevOffset][0].hi;
+          }
+          let refLane = j2 % lanes;
+          if (r === 0 && s === 0) { refLane = l; }
+          const refIdx = argon2IndexAlpha(j1, r, s, idx, laneLen, q, refLane === l);
+          const refOffset = refLane * laneLen + refIdx;
+          const prevArg: U64Word[]? = r === 0 ? null : mem[curOffset];
+          mem[curOffset] = argon2Compress(mem[prevOffset], mem[refOffset], prevArg);
+        }
+      }
+    }
+  }
+
+  const acc = argon2BlockNew();
+  for (let l = 0; l < lanes; l++) {
+    const last = mem[l * laneLen + laneLen - 1];
+    for (let i = 0; i < 128; i++) { acc[i] = u64wXor(acc[i], last[i]); }
+  }
+  return argon2Blake2bLong(argon2BlockToBytes(acc), tagLen);
 }

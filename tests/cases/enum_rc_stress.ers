@@ -1,0 +1,32 @@
+// Roadmap #05 completion condition (b), regression side:
+// payload-carrying variants own heap payloads (strings,
+// arrays, other enum values). Creating, reassigning and
+// dropping them in a long loop must stay correct — a release
+// that misses a payload field corrupts the heap or the
+// totals; one that over-releases crashes. (The zero-leak
+// measurement itself is an RSS probe run alongside this
+// case; see the enum PR's verification notes.)
+enum Payload {
+  Text(body: string),
+  List(items: int64[]),
+  Nested(inner: Payload2),
+  Empty,
+}
+enum Payload2 { V(x: int64) }
+
+let total = 0;
+for (let i = 0; i < 20000; i++) {
+  let m: Payload = Payload.Text(`item ${i}`);
+  if (i % 3 === 0) {
+    m = Payload.List([i, i + 1, i + 2]);
+  } else if (i % 3 === 1) {
+    m = Payload.Nested(Payload2.V(i));
+  }
+  switch (m) {
+    case Payload.Text: total += m.body.length; break;
+    case Payload.List: total += m.items.length; break;
+    case Payload.Nested: total += 1; break;
+    case Payload.Empty: total += 100; break;
+  }
+}
+console.log(total);

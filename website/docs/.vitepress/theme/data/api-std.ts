@@ -557,6 +557,19 @@ export const STD_MODULES: ApiModule[] = [
           { name: 'fnv1a64', sig: 'fnv1a64(data: uint8[]): int', d: l('FNV-1a 64bit ハッシュ', 'FNV-1a 64-bit hash') },
           { name: 'constantTimeEqual', sig: 'constantTimeEqual(a: uint8[], b: uint8[]): bool', d: l('定数時間バイト比較', 'Constant-time byte comparison') },
           { name: 'randomBytes', sig: 'randomBytes(n: int): uint8[]', d: l('OS CSPRNG から n バイト生成（/dev/urandom、BCryptGenRandom）', 'Generate n OS-CSPRNG bytes (/dev/urandom, BCryptGenRandom)') },
+          { name: 'chacha20Poly1305Seal', sig: 'chacha20Poly1305Seal(key: uint8[], nonce: uint8[], aad: uint8[], plaintext: uint8[]): uint8[]', d: l('ChaCha20-Poly1305 AEAD 暗号化（RFC 8439）', 'ChaCha20-Poly1305 AEAD seal (RFC 8439)'), since: '1.5' },
+          { name: 'chacha20Poly1305Open', sig: 'chacha20Poly1305Open(key: uint8[], nonce: uint8[], aad: uint8[], ciphertextAndTag: uint8[]): uint8[]?', d: l('ChaCha20-Poly1305 AEAD 検証・復号（RFC 8439）', 'ChaCha20-Poly1305 AEAD open (RFC 8439)'), since: '1.5' },
+          { name: 'x25519', sig: 'x25519(scalar: uint8[], uCoord: uint8[]): uint8[]', d: l('X25519 スカラー倍（RFC 7748）', 'X25519 scalar multiplication (RFC 7748)'), since: '1.5' },
+          { name: 'x25519PublicKey', sig: 'x25519PublicKey(secretKey: uint8[]): uint8[]', d: l('X25519 公開鍵導出（RFC 7748）', 'X25519 public key derivation (RFC 7748)'), since: '1.5' },
+          { name: 'aes256EncryptBlock', sig: 'aes256EncryptBlock(key: uint8[], block: uint8[]): uint8[]', d: l('AES-256 単一ブロック暗号化（FIPS 197）', 'AES-256 single-block encryption (FIPS 197)'), since: '1.5' },
+          { name: 'aes256GcmSeal', sig: 'aes256GcmSeal(key: uint8[], iv: uint8[], aad: uint8[], plaintext: uint8[]): uint8[]', d: l('AES-256-GCM AEAD 暗号化（NIST SP 800-38D）', 'AES-256-GCM AEAD seal (NIST SP 800-38D)'), since: '1.5' },
+          { name: 'aes256GcmOpen', sig: 'aes256GcmOpen(key: uint8[], iv: uint8[], aad: uint8[], ciphertextAndTag: uint8[]): uint8[]?', d: l('AES-256-GCM AEAD 検証・復号（NIST SP 800-38D）', 'AES-256-GCM AEAD open (NIST SP 800-38D)'), since: '1.5' },
+          { name: 'sha512', sig: 'sha512(data: uint8[]): uint8[]', d: l('SHA-512 ダイジェスト（FIPS 180-4）', 'SHA-512 digest (FIPS 180-4)'), since: '1.5' },
+          { name: 'ed25519PublicKey', sig: 'ed25519PublicKey(seed: uint8[]): uint8[]', d: l('Ed25519 公開鍵導出（RFC 8032）', 'Ed25519 public key derivation (RFC 8032)'), since: '1.5' },
+          { name: 'ed25519Sign', sig: 'ed25519Sign(seed: uint8[], msg: uint8[]): uint8[]', d: l('Ed25519 署名生成（RFC 8032）', 'Ed25519 signature generation (RFC 8032)'), since: '1.5' },
+          { name: 'ed25519Verify', sig: 'ed25519Verify(pubKey: uint8[], msg: uint8[], sig: uint8[]): bool', d: l('Ed25519 署名検証（RFC 8032）', 'Ed25519 signature verification (RFC 8032)'), since: '1.5' },
+          { name: 'blake2b', sig: 'blake2b(data: uint8[], outLen: int): uint8[]', d: l('BLAKE2b ダイジェスト（RFC 7693）', 'BLAKE2b digest (RFC 7693)'), since: '1.5' },
+          { name: 'argon2id', sig: 'argon2id(password: uint8[], salt: uint8[], secret: uint8[], ad: uint8[], timeCost: int, memKiB: int, parallelism: int, tagLen: int): uint8[]', d: l('Argon2id 鍵導出（RFC 9106）', 'Argon2id key derivation (RFC 9106)'), since: '1.5' },
         ],
       },
     ],
@@ -837,6 +850,265 @@ export const STD_MODULES: ApiModule[] = [
           { name: 'Database.lastError', sig: 'lastError(): string', d: l('直近のエラーメッセージ', 'Last error message') },
           { name: 'Database.close', sig: 'close(): void', d: l('データベースを閉じる', 'Close the database') },
           { name: 'SqliteRow', sig: 'class SqliteRow { columns: string[]; values: string[]; get(column: string): string? }', d: l('結果行', 'Result row') },
+        ],
+      },
+    ],
+  },
+  {
+    id: 'compress',
+    title: 'std:compress',
+    since: '1.5',
+    summary: l('Adler-32、DEFLATE、zlib、gzip、POSIX ustar tar（純 ErisScript）', 'Adler-32, DEFLATE, zlib, gzip, and POSIX ustar tar (pure ErisScript)'),
+    groups: [
+      {
+        title: l('関数', 'Functions'),
+        items: [
+          { name: 'adler32', sig: 'adler32(data: uint8[]): int', d: l('Adler-32 チェックサム', 'Adler-32 checksum') },
+          { name: 'inflate', sig: 'inflate(data: uint8[]): uint8[]', d: l('DEFLATE 展開（block type 0/1/2）', 'DEFLATE inflate (block types 0/1/2)') },
+          { name: 'deflateStored', sig: 'deflateStored(data: uint8[]): uint8[]', d: l('DEFLATE stored ブロック圧縮', 'DEFLATE stored-block output') },
+          { name: 'deflate', sig: 'deflate(data: uint8[]): uint8[]', d: l('DEFLATE 圧縮', 'DEFLATE compress') },
+          { name: 'zlibCompress', sig: 'zlibCompress(data: uint8[]): uint8[]', d: l('zlib 圧縮', 'zlib compress') },
+          { name: 'zlibDecompress', sig: 'zlibDecompress(data: uint8[]): uint8[]', d: l('zlib 展開', 'zlib decompress') },
+          { name: 'gzipCompress', sig: 'gzipCompress(data: uint8[]): uint8[]', d: l('gzip 圧縮', 'gzip compress') },
+          { name: 'gzipDecompress', sig: 'gzipDecompress(data: uint8[]): uint8[]', d: l('gzip 展開', 'gzip decompress') },
+          { name: 'tarPack', sig: 'tarPack(entries: TarEntry[]): uint8[]', d: l('POSIX ustar tar パック', 'POSIX ustar tar pack') },
+          { name: 'tarUnpack', sig: 'tarUnpack(archive: uint8[]): TarEntry[]', d: l('POSIX ustar tar アンパック', 'POSIX ustar tar unpack') },
+        ],
+      },
+    ],
+  },
+  {
+    id: 'arena',
+    title: 'std:arena',
+    since: '1.5',
+    summary: l('バンプ割り当てアリーナ・スコープ再利用', 'Bump-allocated Arena, ArenaSlice, ArenaMark, and withArena'),
+    groups: [
+      {
+        title: l('クラス・関数', 'Classes & functions'),
+        items: [
+          { name: 'Arena', sig: 'class Arena', d: l('スラブ再利用型アリーナ', 'Slab-reusing bump arena') },
+          { name: 'withArena', sig: 'withArena<T>(initialCapacity: int, fn: (a: Arena) => T): T', d: l('スコープ付きアリーナ実行', 'Run callback with scoped Arena') },
+        ],
+      },
+    ],
+  },
+  {
+    id: 'concurrency',
+    title: 'std:concurrency',
+    since: '1.5',
+    summary: l('CancelToken、CancelSource、TaskGroup、タイムアウト期限', 'CancelToken, CancelSource, TaskGroup, and timeout deadlines'),
+    groups: [
+      {
+        title: l('クラス', 'Classes'),
+        items: [
+          { name: 'CancelToken', sig: 'class CancelToken', d: l('キャンセル通知トークン', 'Cancellation notification token') },
+          { name: 'CancelSource', sig: 'class CancelSource', d: l('キャンセル発生源', 'Cancellation token source') },
+          { name: 'TaskGroup', sig: 'class TaskGroup', d: l('構造化タスクグループ', 'Structured task group') },
+        ],
+      },
+    ],
+  },
+  {
+    id: 'ffi',
+    title: 'std:ffi',
+    since: '1.5',
+    summary: l('動的ライブラリロード (DynamicLibrary)・ビットフィールド・アライメント', 'Dynamic library loading (DynamicLibrary), bitfields, and alignment'),
+    groups: [
+      {
+        title: l('クラス・関数', 'Classes & functions'),
+        items: [
+          { name: 'DynamicLibrary', sig: 'class DynamicLibrary', d: l('共有ライブラリローダ', 'Shared library loader') },
+          { name: 'bitMask', sig: 'bitMask(width: int): int', d: l('ビットマスク生成', 'Generate bit mask') },
+          { name: 'getBitfield', sig: 'getBitfield(word: int, offset: int, width: int): int', d: l('ビットフィールド抽出', 'Extract bitfield') },
+          { name: 'setBitfield', sig: 'setBitfield(word: int, offset: int, width: int, value: int): int', d: l('ビットフィールド更新', 'Update bitfield') },
+          { name: 'alignOffset', sig: 'alignOffset(offset: int, align: int): int', d: l('アライメント切り上げ', 'Align offset upward') },
+          { name: 'structPad', sig: 'structPad(offset: int, align: int): int', d: l('構造体パディング幅計算', 'Compute struct padding bytes') },
+        ],
+      },
+    ],
+  },
+  {
+    id: 'iter',
+    title: 'std:iter',
+    since: '1.5',
+    summary: l('push 型遅延イテレータパイプライン（早期終了対応）', 'Push-based lazy Iter<T> pipelines with early termination'),
+    groups: [
+      {
+        title: l('クラス・関数', 'Classes & functions'),
+        items: [
+          { name: 'Iter', sig: 'class Iter<T>', d: l('push 型遅延イテレータ', 'Push-based lazy iterator') },
+          { name: 'mapIter', sig: 'mapIter<T, U>(it: Iter<T>, f: (v: T) => U): Iter<U>', d: l('遅延 map 変換', 'Lazy map transform') },
+          { name: 'foldIter', sig: 'foldIter<T, U>(it: Iter<T>, init: U, f: (acc: U, v: T) => U): U', d: l('畳み込み', 'Fold iterator into accumulator') },
+        ],
+      },
+    ],
+  },
+  {
+    id: 'math',
+    title: 'std:math',
+    since: '1.5',
+    summary: l('Vec2/Vec3/Vec4、Mat4、Quat、決定論的 Xoshiro256++ PRNG', 'Vec2/Vec3/Vec4, Mat4, Quat, and deterministic Xoshiro256PlusPlus PRNG'),
+    groups: [
+      {
+        title: l('型・クラス', 'Types & classes'),
+        items: [
+          { name: 'Vec2', sig: 'struct Vec2 { x: number; y: number }', d: l('2次元ベクトル', '2D vector') },
+          { name: 'Vec3', sig: 'struct Vec3 { x: number; y: number; z: number }', d: l('3次元ベクトル', '3D vector') },
+          { name: 'Vec4', sig: 'struct Vec4 { x: number; y: number; z: number; w: number }', d: l('4次元ベクトル', '4D vector') },
+          { name: 'Mat4', sig: 'class Mat4', d: l('4x4 変換行列', '4x4 transformation matrix') },
+          { name: 'Xoshiro256PlusPlus', sig: 'class Xoshiro256PlusPlus', d: l('決定論的 PRNG', 'Deterministic PRNG') },
+        ],
+      },
+    ],
+  },
+  {
+    id: 'simd',
+    title: 'std:simd',
+    since: '1.5',
+    summary: l('128-bit 固定レーン SIMD ベクタ型（F32x4 / F64x2 / I32x4）', 'Explicit 128-bit SIMD vector structs (F32x4 / F64x2 / I32x4)'),
+    groups: [
+      {
+        title: l('型・関数', 'Types & functions'),
+        items: [
+          { name: 'F32x4', sig: 'struct F32x4 { x: float32; y: float32; z: float32; w: float32 }', d: l('4レーン float32 ベクタ', '4-lane float32 vector') },
+          { name: 'F64x2', sig: 'struct F64x2 { x: number; y: number }', d: l('2レーン float64 ベクタ', '2-lane float64 vector') },
+          { name: 'I32x4', sig: 'struct I32x4 { x: int32; y: int32; z: int32; w: int32 }', d: l('4レーン int32 ベクタ', '4-lane int32 vector') },
+        ],
+      },
+    ],
+  },
+  {
+    id: 'unicode',
+    title: 'std:unicode',
+    since: '1.5',
+    summary: l('表示幅計測（CJK/ハングル/絵文字/結合文字）・切詰・パディング・折返し', 'Display width (CJK/Hangul/emoji/combining), truncation, padding, and wrapping'),
+    groups: [
+      {
+        title: l('関数', 'Functions'),
+        items: [
+          { name: 'stringWidth', sig: 'stringWidth(s: string): int', d: l('端末表示幅を計算', 'Compute terminal display width') },
+          { name: 'truncateWidth', sig: 'truncateWidth(s: string, maxCols: int): string', d: l('表示幅で切詰', 'Truncate to display width') },
+          { name: 'wrapWidth', sig: 'wrapWidth(s: string, maxCols: int): string[]', d: l('表示幅で折返し', 'Wrap text to display width') },
+        ],
+      },
+    ],
+  },
+  {
+    id: 'web',
+    title: 'std:web',
+    since: '1.5',
+    summary: l('軽量 HTTP ルータ・ミドルウェア・Req/Res ヘルパー', 'Lightweight HTTP router, middleware, and request/response helpers'),
+    groups: [
+      {
+        title: l('クラス', 'Classes'),
+        items: [
+          { name: 'WebApp', sig: 'class WebApp', d: l('HTTP ルータ / アプリ', 'HTTP router / app') },
+          { name: 'WebRequest', sig: 'class WebRequest', d: l('HTTP リクエストラッパー', 'HTTP request wrapper') },
+          { name: 'parseQueryString', sig: 'parseQueryString(qs: string): Map<string, string>', d: l('クエリ文字列をパース', 'Parse query string') },
+          { name: 'textResponse', sig: 'textResponse(status: int, body: string): HttpResponse', d: l('テキストレスポンス生成', 'Create text response') },
+          { name: 'jsonResponse', sig: 'jsonResponse(status: int, jsonBody: string): HttpResponse', d: l('JSON レスポンス生成', 'Create JSON response') },
+          { name: 'htmlResponse', sig: 'htmlResponse(status: int, htmlBody: string): HttpResponse', d: l('HTML レスポンス生成', 'Create HTML response') },
+        ],
+      },
+    ],
+  },
+  {
+    id: 'redis',
+    title: 'std:redis',
+    since: '1.5',
+    summary: l('RESP2 / RESP3 プロトコルコーデックとコマンドビルダー', 'RESP2 / RESP3 protocol codec and command builders'),
+    groups: [
+      {
+        title: l('関数', 'Functions'),
+        items: [
+          { name: 'encodeCommand', sig: 'encodeCommand(args: string[]): string', d: l('RESP コマンド配列をエンコード', 'Encode RESP command array') },
+        ],
+      },
+    ],
+  },
+  {
+    id: 'mcp',
+    title: 'std:mcp',
+    since: '1.5',
+    summary: l('JSON-RPC 2.0 / Model Context Protocol (MCP) ヘルパー', 'JSON-RPC 2.0 / Model Context Protocol (MCP) helpers'),
+    groups: [
+      {
+        title: l('型・関数', 'Types & functions'),
+        items: [
+          { name: 'McpServer', sig: 'class McpServer', d: l('MCP サーバヘルパー', 'MCP server helper') },
+        ],
+      },
+    ],
+  },
+  {
+    id: 'ws',
+    title: 'std:ws',
+    since: '1.5',
+    summary: l('RFC 6455 WebSocket ハンドシェイク・フレーミング・マスキング', 'RFC 6455 WebSocket handshake, framing, and masking'),
+    groups: [
+      {
+        title: l('関数', 'Functions'),
+        items: [
+          { name: 'wsAcceptKey', sig: 'wsAcceptKey(clientKey: string): string', d: l('Sec-WebSocket-Accept 値を計算', 'Compute Sec-WebSocket-Accept header value') },
+        ],
+      },
+    ],
+  },
+  {
+    id: 'result',
+    title: 'std:result',
+    since: '1.5',
+    summary: l('明示的エラー値ワークフロー向けヘルパー', 'Helpers for explicit error-value workflows'),
+    groups: [
+      {
+        title: l('型', 'Types'),
+        items: [
+          { name: 'Result', sig: 'class Result<T, E>', d: l('成功値またはエラー値', 'Ok value or error value') },
+        ],
+      },
+    ],
+  },
+  {
+    id: 'collections',
+    title: 'std:collections',
+    since: '1.5',
+    summary: l('Comparable<T> インターフェースと汎用順序ヘルパー', 'Comparable<T> interface and generic ordering helpers'),
+    groups: [
+      {
+        title: l('インターフェース・関数', 'Interfaces & functions'),
+        items: [
+          { name: 'Comparable', sig: 'interface Comparable<T>', d: l('比較可能インターフェース', 'Comparable interface') },
+          { name: 'sort', sig: 'sort<T extends Comparable<T>>(arr: T[]): T[]', d: l('in-place ソート', 'In-place sort') },
+          { name: 'max', sig: 'max<T extends Comparable<T>>(a: T, b: T): T', d: l('最大値', 'Maximum value') },
+          { name: 'min', sig: 'min<T extends Comparable<T>>(a: T, b: T): T', d: l('最小値', 'Minimum value') },
+          { name: 'clamp', sig: 'clamp<T extends Comparable<T>>(v: T, lo: T, hi: T): T', d: l('範囲クランプ', 'Clamp value to range') },
+        ],
+      },
+    ],
+  },
+  {
+    id: 'gc',
+    title: 'std:gc',
+    since: '1.5',
+    summary: l('増分サイクル GC のポーズ上限・ルート閾値・FPS 自動連動制御', 'Incremental cycle GC pacing, pause caps, root limits, and FPS-driven collection'),
+    groups: [
+      {
+        title: l('関数', 'Functions'),
+        items: [
+          { name: 'gcConfigure', sig: 'gcConfigure(minRoots: int, maxRoots: int, stepBudget: int, targetFps: int, maxPauseUs: int): void', d: l('増分 GC 制御パラメータ一括設定', 'Configure all incremental GC pacing controls') },
+          { name: 'gcSetThreshold', sig: 'gcSetThreshold(minRoots: int, maxRoots: int): void', d: l('適応ルートバッファ範囲設定', 'Set adaptive root buffer bounds') },
+          { name: 'gcSetStepBudget', sig: 'gcSetStepBudget(budget: int): void', d: l('1 ステップあたりノード予算設定', 'Set per-step node budget') },
+          { name: 'gcSetTargetFps', sig: 'gcSetTargetFps(fps: int): void', d: l('FPS 自動連動ターゲット設定', 'Set target FPS for automatic pacing') },
+          { name: 'gcSetMaxPauseUs', sig: 'gcSetMaxPauseUs(maxPauseUs: int): void', d: l('1 スライスあたり時間上限（マイクロ秒）', 'Set wall-clock pause cap in microseconds') },
+          { name: 'gcStep', sig: 'gcStep(budget: int): int', d: l('指定ノード数だけ増分回収', 'Advance cycle collector by node budget') },
+          { name: 'gcStepPaced', sig: 'gcStepPaced(budget: int, maxPauseUs: int): int', d: l('ノード数と時間上限付き増分回収', 'Advance cycle collector with pause cap') },
+          { name: 'gcTickFrame', sig: 'gcTickFrame(frameTimeUs: int): int', d: l('フレーム経過時間に応じた増分回収', 'Drive incremental collection per frame') },
+          { name: 'gcCollect', sig: 'gcCollect(): int', d: l('同期フル回収を実行', 'Run a full collection cycle') },
+          { name: 'gcRootsLen', sig: 'gcRootsLen(): int', d: l('現在の候補ルート数', 'Current buffered root count') },
+          { name: 'gcThreshold', sig: 'gcThreshold(): int', d: l('現在の回収閾値', 'Current collection threshold') },
+          { name: 'gcMaxPauseUs', sig: 'gcMaxPauseUs(): int', d: l('設定中のポーズ上限（マイクロ秒）', 'Configured pause cap in microseconds') },
+          { name: 'gcLastPauseUs', sig: 'gcLastPauseUs(): int', d: l('直近ステップの実測時間（マイクロ秒）', 'Last step pause duration in microseconds') },
+          { name: 'gcLastReclaimed', sig: 'gcLastReclaimed(): int', d: l('直近ステップの回収オブジェクト数', 'Objects reclaimed in last step') },
         ],
       },
     ],

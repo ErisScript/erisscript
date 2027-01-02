@@ -1,0 +1,140 @@
+// std:result — Result<T, E> value type and composition helpers (roadmap #07).
+//
+// Represents either a successful value (`ok`) or an error value (`err`)
+// without throwing exceptions. Note: generic `enum` declarations are not
+// yet supported in the parser, so Result<T, E> is currently provided as a
+// lightweight generic class with nullable inner slots.
+
+export class Result<T, E> {
+  isOkValue: bool;
+  okVal: T?;
+  errVal: E?;
+
+  constructor(isOkValue: bool, okVal: T?, errVal: E?) {
+    this.isOkValue = isOkValue;
+    this.okVal = okVal;
+    this.errVal = errVal;
+  }
+
+  isOk(): bool {
+    return this.isOkValue;
+  }
+
+  isErr(): bool {
+    return !this.isOkValue;
+  }
+
+  unwrap(): T {
+    if (this.isOkValue) {
+      const v = this.okVal;
+      if (v !== null) {
+        return v;
+      }
+    }
+    throw new Error("called unwrap() on an Err Result");
+  }
+
+  unwrapErr(): E {
+    if (!this.isOkValue) {
+      const e = this.errVal;
+      if (e !== null) {
+        return e;
+      }
+    }
+    throw new Error("called unwrapErr() on an Ok Result");
+  }
+
+  unwrapOr(fallback: T): T {
+    if (this.isOkValue) {
+      const v = this.okVal;
+      if (v !== null) {
+        return v;
+      }
+    }
+    return fallback;
+  }
+
+  expect(msg: string): T {
+    if (this.isOkValue) {
+      const v = this.okVal;
+      if (v !== null) {
+        return v;
+      }
+    }
+    throw new Error(msg);
+  }
+
+  expectErr(msg: string): E {
+    if (!this.isOkValue) {
+      const e = this.errVal;
+      if (e !== null) {
+        return e;
+      }
+    }
+    throw new Error(msg);
+  }
+
+  unwrapOrElse(fn: (err: E) => T): T {
+    if (this.isOkValue) {
+      const v = this.okVal;
+      if (v !== null) {
+        return v;
+      }
+    }
+    const e = this.errVal;
+    if (e !== null) {
+      return fn(e);
+    }
+    throw new Error("invalid Result state");
+  }
+}
+
+export function ok<T, E>(value: T): Result<T, E> {
+  return new Result<T, E>(true, value, null);
+}
+
+export function err<T, E>(error: E): Result<T, E> {
+  return new Result<T, E>(false, null, error);
+}
+
+export function mapResult<T, E, U>(r: Result<T, E>, fn: (val: T) => U): Result<U, E> {
+  if (r.isOkValue) {
+    const v = r.okVal;
+    if (v !== null) {
+      return ok<U, E>(fn(v));
+    }
+  }
+  const e = r.errVal;
+  if (e !== null) {
+    return err<U, E>(e);
+  }
+  throw new Error("invalid Result state");
+}
+
+export function mapErrResult<T, E, F>(r: Result<T, E>, fn: (err: E) => F): Result<T, F> {
+  if (!r.isOkValue) {
+    const e = r.errVal;
+    if (e !== null) {
+      return err<T, F>(fn(e));
+    }
+  }
+  const v = r.okVal;
+  if (v !== null) {
+    return ok<T, F>(v);
+  }
+  throw new Error("invalid Result state");
+}
+
+export function andThenResult<T, E, U>(r: Result<T, E>, fn: (val: T) => Result<U, E>): Result<U, E> {
+  if (r.isOkValue) {
+    const v = r.okVal;
+    if (v !== null) {
+      return fn(v);
+    }
+  }
+  const e = r.errVal;
+  if (e !== null) {
+    return err<U, E>(e);
+  }
+  throw new Error("invalid Result state");
+}

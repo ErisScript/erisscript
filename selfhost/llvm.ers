@@ -122,6 +122,7 @@ import {
   LLVMInternalLinkage,
   LLVMPrivateLinkage,
   LLVMInitialExecTLSModel,
+  LLVMGeneralDynamicTLSModel,
   LLVMIntEQ,
   LLVMIntNE,
   LLVMIntUGT,
@@ -139,7 +140,26 @@ import {
   LLVMRealOLE,
   LLVMRealONE,
   LLVMRealUNE,
+  LLVMAddModuleFlag,
+  LLVMModuleFlagBehaviorWarning,
+  LLVMValueAsMetadata,
+  LLVMSetCurrentDebugLocation2,
 } from "c:llvm-c/Core.h";
+import {
+  LLVMCreateDIBuilder,
+  LLVMDisposeDIBuilder,
+  LLVMDIBuilderFinalize,
+  LLVMDIBuilderCreateFile,
+  LLVMDIBuilderCreateCompileUnit,
+  LLVMDIBuilderCreateSubroutineType,
+  LLVMDIBuilderCreateFunction,
+  LLVMSetSubprogram,
+  LLVMDIBuilderCreateDebugLocation,
+  LLVMDebugMetadataVersion,
+  LLVMDWARFSourceLanguageC99,
+  LLVMDWARFEmissionFull,
+  LLVMDIFlagZero,
+} from "c:llvm-c/DebugInfo.h";
 import {
   LLVMVerifyModule,
   LLVMReturnStatusAction,
@@ -195,6 +215,7 @@ export const LINK_EXTERNAL: int = LLVMExternalLinkage + 0;
 export const LINK_INTERNAL: int = LLVMInternalLinkage + 0;
 export const LINK_PRIVATE: int = LLVMPrivateLinkage + 0;
 export const TLS_INITIAL_EXEC: int = LLVMInitialExecTLSModel + 0;
+export const TLS_GENERAL_DYNAMIC: int = LLVMGeneralDynamicTLSModel + 0;
 
 export const ICMP_EQ: int = LLVMIntEQ + 0;
 export const ICMP_NE: int = LLVMIntNE + 0;
@@ -240,11 +261,15 @@ export class Llvm {
   ctx: ptr<void>;
   mod: ptr<void>;
   builder: ptr<void>;
+  diBuilder: ptr<void> = null;
+  diFile: ptr<void> = null;
+  diCu: ptr<void> = null;
   volatileMem: bool = false;
   tbaaReady: bool = false;
   tbaaKind: uint32 = 0;
   tbaaArrHdr: ptr<void>? = null;
   tbaaArrElem: ptr<void>? = null;
+  tbaaStructField: ptr<void>? = null;
   encoder: TextEncoder = new TextEncoder();
 
   constructor(moduleName: string) {
@@ -257,9 +282,114 @@ export class Llvm {
 
   dispose(): void {
     unsafe {
+      if (this.diBuilder !== null) {
+        LLVMDisposeDIBuilder(this.diBuilder);
+        this.diBuilder = null;
+      }
       LLVMDisposeBuilder(this.builder);
       LLVMDisposeModule(this.mod);
       LLVMContextDispose(this.ctx);
+    }
+  }
+
+  initDebugInfo(filename: string, directory: string, isOptimized: bool, triple: string): void {
+    unsafe {
+      const dib = LLVMCreateDIBuilder(this.mod);
+      const diFile = LLVMDIBuilderCreateFile(dib, filename, filename.length, directory, directory.length);
+      const diCu = LLVMDIBuilderCreateCompileUnit(
+        dib,
+        LLVMDWARFSourceLanguageC99,
+        diFile,
+        "ErisScript",
+        10,
+        isOptimized ? 1 : 0,
+        "",
+        0,
+        0,
+        "",
+        0,
+        LLVMDWARFEmissionFull,
+        0,
+        0,
+        0,
+        "",
+        0,
+        "",
+        0,
+      );
+      this.diBuilder = dib;
+      this.diFile = diFile;
+      this.diCu = diCu;
+      const i32t = LLVMInt32TypeInContext(this.ctx);
+      const verMd = LLVMValueAsMetadata(LLVMConstInt(i32t, LLVMDebugMetadataVersion() + 0, 0));
+      LLVMAddModuleFlag(this.mod, LLVMModuleFlagBehaviorWarning, "Debug Info Version", 18, verMd);
+      if (triple.includes("windows")) {
+        const cvMd = LLVMValueAsMetadata(LLVMConstInt(i32t, 1, 0));
+        LLVMAddModuleFlag(this.mod, LLVMModuleFlagBehaviorWarning, "CodeView", 8, cvMd);
+      } else {
+        const dwMd = LLVMValueAsMetadata(LLVMConstInt(i32t, 4, 0));
+        LLVMAddModuleFlag(this.mod, LLVMModuleFlagBehaviorWarning, "Dwarf Version", 13, dwMd);
+      }
+    }
+  }
+
+  attachDebugSubprogram(fnVal: ptr<void>, name: string, line: int, isOptimized: bool): ptr<void> {
+    if (this.diBuilder === null || this.diFile === null) {
+      return null;
+    }
+    const ln = line > 0 ? line : 1;
+    unsafe {
+      const pTypes = allocPtrArr([]);
+      const fnDiTy = LLVMDIBuilderCreateSubroutineType(this.diBuilder, this.diFile, pTypes, 0, LLVMDIFlagZero);
+      freePtrArr(pTypes);
+      const sp = LLVMDIBuilderCreateFunction(
+        this.diBuilder,
+        this.diFile,
+        name,
+        name.length,
+        name,
+        name.length,
+        this.diFile,
+        ln,
+        fnDiTy,
+        0,
+        1,
+        ln,
+        LLVMDIFlagZero,
+        isOptimized ? 1 : 0,
+      );
+      LLVMSetSubprogram(fnVal, sp);
+      return sp;
+    }
+  }
+
+  setDebugLocation(line: int, col: int, scope: ptr<void>): void {
+    if (this.diBuilder === null || scope === null) {
+      return;
+    }
+    const ln = line > 0 ? line : 1;
+    const cl = col > 0 ? col : 1;
+    unsafe {
+      const loc = LLVMDIBuilderCreateDebugLocation(this.ctx, ln, cl, scope, null);
+      LLVMSetCurrentDebugLocation2(this.builder, loc);
+    }
+  }
+
+  clearDebugLocation(): void {
+    if (this.diBuilder === null) {
+      return;
+    }
+    unsafe {
+      LLVMSetCurrentDebugLocation2(this.builder, null);
+    }
+  }
+
+  finalizeDebugInfo(): void {
+    if (this.diBuilder === null) {
+      return;
+    }
+    unsafe {
+      LLVMDIBuilderFinalize(this.diBuilder);
     }
   }
 
@@ -547,6 +677,15 @@ export class Llvm {
       const elemTagMd = LLVMMDNodeInContext2(this.ctx, elemTagArr, 3);
       freePtrArr(elemTagArr);
       this.tbaaArrElem = LLVMMetadataAsValue(this.ctx, elemTagMd);
+
+      const fldStr = LLVMMDStringInContext2(this.ctx, "eris_struct_field", 17);
+      const fldTypeArr = allocPtrArr([fldStr, rootMd, zeroMd]);
+      const fldTypeMd = LLVMMDNodeInContext2(this.ctx, fldTypeArr, 3);
+      freePtrArr(fldTypeArr);
+      const fldTagArr = allocPtrArr([fldTypeMd, fldTypeMd, zeroMd]);
+      const fldTagMd = LLVMMDNodeInContext2(this.ctx, fldTagArr, 3);
+      freePtrArr(fldTagArr);
+      this.tbaaStructField = LLVMMetadataAsValue(this.ctx, fldTagMd);
     }
   }
   setTbaaArrHdr(inst: ptr<void>): void {
@@ -559,6 +698,13 @@ export class Llvm {
   setTbaaArrElem(inst: ptr<void>): void {
     this.ensureTbaa();
     const md = this.tbaaArrElem;
+    if (md !== null) {
+      unsafe { LLVMSetMetadata(inst, this.tbaaKind, md); }
+    }
+  }
+  setTbaaStructField(inst: ptr<void>): void {
+    this.ensureTbaa();
+    const md = this.tbaaStructField;
     if (md !== null) {
       unsafe { LLVMSetMetadata(inst, this.tbaaKind, md); }
     }
@@ -714,9 +860,20 @@ export class Llvm {
       }
 
       if (optLevel > 0) {
-        const passName = optLevel === 1
+        const ltoEnv = env("ERIS_LTO");
+        const isThinLto = ltoEnv !== null && ltoEnv === "thin" && optLevel >= 2;
+        let passName = optLevel === 1
           ? "default<O1>"
           : (optLevel === 2 ? "default<O2>" : "default<O3>,function(slp-vectorizer,slp-vectorizer,instcombine)");
+        if (isThinLto) {
+          passName = optLevel === 2
+            ? "thinlto-pre-link<O2>"
+            : "thinlto-pre-link<O3>,function(slp-vectorizer,slp-vectorizer,instcombine)";
+        }
+        const pgoEnv = env("ERIS_PGO");
+        if (pgoEnv !== null && pgoEnv === "gen") {
+          passName = `${passName},pgo-instr-gen`;
+        }
         const opts = LLVMCreatePassBuilderOptions();
         const perr = LLVMRunPasses(this.mod, passName, tm, opts);
         LLVMDisposePassBuilderOptions(opts);

@@ -1,0 +1,57 @@
+// Issue #86: runtime throws (eris_throw_error from the C runtime,
+// e.g. the array bounds check) must be catchable inside async
+// functions, exactly like language-level throws.
+async function bounds(): bool {
+  const a: int[] = [1, 2, 3];
+  let threw = false;
+  try {
+    const x = a[10];
+    console.log(x);
+  } catch (e) {
+    threw = true;
+  }
+  return threw;
+}
+
+function syncBoom(): int {
+  const a: int[] = [1];
+  return a[5];
+}
+
+async function viaSync(): bool {
+  try {
+    const v = syncBoom();
+    console.log(v);
+    return false;
+  } catch (e) {
+    return true;
+  }
+}
+
+async function afterAwait(): bool {
+  await Promise.resolve(1);
+  const a: int[] = [1, 2, 3];
+  try {
+    const x = a[99];
+    console.log(x);
+    return false;
+  } catch (e) {
+    return true;
+  }
+}
+
+async function message(): string {
+  const a: int[] = [];
+  try {
+    const x = a[0];
+    console.log(x);
+    return "no throw";
+  } catch (e) {
+    return e.message;
+  }
+}
+
+console.log(await bounds());
+console.log(await viaSync());
+console.log(await afterAwait());
+console.log(await message());

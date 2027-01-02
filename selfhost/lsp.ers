@@ -4,8 +4,9 @@ import { readLineSync, writeStdout } from "std:io";
 import { dirname, join } from "std:path";
 import { pid } from "std:process";
 import { TextEncoder, TextDecoder } from "std:encoding";
-import { rtIoReadExact } from "./runtime/std_glue.ers";
+import { rtIoReadExact, rtIoSetBinaryMode } from "./runtime/std_glue.ers";
 import { Program, SK, parse } from "./parser.ers";
+import { K, Token, tokenize } from "./lexer.ers";
 import { linkModules } from "./module_link.ers";
 import { checkWithOutput } from "./checker.ers";
 import { formatSource } from "./fmt.ers";
@@ -418,7 +419,15 @@ function collectSymbolsFromAst(prog: Program): LspSymbol[] {
         syms.push(new LspSymbol(cd.name.name, cd.isValue ? 22 : 7, `${kindTag} ${cd.name.name}`, clampZero(cd.name.span.line - 1), clampZero(cd.name.span.col - 1)));
         for (let mi = 0; mi < cd.members.length; mi++) {
           const m = cd.members[mi];
-          const mn = m.name;
+          let mn = m.name;
+          if (mn === null) {
+            // Method members carry their name on the Function, not on
+            // the member itself (parser sets member.func only).
+            const mfunc = m.func;
+            if (mfunc !== null) {
+              mn = mfunc.name;
+            }
+          }
           if (mn !== null) {
             if (m.kind === 1) {
               syms.push(new LspSymbol(mn.name, 2, `${cd.name.name}.${mn.name}(...)`, clampZero(mn.span.line - 1), clampZero(mn.span.col - 1)));
@@ -710,6 +719,82 @@ function handleDefinition(uri: string, text: string, lineIdx: int, colIdx: int):
   return "null";
 }
 
+function isValidIdentName(name: string): bool {
+  if (name.length === 0) {
+    return false;
+  }
+  const first = name.codePointAt(0) ?? 0;
+  if (first >= 48 && first <= 57) {
+    return false;
+  }
+  for (let i = 0; i < name.length; i++) {
+    if (!isIdentChar(name.codePointAt(i) ?? 0)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function handleReferences(uri: string, text: string, lineIdx: int, colIdx: int): string {
+  const word = wordAt(text, lineIdx, colIdx);
+  if (word.length === 0) {
+    return "[]";
+  }
+  const lexed = tokenize(text);
+  const tokens: Token[] = lexed[0];
+  const items: string[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    if (tok.kind !== K.Ident) {
+      continue;
+    }
+    const len = tok.span.end - tok.span.start;
+    if (len !== word.length) {
+      continue;
+    }
+    if (text.slice(tok.span.start, tok.span.end) !== word) {
+      continue;
+    }
+    const line0 = tok.span.line - 1;
+    const col0 = tok.span.col - 1;
+    items.push(`{"uri":${jsonStr(uri)},"range":{"start":{"line":${line0},"character":${col0}},"end":{"line":${line0},"character":${col0 + len}}}}`);
+  }
+  return `[${items.join(",")}]`;
+}
+
+function handleRename(uri: string, text: string, lineIdx: int, colIdx: int, newName: string): string {
+  if (!isValidIdentName(newName)) {
+    return "null";
+  }
+  const word = wordAt(text, lineIdx, colIdx);
+  if (word.length === 0) {
+    return "null";
+  }
+  const lexed = tokenize(text);
+  const tokens: Token[] = lexed[0];
+  const edits: string[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    if (tok.kind !== K.Ident) {
+      continue;
+    }
+    const len = tok.span.end - tok.span.start;
+    if (len !== word.length) {
+      continue;
+    }
+    if (text.slice(tok.span.start, tok.span.end) !== word) {
+      continue;
+    }
+    const line0 = tok.span.line - 1;
+    const col0 = tok.span.col - 1;
+    edits.push(`{"range":{"start":{"line":${line0},"character":${col0}},"end":{"line":${line0},"character":${col0 + len}}},"newText":${jsonStr(newName)}}`);
+  }
+  if (edits.length === 0) {
+    return "null";
+  }
+  return `{"changes":{${jsonStr(uri)}:[${edits.join(",")}]}}`;
+}
+
 function completionItem(label: string, kind: int, detail: string): string {
   return `{"label":${jsonStr(label)},"kind":${kind},"detail":${jsonStr(detail)}}`;
 }
@@ -814,9 +899,199 @@ function handleFormatting(text: string): string {
   return `[{"range":{"start":{"line":0,"character":0},"end":{"line":${lastLine},"character":${lastCol}}},"newText":${jsonStr(formatted)}}]`;
 }
 
+// ---- Semantic tokens (textDocument/semanticTokens/full) ----
+// Legend advertised in the initialize capabilities. Token type indices:
+// 0 keyword, 1 string, 2 number, 3 operator, 4 variable, 5 function,
+// 6 method, 7 property, 8 class, 9 struct, 10 interface.
+// Modifier bit 0 (value 1) = declaration site.
+const ST_KEYWORD: int = 0;
+const ST_STRING: int = 1;
+const ST_NUMBER: int = 2;
+const ST_OPERATOR: int = 3;
+const ST_VARIABLE: int = 4;
+const ST_FUNCTION: int = 5;
+const ST_METHOD: int = 6;
+const ST_PROPERTY: int = 7;
+const ST_CLASS: int = 8;
+const ST_STRUCT: int = 9;
+const ST_INTERFACE: int = 10;
+const ST_MOD_DECLARATION: int = 1;
+
+function semTypeForSymbolKind(kind: int): int {
+  if (kind === 3) { return ST_FUNCTION; }
+  if (kind === 2) { return ST_METHOD; }
+  if (kind === 5) { return ST_PROPERTY; }
+  if (kind === 7) { return ST_CLASS; }
+  if (kind === 22) { return ST_STRUCT; }
+  if (kind === 8) { return ST_INTERFACE; }
+  return ST_VARIABLE;
+}
+
+function isSemSkipped(kind: int): bool {
+  return kind === K.LParen || kind === K.RParen || kind === K.LBrace ||
+    kind === K.RBrace || kind === K.LBracket || kind === K.RBracket ||
+    kind === K.Semicolon || kind === K.Comma || kind === K.Dot ||
+    kind === K.Colon || kind === K.TemplateSubStart ||
+    kind === K.TemplateSubEnd || kind === K.Eof;
+}
+
+function inferLiteralTypeHint(text: string, tokens: Token[], eqIdx: int): string {
+  if (eqIdx + 1 >= tokens.length) {
+    return "";
+  }
+  const next = tokens[eqIdx + 1];
+  if (next.kind === K.IntLit) {
+    return ": int";
+  }
+  if (next.kind === K.FloatLit) {
+    return ": float";
+  }
+  if (next.kind === K.StringLit || next.kind === K.TemplateHead) {
+    return ": string";
+  }
+  if (next.kind === K.True || next.kind === K.False) {
+    return ": bool";
+  }
+  if (next.kind === K.New && eqIdx + 2 < tokens.length && tokens[eqIdx + 2].kind === K.Ident) {
+    return ": " + text.slice(tokens[eqIdx + 2].span.start, tokens[eqIdx + 2].span.end);
+  }
+  return "";
+}
+
+function handleInlayHints(text: string): string {
+  const lexed = tokenize(text);
+  const tokens: Token[] = lexed[0];
+  const hints: string[] = [];
+  for (let i = 0; i + 3 < tokens.length; i++) {
+    const kw = tokens[i];
+    if (kw.kind !== K.Let && kw.kind !== K.Const) {
+      continue;
+    }
+    const nameTok = tokens[i + 1];
+    const opTok = tokens[i + 2];
+    if (nameTok.kind !== K.Ident || opTok.kind !== K.Assign) {
+      continue;
+    }
+    const hint = inferLiteralTypeHint(text, tokens, i + 2);
+    if (hint.length === 0) {
+      continue;
+    }
+    const line0 = nameTok.span.line - 1;
+    const endCol = (nameTok.span.col - 1) + (nameTok.span.end - nameTok.span.start);
+    hints.push(`{"position":{"line":${line0},"character":${endCol}},"label":${jsonStr(hint)},"kind":1}`);
+  }
+  return `[${hints.join(",")}]`;
+}
+
+function stdModuleForSymbol(sym: string): string {
+  if (sym === "readFileSync" || sym === "writeFileSync" || sym === "appendFileSync" || sym === "existsSync" || sym === "mkdirSync" || sym === "removeSync" || sym === "removeDirSync" || sym === "copyFileSync" || sym === "renameSync" || sym === "readdirSync" || sym === "readFileBytes" || sym === "writeFileBytes") {
+    return "std:fs";
+  }
+  if (sym === "isAbsolute" || sym === "normalize" || sym === "basename" || sym === "dirname" || sym === "extname" || sym === "canonicalize") {
+    return "std:path";
+  }
+  if (sym === "isValidJson") {
+    return "std:json";
+  }
+  if (sym === "HttpServer" || sym === "HttpRequest" || sym === "HttpResponse" || sym === "httpGet" || sym === "httpPost" || sym === "httpRequest" || sym === "parseHttpRequest" || sym === "formatHttpResponse") {
+    return "std:http";
+  }
+  if (sym === "toIsoString" || sym === "partsNow") {
+    return "std:time";
+  }
+  if (sym === "sha256" || sym === "sha256Hex" || sym === "hmacSha256" || sym === "hmacSha256Hex" || sym === "crc32" || sym === "fnv1a64" || sym === "constantTimeEqual" || sym === "uuidv4" || sym === "uuidv7" || sym === "randomBytes") {
+    return "std:crypto";
+  }
+  if (sym === "assertEqual" || sym === "assertNotEqual" || sym === "assertTrue" || sym === "assertThrows" || sym === "assertApprox" || sym === "assertContains" || sym === "assertSnapshot") {
+    return "std:test";
+  }
+  if (sym === "toHtml" || sym === "fragment") {
+    return "std:dom";
+  }
+  if (sym === "Result" || sym === "mapResult" || sym === "mapErrResult" || sym === "andThenResult") {
+    return "std:result";
+  }
+  return "";
+}
+
+function handleCodeAction(uri: string, text: string, lineIdx: int, colIdx: int): string {
+  const sym = wordAt(text, lineIdx, colIdx);
+  const modName = stdModuleForSymbol(sym);
+  if (modName.length === 0) {
+    return "[]";
+  }
+  if (text.includes(`"${modName}"`)) {
+    return "[]";
+  }
+  const title = `Import ${sym} from "${modName}"`;
+  const importLine = `import { ${sym} } from "${modName}";\n`;
+  const edit = `{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}},"newText":${jsonStr(importLine)}}`;
+  return `[{"title":${jsonStr(title)},"kind":"quickfix","edit":{"changes":{${jsonStr(uri)}:[${edit}]}}}]`;
+}
+
+function handleSemanticTokens(text: string): string {
+  const lexed = tokenize(text);
+  const tokens: Token[] = lexed[0];
+  const syms = collectSymbols(text);
+  const declType = new Map<string, int>();
+  for (let i = 0; i < syms.length; i++) {
+    const s = syms[i];
+    declType.set(`${s.line}:${s.col}`, semTypeForSymbolKind(s.kind));
+  }
+  const data: int[] = [];
+  let prevLine = 0;
+  let prevCol = 0;
+  for (let ti = 0; ti < tokens.length; ti++) {
+    const tok = tokens[ti];
+    if (isSemSkipped(tok.kind)) {
+      continue;
+    }
+    let semType = ST_OPERATOR;
+    let mods = 0;
+    if (tok.kind === K.Ident) {
+      const key = `${tok.span.line - 1}:${tok.span.col - 1}`;
+      const dt = declType.get(key);
+      if (dt !== null) {
+        semType = dt;
+        mods = ST_MOD_DECLARATION;
+      } else {
+        semType = ST_VARIABLE;
+      }
+    } else if (tok.kind >= K.Let && tok.kind <= K.Null) {
+      semType = ST_KEYWORD;
+    } else if (tok.kind === K.IntLit || tok.kind === K.FloatLit) {
+      semType = ST_NUMBER;
+    } else if (tok.kind === K.StringLit || tok.kind === K.TemplateHead ||
+      tok.kind === K.TemplateMiddle || tok.kind === K.TemplateTail) {
+      semType = ST_STRING;
+    }
+    const line0 = tok.span.line - 1;
+    const col0 = tok.span.col - 1;
+    const len = tok.span.end - tok.span.start;
+    if (len <= 0) {
+      continue;
+    }
+    const dLine = line0 - prevLine;
+    const dCol = dLine === 0 ? col0 - prevCol : col0;
+    data.push(dLine);
+    data.push(dCol);
+    data.push(len);
+    data.push(semType);
+    data.push(mods);
+    prevLine = line0;
+    prevCol = col0;
+  }
+  const parts: string[] = [];
+  for (let i = 0; i < data.length; i++) {
+    parts.push(`${data[i]}`);
+  }
+  return `{"data":[${parts.join(",")}]}`;
+}
+
 // ---- Main LSP loop ----
 
 export function cmdLsp(): int {
+  rtIoSetBinaryMode();
   const docs = new Map<string, string>();
   let shutdownRequested = false;
 
@@ -840,7 +1115,7 @@ export function cmdLsp(): int {
 
     if (method === "initialize") {
       if (idRawOpt !== null) {
-        const caps = `{"capabilities":{"textDocumentSync":1,"hoverProvider":true,"definitionProvider":true,"documentFormattingProvider":true,"completionProvider":{"triggerCharacters":[".","<","\\\"",":"," "]}},"serverInfo":{"name":"eris-lsp","version":"0.1.0"}}`;
+        const caps = `{"capabilities":{"textDocumentSync":1,"hoverProvider":true,"definitionProvider":true,"referencesProvider":true,"renameProvider":true,"inlayHintProvider":true,"codeActionProvider":true,"documentFormattingProvider":true,"semanticTokensProvider":{"legend":{"tokenTypes":["keyword","string","number","operator","variable","function","method","property","class","struct","interface"],"tokenModifiers":["declaration"]},"full":true},"completionProvider":{"triggerCharacters":[".","<","\\\"",":"," "]}},"serverInfo":{"name":"eris-lsp","version":"0.1.0"}}`;
         sendResponse(idRawOpt, caps);
       }
       continue;
@@ -958,6 +1233,47 @@ export function cmdLsp(): int {
       }
       continue;
     }
+    if (method === "textDocument/references") {
+      if (idRawOpt !== null) {
+        const td = jsonGetObj(params, "textDocument");
+        const pos = jsonGetObj(params, "position");
+        let res = "[]";
+        if (td !== null && pos !== null) {
+          const uri = jsonGetString(td, "uri");
+          const ln = jsonGetInt(pos, "line");
+          const ch = jsonGetInt(pos, "character");
+          if (uri !== null && ln !== null && ch !== null) {
+            const txt = docs.get(uri);
+            if (txt !== null) {
+              res = handleReferences(uri, txt, ln, ch);
+            }
+          }
+        }
+        sendResponse(idRawOpt, res);
+      }
+      continue;
+    }
+    if (method === "textDocument/rename") {
+      if (idRawOpt !== null) {
+        const td = jsonGetObj(params, "textDocument");
+        const pos = jsonGetObj(params, "position");
+        const newName = jsonGetString(params, "newName");
+        let res = "null";
+        if (td !== null && pos !== null && newName !== null) {
+          const uri = jsonGetString(td, "uri");
+          const ln = jsonGetInt(pos, "line");
+          const ch = jsonGetInt(pos, "character");
+          if (uri !== null && ln !== null && ch !== null) {
+            const txt = docs.get(uri);
+            if (txt !== null) {
+              res = handleRename(uri, txt, ln, ch, newName);
+            }
+          }
+        }
+        sendResponse(idRawOpt, res);
+      }
+      continue;
+    }
     if (method === "textDocument/completion") {
       if (idRawOpt !== null) {
         const td = jsonGetObj(params, "textDocument");
@@ -988,6 +1304,63 @@ export function cmdLsp(): int {
             const txt = docs.get(uri);
             if (txt !== null) {
               res = handleFormatting(txt);
+            }
+          }
+        }
+        sendResponse(idRawOpt, res);
+      }
+      continue;
+    }
+
+    if (method === "textDocument/semanticTokens/full") {
+      if (idRawOpt !== null) {
+        const td = jsonGetObj(params, "textDocument");
+        let res = `{"data":[]}`;
+        if (td !== null) {
+          const uri = jsonGetString(td, "uri");
+          if (uri !== null) {
+            const txt = docs.get(uri);
+            if (txt !== null) {
+              res = handleSemanticTokens(txt);
+            }
+          }
+        }
+        sendResponse(idRawOpt, res);
+      }
+      continue;
+    }
+
+    if (method === "textDocument/inlayHint") {
+      if (idRawOpt !== null) {
+        const td = jsonGetObj(params, "textDocument");
+        let res = "[]";
+        if (td !== null) {
+          const uri = jsonGetString(td, "uri");
+          if (uri !== null) {
+            const txt = docs.get(uri);
+            if (txt !== null) {
+              res = handleInlayHints(txt);
+            }
+          }
+        }
+        sendResponse(idRawOpt, res);
+      }
+      continue;
+    }
+    if (method === "textDocument/codeAction") {
+      if (idRawOpt !== null) {
+        const td = jsonGetObj(params, "textDocument");
+        const rng = jsonGetObj(params, "range");
+        let res = "[]";
+        if (td !== null && rng !== null) {
+          const uri = jsonGetString(td, "uri");
+          const start = jsonGetObj(rng, "start");
+          if (uri !== null && start !== null) {
+            const lineIdx = jsonGetInt(start, "line") ?? 0;
+            const colIdx = jsonGetInt(start, "character") ?? 0;
+            const txt = docs.get(uri);
+            if (txt !== null) {
+              res = handleCodeAction(uri, txt, lineIdx, colIdx);
             }
           }
         }

@@ -1,0 +1,15 @@
+enum Shape {
+  Point,
+  Circle(radius: int),
+  Rect(w: int, h: int),
+}
+enum Fruit {
+  Apple(seeds: int),
+  Banana,
+}
+function f(s: Fruit): int {
+  return match (s) {
+    when Shape.Circle: 1;
+    default: 0
+  };
+}

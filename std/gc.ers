@@ -1,0 +1,89 @@
+// std:gc — Incremental cycle GC pacing, root limits, and frame-rate-driven collection (#123).
+
+import {
+  eris_gc_set_threshold,
+  eris_gc_set_step_budget,
+  eris_gc_set_target_fps,
+  eris_gc_set_max_pause_us,
+  eris_gc_configure,
+  eris_gc_step,
+  eris_gc_step_paced,
+  eris_gc_tick_frame,
+  eris_gc_collect,
+  eris_gc_get_roots_len,
+  eris_gc_get_threshold,
+  eris_gc_get_max_pause_us,
+  eris_gc_get_last_pause_us,
+  eris_gc_get_last_reclaimed,
+} from "c:runtime/rt_gc.h";
+
+// Set adaptive root buffer bounds [minRoots, maxRoots].
+export function gcSetThreshold(minRoots: int, maxRoots: int): void {
+  unsafe { eris_gc_set_threshold(minRoots, maxRoots); }
+}
+
+// Set per-step node budget (>0 incremental, 0 auto/FPS-driven, <0 legacy full collect).
+export function gcSetStepBudget(budget: int): void {
+  unsafe { eris_gc_set_step_budget(budget); }
+}
+
+// Set target frame rate (1..1000, or 0 to disable) for automatic FPS-paced collection.
+export function gcSetTargetFps(fps: int): void {
+  unsafe { eris_gc_set_target_fps(fps); }
+}
+
+// Set wall-clock microsecond cap per incremental GC slice (0 = unlimited).
+export function gcSetMaxPauseUs(maxPauseUs: int): void {
+  unsafe { eris_gc_set_max_pause_us(maxPauseUs); }
+}
+
+// Configure all incremental GC pacing controls in a single call.
+export function gcConfigure(
+  minRoots: int,
+  maxRoots: int,
+  stepBudget: int,
+  targetFps: int,
+  maxPauseUs: int,
+): void {
+  unsafe { eris_gc_configure(minRoots, maxRoots, stepBudget, targetFps, maxPauseUs); }
+}
+
+// Advance the Bacon-Rajan cycle collector by at most `budget` nodes.
+export function gcStep(budget: int): int {
+  unsafe { return eris_gc_step(budget); }
+}
+
+// Advance the cycle collector in bounded chunks capped by both `budget` nodes and `maxPauseUs`.
+export function gcStepPaced(budget: int, maxPauseUs: int): int {
+  unsafe { return eris_gc_step_paced(budget, maxPauseUs); }
+}
+
+// Drive incremental collection according to the elapsed frame time in microseconds.
+export function gcTickFrame(frameTimeUs: int): int {
+  unsafe { return eris_gc_tick_frame(frameTimeUs); }
+}
+
+// Run a full collection cycle synchronously.
+export function gcCollect(): int {
+  unsafe { return eris_gc_collect(); }
+}
+
+export function gcRootsLen(): int {
+  unsafe { return eris_gc_get_roots_len(); }
+}
+
+export function gcThreshold(): int {
+  unsafe { return eris_gc_get_threshold(); }
+}
+
+export function gcMaxPauseUs(): int {
+  unsafe { return eris_gc_get_max_pause_us(); }
+}
+
+export function gcLastPauseUs(): int {
+  unsafe { return eris_gc_get_last_pause_us(); }
+}
+
+export function gcLastReclaimed(): int {
+  unsafe { return eris_gc_get_last_reclaimed(); }
+}

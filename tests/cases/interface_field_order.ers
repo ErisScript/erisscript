@@ -1,0 +1,18 @@
+// Regression (issue #88): field access through an
+// interface-typed value must use the concrete class's field
+// offsets, not the interface's own layout.
+interface Shape {
+  name: string;
+  area(): int;
+}
+class Circle implements Shape {
+  r: int;
+  name: string;
+  constructor(r: int, name: string) { this.r = r; this.name = name; }
+  area(): int { return this.r * this.r; }
+}
+const s: Shape = new Circle(3, "coin");
+console.log(s.name);
+console.log(s.area());
+s.name = "disc";
+console.log(s.name);

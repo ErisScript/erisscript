@@ -73,6 +73,7 @@ static char *obj_to_cstr(void *str_obj) {
 #include <direct.h>
 #include <io.h>
 #include <process.h>
+#include <fcntl.h>
 
 static wchar_t *utf8_to_wide(const char *s, int slen) {
     if (!s) return NULL;
@@ -300,6 +301,14 @@ int32_t eris_os_fs_mkdir(void *path_obj) {
     return rc;
 }
 
+int32_t eris_os_fs_mkdir_private(void *path_obj) {
+    wchar_t *p = obj_to_wide(path_obj);
+    if (!p) return -1;
+    int32_t rc = _wmkdir(p) == 0 ? 0 : -1;
+    free(p);
+    return rc;
+}
+
 int32_t eris_os_fs_remove(void *path_obj) {
     wchar_t *p = obj_to_wide(path_obj);
     if (!p) return -1;
@@ -395,6 +404,13 @@ int64_t eris_os_time_now_ms(void) {
 
 void eris_os_time_sleep(int64_t ms) {
     if (ms > 0) Sleep((DWORD)ms);
+}
+
+/* Byte-exact stdio (the LSP transport): leave the CRT text mode that
+ * would translate LF <-> CRLF on stdin/stdout. */
+void eris_os_io_binary_mode_c(void) {
+    _setmode(_fileno(stdin), _O_BINARY);
+    _setmode(_fileno(stdout), _O_BINARY);
 }
 
 int64_t eris_os_io_write(int32_t fd, void *str_obj) {
@@ -671,6 +687,13 @@ int32_t eris_os_fs_mkdir(void *path_obj) {
     return rc;
 }
 
+int32_t eris_os_fs_mkdir_private(void *path_obj) {
+    char *p = obj_to_cstr(path_obj);
+    int32_t rc = mkdir(p, 0700) == 0 ? 0 : -1;
+    eris_free_cstr(p);
+    return rc;
+}
+
 int32_t eris_os_fs_remove(void *path_obj) {
     char *p = obj_to_cstr(path_obj);
     int32_t rc = unlink(p) == 0 ? 0 : -1;
@@ -780,6 +803,9 @@ void *eris_os_io_read_line(void) {
     free(buf);
     return s;
 }
+
+/* POSIX stdio has no text/binary distinction. */
+void eris_os_io_binary_mode_c(void) {}
 
 int64_t eris_os_io_read_exact_c(uint8_t *buf, int64_t len) {
     if (!buf || len <= 0) return 0;
@@ -958,6 +984,20 @@ void *eris_os_process_spawn_sync(void *prog_obj, void *argv_arr, void *cwd_obj,
 }
 #endif
 
+int32_t eris_crypto_constant_time_equal_c(const uint8_t *a, int64_t alen,
+                                          const uint8_t *b, int64_t blen) {
+    if (alen < 0 || blen < 0) return 0;
+    if ((!a && alen > 0) || (!b && blen > 0)) return 0;
+    int64_t n = alen > blen ? alen : blen;
+    volatile uint8_t diff = alen == blen ? 0 : 1;
+    for (int64_t i = 0; i < n; i++) {
+        uint8_t av = i < alen ? a[i] : 0;
+        uint8_t bv = i < blen ? b[i] : 0;
+        diff = (uint8_t)(diff | (uint8_t)(av ^ bv));
+    }
+    return diff == 0 ? 1 : 0;
+}
+
 int64_t eris_os_fs_write_bytes(void *path_obj, void *data_arr) {
     char *p = obj_to_cstr(path_obj);
     FILE *f = rt_fopen_utf8(p, "wb");
@@ -1053,6 +1093,13 @@ int32_t eris_os_fs_mkdir_c(const char *path) {
     if (!path) return -1;
     void *p = eris_str_new((const uint8_t *)path, (int64_t)strlen(path));
     int32_t rc = eris_os_fs_mkdir(p);
+    eris_release(p);
+    return rc;
+}
+int32_t eris_os_fs_mkdir_private_c(const char *path) {
+    if (!path) return -1;
+    void *p = eris_str_new((const uint8_t *)path, (int64_t)strlen(path));
+    int32_t rc = eris_os_fs_mkdir_private(p);
     eris_release(p);
     return rc;
 }
@@ -1616,5 +1663,86 @@ char *eris_os_parallel_preprocess_c(const uint8_t *headers_packed, int64_t heade
     free(tmp_dir);
     return packed;
 }
+
+/* ---- Dynamic library loading (std:ffi, Issue #31) ---- */
+#ifdef _WIN32
+static DWORD g_last_dl_err = 0;
+
+void *eris_os_dl_open_c(const char *path) {
+    if (!path || !path[0]) {
+        g_last_dl_err = 0;
+        return (void *)GetModuleHandleW(NULL);
+    }
+    int wn = MultiByteToWideChar(CP_UTF8, 0, path, -1, NULL, 0);
+    if (wn <= 0) {
+        g_last_dl_err = GetLastError();
+        return NULL;
+    }
+    wchar_t *wp = (wchar_t *)malloc((size_t)wn * sizeof(wchar_t));
+    if (!wp) {
+        g_last_dl_err = ERROR_OUTOFMEMORY;
+        return NULL;
+    }
+    MultiByteToWideChar(CP_UTF8, 0, path, -1, wp, wn);
+    HMODULE h = LoadLibraryW(wp);
+    g_last_dl_err = h ? 0 : GetLastError();
+    free(wp);
+    return (void *)h;
+}
+
+void *eris_os_dl_sym_c(void *handle, const char *symbol) {
+    if (!handle || !symbol) {
+        g_last_dl_err = ERROR_INVALID_PARAMETER;
+        return NULL;
+    }
+    FARPROC fn = GetProcAddress((HMODULE)handle, symbol);
+    g_last_dl_err = fn ? 0 : GetLastError();
+    return (void *)(uintptr_t)fn;
+}
+
+int32_t eris_os_dl_close_c(void *handle) {
+    if (!handle) return -1;
+    BOOL ok = FreeLibrary((HMODULE)handle);
+    g_last_dl_err = ok ? 0 : GetLastError();
+    return ok ? 0 : -1;
+}
+
+char *eris_os_dl_error_c(void) {
+    if (g_last_dl_err == 0) return NULL;
+    char buf[64];
+    snprintf(buf, sizeof(buf), "LoadLibrary/GetProcAddress error %lu", (unsigned long)g_last_dl_err);
+    size_t len = strlen(buf);
+    char *out = (char *)malloc(len + 1);
+    if (!out) return NULL;
+    memcpy(out, buf, len + 1);
+    return out;
+}
+#else
+#include <dlfcn.h>
+
+void *eris_os_dl_open_c(const char *path) {
+    return dlopen((!path || !path[0]) ? NULL : path, RTLD_LAZY);
+}
+
+void *eris_os_dl_sym_c(void *handle, const char *symbol) {
+    if (!handle || !symbol) return NULL;
+    return dlsym(handle, symbol);
+}
+
+int32_t eris_os_dl_close_c(void *handle) {
+    if (!handle) return -1;
+    return dlclose(handle) == 0 ? 0 : -1;
+}
+
+char *eris_os_dl_error_c(void) {
+    const char *e = dlerror();
+    if (!e) return NULL;
+    size_t len = strlen(e);
+    char *out = (char *)malloc(len + 1);
+    if (!out) return NULL;
+    memcpy(out, e, len + 1);
+    return out;
+}
+#endif
 
 void eris_os_free_c(void *p) { free(p); }

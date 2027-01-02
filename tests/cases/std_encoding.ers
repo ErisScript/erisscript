@@ -1,0 +1,55 @@
+// std:encoding regression suite: TextEncoder byte output for
+// ASCII / 2-byte / 4-byte UTF-8, TextDecoder roundtrips, and
+// strict rejection of invalid UTF-8.
+import { test, assertEqual, assertTrue, assertThrows, finish } from "std:test";
+import { TextEncoder, TextDecoder } from "std:encoding";
+import { fromHex } from "std:bytes";
+
+test("ascii encodes one byte per char", () => {
+  const enc = new TextEncoder();
+  const b = enc.encode("abc");
+  assertEqual(b.length, 3);
+  assertEqual(b[0] + 0, 97);
+  assertEqual(b[1] + 0, 98);
+  assertEqual(b[2] + 0, 99);
+  assertEqual(enc.encode("").length, 0);
+});
+
+test("multibyte characters encode as UTF-8", () => {
+  const enc = new TextEncoder();
+  const b = enc.encode("aé😀");
+  assertEqual(b.length, 7);
+  assertEqual(b[0] + 0, 97);
+  assertEqual(b[1] + 0, 0xc3);
+  assertEqual(b[2] + 0, 0xa9);
+  assertEqual(b[3] + 0, 0xf0);
+  assertEqual(b[4] + 0, 0x9f);
+  assertEqual(b[5] + 0, 0x98);
+  assertEqual(b[6] + 0, 0x80);
+});
+
+test("decode roundtrips encode", () => {
+  const enc = new TextEncoder();
+  const dec = new TextDecoder();
+  assertEqual(dec.decode(enc.encode("hello")), "hello");
+  assertEqual(dec.decode(enc.encode("aé😀")), "aé😀");
+  assertEqual(dec.decode(enc.encode("")), "");
+  assertEqual(dec.decode(fromHex("e38386e382b9e38388")), "テスト");
+});
+
+test("decode rejects invalid UTF-8", () => {
+  const dec = new TextDecoder();
+  assertThrows(() => { dec.decode(fromHex("ff")); });
+  assertThrows(() => { dec.decode(fromHex("c3")); });
+  assertThrows(() => { dec.decode(fromHex("c328")); });
+  assertThrows(() => { dec.decode(fromHex("61ff62")); });
+});
+
+test("encoder output decodes byte-exactly for mixed text", () => {
+  const enc = new TextEncoder();
+  const dec = new TextDecoder();
+  const text = "ErisScript 1.4 — café ☕";
+  assertTrue(dec.decode(enc.encode(text)) === text);
+});
+
+console.log("failures:", finish());

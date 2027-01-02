@@ -577,6 +577,21 @@ void *eris_cstr_to_string(const char *p) {
     return eris_str_new((const uint8_t *)p, (int64_t)strlen(p));
 }
 
+void *eris_str_case(const uint8_t *s, int64_t len, uint8_t upper) {
+    if (!s || len <= 0) return eris_str_new(NULL, 0);
+    void *obj = rt_alloc_str(len);
+    wr_i64(obj, STR_LEN, len);
+    uint8_t *dst = (uint8_t *)obj + STR_BYTES;
+    for (int64_t i = 0; i < len; i++) {
+        uint8_t c = s[i];
+        if (upper) { if (c >= 'a' && c <= 'z') c = (uint8_t)(c - 'a' + 'A'); }
+        else { if (c >= 'A' && c <= 'Z') c = (uint8_t)(c - 'A' + 'a'); }
+        dst[i] = c;
+    }
+    dst[len] = 0;
+    return obj;
+}
+
 void *eris_str_concat(const uint8_t *a, int64_t alen, const uint8_t *b, int64_t blen) {
     if (alen < 0) alen = 0;
     if (blen < 0) blen = 0;
@@ -1299,6 +1314,46 @@ void *eris_error_new_at(const uint8_t *msg, int64_t len, const uint8_t *stk, int
     return obj;
 }
 
+/* Frame chain: the wasm runtime keeps no call-frame chain (see the
+ * eris_error_new_stack fallback below), so the frame instrumentation
+ * codegen emits for every function is accepted and discarded here,
+ * matching the eris_exc_push/pop stubs. */
+void eris_frame_push(const char *name, int64_t nlen, const char *file, int64_t flen) {
+    (void)name; (void)nlen; (void)file; (void)flen;
+}
+void eris_frame_pop(void) {}
+void eris_frame_set_line(int32_t line) { (void)line; }
+
+/* Wasm fallback: no frame chain yet, keep the single construction frame. */
+void *eris_error_new_stack(const uint8_t *msg, int64_t len,
+                           const char *tname, int64_t tnlen,
+                           const char *tfile, int64_t tflen, int32_t tline) {
+    char buf[1024];
+    size_t n = 0;
+    char num[16];
+    int nn = 0;
+    int64_t v = tline;
+    if (v == 0) { num[nn++] = '0'; }
+    else {
+        char rev[16]; int rn = 0;
+        while (v > 0) { rev[rn++] = (char)('0' + (v % 10)); v /= 10; }
+        while (rn > 0) { num[nn++] = rev[--rn]; }
+    }
+    num[nn] = '\0';
+    {
+        size_t need = 3 + (size_t)tnlen + 2 + (size_t)tflen + 1 + (size_t)nn + 1;
+        if (need > sizeof(buf)) { tnlen = 0; tflen = 0; }
+    }
+    memcpy(buf + n, "at ", 3); n += 3;
+    if (tnlen > 0) { memcpy(buf + n, tname, (size_t)tnlen); n += (size_t)tnlen; }
+    memcpy(buf + n, " (", 2); n += 2;
+    if (tflen > 0) { memcpy(buf + n, tfile, (size_t)tflen); n += (size_t)tflen; }
+    buf[n++] = ':';
+    memcpy(buf + n, num, (size_t)nn); n += (size_t)nn;
+    buf[n++] = ')';
+    return eris_error_new_at(msg, len, (const uint8_t *)buf, (int64_t)n);
+}
+
 void eris_throw(void *err) {
     if (err) {
         void *m = rd_ptr(err, ERR_MSG);
@@ -1307,7 +1362,7 @@ void eris_throw(void *err) {
             __builtin_trap();
         }
     }
-    static const uint8_t msg[] = "uncaught error";
+    static const uint8_t msg[] = "uncaught exception";
     host_panic(msg, (int32_t)(sizeof(msg) - 1));
     __builtin_trap();
 }
@@ -1881,6 +1936,11 @@ int32_t eris_os_fs_mkdir_c(const char *path) {
     return 0;
 }
 
+int32_t eris_os_fs_mkdir_private_c(const char *path) {
+    (void)path;
+    return 0;
+}
+
 int32_t eris_os_fs_remove_c(const char *path) {
     int idx = wasm_vfs_find_cstr(path);
     if (idx < 0) return -1;
@@ -1933,5 +1993,7 @@ int64_t eris_os_io_write_c(int32_t fd, const uint8_t *buf, int64_t len) {
     else host_log(buf, (int32_t)len);
     return len;
 }
+
+void eris_os_io_binary_mode_c(void) {}
 
 

@@ -5,11 +5,11 @@ import { readFileSync, readFileBytes, writeFileSync, existsSync, mkdirSync, read
 import { writeStdout, writeStderr } from "std:io";
 import { homeDir, tmpDir, platform } from "std:os";
 import { join, dirname, canonicalize, basename } from "std:path";
-import { args, env, pid, spawnSync } from "std:process";
+import { args, cwd, env, pid, spawnSync } from "std:process";
 import { sha256 } from "std:crypto";
 import { rtProcessArgv0, rtProcessSelfExe } from "./runtime/std_glue.ers";
 
-export const ERIS_VERSION: string = "1.4.3";
+export const ERIS_VERSION: string = "1.5.0";
 export const DEFAULT_REGISTRY_REPO: string = "ErisScript/eris-registry";
 export const DEFAULT_UPDATE_REPO: string = "ErisScript/erisscript";
 
@@ -159,9 +159,15 @@ function pushUniqueStr(arr: string[], val: string): void {
 export class Manifest {
   name: string = "";
   version: string = "0.0.0";
+  edition: string = "";
   entry: string = "";
   deps: Dep[] = [];
+  workspaceMembers: string[] = [];
   build: BuildConfig = new BuildConfig();
+}
+
+export function isSupportedEdition(edition: string): bool {
+  return edition === "" || edition === "2027";
 }
 
 export class ResolvedDep {
@@ -476,6 +482,8 @@ export function parseManifest(text: string): Manifest {
       if (line.includes("]")) {
         if (section === "build") {
           applyBuildKV(m.build, pendingKey, pendingVal);
+        } else if (section === "workspace" && pendingKey === "members") {
+          m.workspaceMembers = parseTomlStringArray(pendingVal);
         }
         pendingKey = "";
         pendingVal = "";
@@ -500,6 +508,8 @@ export function parseManifest(text: string): Manifest {
         m.version = q;
       } else if (key === "entry" || key === "main") {
         m.entry = q;
+      } else if (key === "edition") {
+        m.edition = q;
       }
     } else if (section === "dependencies") {
       m.deps.push(parseInlineDep(key, val));
@@ -509,6 +519,15 @@ export function parseManifest(text: string): Manifest {
         pendingVal = val;
       } else {
         applyBuildKV(m.build, key, val);
+      }
+    } else if (section === "workspace") {
+      if (key === "members") {
+        if (val.startsWith("[") && !val.endsWith("]")) {
+          pendingKey = key;
+          pendingVal = val;
+        } else {
+          m.workspaceMembers = parseTomlStringArray(val);
+        }
       }
     }
   }
@@ -553,7 +572,11 @@ export function loadProjectManifest(startPath: string): [Manifest?, string] {
   }
   const mp = join(root, "eris.toml");
   try {
-    return [parseManifest(readFileSync(mp)), root];
+    const m = parseManifest(readFileSync(mp));
+    if (!isSupportedEdition(m.edition)) {
+      writeStderr(`warning: unsupported edition "${m.edition}" in ${mp} (supported: "2027")\n`);
+    }
+    return [m, root];
   } catch (e) {
     return [null, root];
   }
@@ -604,6 +627,69 @@ export function projectOutput(dir: string): string? {
   }
   const ext = platform() === "win32" ? ".exe" : "";
   return join(root, `${m.name}${ext}`);
+}
+
+export function packageEntryAt(dir: string): string? {
+  const mp = join(dir, "eris.toml");
+  if (!existsSync(mp)) {
+    return null;
+  }
+  const m = parseManifest(readFileSync(mp));
+  return packageEntry(dir, m);
+}
+
+export function packageOutputAt(dir: string): string? {
+  const mp = join(dir, "eris.toml");
+  if (!existsSync(mp)) {
+    return null;
+  }
+  const m = parseManifest(readFileSync(mp));
+  if (m.name.length === 0) {
+    return null;
+  }
+  const ext = platform() === "win32" ? ".exe" : "";
+  return join(dir, `${m.name}${ext}`);
+}
+
+export function resolveWorkspaceMembers(startPath: string): string[] {
+  const out: string[] = [];
+  const root = findProjectRoot(startPath);
+  if (root === null) {
+    return out;
+  }
+  const mp = join(root, "eris.toml");
+  if (!existsSync(mp)) {
+    return out;
+  }
+  const m = parseManifest(readFileSync(mp));
+  for (let i = 0; i < m.workspaceMembers.length; i++) {
+    const raw = m.workspaceMembers[i].trim();
+    if (raw.length === 0) {
+      continue;
+    }
+    if (raw.endsWith("/*")) {
+      const baseRel = raw.slice(0, raw.length - 2);
+      const baseDir = resolveDepPath(root, baseRel);
+      if (existsSync(baseDir)) {
+        try {
+          const entries = readdirSync(baseDir);
+          entries.sort();
+          for (let j = 0; j < entries.length; j++) {
+            const sub = join(baseDir, entries[j]);
+            if (existsSync(join(sub, "eris.toml"))) {
+              pushUniqueStr(out, sub);
+            }
+          }
+        } catch (e) {}
+      }
+      continue;
+    }
+    const memberDir = resolveDepPath(root, raw);
+    if (existsSync(join(memberDir, "eris.toml"))) {
+      pushUniqueStr(out, memberDir);
+    }
+  }
+  return out;
 }
 
 function hashGitKey(s: string): string {
@@ -686,8 +772,179 @@ function fetchUrlToFile(url: string, destPath: string): string {
   }
   return "";
 }
+class SemVer {
+  major: int;
+  minor: int;
+  patch: int;
 
-function ensureRegistryDep(name: string, wantVersion: string): [string, string, string, string] {
+  constructor(major: int, minor: int, patch: int) {
+    this.major = major;
+    this.minor = minor;
+    this.patch = patch;
+  }
+}
+
+function parseNonNegInt(s: string): int {
+  if (s.length === 0) {
+    return -1;
+  }
+  let val = 0;
+  for (let i = 0; i < s.length; i++) {
+    const cp = s.codePointAt(i) ?? 0;
+    if (cp < 48 || cp > 57) {
+      return -1;
+    }
+    val = val * 10 + (cp - 48);
+  }
+  return val;
+}
+
+function parseSemVer(raw: string): SemVer? {
+  let s = raw.trim();
+  if (s.startsWith("v") || s.startsWith("V")) {
+    s = s.slice(1, s.length);
+  }
+  const dashIdx = s.indexOf("-");
+  if (dashIdx >= 0) {
+    s = s.slice(0, dashIdx);
+  }
+  const plusIdx = s.indexOf("+");
+  if (plusIdx >= 0) {
+    s = s.slice(0, plusIdx);
+  }
+  const parts = s.split(".");
+  if (parts.length === 0 || parts.length > 3) {
+    return null;
+  }
+  const major = parseNonNegInt(parts[0]);
+  if (major < 0) {
+    return null;
+  }
+  const minor = parts.length >= 2 ? parseNonNegInt(parts[1]) : 0;
+  if (minor < 0) {
+    return null;
+  }
+  const patch = parts.length >= 3 ? parseNonNegInt(parts[2]) : 0;
+  if (patch < 0) {
+    return null;
+  }
+  return new SemVer(major, minor, patch);
+}
+
+function cmpSemVer(a: SemVer, b: SemVer): int {
+  if (a.major !== b.major) {
+    return a.major < b.major ? -1 : 1;
+  }
+  if (a.minor !== b.minor) {
+    return a.minor < b.minor ? -1 : 1;
+  }
+  if (a.patch !== b.patch) {
+    return a.patch < b.patch ? -1 : 1;
+  }
+  return 0;
+}
+
+function matchesSemVerTerm(ver: SemVer, term: string): bool {
+  if (term.length === 0 || term === "*" || term === "latest") {
+    return true;
+  }
+  if (term.startsWith("^")) {
+    const base = parseSemVer(term.slice(1, term.length));
+    if (base === null) {
+      return false;
+    }
+    if (cmpSemVer(ver, base) < 0) {
+      return false;
+    }
+    if (base.major > 0) {
+      return cmpSemVer(ver, new SemVer(base.major + 1, 0, 0)) < 0;
+    }
+    if (base.minor > 0) {
+      return cmpSemVer(ver, new SemVer(0, base.minor + 1, 0)) < 0;
+    }
+    return cmpSemVer(ver, new SemVer(0, 0, base.patch + 1)) < 0;
+  }
+  if (term.startsWith("~")) {
+    const base = parseSemVer(term.slice(1, term.length));
+    if (base === null) {
+      return false;
+    }
+    if (cmpSemVer(ver, base) < 0) {
+      return false;
+    }
+    return cmpSemVer(ver, new SemVer(base.major, base.minor + 1, 0)) < 0;
+  }
+  if (term.startsWith(">=")) {
+    const base = parseSemVer(term.slice(2, term.length));
+    return base !== null && cmpSemVer(ver, base) >= 0;
+  }
+  if (term.startsWith("<=")) {
+    const base = parseSemVer(term.slice(2, term.length));
+    return base !== null && cmpSemVer(ver, base) <= 0;
+  }
+  if (term.startsWith(">")) {
+    const base = parseSemVer(term.slice(1, term.length));
+    return base !== null && cmpSemVer(ver, base) > 0;
+  }
+  if (term.startsWith("<")) {
+    const base = parseSemVer(term.slice(1, term.length));
+    return base !== null && cmpSemVer(ver, base) < 0;
+  }
+  const exactStr = term.startsWith("=") ? term.slice(1, term.length) : term;
+  const base = parseSemVer(exactStr);
+  return base !== null && cmpSemVer(ver, base) === 0;
+}
+
+function matchesSemVerRange(candidate: string, range: string): bool {
+  const ver = parseSemVer(candidate);
+  if (ver === null) {
+    return false;
+  }
+  const terms = range.trim().split(" ");
+  for (let i = 0; i < terms.length; i++) {
+    const t = terms[i].trim();
+    if (t.length > 0 && !matchesSemVerTerm(ver, t)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function resolveRegistryVersion(pkg: RegistryPkg, wantVersion: string): string {
+  const want = wantVersion.trim();
+  if (want.length === 0 || want === "*" || want === "latest") {
+    return pkg.latest;
+  }
+  if (pkg.versions.get(want) !== null) {
+    return want;
+  }
+  let bestKey = "";
+  let bestVer: SemVer? = null;
+  pkg.versions.forEach((_info, key) => {
+    if (matchesSemVerRange(key, want)) {
+      const sv = parseSemVer(key);
+      if (sv !== null) {
+        const cur = bestVer;
+        if (cur === null || cmpSemVer(sv, cur) > 0) {
+          bestVer = sv;
+          bestKey = key;
+        }
+      }
+    }
+  });
+  return bestKey.length > 0 ? bestKey : want;
+}
+let lastRegistrySha256: string = "";
+let lastRegistryTarball: string = "";
+
+function ensureRegistryDepPinned(
+  name: string,
+  wantVersion: string,
+  pinnedVer: string,
+  pinnedSha256: string,
+): [string, string, string, string] {
+  lastRegistrySha256 = "";
+  lastRegistryTarball = "";
   if (name.length === 0) {
     return ["", "", "", "empty package name"];
   }
@@ -704,12 +961,18 @@ function ensureRegistryDep(name: string, wantVersion: string): [string, string, 
   } catch (e) {
     return ["", "", "", `registry metadata parse error for '${name}': ${e.message}`];
   }
-  const resolvedVer = (wantVersion.length === 0 || wantVersion === "*" || wantVersion === "latest")
-    ? pkg.latest
-    : wantVersion;
+  const targetWant = pinnedVer.length > 0 ? pinnedVer : wantVersion;
+  const resolvedVer = resolveRegistryVersion(pkg, targetWant);
+  if (pinnedVer.length > 0 && resolvedVer !== pinnedVer) {
+    return ["", "", "", `locked version '${pinnedVer}' for '${name}' is unavailable (resolved '${resolvedVer}')`];
+  }
   const vinfo = pkg.versions.get(resolvedVer);
   if (vinfo === null) {
     return ["", "", "", `registry package '${name}' has no version '${resolvedVer}' (latest: ${pkg.latest})`];
+  }
+  const expectedSha = pinnedSha256.length > 0 ? pinnedSha256.toLowerCase() : vinfo.sha256.toLowerCase();
+  if (pinnedSha256.length > 0 && vinfo.sha256.length > 0 && vinfo.sha256.toLowerCase() !== pinnedSha256.toLowerCase()) {
+    return ["", "", "", `sha256 mismatch for ${name}@${resolvedVer}: lockfile expects ${pinnedSha256}, registry has ${vinfo.sha256}`];
   }
   const regRoot = join(storeRoot(), "registry");
   if (!existsSync(regRoot)) {
@@ -718,6 +981,8 @@ function ensureRegistryDep(name: string, wantVersion: string): [string, string, 
   const dest = join(regRoot, `${name}-${resolvedVer}`);
   const srcLabel = `registry+${base}#${name}@${resolvedVer}`;
   if (existsSync(dest)) {
+    lastRegistrySha256 = expectedSha;
+    lastRegistryTarball = vinfo.tarball;
     return [dest, resolvedVer, srcLabel, ""];
   }
   if (vinfo.tarball.length > 0) {
@@ -726,13 +991,15 @@ function ensureRegistryDep(name: string, wantVersion: string): [string, string, 
     if (derr.length > 0) {
       return ["", "", "", `failed to download ${name}@${resolvedVer}: ${derr}`];
     }
-    if (vinfo.sha256.length > 0) {
+    if (expectedSha.length > 0) {
       const digest = bytesToHex(sha256(readFileBytes(tgzPath)));
-      if (digest !== vinfo.sha256.toLowerCase()) {
+      if (digest !== expectedSha) {
         try { removeSync(tgzPath); } catch (e) {}
-        return ["", "", "", `sha256 mismatch for ${name}@${resolvedVer}: expected ${vinfo.sha256}, got ${digest}`];
+        return ["", "", "", `sha256 mismatch for ${name}@${resolvedVer}: expected ${expectedSha}, got ${digest}`];
       }
+      lastRegistrySha256 = expectedSha;
     }
+    lastRegistryTarball = vinfo.tarball;
     ensureDirRecursive(dest);
     const ex = spawnSync("tar", ["-xzf", tgzPath, "-C", dest, "--strip-components=1"]);
     try { removeSync(tgzPath); } catch (e) {}
@@ -759,15 +1026,80 @@ function ensureRegistryDep(name: string, wantVersion: string): [string, string, 
   return ["", "", "", `registry package '${name}@${resolvedVer}' has neither tarball nor repository`];
 }
 
+function ensureRegistryDep(name: string, wantVersion: string): [string, string, string, string] {
+  return ensureRegistryDepPinned(name, wantVersion, "", "");
+}
+
+export class LockPin {
+  name: string = "";
+  version: string = "";
+  source: string = "";
+  url: string = "";
+  sha256: string = "";
+}
+
+function commitLockPin(pins: Map<string, LockPin>, cur: LockPin, hasCur: bool): void {
+  if (hasCur && cur.name.length > 0) {
+    pins.set(cur.name, cur);
+  }
+}
+
+export function parseLockPins(text: string): Map<string, LockPin> {
+  const pins = new Map<string, LockPin>();
+  const lines = text.replaceAll("\r\n", "\n").split("\n");
+  let cur = new LockPin();
+  let hasCur = false;
+  for (let i = 0; i < lines.length; i++) {
+    const tr = lines[i].trim();
+    if (tr === "[[package]]") {
+      commitLockPin(pins, cur, hasCur);
+      cur = new LockPin();
+      hasCur = true;
+      continue;
+    }
+    if (!hasCur || tr.length === 0 || tr.startsWith("#")) {
+      continue;
+    }
+    const eq = findCharOutsideQuotes(tr, "=");
+    if (eq <= 0) {
+      continue;
+    }
+    const key = tr.slice(0, eq).trim();
+    const val = unquote(tr.slice(eq + 1, tr.length).trim());
+    if (val === null) {
+      continue;
+    }
+    if (key === "name") {
+      cur.name = val;
+    } else if (key === "version") {
+      cur.version = val;
+    } else if (key === "source") {
+      cur.source = val;
+    } else if (key === "url") {
+      cur.url = val;
+    } else if (key === "sha256") {
+      cur.sha256 = val.toLowerCase();
+    }
+  }
+  commitLockPin(pins, cur, hasCur);
+  return pins;
+}
+
 function resolveDepList(
   root: string,
   deps: Dep[],
   visited: Map<string, bool>,
+  visitedVer: Map<string, string>,
   resolved: ResolvedDep[],
   lockChunks: string[],
+  lockPins: Map<string, LockPin>?,
 ): string {
   for (const dep of deps) {
+    const prevVer = visitedVer.get(dep.name) ?? "";
     if (visited.get(dep.name) !== null) {
+      if (dep.version.length > 0 && prevVer.length > 0 && !matchesSemVerRange(prevVer, dep.version)) {
+        return `version conflict for dependency '${dep.name}': resolved ${prevVer}, but required '${dep.version}'`;
+      }
       continue;
     }
     visited.set(dep.name, true);
@@ -775,6 +1107,8 @@ function resolveDepList(
     let canonEntry = "";
     let ver = "0.0.0";
     let srcLabel = "";
+    let pkgSha256 = "";
+    let pkgTarball = "";
     let dm = new Manifest();
     dm.name = dep.name;
     dm.version = dep.version.length > 0 ? dep.version : "0.0.0";
@@ -816,7 +1150,19 @@ function resolveDepList(
       ver = dm.version.length > 0 ? dm.version : "0.0.0";
       srcLabel = `git+${dep.git}#${commit}`;
     } else if (dep.version.length > 0) {
-      const [target, rver, rsrc, rerr] = ensureRegistryDep(dep.name, dep.version);
+      let pinnedVer = "";
+      let pinnedSha = "";
+      if (lockPins !== null) {
+        const pin = lockPins.get(dep.name);
+        if (pin !== null && pin.version.length > 0) {
+          if (dep.version !== "*" && dep.version !== "latest" && !matchesSemVerRange(pin.version, dep.version)) {
+            return `eris.lock pins '${dep.name}' at ${pin.version}, which does not satisfy '${dep.version}'`;
+          }
+          pinnedVer = pin.version;
+          pinnedSha = pin.sha256;
+        }
+      }
+      const [target, rver, rsrc, rerr] = ensureRegistryDepPinned(dep.name, dep.version, pinnedVer, pinnedSha);
       if (rerr.length > 0) {
         return rerr;
       }
@@ -833,14 +1179,19 @@ function resolveDepList(
       canonEntry = canonicalize(entry) ?? entry;
       ver = rver;
       srcLabel = rsrc;
-    } else {
+      pkgSha256 = lastRegistrySha256;
+      pkgTarball = lastRegistryTarball;
+      } else {
       return `dependency ${dep.name}: missing path, git, or version source`;
     }
 
+    visitedVer.set(dep.name, ver);
     resolved.push(new ResolvedDep(dep.name, ver, canon, canonEntry));
-    lockChunks.push(`\n[[package]]\nname = "${dep.name}"\nversion = "${ver}"\nsource = "${srcLabel}"\nentry = "${canonEntry}"\n`);
+    const urlLine = pkgTarball.length > 0 ? `url = "${pkgTarball}"\n` : "";
+    const shaLine = pkgSha256.length > 0 ? `sha256 = "${pkgSha256}"\n` : "";
+    lockChunks.push(`\n[[package]]\nname = "${dep.name}"\nversion = "${ver}"\nsource = "${srcLabel}"\nentry = "${canonEntry}"\n${urlLine}${shaLine}`);
     if (dm.deps.length > 0) {
-      const subErr = resolveDepList(canon, dm.deps, visited, resolved, lockChunks);
+      const subErr = resolveDepList(canon, dm.deps, visited, visitedVer, resolved, lockChunks, lockPins);
       if (subErr.length > 0) {
         return subErr;
       }
@@ -849,22 +1200,52 @@ function resolveDepList(
   return "";
 }
 
-export function resolveManifestFile(manifestPath: string): [ResolvedDep[], string] {
+function resolveManifestFileMode(manifestPath: string, frozen: bool): [ResolvedDep[], string] {
   if (!existsSync(manifestPath)) {
     return [[], `manifest not found: ${manifestPath}`];
   }
   const root = dirname(manifestPath).length > 0 ? dirname(manifestPath) : ".";
+  const lockPath = join(root, "eris.lock");
+  if (frozen && !existsSync(lockPath)) {
+    return [[], `eris.lock not found in ${root} (required with --frozen)`];
+  }
+  const existingLock = frozen ? readFileSync(lockPath).replaceAll("\r\n", "\n") : "";
+  const lockPins: Map<string, LockPin>? = frozen ? parseLockPins(existingLock) : null;
   const manifest = parseManifest(readFileSync(manifestPath));
   const resolved: ResolvedDep[] = [];
   const visited = new Map<string, bool>();
+  const visitedVer = new Map<string, string>();
   const lockChunks: string[] = ["# eris.lock — generated by eris\n"];
-  const err = resolveDepList(root, manifest.deps, visited, resolved, lockChunks);
+  const err = resolveDepList(root, manifest.deps, visited, visitedVer, resolved, lockChunks, lockPins);
   if (err.length > 0) {
     return [[], err];
   }
-  const lockPath = join(root, "eris.lock");
-  writeFileSync(lockPath, lockChunks.join(""));
+  for (let i = 1; i < lockChunks.length; i++) {
+    let minIdx = i;
+    for (let j = i + 1; j < lockChunks.length; j++) {
+      if (lockChunks[j] < lockChunks[minIdx]) {
+        minIdx = j;
+      }
+    }
+    if (minIdx !== i) {
+      const tmpChunk = lockChunks[i];
+      lockChunks[i] = lockChunks[minIdx];
+      lockChunks[minIdx] = tmpChunk;
+    }
+  }
+  const renderedLock = lockChunks.join("").replaceAll("\r\n", "\n");
+  if (frozen) {
+    if (renderedLock !== existingLock) {
+      return [[], `eris.lock is out of date in ${root} (re-run eris install without --frozen)`];
+    }
+    return [resolved, ""];
+  }
+  writeFileSync(lockPath, renderedLock);
   return [resolved, ""];
+}
+
+export function resolveManifestFile(manifestPath: string): [ResolvedDep[], string] {
+  return resolveManifestFileMode(manifestPath, false);
 }
 
 export function resolveProject(dir: string): [ResolvedDep[], string] {
@@ -1075,13 +1456,22 @@ function ensureLocalManifest(dir: string): string {
 }
 
 export function cmdInstall(subArgs: string[]): int {
-  if (subArgs.length === 0) {
+  let frozen = false;
+  const args: string[] = [];
+  for (let i = 0; i < subArgs.length; i++) {
+    if (subArgs[i] === "--frozen") {
+      frozen = true;
+    } else {
+      args.push(subArgs[i]);
+    }
+  }
+  if (args.length === 0) {
     const root = findProjectRoot(".");
     if (root === null) {
       writeStderr("error: no eris.toml found in current directory or parents\n");
       return 1;
     }
-    const [deps, err] = resolveManifestFile(join(root, "eris.toml"));
+    const [deps, err] = resolveManifestFileMode(join(root, "eris.toml"), frozen);
     if (err.length > 0) {
       writeStderr(`error: ${err}\n`);
       return 1;
@@ -1089,12 +1479,16 @@ export function cmdInstall(subArgs: string[]): int {
     for (const dep of deps) {
       writeStdout(`installed ${dep.name} ${dep.version} -> ${dep.storeDir}\n`);
     }
-    writeStdout(`installed ${deps.length} package(s); wrote ${join(root, "eris.lock")}\n`);
+    if (frozen) {
+      writeStdout(`verified ${deps.length} package(s) against ${join(root, "eris.lock")}\n`);
+    } else {
+      writeStdout(`installed ${deps.length} package(s); wrote ${join(root, "eris.lock")}\n`);
+    }
     return 0;
   }
 
-  if (subArgs[0] === "-r" || subArgs[0] === "--requirements") {
-    let target = subArgs.length > 1 ? subArgs[1] : "eris.toml";
+  if (args[0] === "-r" || args[0] === "--requirements") {
+    let target = args.length > 1 ? args[1] : "eris.toml";
     if (existsSync(target)) {
       try {
         if (statSync(target).isDirectory) {
@@ -1102,7 +1496,7 @@ export function cmdInstall(subArgs: string[]): int {
         }
       } catch (e) {}
     }
-    const [deps, err] = resolveManifestFile(target);
+    const [deps, err] = resolveManifestFileMode(target, frozen);
     if (err.length > 0) {
       writeStderr(`error: ${err}\n`);
       return 1;
@@ -1626,4 +2020,323 @@ export function cmdCache(subArgs: string[]): int {
   }
   writeStderr("usage: eris cache <status|prune|clear>\n");
   return 1;
+}
+
+
+// ---- eris new / eris init: project scaffolding (roadmap #43) ----
+//
+// `eris new <name> [--template <t>]` creates a fresh project in a
+// new directory; `eris init [--template <t>]` scaffolds into the
+// current directory (which must not already hold an eris.toml).
+// Templates: cli (default), lib, wasm, http, wgpui, eriten. Every
+// generated project carries an eris.toml, a tests/ suite and a
+// GitHub Actions workflow, and builds/tests green right away:
+//   eris build && eris test
+// (wgpui / eriten projects run `eris install` first to fetch the
+// toolkit package from the registry.)
+
+const NEW_TEMPLATES: string[] = ["cli", "lib", "wasm", "http", "wgpui", "eriten"];
+
+function scaffoldCi(): string {
+  return `name: CI
+on: [push, pull_request]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ErisScript
+        run: |
+          curl -fSL https://github.com/ErisScript/erisscript/releases/latest/download/erisscript-linux-x64.tar.gz -o eris.tar.gz
+          tar -xzf eris.tar.gz
+          echo "$PWD/erisscript-linux-x64/bin" >> "$GITHUB_PATH"
+      - run: eris build
+      - run: eris test
+`;
+}
+
+function scaffoldToml(name: string, template: string): string {
+  let entry = "src/main.ers";
+  if (template === "lib") {
+    entry = "src/lib.ers";
+  }
+  let out = `[package]
+name = "${name}"
+version = "0.1.0"
+eris = "1.4"
+entry = "${entry}"
+description = ""
+license = "Apache-2.0"
+`;
+  if (template === "wasm") {
+    out += `
+[build]
+target = "wasm32"
+`;
+  }
+  if (template === "wgpui") {
+    out += `
+[dependencies]
+wgpui-kit = "0.2.0"
+`;
+  }
+  if (template === "eriten") {
+    out += `
+[dependencies]
+eriten = "0.3.0"
+`;
+  }
+  return out;
+}
+
+function scaffoldMain(name: string, template: string): string {
+  if (template === "cli") {
+    return `import { greet } from "./greet.ers";
+import { args } from "std:process";
+
+const who = args.length > 1 ? args[1] : "world";
+console.log(greet(who));
+`;
+  }
+  if (template === "wasm") {
+    return `// ${name} — a WebAssembly application (built with --target wasm32,
+// which the [build] section of eris.toml already selects).
+// The module runs under the ErisScript browser/Node loader.
+
+const who = "world";
+console.log("hello, " + who + " (from wasm)");
+`;
+  }
+  if (template === "http") {
+    return `import { HttpServer, HttpResponse } from "std:http";
+
+const server = HttpServer.bind("127.0.0.1", 8080);
+console.log("listening on http://127.0.0.1:8080");
+server.serve((req) => {
+  if (req.path === "/") {
+    return HttpResponse.text("hello from ${name}");
+  }
+  return HttpResponse.notFound();
+});
+`;
+  }
+  if (template === "wgpui") {
+    return `// ${name} — a wgpui-kit application.
+// wgpui-kit is a GPU UI toolkit built on eris-wgpu. This starter
+// verifies the dependency wiring headlessly; for a full window
+// application see examples/showcase_app.ers in the wgpui-kit
+// repository.
+import { WGPUI_KIT_VERSION } from "wgpui-kit";
+
+console.log("wgpui-kit " + WGPUI_KIT_VERSION);
+`;
+  }
+  if (template === "eriten") {
+    return `// ${name} — an eriten game.
+// eriten is an Ebiten-inspired 2D game engine on eris-wgpu. This
+// starter verifies the dependency wiring headlessly; for a full
+// game loop see examples/arcade_demo.ers in the eriten repository.
+import { ERITEN_VERSION } from "eriten";
+
+console.log("eriten " + ERITEN_VERSION);
+`;
+  }
+  return "";
+}
+
+function scaffoldFiles(name: string, template: string): string[][] {
+  const files: string[][] = [];
+  files.push(["eris.toml", scaffoldToml(name, template)]);
+  files.push([".gitignore", "*.exe\n/" + name + "\n"]);
+  files.push([".github/workflows/ci.yml", scaffoldCi()]);
+  if (template === "lib") {
+    files.push(["src/lib.ers", `export function greet(name: string): string {
+  return "hello, " + name + "!";
+}
+
+export function add(a: int, b: int): int {
+  return a + b;
+}
+`]);
+    files.push(["tests/lib_test.ers", `import { test, assertEqual, finish } from "std:test";
+import { exit } from "std:process";
+import { greet, add } from "../src/lib.ers";
+
+test("greet", () => {
+  assertEqual(greet("eris"), "hello, eris!");
+});
+
+test("add", () => {
+  assertEqual(add(2, 3), 5);
+});
+
+exit(finish() === 0 ? 0 : 1);
+`]);
+  } else {
+    if (template === "cli") {
+      files.push(["src/greet.ers", `export function greet(name: string): string {
+  return "hello, " + name + "!";
+}
+`]);
+      files.push(["tests/greet_test.ers", `import { test, assertEqual, finish } from "std:test";
+import { exit } from "std:process";
+import { greet } from "../src/greet.ers";
+
+test("greet", () => {
+  assertEqual(greet("eris"), "hello, eris!");
+});
+
+exit(finish() === 0 ? 0 : 1);
+`]);
+    }
+    files.push(["src/main.ers", scaffoldMain(name, template)]);
+    if (template === "http") {
+      files.push(["tests/http_test.ers", `import { test, assertEqual, assertTrue, finish } from "std:test";
+import { exit } from "std:process";
+import { parseHttpRequest, formatHttpResponse, HttpResponse } from "std:http";
+
+test("parse request line", () => {
+  const req = parseHttpRequest("GET /hello HTTP/1.1\\r\\nHost: example\\r\\n\\r\\n");
+  assertEqual(req.method, "GET");
+  assertEqual(req.path, "/hello");
+});
+
+test("format response", () => {
+  const out = formatHttpResponse(HttpResponse.text("hi"));
+  assertTrue(out.startsWith("HTTP/1.1 200"));
+});
+
+exit(finish() === 0 ? 0 : 1);
+`]);
+    } else if (template === "wgpui") {
+      files.push(["tests/wgpui_test.ers", `import { test, assertTrue, finish } from "std:test";
+import { exit } from "std:process";
+import { WGPUI_KIT_VERSION } from "wgpui-kit";
+
+test("wgpui-kit resolves", () => {
+  assertTrue(WGPUI_KIT_VERSION.length > 0);
+});
+
+exit(finish() === 0 ? 0 : 1);
+`]);
+    } else if (template === "eriten") {
+      files.push(["tests/eriten_test.ers", `import { test, assertTrue, finish } from "std:test";
+import { exit } from "std:process";
+import { ERITEN_VERSION } from "eriten";
+
+test("eriten resolves", () => {
+  assertTrue(ERITEN_VERSION.length > 0);
+});
+
+exit(finish() === 0 ? 0 : 1);
+`]);
+    } else if (template === "wasm") {
+      files.push(["tests/main_test.ers", `import { test, assertEqual, finish } from "std:test";
+import { exit } from "std:process";
+
+test("sanity", () => {
+  assertEqual(1 + 1, 2);
+});
+
+exit(finish() === 0 ? 0 : 1);
+`]);
+    }
+  }
+  let readme = "# " + name + "\n\nAn ErisScript project (template: " + template + ").\n\n## Build and test\n\n```sh\neris build\neris test\n```\n";
+  if (template === "wasm") {
+    readme = "# " + name + "\n\nAn ErisScript WebAssembly project. The `[build]` section of\neris.toml selects the wasm32 target.\n\n## Build and test\n\n```sh\neris build\neris test\n```\n";
+  }
+  if (template === "wgpui" || template === "eriten") {
+    readme = "# " + name + "\n\nAn ErisScript project (template: " + template + ").\n\n## Build and test\n\n```sh\neris install\n```\n\nThe toolkit packages are built on eris-wgpu, whose native\nprebuilt bundle is fetched once per machine:\n\n```sh\n# Windows (PowerShell) / Linux (bash): run the script inside the\n# installed eris-wgpu package and note the link flags it prints:\n~/.eris/store/registry/eris-wgpu-0.4.0/scripts/fetch-prebuilt.ps1\n# ~/.eris/store/registry/eris-wgpu-0.4.0/scripts/fetch-prebuilt.sh\n```\n\nThen build and test with the printed flags (the prebuilt\ndirectory must also be on PATH so the runtime DLL is found):\n\n```sh\neris build -L \"<prebuilt dir>\" --link eris_wgpu --link wgpu_native\neris test -L \"<prebuilt dir>\" --link eris_wgpu --link wgpu_native\n```\n";
+  }
+  files.push(["README.md", readme]);
+  return files;
+}
+
+function validPackageName(name: string): bool {
+  if (name.length === 0) {
+    return false;
+  }
+  for (const ch of name) {
+    const cp = ch.codePoint();
+    const ok =
+      (cp >= 97 && cp <= 122) || (cp >= 65 && cp <= 90) ||
+      (cp >= 48 && cp <= 57) || cp === 45 || cp === 95;
+    if (!ok) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function writeScaffoldFile(dir: string, rel: string, content: string): void {
+  const path = join(dir, rel);
+  const parent = dirname(path);
+  if (parent.length > 0 && !existsSync(parent)) {
+    mkdirSync(parent);
+  }
+  writeFileSync(path, content);
+}
+
+export function cmdNew(subArgs: string[], initMode: bool): int {
+  let name = "";
+  let template = "cli";
+  for (let i = 0; i < subArgs.length; i++) {
+    const a = subArgs[i];
+    if (a === "--template" && i + 1 < subArgs.length) {
+      i++;
+      template = subArgs[i];
+    } else if (a.startsWith("--template=")) {
+      template = a.slice(11);
+    } else if (a.startsWith("-")) {
+      writeStderr(`error: unknown option ${a}\n`);
+      return 1;
+    } else if (name.length === 0) {
+      name = a;
+    } else {
+      writeStderr(`error: unexpected argument ${a}\n`);
+      return 1;
+    }
+  }
+  if (!NEW_TEMPLATES.includes(template)) {
+    writeStderr(`error: unknown template '${template}' (expected one of: ${NEW_TEMPLATES.join(", ")})\n`);
+    return 1;
+  }
+  let dir = "";
+  if (initMode) {
+    dir = cwd();
+    name = basename(dir);
+    if (existsSync(join(dir, "eris.toml"))) {
+      writeStderr("error: eris.toml already exists in this directory\n");
+      return 1;
+    }
+  } else {
+    if (name.length === 0) {
+      writeStderr("usage: eris new <name> [--template <cli|lib|wasm|http|wgpui|eriten>]\n");
+      return 1;
+    }
+    if (!validPackageName(name)) {
+      writeStderr(`error: invalid project name '${name}' (letters, digits, '-' and '_' only)\n`);
+      return 1;
+    }
+    dir = join(cwd(), name);
+    if (existsSync(dir)) {
+      writeStderr(`error: directory '${name}' already exists\n`);
+      return 1;
+    }
+  }
+  const files = scaffoldFiles(name, template);
+  for (const [rel, content] of files) {
+    writeScaffoldFile(dir, rel, content);
+  }
+  writeStdout(`created ${template} project '${name}' in ${dir}\n`);
+  for (const [rel, _content] of files) {
+    writeStdout(`  ${rel}\n`);
+  }
+  if (initMode) {
+    writeStdout("next: eris build && eris test\n");
+  } else {
+    writeStdout(`next: cd ${name} && eris build && eris test\n`);
+  }
+  return 0;
 }

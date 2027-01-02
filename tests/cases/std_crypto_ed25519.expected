@@ -1,0 +1,8 @@
+sha512_empty: true
+t1_pk: true
+t1_sig: true
+t1_ver: true
+t2_pk: true
+t2_sig: true
+t2_ver: true
+t2_tamper: true

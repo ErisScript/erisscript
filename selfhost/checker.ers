@@ -42,10 +42,11 @@ import { Span, DiagArg, messageFor } from "./diag.ers";
 import {
   Program, Stmt, Expr, Function, Param, Pattern, PatternElem, PatternProp,
   VariableDeclaration, VariableDeclarator, ClassDecl, ClassMember,
-  InterfaceDecl, InterfaceMember, TypeAlias, CatchClause, SwitchCase,
+  InterfaceDecl, InterfaceMember, TypeAlias, EnumDecl, CatchClause, SwitchCase,
+  MatchPattern, MatchProp,
   ForInit, ForEachHead, ArrayElement, ObjectProperty, ObjectKey,
   CallArgument, TypeExpr, Ident, Literal,
-  EK, SK, TK, PK, PEK, PPK, LK, VK, FEK, UOP, BOP, LOP, AOP,
+  EK, SK, TK, PK, PEK, PPK, MPK, LK, VK, FEK, UOP, BOP, LOP, AOP,
 } from "./parser.ers";
 
 // ------------------------------------------------------------------
@@ -88,6 +89,7 @@ export class TY {
   static ValueStruct: int = 33;
   static BoolLit: int = 34;
   static TypeVar: int = 35;
+  static Enum: int = 36;
 }
 
 // One (name, type) field of an object shape or a value type.
@@ -190,6 +192,68 @@ export function tyTypeVar(name: string): Ty {
   const t = new Ty(TY.TypeVar);
   t.name = name;
   return t;
+}
+
+// An enum type (Roadmap #05). `items` holds the ADT variants'
+// object shapes (each `{ $tag: int64, ...payload }`); it is empty
+// for valued enums and for shallow (recursive) references.
+export function tyEnum(name: string, variantTys: Ty[]): Ty {
+  const t = new Ty(TY.Enum);
+  t.name = name;
+  t.items = variantTys;
+  return t;
+}
+
+// Parse an enum variant's integer literal (underscores and
+// 0x/0b/0o radices, like mir_types' parseIntLiteral).
+export function parseEnumIntLiteral(raw: string): int {
+  const cleaned = raw.split("_").join("");
+  let radix = 10;
+  let digits = cleaned;
+  if (cleaned.startsWith("0x") || cleaned.startsWith("0X")) {
+    radix = 16;
+    digits = cleaned.slice(2);
+  } else if (cleaned.startsWith("0b") || cleaned.startsWith("0B")) {
+    radix = 2;
+    digits = cleaned.slice(2);
+  } else if (cleaned.startsWith("0o") || cleaned.startsWith("0O")) {
+    radix = 8;
+    digits = cleaned.slice(2);
+  }
+  if (digits.length === 0) {
+    return 0;
+  }
+  let value = 0;
+  for (const ch of digits) {
+    const cp = ch.codePoint();
+    let d = -1;
+    if (cp >= 48 && cp <= 57) {
+      d = cp - 48;
+    } else if (cp >= 97 && cp <= 122) {
+      d = cp - 87;
+    } else if (cp >= 65 && cp <= 90) {
+      d = cp - 55;
+    }
+    if (d < 0 || d >= radix) {
+      return 0;
+    }
+    value = value * radix + d;
+  }
+  return value;
+}
+
+// Whether an integer enum value fits the backing (repr) type.
+export function enumValueFits(value: int, backing: Ty): bool {
+  switch (backing.kind) {
+    case TY.Int8: return value >= -128 && value <= 127;
+    case TY.UInt8: return value >= 0 && value <= 255;
+    case TY.Int16: return value >= -32768 && value <= 32767;
+    case TY.UInt16: return value >= 0 && value <= 65535;
+    case TY.Int32: return value >= -2147483648 && value <= 2147483647;
+    case TY.UInt32: return value >= 0 && value <= 4294967295;
+    case TY.UInt64: case TY.UInt128: case TY.Usize: return value >= 0;
+    default: return true;
+  }
 }
 
 // Rust `Type::nullable`: collapses Null/Never/Nullable.
@@ -326,6 +390,8 @@ export function typeEquals(a: Ty, b: Ty): bool {
     }
     case TY.Named:
       return a.name === b.name && typeListEquals(a.args, b.args);
+    case TY.Enum:
+      return a.name === b.name;
     case TY.StrLit:
       return a.text === b.text;
     case TY.BoolLit:
@@ -384,6 +450,7 @@ export function isHeapOwningTy(ty: Ty): bool {
   switch (ty.kind) {
     case TY.String: case TY.Array: case TY.Map: case TY.Set: case TY.Tuple:
     case TY.Object: case TY.Named: case TY.Union: case TY.Error:
+    case TY.Enum:
       return true;
     case TY.Nullable:
       return isHeapOwningTy(ty.inner ?? tySimple(TY.Never));
@@ -477,6 +544,7 @@ export function typeToString(ty: Ty): string {
     }
     case TY.StrLit: return `"${ty.text}"`;
     case TY.BoolLit: return ty.boolVal ? "true" : "false";
+    case TY.Enum: return ty.name;
     case TY.TypeVar: return ty.name;
     case TY.Pointer: return `ptr<${typeToString(ty.inner ?? tySimple(TY.Never))}>`;
     case TY.CString: return "cstr";
@@ -544,6 +612,7 @@ export class CheckOutput {
   genericCalls: Map<int, GenericCall> = new Map<int, GenericCall>();
   cFunctions: Map<string, CFnInfo> = new Map<string, CFnInfo>();
   valueTypes: Map<string, TyField[]> = new Map<string, TyField[]>();
+  enumInfos: Map<string, EnumInfo> = new Map<string, EnumInfo>();
 }
 
 // ------------------------------------------------------------------
@@ -574,6 +643,9 @@ export class FnSig {
   params: ParamInfo[] = [];
   ret: Ty;
   typeParams: string[] = [];
+  // Parallel to `typeParams`: the resolved `extends` bound of
+  // each type parameter (issue #6), or null when unbounded.
+  typeParamBounds: (Ty?)[] = [];
   isAsync: bool = false;
   constructor(ret: Ty) {
     this.ret = ret;
@@ -659,8 +731,17 @@ export class IfaceField {
 
 export class InterfaceInfo {
   typeParams: string[] = [];
+  // Parallel to `typeParams`: resolved `extends` bounds (#6).
+  typeParamBounds: (Ty?)[] = [];
   fields: IfaceField[] = [];
   methods: Map<string, FnSig> = new Map<string, FnSig>();
+  // Methods with a default implementation (issue #6): method
+  // name -> the default body as a Function AST. Inherited
+  // defaults are merged in by buildInterface (a nearer
+  // declaration wins). Presence in this map is what conformance
+  // and class building consult; the signatures live in
+  // `methods` as usual.
+  defaults: Map<string, Function> = new Map<string, Function>();
 }
 
 // A class method entry: (declaring class, the declaring class's
@@ -678,6 +759,8 @@ export class MethodEntry {
 
 export class ClassInfo {
   typeParams: string[] = [];
+  // Parallel to `typeParams`: resolved `extends` bounds (#6).
+  typeParamBounds: (Ty?)[] = [];
   fields: ClassFieldInfo[] = [];
   methods: Map<string, MethodEntry> = new Map<string, MethodEntry>();
   statics: Map<string, FnSig> = new Map<string, FnSig>();
@@ -693,6 +776,8 @@ export class ClassInfo {
 
 export class AliasInfo {
   typeParams: string[] = [];
+  // Parallel to `typeParams`: resolved `extends` bounds (#6).
+  typeParamBounds: (Ty?)[] = [];
   target: TypeExpr;
   constructor(target: TypeExpr) {
     this.target = target;
@@ -716,6 +801,50 @@ export class ValueInfo {
   methods: Map<string, FnSig> = new Map<string, FnSig>();
   statics: Map<string, FnSig> = new Map<string, FnSig>();
   staticFields: TyField[] = [];
+}
+
+// One variant of an enum (Roadmap #05), after value assignment.
+export class EnumVariantInfo {
+  name: string = "";
+  ordinal: int = 0;
+  // ADT variants: payload fields (named; positional fields are
+  // named `$0`, `$1`, ...). Empty for unit variants.
+  hasPayload: bool = false;
+  fields: TyField[] = [];
+  // Valued variants: the constant value (exactly one of the two
+  // representations is meaningful, per EnumInfo.isString).
+  intValue: int = 0;
+  strValue: string = "";
+  span: Span;
+  constructor(span: Span) {
+    this.span = span;
+  }
+}
+
+// A built enum declaration: either a valued enum (every variant
+// is a constant of the backing type) or an ADT enum (at least one
+// variant carries a payload; values are heap objects shaped like
+// the variant's entry in the enum type's `items`).
+export class EnumInfo {
+  name: string = "";
+  isAdt: bool = false;
+  // Valued enums: string-backed when true, integer-backed else.
+  isString: bool = false;
+  // Valued enums: the backing (repr) type — int64 by default, or
+  // the declaration's `: <type>` annotation (e.g. int32 for the
+  // C ABI). String-backed enums use String.
+  backing: Ty = tySimple(TY.Int64);
+  variants: EnumVariantInfo[] = [];
+  // The TY.Enum type for this declaration.
+  ty: Ty = tySimple(TY.Never);
+  variant(name: string): EnumVariantInfo? {
+    for (const v of this.variants) {
+      if (v.name === name) {
+        return v;
+      }
+    }
+    return null;
+  }
 }
 
 export class DeclContext {
@@ -770,6 +899,32 @@ export function finiteCaseEquals(a: FiniteCase, b: FiniteCase): bool {
 }
 
 // ------------------------------------------------------------------
+
+// One name bound by a match pattern (checker-internal).
+class MatchBindingInfo {
+  name: string;
+  ty: Ty;
+  span: Span;
+  mutable: bool;
+  constructor(name: string, ty: Ty, span: Span, mutable: bool) {
+    this.name = name;
+    this.ty = ty;
+    this.span = span;
+    this.mutable = mutable;
+  }
+}
+
+// A discriminant ("tag") field shared by every member of a
+// union of object shapes, with the finite set of its values.
+class MatchTagInfo {
+  field: string;
+  cases: FiniteCase[];
+  constructor(field: string, cases: FiniteCase[]) {
+    this.field = field;
+    this.cases = cases;
+  }
+}
+
 // Free helpers (Rust free functions in the original).
 
 export function isComparableType(ty: Ty): bool {
@@ -973,6 +1128,83 @@ export function stmtUsesThis(stmt: Stmt): bool {
   }
 }
 
+
+// Whether any value expression inside a match pattern uses
+// `this` (guard expressions live on the arm, not the pattern).
+function exprUsesThisMatchPattern(pattern: MatchPattern): bool {
+  const valueExpr = pattern.valueExpr;
+  if (valueExpr !== null && exprUsesThis(valueExpr)) {
+    return true;
+  }
+  for (const prop of pattern.props) {
+    if (exprUsesThisMatchPattern(prop.pattern)) {
+      return true;
+    }
+  }
+  for (let i = 0; i < pattern.elements.length; i++) {
+    const elem = pattern.elements[i];
+    if (elem !== null && exprUsesThisMatchPattern(elem)) {
+      return true;
+    }
+  }
+  for (const alt of pattern.alternatives) {
+    if (exprUsesThisMatchPattern(alt)) {
+      return true;
+    }
+  }
+  for (const arg of pattern.args) {
+    if (exprUsesThisMatchPattern(arg)) {
+      return true;
+    }
+  }
+  const sub = pattern.sub;
+  if (sub !== null && exprUsesThisMatchPattern(sub)) {
+    return true;
+  }
+  const rest = pattern.rest;
+  if (rest !== null && exprUsesThisMatchPattern(rest)) {
+    return true;
+  }
+  return false;
+}
+
+// Definite-assignment scan of the value expressions inside a
+// match pattern (evaluated as part of the arm's test, like a
+// guard).
+function scanAssignmentsMatchPattern(
+  pattern: MatchPattern,
+  required: Set<string>,
+  assigned: Set<string>,
+): void {
+  const valueExpr = pattern.valueExpr;
+  if (valueExpr !== null) {
+    scanAssignments(valueExpr, required, assigned);
+  }
+  for (const prop of pattern.props) {
+    scanAssignmentsMatchPattern(prop.pattern, required, assigned);
+  }
+  for (let i = 0; i < pattern.elements.length; i++) {
+    const elem = pattern.elements[i];
+    if (elem !== null) {
+      scanAssignmentsMatchPattern(elem, required, assigned);
+    }
+  }
+  for (const alt of pattern.alternatives) {
+    scanAssignmentsMatchPattern(alt, required, assigned);
+  }
+  for (const arg of pattern.args) {
+    scanAssignmentsMatchPattern(arg, required, assigned);
+  }
+  const sub = pattern.sub;
+  if (sub !== null) {
+    scanAssignmentsMatchPattern(sub, required, assigned);
+  }
+  const rest = pattern.rest;
+  if (rest !== null) {
+    scanAssignmentsMatchPattern(rest, required, assigned);
+  }
+}
+
 function exprUsesThis(expr: Expr): bool {
   switch (expr.kind) {
     case EK.This:
@@ -1024,6 +1256,26 @@ function exprUsesThis(expr: Expr): bool {
       return (c !== null && exprUsesThis(c))
         || (t !== null && exprUsesThis(t))
         || (a !== null && exprUsesThis(a));
+    }
+    case EK.Match: {
+      const d = expr.matchDisc;
+      if (d !== null && exprUsesThis(d)) {
+        return true;
+      }
+      for (const arm of expr.matchArms) {
+        if (exprUsesThisMatchPattern(arm.pattern)) {
+          return true;
+        }
+        const g = arm.guard;
+        if (g !== null && exprUsesThis(g)) {
+          return true;
+        }
+        const b = arm.bodyExpr;
+        if (b !== null && exprUsesThis(b)) {
+          return true;
+        }
+      }
+      return false;
     }
     case EK.Call: {
       const callee = expr.callee;
@@ -1258,6 +1510,22 @@ export function scanAssignments(expr: Expr, required: Set<string>, assigned: Set
       }
       break;
     }
+    case EK.Match: {
+      // Arms are conditional paths (like a conditional's branches):
+      // only the discriminant and guards are always evaluated.
+      const disc = expr.matchDisc;
+      if (disc !== null) {
+        scanAssignments(disc, required, assigned);
+      }
+      for (const arm of expr.matchArms) {
+        scanAssignmentsMatchPattern(arm.pattern, required, assigned);
+        const g = arm.guard;
+        if (g !== null) {
+          scanAssignments(g, required, assigned);
+        }
+      }
+      break;
+    }
     case EK.Array:
       for (const element of expr.elements) {
         scanAssignments(element.expr, required, assigned);
@@ -1458,6 +1726,7 @@ export function substSig(sig: FnSig, map: Map<string, Ty>): FnSig {
     ));
   }
   out.typeParams = sig.typeParams.slice();
+  out.typeParamBounds = sig.typeParamBounds.map((b) => b !== null ? substType(b, map) : null);
   out.isAsync = sig.isAsync;
   return out;
 }
@@ -1490,6 +1759,13 @@ export class Checker {
   valueDecls: Map<string, ClassDecl> = new Map<string, ClassDecl>();
   valueInfos: Map<string, ValueInfo> = new Map<string, ValueInfo>();
   valueBuilding: Set<string> = new Set<string>();
+  enumDecls: Map<string, EnumDecl> = new Map<string, EnumDecl>();
+  enumInfos: Map<string, EnumInfo> = new Map<string, EnumInfo>();
+  enumBuilding: Set<string> = new Set<string>();
+  // While a switch case test is being checked, the name of the
+  // ADT enum whose variants may be referenced bare (payload
+  // variants are not values anywhere else); "" otherwise.
+  enumCaseTest: string = "";
   unsafeDepth: int = 0;
   fnNativeKinds: Map<string, int> = new Map<string, int>();
   cFunctions: Map<string, CFnInfo> = new Map<string, CFnInfo>();
@@ -1499,6 +1775,10 @@ export class Checker {
   aliases: Map<string, AliasInfo> = new Map<string, AliasInfo>();
   building: Set<string> = new Set<string>();
   typeVarScopes: Set<string>[] = [];
+  // Parallel to `typeVarScopes`: the `extends` bound of each
+  // in-scope type parameter (issue #6), for the scopes pushed
+  // through pushTypeVarsBound.
+  typeVarBoundScopes: Map<string, Ty>[] = [];
   substStack: Map<string, Ty>[] = [];
   aliasExpanding: Set<string> = new Set<string>();
   thisStack: Ty[] = [];
@@ -1532,6 +1812,7 @@ export class Checker {
     out.genericCalls = this.genericCalls;
     out.cFunctions = this.cFunctions;
     out.valueTypes = this.valueTypesOut;
+    out.enumInfos = this.enumInfos;
     return out;
   }
 
@@ -1848,6 +2129,7 @@ export class Checker {
         );
         return tySimple(TY.Never);
       }
+      this.checkTypeArgBounds(name, alias.typeParams, alias.typeParamBounds, resolvedArgs, span);
       if (this.aliasExpanding.has(name)) {
         this.error(span, `circular type alias \`${name}\``);
         return tySimple(TY.Never);
@@ -1858,6 +2140,16 @@ export class Checker {
       this.substStack.pop();
       this.aliasExpanding.delete(name);
       return expanded;
+    }
+    // A declared enum: nominal, no type arguments.
+    if (this.enumDecls.has(name)) {
+      if (args.length > 0) {
+        this.error(span, `enum \`${name}\` does not take type arguments`);
+      }
+      const enumTy = this.enumInfo(name);
+      if (enumTy !== null) {
+        return enumTy.ty;
+      }
     }
     // A declared value type: nominal, no type arguments.
     if (this.valueDecls.has(name)) {
@@ -1872,6 +2164,8 @@ export class Checker {
     // A declared class or interface.
     if (this.classDecls.has(name) || this.interfaceDecls.has(name)) {
       let expected = 0;
+      let bounds: (Ty?)[] = [];
+      let paramNames: string[] = [];
       if (this.building.has(name)) {
         const classDecl = this.classDecls.get(name);
         const ifaceDecl = this.interfaceDecls.get(name);
@@ -1884,10 +2178,14 @@ export class Checker {
         const ci = this.classInfo(name);
         if (ci !== null) {
           expected = ci.typeParams.length;
+          bounds = ci.typeParamBounds;
+          paramNames = ci.typeParams;
         } else {
           const ii = this.interfaceInfo(name);
           if (ii !== null) {
             expected = ii.typeParams.length;
+            bounds = ii.typeParamBounds;
+            paramNames = ii.typeParams;
           }
         }
       }
@@ -1897,6 +2195,12 @@ export class Checker {
       const resolved: Ty[] = [];
       for (const arg of args) {
         resolved.push(this.resolveType(arg));
+      }
+      // Bounds are skipped while the declaration itself is
+      // being built (its own parameters are still in scope
+      // there); every later instantiation is checked (#6).
+      if (!this.building.has(name)) {
+        this.checkTypeArgBounds(name, paramNames, bounds, resolved, span);
       }
       return tyNamed(name, resolved);
     }
@@ -1914,10 +2218,62 @@ export class Checker {
       scope.add(n);
     }
     this.typeVarScopes.push(scope);
+    this.typeVarBoundScopes.push(new Map<string, Ty>());
+  }
+
+  // pushTypeVars plus the resolved `extends` bound of each
+  // parameter (issue #6); `bounds` is parallel to `names`.
+  pushTypeVarsBound(names: string[], bounds: (Ty?)[]): void {
+    this.pushTypeVars(names);
+    const top = this.typeVarBoundScopes[this.typeVarBoundScopes.length - 1];
+    for (let i = 0; i < names.length && i < bounds.length; i++) {
+      const bound = bounds[i];
+      if (bound !== null) {
+        top.set(names[i], bound);
+      }
+    }
   }
 
   popTypeVars(): void {
     this.typeVarScopes.pop();
+    this.typeVarBoundScopes.pop();
+  }
+
+  // Push a declaration's type parameters, resolve their
+  // `extends` bounds (issue #6) while they are in scope, and
+  // record the bounds for member-access and constraint
+  // lookups. Returns the resolved bounds (parallel to
+  // `params`); the caller pops with popTypeVars as usual.
+  pushTypeVarsResolved(params: Ident[], bounds: (TypeExpr?)[]): (Ty?)[] {
+    const names: string[] = [];
+    for (const tp of params) {
+      names.push(tp.name);
+    }
+    this.pushTypeVars(names);
+    const resolved = this.resolveTypeParamBounds(params, bounds);
+    const top = this.typeVarBoundScopes[this.typeVarBoundScopes.length - 1];
+    for (let i = 0; i < names.length; i++) {
+      const bound = resolved[i];
+      if (bound !== null) {
+        top.set(names[i], bound);
+      }
+    }
+    return resolved;
+  }
+
+  // The `extends` bound declared for an in-scope type parameter
+  // (issue #6), or null when it is unbounded / not in scope.
+  typeVarBound(name: string): Ty? {
+    for (let i = this.typeVarBoundScopes.length - 1; i >= 0; i--) {
+      const bound = this.typeVarBoundScopes[i].get(name);
+      if (bound !== null) {
+        return bound;
+      }
+      if (this.typeVarScopes[i].has(name)) {
+        return null; // shadowed by an unbounded parameter
+      }
+    }
+    return null;
   }
 
   isTypeVar(name: string): bool {
@@ -1929,10 +2285,90 @@ export class Checker {
     return false;
   }
 
+  // Resolve the AST `extends` bounds of a declaration's type
+  // parameters (issue #6). The caller must already have the
+  // parameters in scope (pushTypeVars) so a bound may reference
+  // them, including the F-bounded form `T extends
+  // Comparable<T>`. A bound must name an interface; anything
+  // else is reported at the declaration and treated as no bound.
+  resolveTypeParamBounds(params: Ident[], bounds: (TypeExpr?)[]): (Ty?)[] {
+    const out: (Ty?)[] = [];
+    for (let i = 0; i < params.length; i++) {
+      const boundExpr = i < bounds.length ? bounds[i] : null;
+      if (boundExpr === null) {
+        out.push(null);
+        continue;
+      }
+      const resolved = this.resolveType(boundExpr);
+      if (resolved.kind === TY.Named && this.interfaceDecls.has(resolved.name)) {
+        out.push(resolved);
+      } else {
+        if (resolved.kind !== TY.Never) {
+          this.error(
+            boundExpr.span,
+            `the constraint of type parameter \`${params[i].name}\` must be an interface, found \`${typeToString(resolved)}\``,
+          );
+        }
+        out.push(null);
+      }
+    }
+    return out;
+  }
+
+  // Does the type argument `arg` satisfy the (already
+  // substituted) bound `bound`? A type parameter satisfies a
+  // bound only through its own declared bound; any other type
+  // must be assignable to the bound interface (structural
+  // conformance, via isAssignable/conforms).
+  satisfiesBound(arg: Ty, bound: Ty): bool {
+    if (arg.kind === TY.Never) {
+      return true;
+    }
+    if (arg.kind === TY.TypeVar) {
+      const own = this.typeVarBound(arg.name);
+      if (own === null) {
+        return false;
+      }
+      return typeEquals(own, bound) || this.isAssignable(own, bound);
+    }
+    return this.isAssignable(arg, bound);
+  }
+
+  // Verify resolved type arguments against the declared
+  // `extends` bounds of the corresponding type parameters
+  // (issue #6); each violation is a static error at the use
+  // site. `owner` is the display name of the generic
+  // declaration (function, class, interface or alias).
+  checkTypeArgBounds(
+    owner: string,
+    typeParams: string[],
+    bounds: (Ty?)[],
+    args: Ty[],
+    span: Span,
+  ): void {
+    if (bounds.length === 0) {
+      return;
+    }
+    for (let i = 0; i < typeParams.length && i < args.length; i++) {
+      const bound = i < bounds.length ? bounds[i] : null;
+      if (bound === null) {
+        continue;
+      }
+      const substBound = substType(bound, typeArgMap(typeParams, args));
+      if (!this.satisfiesBound(args[i], substBound)) {
+        this.error(
+          span,
+          `type argument \`${typeToString(args[i])}\` does not satisfy the constraint \`${typeParams[i]} extends ${typeToString(substBound)}\` of \`${owner}\``,
+        );
+      }
+    }
+  }
+
   // ----------------------------------------------------------------
   // Declarations, substitution, conformance
 
   registerDeclarations(statements: Stmt[]): void {
+    const newAliases: TypeAlias[] = [];
     for (const stmt of statements) {
       if (stmt.kind === SK.ClassDeclaration) {
         const decl = stmt.classDecl;
@@ -1975,7 +2411,38 @@ export class Checker {
           info.typeParams.push(tp.name);
         }
         this.aliases.set(name, info);
+        newAliases.push(alias);
+      } else if (stmt.kind === SK.EnumDeclaration) {
+        const decl = stmt.enumDecl;
+        if (decl === null) {
+          continue;
+        }
+        const name = decl.name.name;
+        if (this.classDecls.has(name) || this.interfaceDecls.has(name)
+          || this.valueDecls.has(name) || this.enumDecls.has(name)) {
+          this.error(decl.name.span, `duplicate type declaration of \`${name}\``);
+          continue;
+        }
+        this.enumDecls.set(name, decl);
       }
+    }
+    // Second pass (issue #6): with every declaration of this
+    // list registered, resolve the new aliases' `extends`
+    // bounds (a bound may name an interface declared later in
+    // the same list).
+    for (const alias of newAliases) {
+      const infoOrNull = this.aliases.get(alias.name.name);
+      if (infoOrNull === null || alias.typeParams.length === 0) {
+        continue;
+      }
+      const info: AliasInfo = infoOrNull;
+      const names: string[] = [];
+      for (const tp of alias.typeParams) {
+        names.push(tp.name);
+      }
+      this.pushTypeVars(names);
+      info.typeParamBounds = this.resolveTypeParamBounds(alias.typeParams, alias.typeParamBounds);
+      this.popTypeVars();
     }
   }
 
@@ -2046,6 +2513,166 @@ export class Checker {
     }
     this.valueTypesOut.set(name, pairs);
     this.valueInfos.set(name, info);
+    return info;
+  }
+
+  enumInfo(name: string): EnumInfo? {
+    const cached = this.enumInfos.get(name);
+    if (cached !== null) {
+      return cached;
+    }
+    const decl = this.enumDecls.get(name);
+    if (decl === null) {
+      return null;
+    }
+    if (this.enumBuilding.has(name)) {
+      // A payload field refers back to this enum while it is
+      // being built. Enums are heap types, so a shallow type
+      // (name only) is enough to keep building the outer
+      // declaration; it is deliberately not cached.
+      const shallow = new EnumInfo();
+      shallow.name = name;
+      shallow.isAdt = true;
+      shallow.ty = tyEnum(name, []);
+      return shallow;
+    }
+    this.enumBuilding.add(name);
+    const info = this.buildEnum(decl);
+    this.enumBuilding.delete(name);
+    this.enumInfos.set(name, info);
+    return info;
+  }
+
+  buildEnum(decl: EnumDecl): EnumInfo {
+    const info = new EnumInfo();
+    info.name = decl.name.name;
+    const seen = new Set<string>();
+    let anyPayload = false;
+    let anyStringValue = false;
+    let anyIntValue = false;
+    for (const v of decl.variants) {
+      if (seen.has(v.name.name)) {
+        this.error(v.name.span, `duplicate variant \`${v.name.name}\` in enum \`${info.name}\``);
+      }
+      seen.add(v.name.name);
+      if (v.hasPayload && v.payload.length > 0) {
+        anyPayload = true;
+      }
+      if (v.hasValue && v.valueIsString) {
+        anyStringValue = true;
+      }
+      if (v.hasValue && !v.valueIsString) {
+        anyIntValue = true;
+      }
+    }
+    info.isAdt = anyPayload;
+    let backingTy: Ty? = null;
+    const backingExpr = decl.backing;
+    if (backingExpr !== null) {
+      backingTy = this.resolveType(backingExpr);
+    }
+    if (info.isAdt) {
+      if (backingExpr !== null) {
+        this.error(
+          backingExpr.span,
+          "an enum with payload variants has no backing type; the annotation only applies to valued enums",
+        );
+      }
+      const variantTys: Ty[] = [];
+      for (let i = 0; i < decl.variants.length; i++) {
+        const v = decl.variants[i];
+        if (v.hasValue) {
+          this.error(v.span, `variant \`${v.name.name}\` of ADT enum \`${info.name}\` cannot have a value`);
+        }
+        const vi = new EnumVariantInfo(v.span);
+        vi.name = v.name.name;
+        vi.ordinal = i;
+        vi.hasPayload = v.hasPayload && v.payload.length > 0;
+        const fields: TyField[] = [new TyField("$tag", tySimple(TY.Int64))];
+        const fieldNames = new Set<string>();
+        fieldNames.add("$tag");
+        for (let j = 0; j < v.payload.length; j++) {
+          const f = v.payload[j];
+          let fname = f.name;
+          if (fname === "") {
+            fname = `$${j}`;
+          }
+          if (fname === "$tag") {
+            this.error(f.nameSpan, "`$tag` is reserved for the enum discriminant");
+          }
+          if (fieldNames.has(fname)) {
+            this.error(f.nameSpan, `duplicate payload field \`${fname}\` in variant \`${vi.name}\``);
+          }
+          fieldNames.add(fname);
+          const fty = this.resolveType(f.ty);
+          vi.fields.push(new TyField(fname, fty));
+          fields.push(new TyField(fname, fty));
+        }
+        info.variants.push(vi);
+        variantTys.push(typeObject(fields));
+      }
+      info.ty = tyEnum(info.name, variantTys);
+      return info;
+    }
+    // Valued enum: every variant is a constant of the backing
+    // type (the repr). Integer-backed by default.
+    info.isString = anyStringValue
+      || (backingTy !== null && backingTy.kind === TY.String);
+    if (anyStringValue && anyIntValue) {
+      this.error(decl.name.span, `enum \`${info.name}\` mixes integer and string values; pick one backing kind`);
+    }
+    if (backingTy !== null) {
+      if (info.isString) {
+        if (backingTy.kind !== TY.String) {
+          this.error(backingExpr !== null ? backingExpr.span : decl.name.span, `string-valued enum \`${info.name}\` must use a \`string\` backing`);
+        }
+        info.backing = tySimple(TY.String);
+      } else if (isIntegerTy(backingTy)) {
+        info.backing = backingTy;
+      } else {
+        this.error(backingExpr !== null ? backingExpr.span : decl.name.span, "an enum backing must be an integer type or `string`");
+      }
+    } else if (info.isString) {
+      info.backing = tySimple(TY.String);
+    }
+    let next = 0;
+    for (let i = 0; i < decl.variants.length; i++) {
+      const v = decl.variants[i];
+      const vi = new EnumVariantInfo(v.span);
+      vi.name = v.name.name;
+      vi.ordinal = i;
+      if (info.isString) {
+        if (!v.hasValue) {
+          this.error(v.span, `variant \`${vi.name}\` of string enum \`${info.name}\` needs an explicit value`);
+        } else if (!v.valueIsString) {
+          this.error(v.span, `variant \`${vi.name}\` of string enum \`${info.name}\` needs a string value`);
+        } else {
+          vi.strValue = v.valueText;
+        }
+      } else {
+        let value = next;
+        if (v.hasValue) {
+          if (v.valueIsString) {
+            this.error(v.span, `variant \`${vi.name}\` of integer enum \`${info.name}\` needs an integer value`);
+          } else {
+            value = parseEnumIntLiteral(v.valueText);
+            if (v.valueNegative) {
+              value = -value;
+            }
+          }
+        }
+        vi.intValue = value;
+        next = value + 1;
+        if (!enumValueFits(value, info.backing)) {
+          this.error(
+            v.span,
+            `value ${value} does not fit the backing type \`${typeToString(info.backing)}\` of enum \`${info.name}\``,
+          );
+        }
+      }
+      info.variants.push(vi);
+    }
+    info.ty = tyEnum(info.name, []);
     return info;
   }
 
@@ -2249,7 +2876,7 @@ export class Checker {
     for (const tp of decl.typeParams) {
       typeParams.push(tp.name);
     }
-    this.pushTypeVars(typeParams);
+    const typeParamBounds = this.pushTypeVarsResolved(decl.typeParams, decl.typeParamBounds);
     const fields: ClassFieldInfo[] = [];
     const methods = new Map<string, MethodEntry>();
     const statics = new Map<string, FnSig>();
@@ -2366,11 +2993,42 @@ export class Checker {
     for (const ty of decl.implements) {
       implementsList.push(this.resolveType(ty));
     }
+    // Interface default implementations (issue #6): a method
+    // the class (and its ancestors, whose entries are already
+    // merged above) does not provide is inherited from the
+    // interface's default, recorded as declared by this class
+    // so calls resolve to the synthesized method the lowerer
+    // emits for it.
+    const selfArgs: Ty[] = [];
+    for (const tp of typeParams) {
+      selfArgs.push(tyTypeVar(tp));
+    }
+    for (const impl of implementsList) {
+      if (impl.kind !== TY.Named) {
+        continue;
+      }
+      const ii = this.interfaceInfo(impl.name);
+      if (ii === null) {
+        continue;
+      }
+      const map = typeArgMap(ii.typeParams, impl.args);
+      for (const defaultPair of ii.defaults) {
+        const methodName = defaultPair[0];
+        if (methods.has(methodName)) {
+          continue;
+        }
+        const sig = ii.methods.get(methodName);
+        if (sig !== null) {
+          methods.set(methodName, new MethodEntry(ownName, selfArgs, substSig(sig, map)));
+        }
+      }
+    }
     this.popTypeVars();
 
     const emptyCtor = new FnSig(tySimple(TY.Void));
     const info = new ClassInfo(ctor !== null ? ctor : (parentCtor !== null ? parentCtor : emptyCtor));
     info.typeParams = typeParams;
+    info.typeParamBounds = typeParamBounds;
     info.fields = fields;
     info.methods = methods;
     info.statics = statics;
@@ -2386,7 +3044,7 @@ export class Checker {
     for (const tp of decl.typeParams) {
       info.typeParams.push(tp.name);
     }
-    this.pushTypeVars(info.typeParams);
+    info.typeParamBounds = this.pushTypeVarsResolved(decl.typeParams, decl.typeParamBounds);
     for (const extendsExpr of decl.extendsTy) {
       const resolved = this.resolveType(extendsExpr);
       if (resolved.kind === TY.Named) {
@@ -2400,6 +3058,11 @@ export class Checker {
           }
           for (const methodPair of parent.methods) {
             info.methods.set(methodPair[0], substSig(methodPair[1], map));
+          }
+          for (const defaultPair of parent.defaults) {
+            if (!info.defaults.has(defaultPair[0])) {
+              info.defaults.set(defaultPair[0], defaultPair[1]);
+            }
           }
         } else {
           this.error(extendsExpr.span, `\`${parentName}\` is not a declared interface`);
@@ -2441,6 +3104,14 @@ export class Checker {
         const methodName = member.name;
         if (methodName !== null) {
           info.methods.set(methodName.name, sig);
+          // Default implementation (issue #6): the body is
+          // kept as a Function AST; it is type-checked once
+          // against the interface (see the InterfaceDeclaration
+          // statement pass) and lowered per implementing class.
+          const defaultFn = member.defaultFn;
+          if (defaultFn !== null) {
+            info.defaults.set(methodName.name, defaultFn);
+          }
         }
       }
     }
@@ -2589,6 +3260,11 @@ export class Checker {
             }
             const ret = memberTy.inner ?? tySimple(TY.Never);
             methodOk = paramsMatch && this.isAssignable(ret, wanted.ret);
+          }
+          // A method the interface itself implements by
+          // default (issue #6) needs no member on the source.
+          if (!methodOk && info.defaults.has(methodName)) {
+            methodOk = true;
           }
           if (!methodOk) {
             ok = false;
@@ -2756,6 +3432,22 @@ export class Checker {
       return this.isAssignable(source, inner);
     }
     if (source.kind === TY.Nullable) {
+      return false;
+    }
+    if (source.kind === TY.Enum) {
+      // A valued enum is assignable to its backing type (its
+      // repr) — this is what lets a `repr(i32)` enum flow into a
+      // C `int32` parameter — never the other way around.
+      const info = this.enumInfo(source.name);
+      return info !== null && !info.isAdt && typeEquals(info.backing, target);
+    }
+    if (source.kind === TY.TypeVar) {
+      // A constrained type parameter (issue #6) is assignable
+      // wherever its bound is.
+      const bound = this.typeVarBound(source.name);
+      if (bound !== null) {
+        return this.isAssignable(bound, target);
+      }
       return false;
     }
     if (target.kind === TY.Union) {
@@ -3086,6 +3778,36 @@ export class Checker {
         return;
       }
     }
+    if (discriminantTy.kind === TY.Enum) {
+      // Every variant must be named by a case (valued and ADT
+      // enums alike); a `default` case satisfies this via the
+      // early return above.
+      const info = this.enumInfo(discriminantTy.name);
+      if (info === null) {
+        return;
+      }
+      const covered = new Set<string>();
+      for (const c of cases) {
+        const test = c.test;
+        if (test === null) {
+          continue;
+        }
+        const variantName = this.enumVariantRefOf(test, discriminantTy.name);
+        if (variantName !== "") {
+          covered.add(variantName);
+        }
+      }
+      const missingNames: string[] = [];
+      for (const v of info.variants) {
+        if (!covered.has(v.name)) {
+          missingNames.push(v.name);
+        }
+      }
+      if (missingNames.length > 0) {
+        this.errorCoded(span, "E3018", [new DiagArg("missing", missingNames.join(", "))]);
+      }
+      return;
+    }
     const requiredSet = finiteCaseSet(discriminantTy);
     if (requiredSet === null) {
       return;
@@ -3133,6 +3855,1318 @@ export class Checker {
     if (missing.length > 0) {
       this.errorCoded(span, "E3018", [new DiagArg("missing", missing.join(", "))]);
     }
+  }
+
+  // ----------------------------------------------------------------
+  // ----------------------------------------------------------------
+  // `match` expressions (roadmap #01, TC39 shape): pattern
+  // checking, binding and exhaustiveness. Non-exhaustiveness is
+  // E3018, shared with `switch`. The enum-variant support is
+  // written against the enum registry of issue #9; every touch of
+  // that API goes through matchEnumInfoOf / matchEnumVariant /
+  // matchEnumShapeTy below.
+
+  // shapeFields plus value structs (whose fields ride on the Ty).
+  matchShapeFields(ty: Ty): TyField[]? {
+    if (ty.kind === TY.ValueStruct) {
+      return ty.fields;
+    }
+    return this.shapeFields(ty);
+  }
+
+  // The enum registry entry for a (possibly nullable) enum type.
+  matchEnumInfoOf(ty: Ty): EnumInfo? {
+    if (ty.kind === TY.Nullable) {
+      const inner = ty.inner;
+      return inner !== null ? this.matchEnumInfoOf(inner) : null;
+    }
+    if (ty.kind === TY.Enum) {
+      return this.enumInfo(ty.name);
+    }
+    return null;
+  }
+
+  // The variant of an enum named by a pattern path, if it exists.
+  matchEnumVariant(enumName: string, variantName: string): EnumVariantInfo? {
+    const info = this.enumInfo(enumName);
+    if (info === null) {
+      return null;
+    }
+    return info.variant(variantName);
+  }
+
+  // The heap-object shape type of one variant of an enum type
+  // (the enum type's `items` entry for the variant's ordinal).
+  matchEnumShapeTy(ty: Ty, ordinal: int): Ty? {
+    if (ty.kind === TY.Nullable) {
+      const inner = ty.inner;
+      return inner !== null ? this.matchEnumShapeTy(inner, ordinal) : null;
+    }
+    if (ty.kind === TY.Enum && ordinal >= 0 && ordinal < ty.items.length) {
+      return ty.items[ordinal];
+    }
+    return null;
+  }
+
+  checkMatchExpr(expr: Expr, expected: Ty?): Ty {
+    const disc = expr.matchDisc;
+    if (disc === null) {
+      return tySimple(TY.Never);
+    }
+    const discTy = this.checkExpr(disc);
+    const finiteSet = finiteCaseSet(discTy);
+    const tagInfo = this.matchTagInfo(discTy);
+    const enumInfo = this.matchEnumInfoOf(discTy);
+    let catchAll = false;
+    const covered: FiniteCase[] = [];
+    const tagCovered: FiniteCase[] = [];
+    const variantCovered: string[] = [];
+    let resultTy: Ty? = null;
+    let allArmsAssignable = expected !== null;
+    for (const arm of expr.matchArms) {
+      this.pushScope();
+      if (!arm.isDefault) {
+        const bindings = this.collectMatchBindings(arm.pattern, discTy);
+        for (const b of bindings) {
+          if (this.lookupCurrent(b.name) !== null) {
+            this.error(b.span, `duplicate binding \`${b.name}\` in match pattern`);
+          } else {
+            this.insertSymbol(b.name, b.ty, SK3.Variable, b.mutable, true);
+          }
+        }
+      }
+      const guard = arm.guard;
+      if (guard !== null) {
+        const guardTy = this.checkExpr(guard);
+        this.requireBool(guardTy, guard.span, "match guard");
+      }
+      let armTy: Ty;
+      const body = arm.bodyExpr;
+      if (body === null) {
+        armTy = tySimple(TY.Never);
+      } else if (expected !== null) {
+        armTy = this.checkExprExpected(body, expected);
+      } else {
+        armTy = this.checkExpr(body);
+      }
+      if (expected !== null && !this.isAssignable(armTy, expected)) {
+        allArmsAssignable = false;
+      }
+      resultTy = resultTy === null ? armTy : this.joinTypes(resultTy, armTy);
+      this.popScope();
+      if (arm.isDefault) {
+        catchAll = true;
+      } else if (guard === null) {
+        if (this.matchPatternCatchAll(arm.pattern, discTy)
+          || this.matchPatternIrrefutable(arm.pattern, discTy)) {
+          catchAll = true;
+        }
+        this.collectMatchCoverage(arm.pattern, covered);
+        if (tagInfo !== null) {
+          this.collectMatchTagCoverage(arm.pattern, discTy, tagInfo, tagCovered);
+        }
+        if (enumInfo !== null) {
+          this.collectMatchVariantCoverage(arm.pattern, enumInfo.name, variantCovered);
+        }
+      }
+    }
+    if (!catchAll) {
+      if (enumInfo !== null) {
+        const missing: string[] = [];
+        for (const v of enumInfo.variants) {
+          let present = false;
+          for (const name of variantCovered) {
+            if (name === v.name) {
+              present = true;
+            }
+          }
+          if (!present) {
+            missing.push(v.name);
+          }
+        }
+        if (discTy.kind === TY.Nullable) {
+          // Variant coverage says nothing about the null case: a
+          // nullable discriminant also needs a `null` arm (or a
+          // catch-all, handled above).
+          let nullCovered = false;
+          for (const c of covered) {
+            if (finiteCaseEquals(c, fcNull())) {
+              nullCovered = true;
+            }
+          }
+          if (!nullCovered) {
+            missing.push("null");
+          }
+        }
+        if (missing.length > 0) {
+          this.errorCoded(disc.span, "E3018", [new DiagArg("missing", missing.join(", "))]);
+        }
+      } else if (finiteSet !== null) {
+        const missing = this.missingFiniteCases(finiteSet, covered);
+        if (missing.length > 0) {
+          this.errorCoded(disc.span, "E3018", [new DiagArg("missing", missing.join(", "))]);
+        }
+      } else if (tagInfo !== null) {
+        const missing = this.missingFiniteCases(tagInfo.cases, tagCovered);
+        if (missing.length > 0) {
+          this.errorCoded(disc.span, "E3018", [new DiagArg("missing", missing.join(", "))]);
+        } else if (discTy.kind === TY.Nullable) {
+          let nullCovered = false;
+          for (const c of covered) {
+            if (finiteCaseEquals(c, fcNull())) {
+              nullCovered = true;
+            }
+          }
+          if (!nullCovered) {
+            this.errorCoded(disc.span, "E3018", [new DiagArg("missing", "null")]);
+          }
+        }
+      } else {
+        this.errorCoded(disc.span, "E3018", [new DiagArg("missing", "a `default` arm")]);
+      }
+    }
+    if (expected !== null && allArmsAssignable && resultTy !== null) {
+      return expected;
+    }
+    return resultTy !== null ? resultTy : tySimple(TY.Void);
+  }
+
+  missingFiniteCases(required: FiniteCase[], covered: FiniteCase[]): string[] {
+    const missing: string[] = [];
+    for (const req of required) {
+      let present = false;
+      for (const cov of covered) {
+        if (finiteCaseEquals(cov, req)) {
+          present = true;
+        }
+      }
+      if (!present) {
+        missing.push(req.describe());
+      }
+    }
+    return missing;
+  }
+
+  // Collect the bindings a pattern introduces against a value of
+  // type `ty`, checking literal compatibility and field existence
+  // on the way. Against a union, bindings are collected per member
+  // and merged with joined types.
+  collectMatchBindings(pattern: MatchPattern, ty: Ty): MatchBindingInfo[] {
+    switch (pattern.kind) {
+      case MPK.Literal: {
+        const lit = pattern.literal;
+        if (lit !== null && ty.kind !== TY.Never && ty.kind !== TY.Error) {
+          const litTy = this.literalType(lit);
+          if (!this.comparable(ty, litTy)) {
+            this.error(
+              pattern.span,
+              `pattern of type \`${typeToString(litTy)}\` can never match `
+                + `a value of type \`${typeToString(ty)}\``,
+            );
+          }
+        }
+        return [];
+      }
+      case MPK.Wildcard:
+        return [];
+      case MPK.Binding: {
+        const ident = pattern.ident;
+        if (ident === null) {
+          return [];
+        }
+        return [new MatchBindingInfo(ident.name, ty, ident.span, pattern.bindingMutable)];
+      }
+      case MPK.Name: {
+        this.classifyMatchName(pattern, ty);
+        return [];
+      }
+      case MPK.Variant:
+        return this.collectMatchVariantBindings(pattern, ty);
+      case MPK.And: {
+        // Sub-patterns test the same subject in order; a class or
+        // variant test narrows the subject type for the operands
+        // that follow it (and for their bindings).
+        const out: MatchBindingInfo[] = [];
+        let curTy = ty;
+        for (const sub of pattern.alternatives) {
+          for (const b of this.collectMatchBindings(sub, curTy)) {
+            out.push(b);
+          }
+          const narrowed = this.matchNarrowedTy(sub, curTy);
+          if (narrowed !== null) {
+            curTy = narrowed;
+          }
+        }
+        return out;
+      }
+      case MPK.Not: {
+        const sub = pattern.sub;
+        if (sub !== null) {
+          const inner = this.collectMatchBindings(sub, ty);
+          if (inner.length > 0) {
+            this.error(pattern.span, "bindings are not allowed inside a `not` pattern");
+          }
+        }
+        return [];
+      }
+      case MPK.Guard: {
+        // The parser folds arm-level guards into the arm; a Guard
+        // node never reaches the checker.
+        return [];
+      }
+      case MPK.Or: {
+        const lists: MatchBindingInfo[][] = [];
+        for (const alt of pattern.alternatives) {
+          lists.push(this.collectMatchBindings(alt, ty));
+        }
+        if (lists.length === 0) {
+          return [];
+        }
+        const first = lists[0];
+        for (let i = 1; i < lists.length; i++) {
+          const sub = lists[i];
+          let same = sub.length === first.length;
+          if (same) {
+            for (const s of sub) {
+              let found: MatchBindingInfo? = null;
+              for (const f of first) {
+                if (f.name === s.name) {
+                  found = f;
+                }
+              }
+              if (found === null) {
+                same = false;
+              } else if (!typeEquals(found.ty, s.ty)) {
+                this.error(
+                  pattern.span,
+                  `binding \`${s.name}\` has different types across the `
+                    + "alternatives of an or-pattern",
+                );
+              }
+            }
+          }
+          if (!same) {
+            this.error(
+              pattern.span,
+              "every alternative of an or-pattern must bind the same names",
+            );
+          }
+        }
+        return first;
+      }
+      case MPK.Object:
+        return this.collectMatchObjectBindings(pattern, ty);
+      case MPK.Array:
+        return this.collectMatchArrayBindings(pattern, ty);
+      default:
+        return [];
+    }
+  }
+
+  // Resolve a Name pattern's path and record the classification on
+  // the pattern for the lowering: a value in scope (equality test),
+  // an enum variant, or a class/interface name (instanceof test).
+  // A bare name never binds in this syntax — an identifier that
+  // resolves to none of these is an error pointing at `let`.
+  classifyMatchName(pattern: MatchPattern, ty: Ty): void {
+    const path = pattern.path;
+    if (path.length === 2) {
+      const info = this.enumInfo(path[0].name);
+      if (info !== null) {
+        const variant = info.variant(path[1].name);
+        if (variant !== null) {
+          if (info.isAdt) {
+            const discInfo = this.matchEnumInfoOf(ty);
+            if (discInfo !== null && discInfo.name !== info.name) {
+              this.error(
+                pattern.span,
+                `\`${path[0].name}.${path[1].name}\` is a variant of enum \`${info.name}\`, `
+                  + `but the matched value is of enum \`${discInfo.name}\``,
+              );
+              return;
+            }
+            pattern.nameClass = 3;
+            pattern.variantOrdinal = variant.ordinal;
+          } else {
+            // A valued variant is a value: equality test.
+            pattern.nameClass = 1;
+            this.checkMatchValuePattern(pattern, ty);
+          }
+          return;
+        }
+      }
+    }
+    if (path.length === 1) {
+      const name = path[0].name;
+      if (this.lookup(name) !== null) {
+        pattern.nameClass = 1;
+        this.checkMatchValuePattern(pattern, ty);
+        return;
+      }
+      if (this.classInfo(name) !== null || this.interfaceInfo(name) !== null) {
+        pattern.nameClass = 2;
+        return;
+      }
+      this.error(
+        pattern.span,
+        `\`${name}\` does not name a value, class, or enum variant in a match pattern; `
+          + `to bind the matched value, write \`let ${name}\``,
+      );
+      return;
+    }
+    // A longer path can only be a value (a member expression).
+    pattern.nameClass = 1;
+    this.checkMatchValuePattern(pattern, ty);
+  }
+
+  // Type-check a value pattern's expression and verify it can
+  // ever equal a value of the matched type.
+  checkMatchValuePattern(pattern: MatchPattern, ty: Ty): void {
+    const valueExpr = pattern.valueExpr;
+    if (valueExpr === null || ty.kind === TY.Never || ty.kind === TY.Error) {
+      return;
+    }
+    const valueTy = this.checkExpr(valueExpr);
+    if (!this.comparable(ty, valueTy)) {
+      this.error(
+        pattern.span,
+        `pattern of type \`${typeToString(valueTy)}\` can never match `
+          + `a value of type \`${typeToString(ty)}\``,
+      );
+    }
+  }
+
+  // Bindings of an extractor-form variant pattern
+  // (`Enum.Variant(arg, ...)`): the args match the payload fields
+  // positionally, or a single object-pattern arg matches them by
+  // name against the variant's shape type.
+  collectMatchVariantBindings(pattern: MatchPattern, ty: Ty): MatchBindingInfo[] {
+    const path = pattern.path;
+    if (path.length !== 2) {
+      this.error(
+        pattern.span,
+        "a variant pattern must name an enum variant: `Enum.Variant(...)`",
+      );
+      return [];
+    }
+    const info = this.enumInfo(path[0].name);
+    const variant = info !== null ? info.variant(path[1].name) : null;
+    if (info === null || variant === null) {
+      this.error(
+        pattern.span,
+        `\`${path[0].name}.${path[1].name}\` is not an enum variant`,
+      );
+      return [];
+    }
+    const discInfo = this.matchEnumInfoOf(ty);
+    if (discInfo !== null && discInfo.name !== path[0].name) {
+      this.error(
+        pattern.span,
+        `\`${path[0].name}.${path[1].name}\` is a variant of enum \`${path[0].name}\`, `
+          + `but the matched value is of enum \`${discInfo.name}\``,
+      );
+      return [];
+    }
+    if (!info.isAdt) {
+      this.error(
+        pattern.span,
+        `\`${path[0].name}.${path[1].name}\` is a valued variant; `
+          + "match it as a value pattern, without arguments",
+      );
+      return [];
+    }
+    pattern.nameClass = 3;
+    pattern.variantOrdinal = variant.ordinal;
+    if (pattern.args.length === 1 && pattern.args[0].kind === MPK.Object) {
+      const shapeTy = this.matchEnumShapeTy(ty, variant.ordinal);
+      if (shapeTy === null) {
+        return [];
+      }
+      return this.collectMatchBindings(pattern.args[0], shapeTy);
+    }
+    if (pattern.args.length !== variant.fields.length) {
+      this.error(
+        pattern.span,
+        `variant \`${variant.name}\` has ${variant.fields.length} payload field(s), `
+          + `but the pattern supplies ${pattern.args.length}`,
+      );
+      return [];
+    }
+    const out: MatchBindingInfo[] = [];
+    for (let i = 0; i < pattern.args.length; i++) {
+      for (const b of this.collectMatchBindings(pattern.args[i], variant.fields[i].ty)) {
+        out.push(b);
+      }
+    }
+    return out;
+  }
+
+  // The subject type after `pattern` has matched: a class test
+  // narrows to the class, a variant test to the variant's shape.
+  matchNarrowedTy(pattern: MatchPattern, ty: Ty): Ty? {
+    if (pattern.kind === MPK.Name && pattern.nameClass === 2 && pattern.path.length === 1) {
+      return tyNamed(pattern.path[0].name, []);
+    }
+    if (pattern.kind === MPK.Variant
+      || (pattern.kind === MPK.Name && pattern.nameClass === 3)) {
+      return this.matchEnumShapeTy(ty, pattern.variantOrdinal);
+    }
+    return null;
+  }
+
+  // The member types an object/array pattern is matched against:
+  // union members individually, a nullable's inner type (null
+  // itself never matches a structural pattern).
+  matchMembers(ty: Ty): Ty[] {
+    if (ty.kind === TY.Union) {
+      return ty.items;
+    }
+    if (ty.kind === TY.Nullable) {
+      const inner = ty.inner;
+      return inner !== null ? this.matchMembers(inner) : [];
+    }
+    return [ty];
+  }
+
+  matchFieldType(ty: Ty, name: string): Ty? {
+    const fields = this.matchShapeFields(ty);
+    const fieldList: TyField[] = fields !== null ? fields : [];
+    for (const f of fieldList) {
+      if (f.name === name) {
+        return f.ty;
+      }
+    }
+    return null;
+  }
+
+  // The finite cases a literal (or or-pattern of literals) denotes,
+  // or null when the pattern is not purely literal.
+  matchLiteralCases(pattern: MatchPattern): FiniteCase[]? {
+    if (pattern.kind === MPK.Literal) {
+      const lit = pattern.literal;
+      if (lit === null) {
+        return null;
+      }
+      if (lit.kind === LK.String) {
+        return [fcStr(lit.text)];
+      }
+      if (lit.kind === LK.Bool) {
+        return [fcBool(lit.boolValue)];
+      }
+      if (lit.kind === LK.Null) {
+        return [fcNull()];
+      }
+      return null;
+    }
+    if (pattern.kind === MPK.Or) {
+      const cases: FiniteCase[] = [];
+      for (const alt of pattern.alternatives) {
+        const sub = this.matchLiteralCases(alt);
+        if (sub === null) {
+          return null;
+        }
+        const subList: FiniteCase[] = sub;
+        for (const c of subList) {
+          pushFiniteCase(cases, c);
+        }
+      }
+      return cases;
+    }
+    return null;
+  }
+
+  matchMemberTagCase(member: Ty, field: string): FiniteCase? {
+    const fieldTy = this.matchFieldType(member, field);
+    if (fieldTy === null) {
+      return null;
+    }
+    const set = finiteCaseSet(fieldTy);
+    if (set !== null && set.length === 1) {
+      return set[0];
+    }
+    return null;
+  }
+
+  // The members an object pattern can still match: a literal (or
+  // or-of-literals) tag subpattern narrows the union to the members
+  // carrying one of those tag values.
+  matchFeasibleMembers(pattern: MatchPattern, ty: Ty): Ty[] {
+    const members = this.matchMembers(ty);
+    const tagInfo = this.matchTagInfo(ty);
+    if (tagInfo === null) {
+      return members;
+    }
+    let allowed: FiniteCase[]? = null;
+    for (const prop of pattern.props) {
+      if (prop.key === tagInfo.field) {
+        allowed = this.matchLiteralCases(prop.pattern);
+        break;
+      }
+    }
+    if (allowed === null) {
+      return members;
+    }
+    const allowedList: FiniteCase[] = allowed;
+    const feasible: Ty[] = [];
+    for (const member of members) {
+      const tagCase = this.matchMemberTagCase(member, tagInfo.field);
+      if (tagCase === null) {
+        continue;
+      }
+      for (const c of allowedList) {
+        if (finiteCaseEquals(tagCase, c)) {
+          feasible.push(member);
+          break;
+        }
+      }
+    }
+    return feasible;
+  }
+
+  // A pattern that provably matches every value of `ty`: bindings
+  // and wildcards always do; an or-pattern does when one alternative
+  // does; an and-pattern does when every operand does; a class test
+  // does when the subject type is exactly the tested type; a variant
+  // test does for a single-variant enum whose payload patterns are
+  // all irrefutable; object/array patterns do when every member
+  // shape is fully covered by irrefutable subpatterns (array
+  // patterns only against tuples of the exact length — a dynamic
+  // array can have any length, and a structural pattern never
+  // matches `null`).
+  matchPatternIrrefutable(pattern: MatchPattern, ty: Ty): bool {
+    if (pattern.kind === MPK.Binding || pattern.kind === MPK.Wildcard) {
+      return true;
+    }
+    if (pattern.kind === MPK.Or) {
+      for (const alt of pattern.alternatives) {
+        if (this.matchPatternIrrefutable(alt, ty)) {
+          return true;
+        }
+      }
+      return false;
+    }
+    if (pattern.kind === MPK.And) {
+      for (const sub of pattern.alternatives) {
+        if (!this.matchPatternIrrefutable(sub, ty)) {
+          return false;
+        }
+      }
+      return pattern.alternatives.length > 0;
+    }
+    if (pattern.kind === MPK.Name && pattern.nameClass === 2 && pattern.path.length === 1) {
+      return typeEquals(ty, tyNamed(pattern.path[0].name, []));
+    }
+    if (pattern.kind === MPK.Variant
+      || (pattern.kind === MPK.Name && pattern.nameClass === 3)) {
+      const info = this.matchEnumInfoOf(ty);
+      if (info === null || info.variants.length !== 1) {
+        return false;
+      }
+      const variant = info.variants[0];
+      if (pattern.kind === MPK.Name) {
+        return true;
+      }
+      if (pattern.args.length === 1 && pattern.args[0].kind === MPK.Object) {
+        const shapeTy = this.matchEnumShapeTy(ty, variant.ordinal);
+        return shapeTy !== null
+          && this.matchPatternIrrefutable(pattern.args[0], shapeTy);
+      }
+      if (pattern.args.length !== variant.fields.length) {
+        return false;
+      }
+      for (let i = 0; i < pattern.args.length; i++) {
+        if (!this.matchPatternIrrefutable(pattern.args[i], variant.fields[i].ty)) {
+          return false;
+        }
+      }
+      return true;
+    }
+    if (pattern.kind === MPK.Object) {
+      if (ty.kind === TY.Nullable) {
+        return false;
+      }
+      const members = this.matchMembers(ty);
+      if (members.length === 0) {
+        return false;
+      }
+      for (const member of members) {
+        if (member.kind === TY.Never || member.kind === TY.Error) {
+          continue;
+        }
+        const fields = this.matchShapeFields(member);
+        if (fields === null) {
+          return false;
+        }
+        for (const prop of pattern.props) {
+          const fieldTy = this.matchFieldType(member, prop.key);
+          if (fieldTy === null) {
+            return false;
+          }
+          if (!this.matchPatternIrrefutable(prop.pattern, fieldTy)) {
+            return false;
+          }
+        }
+      }
+      return true;
+    }
+    if (pattern.kind === MPK.Array) {
+      if (ty.kind === TY.Nullable) {
+        return false;
+      }
+      if (pattern.restPresent) {
+        // A rest element relaxes the length test to a minimum,
+        // which a dynamic array can still fail.
+        const members = this.matchMembers(ty);
+        let allTuple = members.length > 0;
+        for (const member of members) {
+          if (member.kind === TY.Never || member.kind === TY.Error) {
+            continue;
+          }
+          if (member.kind !== TY.Tuple || member.items.length < pattern.elements.length) {
+            allTuple = false;
+          }
+        }
+        if (!allTuple) {
+          return false;
+        }
+      }
+      const members = this.matchMembers(ty);
+      if (members.length === 0) {
+        return false;
+      }
+      for (const member of members) {
+        if (member.kind === TY.Never || member.kind === TY.Error) {
+          continue;
+        }
+        if (member.kind !== TY.Tuple) {
+          return false;
+        }
+        if (!pattern.restPresent && member.items.length !== pattern.elements.length) {
+          return false;
+        }
+        if (pattern.restPresent && member.items.length < pattern.elements.length) {
+          return false;
+        }
+        for (let i = 0; i < pattern.elements.length; i++) {
+          const elem = pattern.elements[i];
+          if (elem === null) {
+            continue;
+          }
+          if (!this.matchPatternIrrefutable(elem, member.items[i])) {
+            return false;
+          }
+        }
+      }
+      return true;
+    }
+    return false;
+  }
+
+  collectMatchObjectBindings(pattern: MatchPattern, ty: Ty): MatchBindingInfo[] {
+    const members = this.matchMembers(ty);
+    let anyShape = false;
+    for (const member of members) {
+      if (member.kind === TY.Never || member.kind === TY.Error) {
+        anyShape = true;
+      } else if (this.matchShapeFields(member) !== null) {
+        anyShape = true;
+      }
+    }
+    if (!anyShape && ty.kind !== TY.Never && ty.kind !== TY.Error) {
+      this.error(
+        pattern.span,
+        `cannot match a value of type \`${typeToString(ty)}\` with an object pattern`,
+      );
+      return [];
+    }
+    // The lowering extracts fields from the matched value without a
+    // per-member shape test, so every member this pattern can still
+    // match (after a tag literal narrows the feasible set) must be
+    // object-shaped and must carry every field the pattern reads.
+    const feasible = this.matchFeasibleMembers(pattern, ty);
+    if (members.length > 1) {
+      for (const member of feasible) {
+        if (member.kind !== TY.Never && member.kind !== TY.Error
+          && this.matchShapeFields(member) === null) {
+          this.error(
+            pattern.span,
+            `cannot match a value of type \`${typeToString(ty)}\` with an object pattern`,
+          );
+          return [];
+        }
+      }
+    }
+    const out: MatchBindingInfo[] = [];
+    for (const prop of pattern.props) {
+      const perMember: MatchBindingInfo[][] = [];
+      let foundSomewhere = false;
+      for (const member of members) {
+        const fieldTy = this.matchFieldType(member, prop.key);
+        if (fieldTy === null) {
+          continue;
+        }
+        foundSomewhere = true;
+        perMember.push(this.collectMatchBindings(prop.pattern, fieldTy));
+      }
+      if (!foundSomewhere && ty.kind !== TY.Never && ty.kind !== TY.Error) {
+        this.errorCoded(prop.keySpan, "E3015", [
+          new DiagArg("ty", typeToString(ty)),
+          new DiagArg("name", prop.key),
+        ]);
+      } else if (foundSomewhere && members.length > 1) {
+        for (const member of feasible) {
+          if (member.kind === TY.Never || member.kind === TY.Error) {
+            continue;
+          }
+          if (this.matchFieldType(member, prop.key) === null) {
+            this.error(
+              prop.keySpan,
+              `pattern field \`${prop.key}\` does not exist on every value this pattern can match`,
+            );
+            break;
+          }
+        }
+      }
+      for (const b of this.mergeMatchBindings(perMember)) {
+        out.push(b);
+      }
+    }
+    const rest = pattern.rest;
+    const restIdent = rest !== null ? rest.ident : null;
+    if (rest !== null && restIdent !== null) {
+      // The rest binding's type: each member's own object type
+      // with the pattern's named fields removed (as destructuring).
+      const restTys: Ty[] = [];
+      for (const member of members) {
+        const fieldsOrNull = this.matchShapeFields(member);
+        const fields: TyField[] = fieldsOrNull !== null ? fieldsOrNull : [];
+        if (fieldsOrNull !== null) {
+          const restFields: TyField[] = [];
+          for (const f of fields) {
+            let used = false;
+            for (const prop of pattern.props) {
+              if (prop.key === f.name) {
+                used = true;
+              }
+            }
+            if (!used) {
+              restFields.push(f);
+            }
+          }
+          restTys.push(typeObject(restFields));
+        }
+      }
+      if (restTys.length > 0) {
+        let restTy = restTys[0];
+        for (let i = 1; i < restTys.length; i++) {
+          restTy = this.joinTypes(restTy, restTys[i]);
+        }
+        out.push(new MatchBindingInfo(restIdent.name, restTy, restIdent.span, rest.bindingMutable));
+      }
+    }
+    return out;
+  }
+
+  collectMatchArrayBindings(pattern: MatchPattern, ty: Ty): MatchBindingInfo[] {
+    const members = this.matchMembers(ty);
+    let anyShape = false;
+    for (const member of members) {
+      if (member.kind === TY.Array || member.kind === TY.Tuple
+        || member.kind === TY.Never || member.kind === TY.Error) {
+        anyShape = true;
+      }
+    }
+    if (!anyShape && ty.kind !== TY.Never && ty.kind !== TY.Error) {
+      this.error(
+        pattern.span,
+        `cannot match a value of type \`${typeToString(ty)}\` with an array pattern`,
+      );
+      return [];
+    }
+    // Array and tuple union members have different layouts and the
+    // lowering does not dispatch TY.Union in array patterns yet;
+    // reject union discriminants here instead of silently failing
+    // to match at run time (issue #114).
+    if (members.length > 1) {
+      this.error(
+        pattern.span,
+        `cannot match a union value of type \`${typeToString(ty)}\` with an array pattern`,
+      );
+      return [];
+    }
+    const out: MatchBindingInfo[] = [];
+    for (let i = 0; i < pattern.elements.length; i++) {
+      const elem = pattern.elements[i];
+      if (elem === null) {
+        continue;
+      }
+      const perMember: MatchBindingInfo[][] = [];
+      for (const member of members) {
+        if (member.kind === TY.Array) {
+          const elemTy = member.inner ?? tySimple(TY.Never);
+          perMember.push(this.collectMatchBindings(elem, elemTy));
+        } else if (member.kind === TY.Tuple) {
+          if (i < member.items.length) {
+            perMember.push(this.collectMatchBindings(elem, member.items[i]));
+          } else {
+            this.error(
+              pattern.span,
+              `tuple has no element at position ${i} to match`,
+            );
+          }
+        }
+      }
+      for (const b of this.mergeMatchBindings(perMember)) {
+        out.push(b);
+      }
+    }
+    const rest = pattern.rest;
+    const restIdent = rest !== null ? rest.ident : null;
+    if (rest !== null && restIdent !== null) {
+      const restTys: Ty[] = [];
+      for (const member of members) {
+        if (member.kind === TY.Array) {
+          restTys.push(member);
+        } else if (member.kind === TY.Tuple) {
+          // The remaining items as a tuple (as in destructuring).
+          const restItems: Ty[] = [];
+          for (let i = pattern.elements.length; i < member.items.length; i++) {
+            restItems.push(member.items[i]);
+          }
+          restTys.push(tyItems(TY.Tuple, restItems));
+        }
+      }
+      if (restTys.length > 0) {
+        let restTy = restTys[0];
+        for (let i = 1; i < restTys.length; i++) {
+          restTy = this.joinTypes(restTy, restTys[i]);
+        }
+        out.push(new MatchBindingInfo(restIdent.name, restTy, restIdent.span, rest.bindingMutable));
+      }
+    }
+    return out;
+  }
+
+  // Merge per-member binding lists: a name bound against several
+  // union members gets the joined type.
+  mergeMatchBindings(lists: MatchBindingInfo[][]): MatchBindingInfo[] {
+    const out: MatchBindingInfo[] = [];
+    for (let li = 0; li < lists.length; li++) {
+      const list = lists[li];
+      for (let bi = 0; bi < list.length; bi++) {
+        const b = list[bi];
+        let existing: MatchBindingInfo? = null;
+        for (const o of out) {
+          if (o.name === b.name) {
+            existing = o;
+          }
+        }
+        if (existing === null) {
+          out.push(new MatchBindingInfo(b.name, b.ty, b.span, b.mutable));
+        } else {
+          const ex: MatchBindingInfo = existing;
+          ex.ty = this.joinTypes(ex.ty, b.ty);
+        }
+      }
+    }
+    return out;
+  }
+
+  // A pattern that matches every value of its type: a binding, a
+  // wildcard, an or-pattern with such an alternative, an and-pattern
+  // whose operands all are, or a class test against the subject's
+  // own type.
+  matchPatternCatchAll(pattern: MatchPattern, ty: Ty): bool {
+    if (pattern.kind === MPK.Binding || pattern.kind === MPK.Wildcard) {
+      return true;
+    }
+    if (pattern.kind === MPK.Or) {
+      for (const alt of pattern.alternatives) {
+        if (this.matchPatternCatchAll(alt, ty)) {
+          return true;
+        }
+      }
+      return false;
+    }
+    if (pattern.kind === MPK.And) {
+      if (pattern.alternatives.length === 0) {
+        return false;
+      }
+      for (const sub of pattern.alternatives) {
+        if (!this.matchPatternCatchAll(sub, ty)) {
+          return false;
+        }
+      }
+      return true;
+    }
+    if (pattern.kind === MPK.Name && pattern.nameClass === 2 && pattern.path.length === 1) {
+      return this.isAssignable(ty, tyNamed(pattern.path[0].name, []));
+    }
+    return false;
+  }
+
+  // Finite cases a pattern covers (for finite discriminant types).
+  collectMatchCoverage(pattern: MatchPattern, covered: FiniteCase[]): void {
+    const cases = this.matchCoverageSet(pattern);
+    if (cases === null) {
+      return;
+    }
+    const list: FiniteCase[] = cases;
+    for (const c of list) {
+      pushFiniteCase(covered, c);
+    }
+  }
+
+  // The finite cases a pattern provably covers, or null when the
+  // pattern places no restriction on the value at all (a binding
+  // or wildcard covers the whole universe). An or-pattern covers
+  // the union of its alternatives; an and-pattern covers only the
+  // intersection — a value must satisfy every operand, so crediting
+  // the union would claim cases the arm can never match (`true and
+  // false` covering both bools). Any other test shape (a value
+  // pattern, a `not`, a structural pattern) is a runtime test whose
+  // outcome the checker cannot predict, so it covers no finite case.
+  matchCoverageSet(pattern: MatchPattern): FiniteCase[]? {
+    if (pattern.kind === MPK.Literal) {
+      const lit = pattern.literal;
+      if (lit !== null) {
+        if (lit.kind === LK.String) {
+          return [fcStr(lit.text)];
+        }
+        if (lit.kind === LK.Bool) {
+          return [fcBool(lit.boolValue)];
+        }
+        if (lit.kind === LK.Null) {
+          return [fcNull()];
+        }
+      }
+      return [];
+    }
+    if (pattern.kind === MPK.Or) {
+      const out: FiniteCase[] = [];
+      for (const alt of pattern.alternatives) {
+        const sub = this.matchCoverageSet(alt);
+        if (sub === null) {
+          return null;
+        }
+        const subList: FiniteCase[] = sub;
+        for (const c of subList) {
+          pushFiniteCase(out, c);
+        }
+      }
+      return out;
+    }
+    if (pattern.kind === MPK.And) {
+      let acc: FiniteCase[] = [];
+      let restricted = false;
+      for (const sub of pattern.alternatives) {
+        const subSet = this.matchCoverageSet(sub);
+        if (subSet === null) {
+          continue;
+        }
+        const subList: FiniteCase[] = subSet;
+        if (!restricted) {
+          acc = subList;
+          restricted = true;
+          continue;
+        }
+        const next: FiniteCase[] = [];
+        for (const c of acc) {
+          for (const d of subList) {
+            if (finiteCaseEquals(c, d)) {
+              next.push(c);
+              break;
+            }
+          }
+        }
+        acc = next;
+      }
+      return restricted ? acc : null;
+    }
+    if (pattern.kind === MPK.Binding || pattern.kind === MPK.Wildcard) {
+      return null;
+    }
+    return [];
+  }
+
+  // Enum variants a pattern covers (for an enum discriminant): a
+  // variant pattern, a bare variant name, or an or/and combination
+  // of those. Guarded arms never reach here.
+  collectMatchVariantCoverage(pattern: MatchPattern, enumName: string, covered: string[]): void {
+    const names = this.matchVariantCoverageSet(pattern, enumName);
+    if (names === null) {
+      return;
+    }
+    const list: string[] = names;
+    for (const name of list) {
+      this.addVariantCovered(covered, name);
+    }
+  }
+
+  // The variants a pattern provably covers, or null when the
+  // pattern places no restriction on the value (binding/wildcard).
+  // Or-patterns union their alternatives; and-patterns intersect —
+  // one value carries one tag, so `Circle(...) and Rect(...)` can
+  // never match and covers nothing. A variant only counts when it
+  // belongs to the discriminant's own enum.
+  matchVariantCoverageSet(pattern: MatchPattern, enumName: string): string[]? {
+    if (pattern.kind === MPK.Or) {
+      const out: string[] = [];
+      for (const alt of pattern.alternatives) {
+        const sub = this.matchVariantCoverageSet(alt, enumName);
+        if (sub === null) {
+          return null;
+        }
+        const subList: string[] = sub;
+        for (const name of subList) {
+          this.addVariantCovered(out, name);
+        }
+      }
+      return out;
+    }
+    if (pattern.kind === MPK.And) {
+      let acc: string[] = [];
+      let restricted = false;
+      for (const sub of pattern.alternatives) {
+        const subSet = this.matchVariantCoverageSet(sub, enumName);
+        if (subSet === null) {
+          continue;
+        }
+        const subList: string[] = subSet;
+        if (!restricted) {
+          acc = subList;
+          restricted = true;
+          continue;
+        }
+        const next: string[] = [];
+        for (const name of acc) {
+          for (const other of subList) {
+            if (name === other) {
+              next.push(name);
+              break;
+            }
+          }
+        }
+        acc = next;
+      }
+      return restricted ? acc : null;
+    }
+    if (pattern.kind === MPK.Variant && pattern.path.length === 2
+      && pattern.path[0].name === enumName) {
+      return [pattern.path[1].name];
+    }
+    if (pattern.kind === MPK.Name && pattern.path.length === 2
+      && pattern.path[0].name === enumName
+      && (pattern.nameClass === 3 || pattern.nameClass === 1)) {
+      return [pattern.path[1].name];
+    }
+    if (pattern.kind === MPK.Binding || pattern.kind === MPK.Wildcard) {
+      return null;
+    }
+    return [];
+  }
+
+  addVariantCovered(covered: string[], name: string): void {
+    for (const existing of covered) {
+      if (existing === name) {
+        return;
+      }
+    }
+    covered.push(name);
+  }
+
+  // The shared tag field of a union of object shapes, if any:
+  // a field present on every member whose type is a finite set of
+  // string/bool literals.
+  matchTagInfo(ty: Ty): MatchTagInfo? {
+    const members = this.matchMembers(ty);
+    if (members.length === 0) {
+      return null;
+    }
+    const firstFields = this.matchShapeFields(members[0]);
+    if (firstFields === null) {
+      return null;
+    }
+    const candidateList: TyField[] = firstFields;
+    for (const candidate of candidateList) {
+      const cases: FiniteCase[] = [];
+      let ok = true;
+      for (const member of members) {
+        const fieldTy = this.matchFieldType(member, candidate.name);
+        if (fieldTy === null) {
+          ok = false;
+          break;
+        }
+        const set = finiteCaseSet(fieldTy);
+        if (set === null) {
+          ok = false;
+          break;
+        }
+        const setList: FiniteCase[] = set;
+        for (const c of setList) {
+          if (c.kind === 2) {
+            ok = false;
+          }
+          pushFiniteCase(cases, c);
+        }
+        if (!ok) {
+          break;
+        }
+      }
+      if (ok && cases.length > 0) {
+        return new MatchTagInfo(candidate.name, cases);
+      }
+    }
+    return null;
+  }
+
+  // Tag coverage of one object pattern: the pattern counts toward
+  // a member's tag when it can structurally match that member and
+  // carries no literals besides the tag field itself (a literal
+  // elsewhere could reject the member's values, so such patterns
+  // conservatively cover nothing).
+  collectMatchTagCoverage(
+    pattern: MatchPattern,
+    discTy: Ty,
+    tagInfo: MatchTagInfo,
+    covered: FiniteCase[],
+  ): void {
+    if (pattern.kind === MPK.Or) {
+      for (const alt of pattern.alternatives) {
+        this.collectMatchTagCoverage(alt, discTy, tagInfo, covered);
+      }
+      return;
+    }
+    if (pattern.kind !== MPK.Object) {
+      return;
+    }
+    if (!this.matchPatternTagPure(pattern, tagInfo.field, true)) {
+      return;
+    }
+    const members = this.matchMembers(discTy);
+    for (const member of members) {
+      if (!this.matchPatternCanMatch(pattern, member)) {
+        continue;
+      }
+      const tagTy = this.matchFieldType(member, tagInfo.field);
+      if (tagTy === null) {
+        continue;
+      }
+      const set = finiteCaseSet(tagTy);
+      if (set !== null) {
+        const setList: FiniteCase[] = set;
+        for (const c of setList) {
+          pushFiniteCase(covered, c);
+        }
+      }
+    }
+  }
+
+  // Whether a pattern contains no test that could reject a value
+  // on any ground other than the tag field itself: bindings and
+  // wildcards never reject, structural patterns are pure when
+  // their parts are, an or-pattern when every alternative is, and
+  // an and-pattern when every operand is. Every actual test — a
+  // literal outside the tag slot, a value/class/variant name test,
+  // a `not`, a variant extractor — can reject, so it is impure
+  // wherever it appears.
+  matchPatternTagPure(pattern: MatchPattern, tagField: string, topLevel: bool): bool {
+    switch (pattern.kind) {
+      case MPK.Literal:
+        return false;
+      case MPK.Binding:
+      case MPK.Wildcard:
+        return true;
+      case MPK.Object: {
+        for (const prop of pattern.props) {
+          const isTag = topLevel && prop.key === tagField;
+          if (prop.pattern.kind === MPK.Literal) {
+            if (!isTag) {
+              return false;
+            }
+          } else if (!this.matchPatternTagPure(prop.pattern, tagField, false)) {
+            return false;
+          }
+        }
+        return true;
+      }
+      case MPK.Array: {
+        for (let i = 0; i < pattern.elements.length; i++) {
+          const elem = pattern.elements[i];
+          if (elem !== null && !this.matchPatternTagPure(elem, tagField, false)) {
+            return false;
+          }
+        }
+        return true;
+      }
+      case MPK.Or: {
+        for (const alt of pattern.alternatives) {
+          if (!this.matchPatternTagPure(alt, tagField, false)) {
+            return false;
+          }
+        }
+        return true;
+      }
+      case MPK.And: {
+        for (const sub of pattern.alternatives) {
+          if (!this.matchPatternTagPure(sub, tagField, false)) {
+            return false;
+          }
+        }
+        return true;
+      }
+      default:
+        return false;
+    }
+  }
+
+  // Whether an object pattern can match a value of the member type
+  // at all (used only for tag coverage; mirrors the field/literal
+  // feasibility the binding collector checks with errors).
+  matchPatternCanMatch(pattern: MatchPattern, memberTy: Ty): bool {
+    if (pattern.kind === MPK.Or) {
+      for (const alt of pattern.alternatives) {
+        if (this.matchPatternCanMatch(alt, memberTy)) {
+          return true;
+        }
+      }
+      return false;
+    }
+    if (pattern.kind === MPK.Literal) {
+      const lit = pattern.literal;
+      if (lit === null) {
+        return true;
+      }
+      // Against a literal-typed field (the usual tag shape), the
+      // pattern matches only the member carrying the same value:
+      // compare the literal itself, since literalType widens a
+      // string/bool literal to String/Bool and would make every
+      // literal "comparable" with every tag value.
+      if (memberTy.kind === TY.StrLit) {
+        return lit.kind === LK.String && memberTy.text === lit.text;
+      }
+      if (memberTy.kind === TY.BoolLit) {
+        return lit.kind === LK.Bool && memberTy.boolVal === lit.boolValue;
+      }
+      const litTy = this.literalType(lit);
+      return this.comparable(memberTy, litTy);
+    }
+    if (pattern.kind !== MPK.Object) {
+      return true;
+    }
+    if (this.matchShapeFields(memberTy) === null) {
+      return false;
+    }
+    for (const prop of pattern.props) {
+      const fieldTy = this.matchFieldType(memberTy, prop.key);
+      if (fieldTy === null) {
+        return false;
+      }
+      if (!this.matchPatternCanMatch(prop.pattern, fieldTy)) {
+        return false;
+      }
+    }
+    return true;
   }
 
   // ----------------------------------------------------------------
@@ -3200,8 +5234,12 @@ export class Checker {
     for (const tp of func.typeParams) {
       typeParams.push(tp.name);
     }
+    // Issue #6: call sites see this signature, so it must
+    // carry the resolved `extends` bounds for the
+    // constraint check at instantiation.
+    let typeParamBounds: (Ty?)[] = [];
     if (typeParams.length > 0) {
-      this.pushTypeVars(typeParams);
+      typeParamBounds = this.pushTypeVarsResolved(func.typeParams, func.typeParamBounds);
     }
     const sig = new FnSig(tySimple(TY.Void));
     for (const param of func.params) {
@@ -3238,6 +5276,7 @@ export class Checker {
     }
     this.quiet -= 1;
     sig.typeParams = typeParams;
+    sig.typeParamBounds = typeParamBounds;
     sig.isAsync = func.isAsync;
     return sig;
   }
@@ -3403,9 +5442,14 @@ export class Checker {
             this.bindPattern(pattern, declared, SK3.Variable, true, true, iterable.span);
           }
         } else {
-          const e = head.expr;
-          if (e !== null) {
-            this.lvalueType(e, LV.Assign);
+          const headPattern = head.pattern;
+          if (headPattern !== null) {
+            this.checkAssignPattern(headPattern, itemTy, stmt.span);
+          } else {
+            const e = head.expr;
+            if (e !== null) {
+              this.lvalueType(e, LV.Assign);
+            }
           }
         }
         this.loopDepth += 1;
@@ -3464,6 +5508,15 @@ export class Checker {
         }
         break;
       }
+      case SK.EnumDeclaration: {
+        const decl = stmt.enumDecl;
+        if (decl !== null) {
+          // Building the info performs every declaration-level
+          // validation (duplicates, values, backing, payloads).
+          this.enumInfo(decl.name.name);
+        }
+        break;
+      }
       case SK.Unsafe:
         this.unsafeDepth += 1;
         this.checkBlock(stmt.body);
@@ -3474,7 +5527,7 @@ export class Checker {
         if (decl === null) {
           break;
         }
-        this.interfaceInfo(decl.name.name);
+        const ifaceInfo = this.interfaceInfo(decl.name.name);
         const seen = new Set<string>();
         for (const member of decl.members) {
           const memberIdent = member.name;
@@ -3490,6 +5543,36 @@ export class Checker {
             seen.add(memberName);
           }
         }
+        // Default implementations (issue #6): type-check each
+        // default body once, against the interface itself
+        // (`this` has the interface type). The lowerer reuses
+        // the recorded expression types when it emits the
+        // body per implementing class.
+        if (ifaceInfo !== null) {
+          const tpNames: string[] = [];
+          for (const tp of decl.typeParams) {
+            tpNames.push(tp.name);
+          }
+          if (tpNames.length > 0) {
+            this.pushTypeVarsBound(tpNames, ifaceInfo.typeParamBounds);
+          }
+          const thisArgs: Ty[] = [];
+          for (const tp of tpNames) {
+            thisArgs.push(tyTypeVar(tp));
+          }
+          const thisTy = tyNamed(decl.name.name, thisArgs);
+          for (const member of decl.members) {
+            const defaultFn = member.defaultFn;
+            if (member.kind === 1 && defaultFn !== null) {
+              this.pendingThis = thisTy;
+              this.checkFunction(defaultFn, null, false);
+              this.pendingThis = null;
+            }
+          }
+          if (tpNames.length > 0) {
+            this.popTypeVars();
+          }
+        }
         break;
       }
       case SK.TypeAliasDeclaration: {
@@ -3502,7 +5585,11 @@ export class Checker {
           typeParams.push(tp.name);
         }
         if (typeParams.length > 0) {
-          this.pushTypeVars(typeParams);
+          const aliasInfo = this.aliases.get(alias.name.name);
+          this.pushTypeVarsBound(
+            typeParams,
+            aliasInfo !== null ? aliasInfo.typeParamBounds : [],
+          );
         }
         this.resolveType(alias.target);
         if (typeParams.length > 0) {
@@ -3516,6 +5603,25 @@ export class Checker {
           break;
         }
         const discriminantTy = this.checkExpr(discriminant);
+        // ADT enum discriminant: cases are variant references
+        // and bodies see the discriminant narrowed to the
+        // variant's object view.
+        const discEnumInfo = discriminantTy.kind === TY.Enum
+          ? this.enumInfo(discriminantTy.name)
+          : null;
+        const discEnum = discEnumInfo !== null && discEnumInfo.isAdt ? discEnumInfo : null;
+        const coveredVariants = new Set<string>();
+        if (discEnum !== null) {
+          for (const c of stmt.cases) {
+            const test = c.test;
+            if (test !== null) {
+              const variantName = this.enumVariantRefOf(test, discEnum.name);
+              if (variantName !== "") {
+                coveredVariants.add(variantName);
+              }
+            }
+          }
+        }
         this.pushScope();
         const snapshot = cloneNarrowed(this.narrowed);
         this.breakDepth += 1;
@@ -3541,16 +5647,53 @@ export class Checker {
                 }
               }
             }
+            if (discEnum !== null && discriminant.kind === EK.Identifier) {
+              const discIdent = discriminant.ident;
+              if (discIdent !== null) {
+                const keep: bool[] = [];
+                for (const v of discEnum.variants) {
+                  keep.push(!coveredVariants.has(v.name));
+                }
+                this.narrowEnumTo(discIdent, discEnum, keep);
+              }
+            }
           }
           const test = c.test;
           if (test !== null) {
+            let enumTestVariant = "";
+            if (discEnum !== null) {
+              enumTestVariant = this.enumVariantRefOf(test, discEnum.name);
+              if (enumTestVariant === "") {
+                this.error(
+                  test.span,
+                  `a case for ADT enum \`${discEnum.name}\` must be a variant reference like \`${discEnum.name}.Variant\``,
+                );
+              } else {
+                // Payload variants are not values, but naming
+                // one as a case test is the case itself.
+                this.enumCaseTest = discEnum.name;
+              }
+            }
             const testTy = this.checkExpr(test);
+            this.enumCaseTest = "";
             if (discriminantTy.kind !== TY.Never && testTy.kind !== TY.Never
               && !this.comparable(discriminantTy, testTy)) {
               this.error(
                 test.span,
                 `case value of type \`${typeToString(testTy)}\` can never equal the switch discriminant of type \`${typeToString(discriminantTy)}\``,
               );
+            }
+            if (discEnum !== null && enumTestVariant !== ""
+              && discriminant.kind === EK.Identifier) {
+              const discIdent = discriminant.ident;
+              const variant = discEnum.variant(enumTestVariant);
+              if (discIdent !== null && variant !== null) {
+                const keep: bool[] = [];
+                for (const v of discEnum.variants) {
+                  keep.push(v.ordinal === variant.ordinal);
+                }
+                this.narrowEnumTo(discIdent, discEnum, keep);
+              }
             }
             const testLit = test.literal;
             if (discriminant.kind === EK.Member && discriminant.propKind === 0
@@ -3770,12 +5913,225 @@ export class Checker {
             const actual = this.checkExprExpected(def, fieldTy);
             this.requireAssignable(actual, fieldTy, def.span, "destructuring default");
           } else {
-            this.checkExpr(def);
+            // The field is absent from the source shape: the
+            // default itself determines the leaf's type.
+            fieldTy = this.checkExpr(def);
           }
         }
         const inner = property.pattern;
         if (inner !== null) {
           this.bindPattern(inner, fieldTy, kind, mutable, assigned, span);
+        }
+      }
+    }
+  }
+
+  // The type a destructuring-assignment RHS literal should be
+  // checked against, derived from the pattern leaves' declared
+  // types; null when any leaf is unknown or a rest element makes
+  // the shape open-ended.
+  assignPatternShape(pattern: Pattern): Ty? {
+    if (pattern.kind === PK.Identifier) {
+      const ident = pattern.ident;
+      if (ident === null) {
+        return null;
+      }
+      const symbol = this.lookup(ident.name);
+      return symbol === null ? null : symbol.ty;
+    }
+    if (pattern.kind === PK.Array) {
+      const items: Ty[] = [];
+      for (const element of pattern.elements) {
+        if (element.kind !== PEK.Pattern) {
+          return null;
+        }
+        const inner = element.pattern;
+        if (inner === null) {
+          return null;
+        }
+        const item = this.assignPatternShape(inner);
+        if (item === null) {
+          return null;
+        }
+        items.push(item);
+      }
+      return tyItems(TY.Tuple, items);
+    }
+    if (pattern.kind === PK.Object) {
+      const fields: TyField[] = [];
+      for (const property of pattern.props) {
+        if (property.kind !== PPK.Field) {
+          return null;
+        }
+        const inner = property.pattern;
+        if (inner === null) {
+          return null;
+        }
+        const field = this.assignPatternShape(inner);
+        if (field === null) {
+          return null;
+        }
+        fields.push(new TyField(property.key, field));
+      }
+      return typeObject(fields);
+    }
+    return null;
+  }
+
+  // Check one leaf of a destructuring assignment: the name must
+  // resolve to an existing variable that may be assigned, and the
+  // piece type must be assignable to its declared type.
+  checkAssignLeaf(ident: Ident, pieceTy: Ty, context: string): void {
+    const symbol = this.lookup(ident.name);
+    if (symbol === null) {
+      this.errorCoded(ident.span, "E3002", [new DiagArg("name", ident.name)]);
+      return;
+    }
+    if (symbol.kind === SK3.Variable && !symbol.mutable) {
+      this.errorCoded(ident.span, "E3010", [new DiagArg("name", ident.name)]);
+      return;
+    }
+    if (symbol.kind === SK3.Builtin) {
+      this.error(ident.span, `cannot assign to the builtin \`${ident.name}\``);
+      return;
+    }
+    if (pieceTy.kind !== TY.Never && symbol.ty.kind !== TY.Never) {
+      this.requireAssignable(pieceTy, symbol.ty, ident.span, context);
+    }
+    this.markAssigned(ident.name);
+  }
+
+  // bindPattern's traversal with declaration replaced by assignment
+  // to existing variables (destructuring assignment).
+  checkAssignPattern(pattern: Pattern, ty: Ty, span: Span): void {
+    if (pattern.kind === PK.Identifier) {
+      const ident = pattern.ident;
+      if (ident === null) {
+        return;
+      }
+      this.checkAssignLeaf(ident, ty, "destructuring assignment");
+      return;
+    }
+    if (pattern.kind === PK.Array) {
+      let elemTy: Ty? = null;
+      if (ty.kind === TY.Array) {
+        elemTy = ty.inner ?? tySimple(TY.Never);
+      }
+      let tupleItems: Ty[]? = null;
+      if (ty.kind === TY.Tuple) {
+        tupleItems = ty.items;
+      }
+      if (elemTy === null && tupleItems === null && ty.kind !== TY.Never) {
+        this.error(span, `cannot destructure \`${typeToString(ty)}\` with an array pattern`);
+      }
+      let index = 0;
+      for (const element of pattern.elements) {
+        if (element.kind === PEK.Hole) {
+          index += 1;
+        } else if (element.kind === PEK.Rest) {
+          let restTy: Ty;
+          if (elemTy !== null) {
+            restTy = tyInner(TY.Array, elemTy);
+          } else if (tupleItems !== null) {
+            restTy = tyItems(TY.Tuple, tupleItems.slice(index));
+          } else {
+            restTy = tySimple(TY.Never);
+          }
+          const inner = element.pattern;
+          if (inner !== null) {
+            this.checkAssignPattern(inner, restTy, span);
+          }
+        } else {
+          let itemTy: Ty;
+          if (elemTy !== null) {
+            itemTy = elemTy;
+          } else if (tupleItems !== null) {
+            if (index < tupleItems.length) {
+              itemTy = tupleItems[index];
+            } else {
+              if (element.def === null) {
+                this.error(span, `tuple has no element at position ${index} to destructure`);
+              }
+              itemTy = tySimple(TY.Never);
+            }
+          } else {
+            itemTy = tySimple(TY.Never);
+          }
+          const def = element.def;
+          if (def !== null) {
+            if (itemTy.kind === TY.Nullable) {
+              const innerTy = itemTy.inner ?? tySimple(TY.Never);
+              const actual = this.checkExprExpected(def, innerTy);
+              this.requireAssignable(actual, innerTy, def.span, "destructuring default");
+              itemTy = innerTy;
+            } else {
+              const actual = this.checkExprExpected(def, itemTy);
+              this.requireAssignable(actual, itemTy, def.span, "destructuring default");
+            }
+          }
+          const inner = element.pattern;
+          if (inner !== null) {
+            this.checkAssignPattern(inner, itemTy, span);
+          }
+          index += 1;
+        }
+      }
+      return;
+    }
+    // Object pattern.
+    let fields: TyField[]? = null;
+    if (ty.kind !== TY.Never) {
+      fields = this.shapeFields(ty);
+    }
+    if (fields === null && ty.kind !== TY.Never) {
+      this.error(span, `cannot destructure \`${typeToString(ty)}\` with an object pattern`);
+    }
+    const fieldList: TyField[] = fields !== null ? fields : [];
+    const taken = new Set<string>();
+    for (const property of pattern.props) {
+      if (property.kind === PPK.Rest) {
+        const ident = property.ident;
+        if (ident === null) {
+          continue;
+        }
+        const remaining: TyField[] = [];
+        for (const f of fieldList) {
+          if (!taken.has(f.name)) {
+            remaining.push(f);
+          }
+        }
+        this.checkAssignLeaf(ident, typeObject(remaining), "destructuring assignment");
+      } else {
+        const key = property.key;
+        taken.add(key);
+        let fieldTy: Ty = tySimple(TY.Never);
+        let foundField = false;
+        for (const f of fieldList) {
+          if (f.name === key) {
+            fieldTy = f.ty;
+            foundField = true;
+          }
+        }
+        if (!foundField && property.def === null) {
+          this.error(property.keySpan, `type \`${typeToString(ty)}\` has no field \`${key}\``);
+        }
+        const def = property.def;
+        if (def !== null) {
+          if (fieldTy.kind === TY.Nullable) {
+            const innerTy = fieldTy.inner ?? tySimple(TY.Never);
+            const actual = this.checkExprExpected(def, innerTy);
+            this.requireAssignable(actual, innerTy, def.span, "destructuring default");
+            fieldTy = innerTy;
+          } else if (fieldTy.kind !== TY.Never) {
+            const actual = this.checkExprExpected(def, fieldTy);
+            this.requireAssignable(actual, fieldTy, def.span, "destructuring default");
+          } else {
+            fieldTy = this.checkExpr(def);
+          }
+        }
+        const inner = property.pattern;
+        if (inner !== null) {
+          this.checkAssignPattern(inner, fieldTy, span);
         }
       }
     }
@@ -4083,7 +6439,7 @@ export class Checker {
     }
     const thisTy = tyNamed(className, thisArgs);
     if (typeParams.length > 0) {
-      this.pushTypeVars(typeParams);
+      this.pushTypeVarsBound(typeParams, info.typeParamBounds);
     }
     let ctorFunction: Function? = null;
     for (const member of classDecl.members) {
@@ -4529,8 +6885,9 @@ export class Checker {
     for (const tp of func.typeParams) {
       typeParams.push(tp.name);
     }
+    let typeParamBounds: (Ty?)[] = [];
     if (typeParams.length > 0) {
-      this.pushTypeVars(typeParams);
+      typeParamBounds = this.pushTypeVarsResolved(func.typeParams, func.typeParamBounds);
     }
     const funcRet = func.returnType;
     const annotatedRet = funcRet !== null ? this.resolveType(funcRet) : null;
@@ -4548,6 +6905,7 @@ export class Checker {
     const provisional = new FnSig(expectedRet !== null ? expectedRet : tySimple(TY.Void));
     provisional.params = sig.params;
     provisional.typeParams = typeParams;
+    provisional.typeParamBounds = typeParamBounds;
     provisional.isAsync = func.isAsync;
     if (isDeclaration) {
       if (ctxFuncName !== null) {
@@ -4614,6 +6972,7 @@ export class Checker {
     const finalSig = new FnSig(finalRet);
     finalSig.params = sig.params;
     finalSig.typeParams = typeParams;
+    finalSig.typeParamBounds = typeParamBounds;
     finalSig.isAsync = func.isAsync;
     if (isDeclaration && ctxFuncName !== null) {
       this.updateFunctionSymbol(ctxFuncName.name, finalSig);
@@ -4847,6 +7206,60 @@ export class Checker {
       if (argument !== null) {
         this.applyNarrowing(argument, !truth);
       }
+    }
+  }
+
+  // If `test` is a reference `EnumName.Variant`, the variant
+  // name; "" otherwise.
+  enumVariantRefOf(test: Expr, enumName: string): string {
+    if (test.kind !== EK.Member || test.propKind !== 0) {
+      return "";
+    }
+    const object = test.object;
+    const prop = test.propIdent;
+    if (object === null || prop === null || object.kind !== EK.Identifier) {
+      return "";
+    }
+    const objIdent = object.ident;
+    if (objIdent === null || objIdent.name !== enumName) {
+      return "";
+    }
+    return prop.name;
+  }
+
+  // Narrow an ADT-enum discriminant to the variants whose
+  // ordinals are marked in `keep` (their object views).
+  narrowEnumTo(root: Ident, info: EnumInfo, keep: bool[]): void {
+    const symbol = this.lookup(root.name);
+    if (symbol === null) {
+      return;
+    }
+    const narrowedExisting = this.narrowed.get(symbol.id);
+    const current = narrowedExisting !== null ? narrowedExisting : symbol.ty;
+    const views: Ty[] = [];
+    if (current.kind === TY.Enum && current.name === info.name) {
+      for (let i = 0; i < info.variants.length; i++) {
+        if (keep[i]) {
+          views.push(info.ty.items[i]);
+        }
+      }
+    } else {
+      const curList = current.kind === TY.Union ? current.items : [current];
+      for (const c of curList) {
+        for (let i = 0; i < info.variants.length; i++) {
+          if (keep[i] && typeEquals(c, info.ty.items[i])) {
+            views.push(c);
+            break;
+          }
+        }
+      }
+    }
+    if (views.length === 0) {
+      this.narrowed.set(symbol.id, tySimple(TY.Never));
+    } else if (views.length === 1) {
+      this.narrowed.set(symbol.id, views[0]);
+    } else {
+      this.narrowed.set(symbol.id, typeUnion(views));
     }
   }
 
@@ -5157,6 +7570,21 @@ export class Checker {
         if (target === null || value === null) {
           return tySimple(TY.Never);
         }
+        const pattern = expr.pattern;
+        if (expr.op === AOP.Assign && pattern !== null) {
+          // Destructuring assignment: the RHS is contextually typed
+          // by the pattern's shape when it is a literal, then every
+          // leaf is checked against an existing mutable variable.
+          let expected: Ty? = null;
+          if (value.kind === EK.Array || value.kind === EK.Object) {
+            expected = this.assignPatternShape(pattern);
+          }
+          const valueTy = expected !== null
+            ? this.checkExprExpected(value, expected)
+            : this.checkExpr(value);
+          this.checkAssignPattern(pattern, valueTy, expr.span);
+          return valueTy;
+        }
         return this.checkAssignment(expr.op, target, value, expr.span);
       }
       case EK.Conditional: {
@@ -5185,6 +7613,8 @@ export class Checker {
         }
         return this.joinTypes(thenTy, elseTy);
       }
+      case EK.Match:
+        return this.checkMatchExpr(expr, expected);
       case EK.Call:
         return this.checkCall(expr);
       case EK.Member:
@@ -5403,10 +7833,44 @@ export class Checker {
     }
   }
 
+  structOpOverloadName(structName: string, operator: int): string? {
+    let suffix = "";
+    if (operator === 0) { suffix = "add"; }
+    else if (operator === 1) { suffix = "sub"; }
+    else if (operator === 2) { suffix = "mul"; }
+    else if (operator === 3) { suffix = "div"; }
+    else if (operator === 4) { suffix = "rem"; }
+    else { return null; }
+    let lastDollar = -1;
+    for (let i = 0; i < structName.length; i++) {
+      if (structName.slice(i, i + 1) === "$") { lastDollar = i; }
+    }
+    if (lastDollar >= 0) {
+      const prefix = structName.slice(0, lastDollar + 1);
+      const base = structName.slice(lastDollar + 1, structName.length);
+      return `${prefix}__op_${base}_${suffix}`;
+    }
+    return `__op_${structName}_${suffix}`;
+  }
+
   numericResult(operator: int, left: Ty, right: Ty, span: Span): Ty {
     if (isNumericTy(left) && isNumericTy(right)) {
       const promoted = this.promoteNumeric(left, right);
       return promoted !== null ? promoted : tySimple(TY.Never);
+    }
+    if ((left.kind === TY.ValueStruct || left.kind === TY.Named)
+      && right.kind === left.kind
+      && left.name === right.name
+      && this.valueDecls.has(left.name)) {
+      const opName = this.structOpOverloadName(left.name, operator);
+      if (opName !== null) {
+        const sym = this.lookup(opName);
+        if (sym !== null && sym.ty.kind === TY.Function && sym.ty.items.length === 2) {
+          if (this.isAssignable(left, sym.ty.items[0]) && this.isAssignable(right, sym.ty.items[1])) {
+            return sym.ty.inner ?? tySimple(TY.Never);
+          }
+        }
+      }
     }
     this.error(
       span,
@@ -6154,11 +8618,15 @@ export class Checker {
     if (object.kind === EK.Identifier && objIdent !== null) {
       const ident = objIdent;
       if (this.lookup(ident.name) === null
-        && (this.classDecls.has(ident.name) || this.valueDecls.has(ident.name))) {
+        && (this.classDecls.has(ident.name) || this.valueDecls.has(ident.name)
+          || this.enumDecls.has(ident.name))) {
         const className = ident.name;
         this.setExprType(object.span, tyNamed(className, []));
         const propIdent = expr.propIdent;
         if (expr.propKind === 0 && propIdent !== null) {
+          if (this.enumDecls.has(className)) {
+            return this.enumVariantType(className, propIdent.name, span);
+          }
           return this.staticMemberType(className, propIdent.name, span);
         }
         const index = expr.propExpr;
@@ -6223,6 +8691,28 @@ export class Checker {
     return tySimple(TY.Never);
   }
 
+  // `Enum.Variant` as a value: a unit variant of either enum
+  // kind, or — only while a switch case test is being checked —
+  // a payload variant (there it names the case, not a value).
+  enumVariantType(enumName: string, member: string, span: Span): Ty {
+    const info = this.enumInfo(enumName);
+    if (info === null) {
+      return tySimple(TY.Never);
+    }
+    const variant = info.variant(member);
+    if (variant === null) {
+      this.error(span, `enum \`${enumName}\` has no variant \`${member}\``);
+      return tySimple(TY.Never);
+    }
+    if (variant.hasPayload && this.enumCaseTest !== enumName) {
+      this.error(
+        span,
+        `variant \`${member}\` of enum \`${enumName}\` has a payload; construct it as \`${enumName}.${member}(...)\``,
+      );
+    }
+    return info.ty;
+  }
+
   memberFieldType(ty: Ty, name: string, span: Span): Ty {
     if (ty.kind === TY.Never) {
       return tySimple(TY.Never);
@@ -6283,6 +8773,52 @@ export class Checker {
       }
       return this.unknownMember(ty, name, span);
     }
+    if (ty.kind === TY.Enum) {
+      const info = this.enumInfo(ty.name);
+      if (info === null || !info.isAdt) {
+        return this.unknownMember(ty, name, span);
+      }
+      if (name === "$tag") {
+        this.error(
+          span,
+          "`$tag` is the enum discriminant and cannot be accessed directly; switch on the value instead",
+        );
+        return tySimple(TY.Never);
+      }
+      let present = 0;
+      let fieldTy: Ty? = null;
+      let mismatch = false;
+      for (const v of info.variants) {
+        for (const f of v.fields) {
+          if (f.name === name) {
+            present += 1;
+            if (fieldTy === null) {
+              fieldTy = f.ty;
+            } else if (!typeEquals(fieldTy, f.ty)) {
+              mismatch = true;
+            }
+          }
+        }
+      }
+      if (present === 0 || fieldTy === null) {
+        return this.unknownMember(ty, name, span);
+      }
+      if (present < info.variants.length) {
+        this.error(
+          span,
+          `member \`${name}\` is not present on every variant of enum \`${ty.name}\`; narrow the enum first (for example with a switch)`,
+        );
+        return tySimple(TY.Never);
+      }
+      if (mismatch) {
+        this.error(
+          span,
+          `member \`${name}\` has different types across the variants of enum \`${ty.name}\`; narrow the enum first`,
+        );
+        return tySimple(TY.Never);
+      }
+      return fieldTy;
+    }
     if (ty.kind === TY.Union) {
       const found: Ty[] = [];
       for (const member of ty.items) {
@@ -6328,6 +8864,23 @@ export class Checker {
       return this.unknownMember(ty, name, span);
     }
     if (ty.kind === TY.TypeVar) {
+      // A constrained type parameter (issue #6) exposes the
+      // members of its bound: `x.compareTo(...)` inside
+      // `f<T extends Comparable<T>>` resolves through the
+      // bound interface, with the bound's own type arguments
+      // (which mention T itself) left in terms of T.
+      const bound = this.typeVarBound(ty.name);
+      if (bound !== null) {
+        const viaBound = this.tryMemberType(bound, name);
+        if (viaBound !== null) {
+          return viaBound;
+        }
+        this.error(
+          span,
+          `type \`${typeToString(bound)}\`, the constraint of \`${ty.name}\`, has no member \`${name}\``,
+        );
+        return tySimple(TY.Never);
+      }
       this.error(
         span,
         `cannot access member \`${ty.name}\` of the generic type parameter \`${ty.name}\`; constrain it or use a concrete type`,
@@ -6959,6 +9512,52 @@ export class Checker {
     return null;
   }
 
+  // `Enum.Variant(args)`: the arguments are the variant's
+  // payload values, in declaration order.
+  checkEnumConstruct(enumName: string, member: string, args: CallArgument[], span: Span): Ty {
+    const info = this.enumInfo(enumName);
+    if (info === null) {
+      return tySimple(TY.Never);
+    }
+    const variant = info.variant(member);
+    if (variant === null) {
+      this.error(span, `enum \`${enumName}\` has no variant \`${member}\``);
+      for (const argument of args) {
+        this.checkExpr(argument.expr);
+      }
+      return tySimple(TY.Never);
+    }
+    if (!variant.hasPayload) {
+      this.error(
+        span,
+        `variant \`${member}\` of enum \`${enumName}\` has no payload; use \`${enumName}.${member}\` without calling it`,
+      );
+      for (const argument of args) {
+        this.checkExpr(argument.expr);
+      }
+      return info.ty;
+    }
+    if (args.length !== variant.fields.length) {
+      this.error(
+        span,
+        `variant \`${member}\` of enum \`${enumName}\` takes ${variant.fields.length} payload value(s), found ${args.length}`,
+      );
+    }
+    for (let i = 0; i < args.length; i++) {
+      const argument = args[i];
+      if (argument.kind !== 0) {
+        this.checkExpr(argument.expr);
+        this.error(argument.expr.span, "spread is not allowed here");
+        continue;
+      }
+      const argTy = this.checkExpr(argument.expr);
+      if (i < variant.fields.length) {
+        this.requireAssignable(argTy, variant.fields[i].ty, argument.expr.span, `payload of variant \`${member}\``);
+      }
+    }
+    return info.ty;
+  }
+
   checkCall(expr: Expr): Ty {
     const callee = expr.callee;
     const args = expr.args;
@@ -6992,6 +9591,13 @@ export class Checker {
       if (objectName === "Promise" && this.isBuiltinNamed("Promise", "::promise")) {
         return this.checkPromiseCall(method, args, span);
       }
+    }
+    // `Enum.Variant(args)` constructs a payload variant.
+    if (callee.kind === EK.Member && callee.propKind === 0 && calleeProp !== null
+      && calleeObject !== null && calleeObject.kind === EK.Identifier
+      && calleeObjectIdent !== null && this.enumDecls.has(calleeObjectIdent.name)
+      && this.lookup(calleeObjectIdent.name) === null) {
+      return this.checkEnumConstruct(calleeObjectIdent.name, calleeProp.name, args, span);
     }
     // `Error("message")` builds the builtin Error value.
     if (callee.kind === EK.Identifier && calleeIdent !== null && calleeIdent.name === "Error") {
@@ -7077,6 +9683,7 @@ export class Checker {
         if (sig.typeParams.length > 0) {
           return this.checkGenericCall(
             sig,
+            ident.name,
             symbol !== null ? symbol.declSpan : 0,
             symbol !== null ? symbol.hasDeclSpan : false,
             typeArgs, args, span,
@@ -7272,6 +9879,7 @@ export class Checker {
 
   checkGenericCall(
     sig: FnSig,
+    fnName: string,
     declSpan: int,
     hasDeclSpan: bool,
     typeArgs: TypeExpr[],
@@ -7344,6 +9952,11 @@ export class Checker {
     for (const param of sig.typeParams) {
       ordered.push(subst.get(param) ?? tySimple(TY.Never));
     }
+    // Constraint check at instantiation (issue #6): the
+    // inferred or explicit type arguments must satisfy the
+    // declared `extends` bounds before the call is specialized
+    // (the monomorphization pipeline consumes this signature).
+    this.checkTypeArgBounds(fnName, sig.typeParams, sig.typeParamBounds, ordered, span);
     const concrete = substSig(sig, typeArgMap(sig.typeParams, ordered));
     let restIndex = -1;
     for (let i = 0; i < concrete.params.length; i++) {
@@ -7923,6 +10536,7 @@ export class Checker {
           for (const param of info.typeParams) {
             ordered.push(subst.get(param) ?? tySimple(TY.Never));
           }
+          this.checkTypeArgBounds(name, info.typeParams, info.typeParamBounds, ordered, span);
           const concrete = substSig(info.ctor, typeArgMap(info.typeParams, ordered));
           for (let index = 0; index < args.length; index++) {
             const argument = args[index];
@@ -7945,6 +10559,7 @@ export class Checker {
         for (const param of info.typeParams) {
           ordered.push(subst.get(param) ?? tySimple(TY.Never));
         }
+        this.checkTypeArgBounds(name, info.typeParams, info.typeParamBounds, ordered, span);
         const ty = tyNamed(name, ordered);
         this.setExprType(callee.span, ty);
         this.validateArguments(ctor, args, span);
@@ -8021,6 +10636,7 @@ function cloneSigWithRet(sig: FnSig, ret: Ty): FnSig {
   const copy = new FnSig(ret);
   copy.params = sig.params;
   copy.typeParams = sig.typeParams;
+  copy.typeParamBounds = sig.typeParamBounds;
   copy.isAsync = sig.isAsync;
   return copy;
 }

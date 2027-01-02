@@ -1,0 +1,4 @@
+bits: 5 11 1 15
+align: 8 8 3
+open: true true
+sym_ok: true

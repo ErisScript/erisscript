@@ -1,0 +1,22 @@
+// Bounded type parameters (issue #6): `T extends
+// Comparable<T>` lets generic code call compareTo on T;
+// violations are static errors (see
+// tests/errors/constraint_violation.check.ers).
+import { Comparable, sort, max, min, clamp } from "std:collections";
+class Score implements Comparable<Score> {
+  v: int;
+  constructor(v: int) { this.v = v; }
+  compareTo(other: Score): int { return this.v - other.v; }
+}
+function pick<T extends Comparable<T>>(a: T, b: T): T {
+  return a.isGreaterThan(b) ? a : b;
+}
+const scores = [new Score(3), new Score(1), new Score(2)];
+sort<Score>(scores);
+console.log(scores[0].v, scores[1].v, scores[2].v);
+console.log(max<Score>(new Score(4), new Score(9)).v);
+console.log(min<Score>(new Score(4), new Score(9)).v);
+console.log(clamp<Score>(new Score(15), new Score(0), new Score(10)).v);
+console.log(pick<Score>(new Score(5), new Score(6)).v);
+const s: Comparable<Score> = new Score(1);
+console.log(s.isLessThan(new Score(2)));

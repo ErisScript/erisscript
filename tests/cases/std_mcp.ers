@@ -1,0 +1,25 @@
+// std:mcp: initialize, ping, tools/list, tools/call, and error handling.
+import { McpServer, McpTool } from "std:mcp";
+
+const srv = new McpServer("eris-mcp-demo", "0.1.0");
+srv.registerTool(new McpTool(
+  "echo",
+  "Echoes a message",
+  "{\"type\":\"object\"}",
+  (_args: string) => "hello-from-mcp",
+));
+
+const initRes = srv.handleRequest(`{"jsonrpc":"2.0","id":1,"method":"initialize"}`);
+console.log("init:", initRes.includes("2024-11-05") && initRes.includes("eris-mcp-demo"));
+
+const listRes = srv.handleRequest(`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`);
+console.log("list:", listRes.includes("\"name\":\"echo\""));
+
+const callRes = srv.handleRequest(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"echo","arguments":{}}}`);
+console.log("call:", callRes.includes("hello-from-mcp"));
+
+const badTool = srv.handleRequest(`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"missing"}}`);
+console.log("bad_tool:", badTool.includes("-32602"));
+
+const pingRes = srv.handleRequest(`{"jsonrpc":"2.0","id":5,"method":"ping"}`);
+console.log("ping:", pingRes === `{"jsonrpc":"2.0","id":5,"result":{}}`);

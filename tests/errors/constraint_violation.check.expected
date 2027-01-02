@@ -1,0 +1,3 @@
+constraint_violation.check.ers:9:11: error [E3000]: type argument `Plain` does not satisfy the constraint `T extends Comparable<Plain>` of `pick`
+const x = pick<Plain>(new Plain(), new Plain());
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

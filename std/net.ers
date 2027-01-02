@@ -4,6 +4,8 @@ import {
   eris_net_tcp_local_port_c,
   eris_net_tcp_accept_c,
   eris_net_tcp_connect_c,
+  eris_net_tcp_connect_timeout_c,
+  eris_net_tcp_set_timeout_c,
   eris_net_tcp_read_c,
   eris_net_tcp_write_c,
   eris_net_tcp_close_c,
@@ -33,17 +35,50 @@ export class TcpStream {
     this.fd = fd;
   }
 
-  static connect(host: string, port: int): TcpStream {
+  static connect(host: string, port: int, timeoutMs: int = 0): TcpStream {
     const cHost = toCString(host);
     let fd: int = -1;
     unsafe {
-      fd = eris_net_tcp_connect_c(cHost.ptr, port);
+      if (timeoutMs > 0) {
+        fd = eris_net_tcp_connect_timeout_c(cHost.ptr, port, timeoutMs);
+      } else {
+        fd = eris_net_tcp_connect_c(cHost.ptr, port);
+      }
     }
     cHost.free();
     if (fd < 0) {
       throw new Error(`TcpStream.connect(${host}:${port}) failed: ${netLastError()}`);
     }
+    if (timeoutMs > 0) {
+      let rc: int32 = -1;
+      unsafe {
+        rc = eris_net_tcp_set_timeout_c(fd, timeoutMs);
+      }
+      if (rc !== 0) {
+        const msg = netLastError();
+        unsafe {
+          eris_net_tcp_close_c(fd);
+        }
+        throw new Error(`TcpStream.connect(${host}:${port}) failed: ${msg}`);
+      }
+    }
     return new TcpStream(fd);
+  }
+
+  setTimeout(timeoutMs: int): void {
+    if (this.fd < 0) {
+      throw new Error("TcpStream is closed");
+    }
+    if (timeoutMs < 0) {
+      throw new Error("TcpStream.setTimeout: timeout must be >= 0");
+    }
+    let rc: int32 = -1;
+    unsafe {
+      rc = eris_net_tcp_set_timeout_c(this.fd, timeoutMs);
+    }
+    if (rc !== 0) {
+      throw new Error(`TcpStream.setTimeout failed: ${netLastError()}`);
+    }
   }
 
   read(maxBytes: int): uint8[] {

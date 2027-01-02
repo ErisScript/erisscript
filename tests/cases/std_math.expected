@@ -1,0 +1,11 @@
+v2_len: true
+v2_norm: true
+v2_dot: true
+cross_z: true
+v3_norm: true
+mat4: true
+quat90: true
+quat180: true
+scalar: true
+rng_det: true
+rng_unit: true

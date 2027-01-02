@@ -1,0 +1,166 @@
+// std:redis — Redis RESP2 protocol encoder and decoder (Roadmap #52 / Issue #55).
+// Pure ErisScript codec supporting simple strings (+), errors (-), integers (:),
+// bulk strings ($), null bulk strings ($-1), and arrays (*), plus command encoding.
+
+export class RespValue {
+  kind: string; // "simple" | "error" | "int" | "bulk" | "null" | "array"
+  text: string;
+  num: int;
+  items: RespValue[];
+
+  constructor(kind: string, text: string, num: int, items: RespValue[]) {
+    this.kind = kind;
+    this.text = text;
+    this.num = num;
+    this.items = items;
+  }
+
+  static simple(s: string): RespValue {
+    return new RespValue("simple", s, 0, []);
+  }
+
+  static error(s: string): RespValue {
+    return new RespValue("error", s, 0, []);
+  }
+
+  static intVal(n: int): RespValue {
+    return new RespValue("int", "", n, []);
+  }
+
+  static bulk(s: string): RespValue {
+    return new RespValue("bulk", s, 0, []);
+  }
+
+  static nullVal(): RespValue {
+    return new RespValue("null", "", 0, []);
+  }
+
+  static array(items: RespValue[]): RespValue {
+    return new RespValue("array", "", 0, items);
+  }
+}
+
+export function encodeResp(val: RespValue): string {
+  if (val.kind === "simple") {
+    return `+${val.text}\r\n`;
+  }
+  if (val.kind === "error") {
+    return `-${val.text}\r\n`;
+  }
+  if (val.kind === "int") {
+    return `:${val.num}\r\n`;
+  }
+  if (val.kind === "null") {
+    return "$-1\r\n";
+  }
+  if (val.kind === "bulk") {
+    return `$${val.text.length}\r\n${val.text}\r\n`;
+  }
+  if (val.kind === "array") {
+    let out = `*${val.items.length}\r\n`;
+    for (let i = 0; i < val.items.length; i++) {
+      out = out + encodeResp(val.items[i]);
+    }
+    return out;
+  }
+  throw new Error("encodeResp: unknown RESP kind: " + val.kind);
+}
+
+// Encode a Redis command (e.g. ["SET", "key", "val"]) as a RESP array of bulk strings.
+export function encodeCommand(args: string[]): string {
+  const items: RespValue[] = [];
+  for (let i = 0; i < args.length; i++) {
+    items.push(RespValue.bulk(args[i]));
+  }
+  return encodeResp(RespValue.array(items));
+}
+
+function findCrlf(s: string, start: int): int {
+  if (start >= s.length) {
+    return -1;
+  }
+  const rel = s.slice(start, s.length).indexOf("\r\n");
+  return rel >= 0 ? start + rel : -1;
+}
+
+function parseIntStrict(s: string): int {
+  if (s.length === 0) {
+    throw new Error("RESP: empty integer");
+  }
+  let neg = false;
+  let i = 0;
+  if (s.charAt(0) === "-") {
+    neg = true;
+    i = 1;
+  }
+  if (i >= s.length) {
+    throw new Error("RESP: invalid integer: " + s);
+  }
+  let v = 0;
+  while (i < s.length) {
+    const cp = s.codePointAt(i) ?? 0;
+    if (cp < 48 || cp > 57) {
+      throw new Error("RESP: invalid integer digit: " + s);
+    }
+    v = v * 10 + (cp - 48);
+    i = i + 1;
+  }
+  return neg ? -v : v;
+}
+
+function decodeAt(s: string, pos: int): [RespValue, int] {
+  if (pos >= s.length) {
+    throw new Error("RESP: unexpected end of input");
+  }
+  const prefix = s.charAt(pos);
+  const eol = findCrlf(s, pos + 1);
+  if (eol < 0) {
+    throw new Error("RESP: missing CRLF terminator");
+  }
+  const line = s.slice(pos + 1, eol);
+  const nextPos = eol + 2;
+
+  if (prefix === "+") {
+    return [RespValue.simple(line), nextPos];
+  }
+  if (prefix === "-") {
+    return [RespValue.error(line), nextPos];
+  }
+  if (prefix === ":") {
+    return [RespValue.intVal(parseIntStrict(line)), nextPos];
+  }
+  if (prefix === "$") {
+    const n = parseIntStrict(line);
+    if (n < 0) {
+      return [RespValue.nullVal(), nextPos];
+    }
+    if (nextPos + n + 2 > s.length) {
+      throw new Error("RESP: truncated bulk string");
+    }
+    const payload = s.slice(nextPos, nextPos + n);
+    if (s.slice(nextPos + n, nextPos + n + 2) !== "\r\n") {
+      throw new Error("RESP: bulk string missing trailing CRLF");
+    }
+    return [RespValue.bulk(payload), nextPos + n + 2];
+  }
+  if (prefix === "*") {
+    const count = parseIntStrict(line);
+    if (count < 0) {
+      return [RespValue.nullVal(), nextPos];
+    }
+    const items: RespValue[] = [];
+    let cur = nextPos;
+    for (let i = 0; i < count; i++) {
+      const [item, after] = decodeAt(s, cur);
+      items.push(item);
+      cur = after;
+    }
+    return [RespValue.array(items), cur];
+  }
+  throw new Error("RESP: unknown prefix: " + prefix);
+}
+
+export function decodeResp(wire: string): RespValue {
+  const [val, _consumed] = decodeAt(wire, 0);
+  return val;
+}

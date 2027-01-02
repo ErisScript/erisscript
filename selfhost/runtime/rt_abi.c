@@ -8,6 +8,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+#include <time.h>
+#endif
 #if defined(__SSE2__)
 #include <emmintrin.h>
 #endif
@@ -49,6 +52,54 @@ static void crash_write_hex(uint64_t v) {
     crash_write_str(buf);
 }
 
+static void crash_write_dec(unsigned long long v) {
+    char buf[24];
+    int i = 0;
+    if (v == 0) {
+        buf[i++] = '0';
+    } else {
+        while (v > 0) {
+            buf[i++] = (char)('0' + (v % 10ULL));
+            v /= 10ULL;
+        }
+    }
+    char out[24];
+    for (int j = 0; j < i; j++) out[j] = buf[i - 1 - j];
+    out[i] = '\0';
+    crash_write_str(out);
+}
+
+static void eris_print_oom_hint(void) {
+    MEMORYSTATUSEX ms;
+    ms.dwLength = sizeof(ms);
+    if (GlobalMemoryStatusEx(&ms)) {
+        unsigned long long total_commit_mb = (unsigned long long)(ms.ullTotalPageFile / (1024ULL * 1024ULL));
+        unsigned long long avail_commit_mb = (unsigned long long)(ms.ullAvailPageFile / (1024ULL * 1024ULL));
+        unsigned long long used_commit_mb = total_commit_mb >= avail_commit_mb ? (total_commit_mb - avail_commit_mb) : 0ULL;
+        unsigned long long avail_phys_mb = (unsigned long long)(ms.ullAvailPhys / (1024ULL * 1024ULL));
+        crash_write_str("hint: Windows commit ");
+        crash_write_dec(used_commit_mb);
+        crash_write_str("/");
+        crash_write_dec(total_commit_mb);
+        crash_write_str(" MB used (avail ");
+        crash_write_dec(avail_commit_mb);
+        crash_write_str(" MB, avail RAM ");
+        crash_write_dec(avail_phys_mb);
+        crash_write_str(" MB) - system commit limit may be exhausted (e.g. concurrent builds or small pagefile)\n");
+    }
+}
+
+static void eris_oom_abort(const char *site, size_t bytes) {
+    if (bytes > 0) {
+        fprintf(stderr, "panic: out of memory (%s: bytes=%zu)\n", site, bytes);
+    } else {
+        fprintf(stderr, "panic: out of memory (%s)\n", site);
+    }
+    fflush(stderr);
+    eris_print_oom_hint();
+    exit(1);
+}
+
 static const char *win_exc_name(DWORD code) {
     switch (code) {
         case EXCEPTION_ACCESS_VIOLATION: return "ACCESS_VIOLATION";
@@ -61,15 +112,24 @@ static const char *win_exc_name(DWORD code) {
     }
 }
 
+static LPTOP_LEVEL_EXCEPTION_FILTER g_prev_unhandled_filter = NULL;
+
 static LONG WINAPI eris_win_crash_handler(EXCEPTION_POINTERS *ep) {
     if (!ep || !ep->ExceptionRecord) return EXCEPTION_CONTINUE_SEARCH;
     DWORD code = ep->ExceptionRecord->ExceptionCode;
+    if (code == 0xE06D7363UL) {
+        crash_write_str("fatal: unhandled C++ exception (0xE06D7363, likely std::bad_alloc in LLVM/native code)\n");
+        eris_print_oom_hint();
+        if (g_prev_unhandled_filter) return g_prev_unhandled_filter(ep);
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
     if (code != EXCEPTION_ACCESS_VIOLATION &&
         code != EXCEPTION_STACK_OVERFLOW &&
         code != EXCEPTION_ILLEGAL_INSTRUCTION &&
         code != EXCEPTION_INT_DIVIDE_BY_ZERO &&
         code != EXCEPTION_DATATYPE_MISALIGNMENT &&
         code != EXCEPTION_ARRAY_BOUNDS_EXCEEDED) {
+        if (g_prev_unhandled_filter) return g_prev_unhandled_filter(ep);
         return EXCEPTION_CONTINUE_SEARCH;
     }
     crash_write_str("\n[eris crash] ");
@@ -86,6 +146,7 @@ static LONG WINAPI eris_win_crash_handler(EXCEPTION_POINTERS *ep) {
         crash_write_str("]");
     }
     crash_write_str("\n");
+    if (g_prev_unhandled_filter) return g_prev_unhandled_filter(ep);
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
@@ -95,8 +156,18 @@ void eris_install_crash_handler(void) {
     const char *off = getenv("ERIS_NO_CRASH_HANDLER");
     if (off && off[0] == '1') return;
     g_crash_installed = 1;
-    SetUnhandledExceptionFilter(eris_win_crash_handler);
+    g_prev_unhandled_filter = SetUnhandledExceptionFilter(eris_win_crash_handler);
 }
+
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma section(".CRT$XCU", read)
+__declspec(allocate(".CRT$XCU")) static void (*eris_win_oom_init_ptr)(void) = eris_install_crash_handler;
+#else
+__attribute__((constructor))
+static void eris_win_oom_ctor(void) {
+    eris_install_crash_handler();
+}
+#endif
 #else
 #include <signal.h>
 #include <unistd.h>
@@ -124,6 +195,18 @@ static void crash_write_hex(uint64_t v) {
     }
     buf[18] = '\0';
     crash_write_str(buf);
+}
+
+static void eris_print_oom_hint(void) {}
+
+static void eris_oom_abort(const char *site, size_t bytes) {
+    if (bytes > 0) {
+        fprintf(stderr, "panic: out of memory (%s: bytes=%zu)\n", site, bytes);
+    } else {
+        fprintf(stderr, "panic: out of memory (%s)\n", site);
+    }
+    fflush(stderr);
+    exit(1);
 }
 
 static const char *unix_sig_name(int sig) {
@@ -261,9 +344,9 @@ void eris_print_str(const char *ptr, int64_t len) {
 }
 
 void eris_panic_at(const char *msg, int64_t mlen, const char *file, int64_t flen, int32_t line, int32_t col) {
-    fprintf(stderr, "panic at %.*s:%d:%d: %.*s\n",
-            (int)flen, file ? file : "", line, col,
-            (int)mlen, msg ? msg : "");
+    fprintf(stderr, "panic: %.*s at %.*s:%d:%d\n",
+            (int)mlen, msg ? msg : "",
+            (int)flen, file ? file : "", line, col);
     fflush(stderr);
     exit(1);
 }
@@ -415,9 +498,7 @@ static inline void wr_ptr(void *p, size_t off, void *v) {
 static void *rt_alloc_obj(size_t total, int64_t tag) {
     void *p = calloc(1, total);
     if (!p) {
-        fputs("panic: out of memory\n", stderr);
-        fflush(stderr);
-        exit(1);
+        eris_oom_abort("rt_alloc_obj", total);
     }
     wr_i64(p, OFF_RC, 1);
     wr_i64(p, OFF_TAG, tag);
@@ -499,9 +580,83 @@ static int64_t g_cc_black_cap = 0;
 static int64_t g_cc_scan_idx = 0;
 static int64_t g_cc_collect_idx = 0;
 static int64_t g_cc_last_visited = 0;
+static int64_t g_cc_min_threshold = 4096;
+static int64_t g_cc_max_threshold = 262144;
 static int64_t g_cc_threshold = 4096;
+static int64_t g_cc_step_budget = 0;    /* 0 = auto incremental, <0 = legacy full collect, >0 = fixed step budget */
+static int64_t g_cc_target_fps = 0;     /* 0 = disabled, >0 = target FPS for automatic & eris_gc_tick_frame pacing */
+static int64_t g_cc_max_pause_us = 0;   /* 0 = unlimited, >0 = wall-clock microsecond cap per incremental step */
+static int64_t g_cc_last_pause_us = 0;
+static int64_t g_cc_last_reclaimed = 0;
+static int32_t g_cc_cfg_loaded = 0;
 static int32_t g_cc_abort = 0;
 static ERIS_ABI_TLS int32_t g_cc_in_step = 0;
+
+static int64_t cc_now_us(void) {
+#ifdef _WIN32
+    static LARGE_INTEGER freq = { 0 };
+    LARGE_INTEGER counter;
+    if (freq.QuadPart == 0) {
+        if (!QueryPerformanceFrequency(&freq) || freq.QuadPart <= 0) return 0;
+    }
+    if (!QueryPerformanceCounter(&counter)) return 0;
+    return (int64_t)((counter.QuadPart * 1000000LL) / freq.QuadPart);
+#else
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (int64_t)ts.tv_sec * 1000000LL + (int64_t)(ts.tv_nsec / 1000L);
+#endif
+}
+
+static int64_t cc_effective_step_budget(void) {
+    if (g_cc_step_budget > 0) return g_cc_step_budget;
+    if (g_cc_target_fps >= 120) return 128;
+    if (g_cc_target_fps >= 60) return 256;
+    if (g_cc_target_fps > 0) return 512;
+    return 0;
+}
+
+static int64_t cc_effective_pause_cap_us(void) {
+    int64_t cap = g_cc_max_pause_us;
+    if (g_cc_target_fps > 0) {
+        int64_t fps_cap = (1000000LL / g_cc_target_fps) / 10;
+        if (fps_cap < 250) fps_cap = 250;
+        if (cap <= 0 || fps_cap < cap) cap = fps_cap;
+    }
+    return cap;
+}
+
+static void cc_load_env_config_once(void) {
+    if (g_cc_cfg_loaded) return;
+    g_cc_cfg_loaded = 1;
+    const char *s = getenv("ERIS_GC_MIN_ROOTS");
+    if (s && s[0]) {
+        int64_t v = (int64_t)strtoll(s, NULL, 10);
+        if (v >= 64) g_cc_min_threshold = v;
+    }
+    s = getenv("ERIS_GC_MAX_ROOTS");
+    if (s && s[0]) {
+        int64_t v = (int64_t)strtoll(s, NULL, 10);
+        if (v >= g_cc_min_threshold) g_cc_max_threshold = v;
+    }
+    if (g_cc_max_threshold < g_cc_min_threshold) g_cc_max_threshold = g_cc_min_threshold;
+    if (g_cc_threshold < g_cc_min_threshold) g_cc_threshold = g_cc_min_threshold;
+    if (g_cc_threshold > g_cc_max_threshold) g_cc_threshold = g_cc_max_threshold;
+    s = getenv("ERIS_GC_STEP_BUDGET");
+    if (s && s[0]) {
+        g_cc_step_budget = (int64_t)strtoll(s, NULL, 10);
+    }
+    s = getenv("ERIS_GC_TARGET_FPS");
+    if (s && s[0]) {
+        int64_t v = (int64_t)strtoll(s, NULL, 10);
+        if (v > 0 && v <= 1000) g_cc_target_fps = v;
+    }
+    s = getenv("ERIS_GC_MAX_PAUSE_US");
+    if (s && s[0]) {
+        int64_t v = (int64_t)strtoll(s, NULL, 10);
+        if (v >= 0) g_cc_max_pause_us = v;
+    }
+}
 
 static void rt_once_init_impl(void) {
     memset(g_empty_str, 0, sizeof(g_empty_str));
@@ -881,8 +1036,9 @@ int64_t eris_gc_step(int64_t budget) {
         }
         if (g_cc_phase == CC_IDLE) {
             if (g_cc_roots_len <= 0) break;
-            while (g_cc_roots_len > 0) {
+            while (g_cc_roots_len > 0 && rem > 0) {
                 void *root = g_cc_roots[--g_cc_roots_len];
+                rem--;
                 if (!root) continue;
                 int64_t rf = rd_i64(root, OFF_FLAGS);
                 wr_i64(root, OFF_GC_ROOT_SLOT, 0);
@@ -901,7 +1057,6 @@ int64_t eris_gc_step(int64_t budget) {
             if (g_cc_gray_len > 0) {
                 g_cc_phase = CC_MARK_GRAY;
             }
-            rem--;
         } else if (g_cc_phase == CC_MARK_GRAY) {
             if (g_cc_gray_head >= g_cc_gray_len) {
                 g_cc_gray_head = 0;
@@ -992,22 +1147,64 @@ int64_t eris_gc_step(int64_t budget) {
     return reclaimed;
 }
 
+int64_t eris_gc_step_paced(int64_t budget, int64_t max_pause_us) {
+    if (budget <= 0) return 0;
+    rt_ensure_init();
+    int64_t t0 = cc_now_us();
+    int64_t total = 0;
+    int64_t rem = budget;
+    while (rem > 0) {
+        int64_t chunk = rem > 64 ? 64 : rem;
+        total += eris_gc_step(chunk);
+        rem -= chunk;
+        eris_rt_mutex_lock(g_cc_mu);
+        int64_t idle = (g_cc_phase == CC_IDLE && g_cc_roots_len <= 0) ? 1 : 0;
+        eris_rt_mutex_unlock(g_cc_mu);
+        if (idle) break;
+        if (max_pause_us > 0 && t0 > 0) {
+            int64_t elapsed = cc_now_us() - t0;
+            if (elapsed >= max_pause_us) break;
+        }
+    }
+    int64_t elapsed_final = t0 > 0 ? (cc_now_us() - t0) : 0;
+    if (elapsed_final < 0) elapsed_final = 0;
+    eris_rt_mutex_lock(g_cc_mu);
+    g_cc_last_pause_us = elapsed_final;
+    g_cc_last_reclaimed = total;
+    eris_rt_mutex_unlock(g_cc_mu);
+    return total;
+}
+
 int64_t eris_gc_collect(void) {
     rt_ensure_init();
+    int64_t t0 = cc_now_us();
+    eris_rt_mutex_lock(g_cc_mu);
+    cc_load_env_config_once();
+    int32_t paced = (g_cc_step_budget > 0 || g_cc_target_fps > 0 || g_cc_max_pause_us > 0) ? 1 : 0;
+    eris_rt_mutex_unlock(g_cc_mu);
     int64_t total = 0;
     g_cc_last_visited = 0;
     while (g_cc_phase != CC_IDLE || g_cc_roots_len > 0) {
         total += eris_gc_step(65536);
         if (g_cc_phase == CC_IDLE && g_cc_roots_len <= 0) break;
     }
+    int64_t elapsed_final = t0 > 0 ? (cc_now_us() - t0) : 0;
+    if (elapsed_final < 0) elapsed_final = 0;
+    eris_rt_mutex_lock(g_cc_mu);
+    g_cc_last_pause_us = elapsed_final;
+    g_cc_last_reclaimed = total;
     if (total > 0 && total * 4 >= g_cc_last_visited) {
-        g_cc_threshold = 4096;
+        g_cc_threshold = g_cc_min_threshold;
     } else {
-        int64_t next = g_cc_last_visited > g_cc_threshold ? g_cc_last_visited : (g_cc_threshold * 2);
-        if (next < 4096) next = 4096;
-        if (next > 262144) next = 262144;
+        int64_t grown = paced
+            ? (g_cc_threshold + (g_cc_threshold / 4) + 1)
+            : (g_cc_threshold * 2);
+        int64_t next = (!paced && g_cc_last_visited > grown) ? g_cc_last_visited : grown;
+        if (next < g_cc_min_threshold) next = g_cc_min_threshold;
+        if (next > g_cc_max_threshold) next = g_cc_max_threshold;
         g_cc_threshold = next;
     }
+    eris_rt_mutex_unlock(g_cc_mu);
     return total;
 }
 
@@ -1027,12 +1224,43 @@ static void cc_buffer_root(void *obj) {
     } else if ((flags & (int64_t)FLAG_GC_PURPLE) == 0) {
         wr_i64(obj, OFF_FLAGS, flags | (int64_t)FLAG_GC_PURPLE);
     }
-    if (g_cc_roots_len >= g_cc_threshold) {
+    cc_load_env_config_once();
+    int64_t step_budget = 0;
+    int64_t pause_cap_us = 0;
+    int64_t roots_now = g_cc_roots_len;
+    int64_t eff_budget = cc_effective_step_budget();
+    int64_t eff_pause = cc_effective_pause_cap_us();
+    int32_t paced_mode = (eff_budget > 0 || g_cc_max_pause_us > 0 || g_cc_target_fps > 0) ? 1 : 0;
+    if (roots_now >= g_cc_max_threshold * 2) {
+        if (g_cc_max_pause_us > 0 && g_cc_step_budget >= 0) {
+            should_step = 1;
+            step_budget = eff_budget > 0 ? eff_budget : 512;
+            pause_cap_us = eff_pause;
+        } else {
+            should_step = 2; /* hard cap fallback to full collect */
+        }
+    } else if (roots_now >= g_cc_threshold) {
+        if (paced_mode && g_cc_step_budget >= 0) {
+            should_step = 1;
+            step_budget = eff_budget > 0 ? eff_budget : 256;
+            if (step_budget < 64) step_budget = 64;
+            if (step_budget > 2048) step_budget = 2048;
+            pause_cap_us = eff_pause;
+        } else {
+            should_step = 2; /* default safe synchronous collect when pacing disabled */
+        }
+    } else if (g_cc_phase != CC_IDLE && (roots_now & 63) == 0 && paced_mode && g_cc_step_budget >= 0) {
         should_step = 1;
+        step_budget = eff_budget > 0 ? eff_budget : 256;
+        if (step_budget < 64) step_budget = 64;
+        if (step_budget > 1024) step_budget = 1024;
+        pause_cap_us = eff_pause;
     }
     eris_rt_mutex_unlock(g_cc_mu);
-    if (should_step) {
+    if (should_step == 2) {
         eris_gc_collect();
+    } else if (should_step == 1) {
+        eris_gc_step_paced(step_budget, pause_cap_us);
     }
 }
 
@@ -1042,6 +1270,137 @@ void eris_cc_buffer_root(void *obj) {
     if ((rf & (int64_t)(FLAG_SLAB_CHILD | FLAG_SSO_SLOT)) == 0 && rt_obj_is_cycle_candidate(obj)) {
         cc_buffer_root(obj);
     }
+}
+
+void eris_gc_set_threshold(int64_t min_roots, int64_t max_roots) {
+    rt_ensure_init();
+    eris_rt_mutex_lock(g_cc_mu);
+    cc_load_env_config_once();
+    if (min_roots < 64) min_roots = 64;
+    if (max_roots < min_roots) max_roots = min_roots;
+    g_cc_min_threshold = min_roots;
+    g_cc_max_threshold = max_roots;
+    if (g_cc_threshold < min_roots) g_cc_threshold = min_roots;
+    if (g_cc_threshold > max_roots) g_cc_threshold = max_roots;
+    eris_rt_mutex_unlock(g_cc_mu);
+}
+
+void eris_gc_set_step_budget(int64_t budget) {
+    rt_ensure_init();
+    eris_rt_mutex_lock(g_cc_mu);
+    cc_load_env_config_once();
+    g_cc_step_budget = budget;
+    eris_rt_mutex_unlock(g_cc_mu);
+}
+
+void eris_gc_set_target_fps(int64_t fps) {
+    rt_ensure_init();
+    eris_rt_mutex_lock(g_cc_mu);
+    cc_load_env_config_once();
+    g_cc_target_fps = (fps > 0 && fps <= 1000) ? fps : 0;
+    eris_rt_mutex_unlock(g_cc_mu);
+}
+
+void eris_gc_set_max_pause_us(int64_t max_pause_us) {
+    rt_ensure_init();
+    eris_rt_mutex_lock(g_cc_mu);
+    cc_load_env_config_once();
+    g_cc_max_pause_us = max_pause_us > 0 ? max_pause_us : 0;
+    eris_rt_mutex_unlock(g_cc_mu);
+}
+
+void eris_gc_configure(
+    int64_t min_roots,
+    int64_t max_roots,
+    int64_t step_budget,
+    int64_t target_fps,
+    int64_t max_pause_us
+) {
+    rt_ensure_init();
+    eris_rt_mutex_lock(g_cc_mu);
+    cc_load_env_config_once();
+    if (min_roots < 64) min_roots = 64;
+    if (max_roots < min_roots) max_roots = min_roots;
+    g_cc_min_threshold = min_roots;
+    g_cc_max_threshold = max_roots;
+    if (g_cc_threshold < min_roots) g_cc_threshold = min_roots;
+    if (g_cc_threshold > max_roots) g_cc_threshold = max_roots;
+    g_cc_step_budget = step_budget;
+    g_cc_target_fps = (target_fps > 0 && target_fps <= 1000) ? target_fps : 0;
+    g_cc_max_pause_us = max_pause_us > 0 ? max_pause_us : 0;
+    eris_rt_mutex_unlock(g_cc_mu);
+}
+
+int64_t eris_gc_tick_frame(int64_t frame_time_us) {
+    rt_ensure_init();
+    eris_rt_mutex_lock(g_cc_mu);
+    cc_load_env_config_once();
+    int64_t fps = g_cc_target_fps;
+    int64_t pending = (g_cc_phase != CC_IDLE || g_cc_roots_len > 0) ? 1 : 0;
+    int64_t roots_now = g_cc_roots_len;
+    int64_t base_budget = cc_effective_step_budget();
+    if (base_budget <= 0) base_budget = 256;
+    int64_t max_thresh = g_cc_max_threshold;
+    int64_t pause_cap = cc_effective_pause_cap_us();
+    eris_rt_mutex_unlock(g_cc_mu);
+    if (!pending) return 0;
+    int64_t budget = base_budget;
+    if (fps > 0 && frame_time_us > 0) {
+        int64_t target_us = 1000000LL / fps;
+        if (frame_time_us >= target_us) {
+            if (roots_now < max_thresh) return 0; /* skip non-urgent GC on over-budget frame */
+            budget = 64;
+            if (pause_cap <= 0 || pause_cap > 250) pause_cap = 250;
+        } else {
+            int64_t slack_pct = ((target_us - frame_time_us) * 100) / target_us;
+            budget = (base_budget * (slack_pct + 25)) / 100;
+            if (budget < 64) budget = 64;
+            if (budget > 2048) budget = 2048;
+        }
+    }
+    return eris_gc_step_paced(budget, pause_cap);
+}
+
+int64_t eris_gc_get_max_pause_us(void) {
+    rt_ensure_init();
+    eris_rt_mutex_lock(g_cc_mu);
+    cc_load_env_config_once();
+    int64_t v = g_cc_max_pause_us;
+    eris_rt_mutex_unlock(g_cc_mu);
+    return v;
+}
+
+int64_t eris_gc_get_last_pause_us(void) {
+    rt_ensure_init();
+    eris_rt_mutex_lock(g_cc_mu);
+    int64_t v = g_cc_last_pause_us;
+    eris_rt_mutex_unlock(g_cc_mu);
+    return v;
+}
+
+int64_t eris_gc_get_last_reclaimed(void) {
+    rt_ensure_init();
+    eris_rt_mutex_lock(g_cc_mu);
+    int64_t v = g_cc_last_reclaimed;
+    eris_rt_mutex_unlock(g_cc_mu);
+    return v;
+}
+
+int64_t eris_gc_get_roots_len(void) {
+    rt_ensure_init();
+    eris_rt_mutex_lock(g_cc_mu);
+    int64_t n = g_cc_roots_len;
+    eris_rt_mutex_unlock(g_cc_mu);
+    return n;
+}
+
+int64_t eris_gc_get_threshold(void) {
+    rt_ensure_init();
+    eris_rt_mutex_lock(g_cc_mu);
+    cc_load_env_config_once();
+    int64_t t = g_cc_threshold;
+    eris_rt_mutex_unlock(g_cc_mu);
+    return t;
 }
 
 void eris_release(void *obj) {
@@ -1194,9 +1553,7 @@ static void *rt_alloc_str(int64_t cap) {
         } else {
             p = malloc(SSO_ALLOC_SIZE);
             if (!p) {
-                fputs("panic: out of memory\n", stderr);
-                fflush(stderr);
-                exit(1);
+                eris_oom_abort("rt_alloc_str_sso", SSO_ALLOC_SIZE);
             }
         }
         wr_i64(p, OFF_RC, 1);
@@ -1210,9 +1567,7 @@ static void *rt_alloc_str(int64_t cap) {
     }
     void *p = malloc(STR_BYTES + (size_t)cap + 1);
     if (!p) {
-        fputs("panic: out of memory\n", stderr);
-        fflush(stderr);
-        exit(1);
+        eris_oom_abort("rt_alloc_str", STR_BYTES + (size_t)cap + 1);
     }
     wr_i64(p, OFF_RC, 1);
     wr_i64(p, OFF_TAG, TAG_STRING);
@@ -1278,9 +1633,7 @@ void *eris_str_append(void *old_obj, const uint8_t *b, int64_t blen) {
         if (!b_aliases) {
             if (blen == 0) return old_obj;
             if (blen > INT64_MAX - alen - (int64_t)STR_BYTES - 1) {
-                fputs("panic: out of memory\n", stderr);
-                fflush(stderr);
-                exit(1);
+                eris_oom_abort("eris_str_append_overflow", 0);
             }
             int64_t total = alen + blen;
             if (total <= cap) {
@@ -1294,9 +1647,7 @@ void *eris_str_append(void *old_obj, const uint8_t *b, int64_t blen) {
             if (new_cap > INT64_MAX - (int64_t)STR_BYTES - 1) new_cap = total;
             void *grown = realloc(old_obj, STR_BYTES + (size_t)new_cap + 1);
             if (!grown) {
-                fputs("panic: out of memory\n", stderr);
-                fflush(stderr);
-                exit(1);
+                eris_oom_abort("eris_str_append", STR_BYTES + (size_t)new_cap + 1);
             }
             int64_t gf = rd_i64(grown, OFF_FLAGS);
             if ((gf & (int64_t)FLAG_SSO_SLOT) != 0) {
@@ -1689,7 +2040,7 @@ void eris_array_materialize(void *arr) {
         return;
     }
     void **slots = (void **)malloc((size_t)nparts * sizeof(void *));
-    if (!slots) { fputs("panic: out of memory\n", stderr); fflush(stderr); exit(1); }
+    if (!slots) { eris_oom_abort("eris_split_slots", (size_t)nparts * sizeof(void *)); }
     size_t slab_hdr = 48U;
     size_t slab_bytes = slab_hdr;
     for (int64_t i = 0; i < nparts; i++) {
@@ -1697,7 +2048,7 @@ void eris_array_materialize(void *arr) {
         slab_bytes += (STR_BYTES + seglen + 1U + 7U) & ~(size_t)7U;
     }
     uint8_t *slab = (uint8_t *)malloc(slab_bytes);
-    if (!slab) { free(slots); fputs("panic: out of memory\n", stderr); fflush(stderr); exit(1); }
+    if (!slab) { free(slots); eris_oom_abort("eris_split_slab", slab_bytes); }
     memset(slab, 0, slab_hdr);
     wr_i64(slab, OFF_RC, nparts);
     wr_i64(slab, OFF_TAG, TAG_SLAB);
@@ -1804,9 +2155,7 @@ void eris_array_reverse(void *arr) {
     uint8_t tmp[64];
     uint8_t *buf = (size_t)esize <= sizeof(tmp) ? tmp : (uint8_t *)malloc((size_t)esize);
     if (!buf) {
-        fputs("panic: out of memory\n", stderr);
-        fflush(stderr);
-        exit(1);
+        eris_oom_abort("eris_array_reverse", (size_t)esize);
     }
     int64_t lo = 0, hi = len - 1;
     while (lo < hi) {
@@ -1832,7 +2181,7 @@ void eris_array_push_repeat_byte(void *arr, int64_t count, uint8_t val) {
         int64_t ncap = need >= 65536 ? need : (cap == 0 ? 8 : (cap >= 4096 ? cap * 4 : cap * 2));
         if (ncap < need) ncap = need;
         uint8_t *ndata = (uint8_t *)realloc(data, (size_t)ncap);
-        if (!ndata) { fprintf(stderr, "panic: out of memory (eris_array_push_repeat_byte: ncap=%lld)\n", (long long)ncap); fflush(stderr); exit(1); }
+        if (!ndata) { fprintf(stderr, "panic: out of memory (eris_array_push_repeat_byte: ncap=%lld)\n", (long long)ncap); fflush(stderr); eris_print_oom_hint(); exit(1); }
         data = ndata;
         wr_ptr(arr, ARR_DATA, data);
         wr_i64(arr, ARR_CAP, ncap);
@@ -1851,7 +2200,7 @@ void eris_array_push(void *arr, const void *elem_ptr) {
     if (len >= cap) {
         int64_t ncap = cap == 0 ? 8 : (cap >= 4096 ? cap * 4 : cap * 2);
         uint8_t *ndata = (uint8_t *)realloc(data, (size_t)ncap * (size_t)esize);
-        if (!ndata) { fprintf(stderr, "panic: out of memory (eris_array_push: ncap=%lld esize=%lld bytes=%zu)\n", (long long)ncap, (long long)esize, (size_t)ncap * (size_t)esize); fflush(stderr); exit(1); }
+        if (!ndata) { fprintf(stderr, "panic: out of memory (eris_array_push: ncap=%lld esize=%lld bytes=%zu)\n", (long long)ncap, (long long)esize, (size_t)ncap * (size_t)esize); fflush(stderr); eris_print_oom_hint(); exit(1); }
         data = ndata;
         wr_ptr(arr, ARR_DATA, data);
         wr_i64(arr, ARR_CAP, ncap);
@@ -1943,6 +2292,7 @@ typedef struct ExcNode {
     jmp_buf *buf;
     void **slot;
     struct ExcNode *prev;
+    int64_t frame_depth;
 } ExcNode;
 
 static ExcNode *exc_top_get(void) {
@@ -1967,6 +2317,76 @@ void *eris_error_new_at(const uint8_t *msg, int64_t len, const uint8_t *stk, int
     return obj;
 }
 
+/* ---- Call-frame chain for Error.stack ----
+ * Codegen pushes a frame at each function entry (name/file are static
+ * string literals), records the call-site line on the top frame before
+ * each call, and pops the frame at each return. Frames live in a
+ * per-thread ring holding the newest ERIS_FRAME_RING frames; the depth
+ * counter stays authoritative so a longjmp landing can truncate the
+ * chain back to the depth recorded by eris_exc_push. */
+#define ERIS_FRAME_RING 128
+typedef struct ErisFrame {
+    const char *name; int64_t nlen;
+    const char *file; int64_t flen;
+    int32_t line;
+} ErisFrame;
+static ERIS_ABI_TLS ErisFrame g_frames[ERIS_FRAME_RING];
+static ERIS_ABI_TLS int64_t g_frame_depth = 0;
+
+void eris_frame_push(const char *name, int64_t nlen, const char *file, int64_t flen) {
+    ErisFrame *f = &g_frames[g_frame_depth % ERIS_FRAME_RING];
+    f->name = name; f->nlen = nlen;
+    f->file = file; f->flen = flen;
+    f->line = 0;
+    g_frame_depth++;
+}
+
+void eris_frame_pop(void) {
+    if (g_frame_depth > 0) g_frame_depth--;
+}
+
+void eris_frame_set_line(int32_t line) {
+    if (g_frame_depth > 0) {
+        g_frames[(g_frame_depth - 1) % ERIS_FRAME_RING].line = line;
+    }
+}
+
+static void eris_frames_truncate(int64_t depth) {
+    if (depth < 0) depth = 0;
+    if (depth < g_frame_depth) g_frame_depth = depth;
+}
+
+/* Build an Error whose stack is the construction frame (the arguments,
+ * with the exact construction line) followed by the caller frames from
+ * the chain, innermost first: "at fn (file:line)" joined by newlines. */
+void *eris_error_new_stack(const uint8_t *msg, int64_t len,
+                           const char *tname, int64_t tnlen,
+                           const char *tfile, int64_t tflen, int32_t tline) {
+    int64_t depth = g_frame_depth;
+    int64_t below = depth > 0 ? depth - 1 : 0;
+    if (below > ERIS_FRAME_RING - 1) below = ERIS_FRAME_RING - 1;
+    size_t cap = (size_t)tnlen + (size_t)tflen + 24;
+    for (int64_t i = 0; i < below; i++) {
+        const ErisFrame *f = &g_frames[(depth - 2 - i) % ERIS_FRAME_RING];
+        cap += (size_t)f->nlen + (size_t)f->flen + 24;
+    }
+    char *buf = (char *)malloc(cap + 1);
+    if (!buf) { eris_oom_abort("eris_stack_trace", cap + 1); }
+    size_t n = 0;
+    n += (size_t)snprintf(buf + n, cap + 1 - n, "at %.*s (%.*s:%d)",
+                          (int)tnlen, tname ? tname : "",
+                          (int)tflen, tfile ? tfile : "", (int)tline);
+    for (int64_t i = 0; i < below; i++) {
+        const ErisFrame *f = &g_frames[(depth - 2 - i) % ERIS_FRAME_RING];
+        n += (size_t)snprintf(buf + n, cap + 1 - n, "\nat %.*s (%.*s:%d)",
+                              (int)f->nlen, f->name ? f->name : "",
+                              (int)f->flen, f->file ? f->file : "", (int)f->line);
+    }
+    void *obj = eris_error_new_at(msg, len, (const uint8_t *)buf, (int64_t)n);
+    free(buf);
+    return obj;
+}
+
 void eris_exc_push(void *buf, void **slot) {
     if (!buf) {
         fputs("panic: eris_exc_push received null jmp_buf\n", stderr);
@@ -1984,6 +2404,7 @@ void eris_exc_push(void *buf, void **slot) {
     ExcNode *n = (ExcNode *)malloc(sizeof(ExcNode));
     n->buf = (jmp_buf *)buf;
     n->slot = slot;
+    n->frame_depth = g_frame_depth;
     n->prev = exc_top_get();
     exc_top_set(n);
 }
@@ -2001,7 +2422,7 @@ void eris_throw(void *err) {
         if (err) {
             void *m = rd_ptr(err, ERR_MSG);
             if (m) {
-                fprintf(stderr, "uncaught error: %.*s\n",
+                fprintf(stderr, "uncaught exception: %.*s\n",
                         (int)rd_i64(m, STR_LEN), (const char *)m + STR_BYTES);
             }
             void *stk = rd_ptr(err, ERR_STACK);
@@ -2010,12 +2431,13 @@ void eris_throw(void *err) {
                         (int)rd_i64(stk, STR_LEN), (const char *)stk + STR_BYTES);
             }
         } else {
-            fputs("uncaught error\n", stderr);
+            fputs("uncaught exception\n", stderr);
         }
         fflush(stderr);
         exit(1);
     }
     exc_top_set(n->prev);
+    eris_frames_truncate(n->frame_depth);
     if (n->slot) *n->slot = err;
     jmp_buf *b = n->buf;
     free(n);
@@ -2135,7 +2557,7 @@ static void *rt_str_split_impl(const uint8_t *s, int64_t slen, const uint8_t *se
             if (!v || !buf || !offs) {
                 if (!owner_str) free(buf);
                 free(v); free(offs); free(arr);
-                fputs("panic: out of memory\n", stderr); fflush(stderr); exit(1);
+                eris_oom_abort("eris_split_view", 0);
             }
             if (owner_str) {
                 eris_retain(owner_str);
@@ -2598,7 +3020,7 @@ void *eris_task_frame_new(TaskCb poll, uint64_t size) {
     sched_init();
     if (size < FRAME_LOCALS_OFF) size = FRAME_LOCALS_OFF;
     void *frame = calloc(1, (size_t)size);
-    if (!frame) { fputs("panic: out of memory\n", stderr); exit(1); }
+    if (!frame) { eris_oom_abort("eris_async_frame", (size_t)size); }
     wr_ptr(frame, FRAME_POLL_OFF, (void *)poll);
     wr_ptr(frame, FRAME_PROMISE_OFF, eris_promise_new());
     wr_i64(frame, FRAME_STATE_OFF, (int64_t)(1ULL << 32));
@@ -2691,12 +3113,25 @@ void *eris_channel_new(void) {
     return obj;
 }
 
+int8_t eris_channel_is_closed(void *ch) {
+    if (!ch) return 0;
+    ChanBox *cb = (ChanBox *)rd_ptr(ch, 48);
+    if (!cb) return 0;
+    eris_rt_mutex_lock(cb->mu);
+    int c = cb->closed;
+    eris_rt_mutex_unlock(cb->mu);
+    return (int8_t)c;
+}
+
 void eris_channel_send(void *ch, uint64_t s0, uint64_t s1, uint64_t mask) {
     if (!ch) return;
     ChanBox *cb = (ChanBox *)rd_ptr(ch, 48);
     if (!cb) return;
     eris_rt_mutex_lock(cb->mu);
-    if (cb->closed) { eris_rt_mutex_unlock(cb->mu); return; }
+    if (cb->closed) {
+        eris_rt_mutex_unlock(cb->mu);
+        eris_throw_error((const uint8_t *)"send on closed channel", 22);
+    }
     if ((mask & 1ULL) && s0) eris_retain((void *)(uintptr_t)s0);
     if ((mask & 2ULL) && s1) eris_retain((void *)(uintptr_t)s1);
     if (cb->wait_prom) {
@@ -2910,7 +3345,7 @@ static uint8_t map_put(void *obj, const uint8_t *key, const uint8_t *val) {
     if (len >= cap) {
         int64_t ncap = cap == 0 ? 8 : cap * 2;
         uint8_t *ne = (uint8_t *)realloc(entries, (size_t)ncap * stride);
-        if (!ne) { fputs("panic: out of memory\n", stderr); exit(1); }
+        if (!ne) { eris_oom_abort("eris_map_grow", (size_t)ncap * stride); }
         entries = ne;
         wr_ptr(obj, MAP_ENTRIES, entries);
         wr_i64(obj, MAP_CAP, ncap);
@@ -4062,7 +4497,7 @@ void *eris_iface_new(void *data, const void *vtable) {
 
 void *eris_alloc_bytes(uint64_t size) {
     void *p = calloc(1, size > 0 ? (size_t)size : 1);
-    if (!p) { fputs("panic: out of memory\n", stderr); exit(1); }
+    if (!p) { eris_oom_abort("eris_alloc_bytes", size > 0 ? (size_t)size : 1); }
     return p;
 }
 

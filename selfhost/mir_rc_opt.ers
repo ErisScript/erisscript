@@ -927,6 +927,51 @@ function isSafeScalarInitBody(program: MirProgram, body: MirBody, depth: int): b
   return true;
 }
 
+function blockInCycle(body: MirBody, start: int): bool {
+  const n = body.blocks.length;
+  const visited: bool[] = [];
+  for (let i = 0; i < n; i++) {
+    visited.push(false);
+  }
+  const stack: int[] = [];
+  const startTk = body.blocks[start].term.kind;
+  if (startTk.kind === MTK.Goto) {
+    stack.push(startTk.target);
+  } else if (startTk.kind === MTK.Branch) {
+    stack.push(startTk.thenB);
+    stack.push(startTk.elseB);
+  } else if (startTk.kind === MTK.Setjmp) {
+    stack.push(startTk.target);
+    stack.push(startTk.landing);
+  } else if (startTk.kind === MTK.Suspend) {
+    stack.push(startTk.target);
+  }
+  while (stack.length > 0) {
+    const cur = stack[stack.length - 1];
+    stack.pop();
+    if (cur === start) {
+      return true;
+    }
+    if (cur < 0 || cur >= n || visited[cur]) {
+      continue;
+    }
+    visited[cur] = true;
+    const tk = body.blocks[cur].term.kind;
+    if (tk.kind === MTK.Goto) {
+      stack.push(tk.target);
+    } else if (tk.kind === MTK.Branch) {
+      stack.push(tk.thenB);
+      stack.push(tk.elseB);
+    } else if (tk.kind === MTK.Setjmp) {
+      stack.push(tk.target);
+      stack.push(tk.landing);
+    } else if (tk.kind === MTK.Suspend) {
+      stack.push(tk.target);
+    }
+  }
+  return false;
+}
+
 function optimizeStackEscapes(program: MirProgram): int {
   const simpleClasses = new Set<string>();
   let simpleCount = 0;
@@ -972,9 +1017,11 @@ function optimizeStackEscapes(program: MirProgram): int {
     if (body.blocks.length === 0 || body.isAsync) {
       continue;
     }
+    const allowCrossBlock = !bodyHasSetjmp(body);
     const analysis = analyze(body);
     const removals: [int, int][] = [];
     for (let bi = 0; bi < body.blocks.length; bi++) {
+      const canCrossBlock = allowCrossBlock && !blockInCycle(body, bi);
       const blk = body.blocks[bi];
       for (let si = 0; si < blk.stmts.length; si++) {
         const sk = blk.stmts[si].kind;
@@ -1013,7 +1060,7 @@ function optimizeStackEscapes(program: MirProgram): int {
               continue;
             } else if (ust.kind === MSK.StoreLocal && ust.src === cur) {
               const target = ust.local;
-              if (u.block !== bi || target < 0 || target >= body.locals.length || body.locals[target].kind !== LOK.Slot) {
+              if ((!canCrossBlock && u.block !== bi) || target < 0 || target >= body.locals.length || body.locals[target].kind !== LOK.Slot) {
                 safe = false;
                 break;
               }
@@ -1040,7 +1087,7 @@ function optimizeStackEscapes(program: MirProgram): int {
               }
             } else if (ust.kind === MSK.StoreLocal && ust.local === cur) {
               // The single StoreLocal into `cur` (already validated when added).
-              if (u.block !== bi) {
+              if (!canCrossBlock && u.block !== bi) {
                 safe = false;
                 break;
               }
@@ -1053,7 +1100,7 @@ function optimizeStackEscapes(program: MirProgram): int {
               if ((uop.kind === OP.RawLoad || uop.kind === OP.Copy) && uop.a === cur) {
                 const nextId = ust.dst;
                 const nDefs = analysis.defs.get(nextId);
-                if (u.block !== bi || nDefs === null || nDefs.length !== 1) {
+                if ((!canCrossBlock && u.block !== bi) || nDefs === null || nDefs.length !== 1) {
                   safe = false;
                   break;
                 }
@@ -1410,9 +1457,424 @@ function optimizeBorrowedParams(program: MirProgram): int {
   return eliminated;
 }
 
+function bceLookupOrigin(keys: int[], vals: string[], localId: int): string {
+  for (let i = 0; i < keys.length; i++) {
+    if (keys[i] === localId) {
+      return vals[i];
+    }
+  }
+  return `L:${localId}`;
+}
+
+function bceSetOrigin(keys: int[], vals: string[], localId: int, val: string): void {
+  for (let i = 0; i < keys.length; i++) {
+    if (keys[i] === localId) {
+      vals[i] = val;
+      return;
+    }
+  }
+  keys.push(localId);
+  vals.push(val);
+}
+
+function bceDropOriginKeyOrVal(keys: int[], vals: string[], localId: int, tok: string): void {
+  let w = 0;
+  for (let i = 0; i < keys.length; i++) {
+    if ((localId >= 0 && keys[i] === localId) || vals[i] === tok) {
+      continue;
+    }
+    keys[w] = keys[i];
+    vals[w] = vals[i];
+    w += 1;
+  }
+  while (keys.length > w) {
+    keys.pop();
+    vals.pop();
+  }
+}
+
+function bceDropProvenToken(pArr: string[], pIdx: string[], tok: string): void {
+  let w = 0;
+  for (let i = 0; i < pArr.length; i++) {
+    if (pArr[i] === tok || pIdx[i] === tok) {
+      continue;
+    }
+    pArr[w] = pArr[i];
+    pIdx[w] = pIdx[i];
+    w += 1;
+  }
+  while (pArr.length > w) {
+    pArr.pop();
+    pIdx.pop();
+  }
+}
+
+function bceHasProven(pArr: string[], pIdx: string[], ak: string, ik: string): bool {
+  for (let i = 0; i < pArr.length; i++) {
+    if (pArr[i] === ak && pIdx[i] === ik) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function bceIsLengthPreservingOp(kind: int): bool {
+  return (
+    kind === OP.LoadElement ||
+    kind === OP.StoreElement ||
+    kind === OP.ArrayLength ||
+    kind === OP.Binary ||
+    kind === OP.Unary ||
+    kind === OP.Convert ||
+    kind === OP.ConstFloat ||
+    kind === OP.ConstBool ||
+    kind === OP.ConstNull ||
+    kind === OP.ConstString ||
+    kind === OP.Zero ||
+    kind === OP.ValuesEqual ||
+    kind === OP.AdjustStatic
+  );
+}
+
+function bceRecordPred(predCount: int[], singlePred: int[], dst: int, src: int, propagate: bool): void {
+  if (dst < 0 || dst >= predCount.length) {
+    return;
+  }
+  predCount[dst] += 1;
+  singlePred[dst] = propagate ? src : -1;
+}
+
+// Conservative Bounds-Check Elimination (Roadmap #13 / Issue #17).
+// Eliminates redundant OP.BoundsCheck(arr, idx) statements when the exact
+// (arrOrigin, idxOrigin) pair is already proven in-bounds in the current
+// block or in a strictly dominating single-predecessor block. Any store or
+// op outside a strict length-preserving whitelist invalidates affected or
+// all proven facts, and Setjmp landing pads never inherit facts.
+function bceIsNonNegConst(s: string): bool {
+  return s.length > 0 && !s.startsWith("-");
+}
+
+function bceComputeNonNegSlots(body: MirBody): bool[] {
+  const nLoc = body.locals.length;
+  const ok: bool[] = [];
+  const hasInit: bool[] = [];
+  const constNonNeg: bool[] = [];
+  for (let i = 0; i < nLoc; i++) {
+    ok.push(body.locals[i].kind === LOK.Slot);
+    hasInit.push(false);
+    constNonNeg.push(false);
+  }
+  for (let bi = 0; bi < body.blocks.length; bi++) {
+    const stmts = body.blocks[bi].stmts;
+    for (let si = 0; si < stmts.length; si++) {
+      const sk = stmts[si].kind;
+      if (sk.kind === MSK.Assign) {
+        const sop = sk.op;
+        if (sop !== null && sop.kind === OP.ConstInt) {
+          if (sk.dst >= 0 && sk.dst < nLoc) {
+            constNonNeg[sk.dst] = bceIsNonNegConst(sop.s1);
+          }
+        }
+      }
+    }
+  }
+  for (let bi = 0; bi < body.blocks.length; bi++) {
+    const stmts = body.blocks[bi].stmts;
+    for (let si = 0; si < stmts.length; si++) {
+      const sk = stmts[si].kind;
+      if (sk.kind === MSK.Assign && sk.dst >= 0 && sk.dst < nLoc) {
+        ok[sk.dst] = false;
+      }
+      if (sk.kind === MSK.StoreLocal && sk.local >= 0 && sk.local < nLoc) {
+        if (sk.src >= 0 && sk.src < nLoc && constNonNeg[sk.src]) {
+          hasInit[sk.local] = true;
+        } else {
+          ok[sk.local] = false;
+        }
+      }
+      if (sk.kind === MSK.Assign || sk.kind === MSK.Op) {
+        const op = sk.op;
+        if (op !== null) {
+          if (op.kind === OP.Bump && op.a >= 0 && op.a < nLoc) {
+            if (op.num < 0) {
+              ok[op.a] = false;
+            }
+          } else if (op.kind === OP.UpdateLocal || op.kind === OP.Compound) {
+            if (op.a >= 0 && op.a < nLoc) {
+              ok[op.a] = false;
+            }
+          }
+        }
+      }
+    }
+  }
+  for (let i = 0; i < nLoc; i++) {
+    if (!hasInit[i]) {
+      ok[i] = false;
+    }
+  }
+  return ok;
+}
+
+function bceIsNonNegOrigin(origTok: string, nonNegSlots: bool[]): bool {
+  if (origTok.startsWith("C:")) {
+    return bceIsNonNegConst(origTok.slice(2, origTok.length));
+  }
+  if (origTok.startsWith("L:")) {
+    const parsed = parseInt(origTok.slice(2, origTok.length));
+    if (parsed !== null && parsed >= 0 && parsed < nonNegSlots.length) {
+      return nonNegSlots[parsed];
+    }
+  }
+  return false;
+}
+
+export function optimizeBoundsChecks(body: MirBody): int {
+  const n = body.blocks.length;
+  if (n === 0) {
+    return 0;
+  }
+  const nonNegSlots = bceComputeNonNegSlots(body);
+  const predCount: int[] = [];
+  const singlePred: int[] = [];
+  const outArr: string[][] = [];
+  const outIdx: string[][] = [];
+  const outOrigK: int[][] = [];
+  const outOrigV: string[][] = [];
+  const brFrom: int[] = [];
+  const brArr: string[] = [];
+  const brIdx: string[] = [];
+  for (let i = 0; i < n; i++) {
+    predCount.push(0);
+    singlePred.push(-1);
+    outArr.push([]);
+    outIdx.push([]);
+    outOrigK.push([]);
+    outOrigV.push([]);
+    brFrom.push(-1);
+    brArr.push("");
+    brIdx.push("");
+  }
+  for (let bi = 0; bi < n; bi++) {
+    const tk = body.blocks[bi].term.kind;
+    if (tk.kind === MTK.Goto) {
+      bceRecordPred(predCount, singlePred, tk.target, bi, true);
+    } else if (tk.kind === MTK.Branch) {
+      bceRecordPred(predCount, singlePred, tk.thenB, bi, true);
+      bceRecordPred(predCount, singlePred, tk.elseB, bi, true);
+    } else if (tk.kind === MTK.Setjmp) {
+      bceRecordPred(predCount, singlePred, tk.target, bi, true);
+      bceRecordPred(predCount, singlePred, tk.landing, bi, false);
+    } else if (tk.kind === MTK.Suspend) {
+      bceRecordPred(predCount, singlePred, tk.target, bi, true);
+    }
+  }
+
+  let eliminated = 0;
+  for (let bi = 0; bi < n; bi++) {
+    const pArr: string[] = [];
+    const pIdx: string[] = [];
+    const oKeys: int[] = [];
+    const oVals: string[] = [];
+    if (bi > 0 && predCount[bi] === 1 && singlePred[bi] >= 0 && singlePred[bi] < bi) {
+      const p = singlePred[bi];
+      for (let k = 0; k < outArr[p].length; k++) {
+        pArr.push(outArr[p][k]);
+        pIdx.push(outIdx[p][k]);
+      }
+      for (let k = 0; k < outOrigK[p].length; k++) {
+        oKeys.push(outOrigK[p][k]);
+        oVals.push(outOrigV[p][k]);
+      }
+      if (brFrom[bi] === p && brArr[bi].length > 0 && !bceHasProven(pArr, pIdx, brArr[bi], brIdx[bi])) {
+        pArr.push(brArr[bi]);
+        pIdx.push(brIdx[bi]);
+      }
+    }
+
+    const lenK: int[] = [];
+    const lenV: string[] = [];
+    const ltK: int[] = [];
+    const ltArr: string[] = [];
+    const ltIdx: string[] = [];
+
+    const blk = body.blocks[bi];
+    const nextStmts: MirStmt[] = [];
+    for (let si = 0; si < blk.stmts.length; si++) {
+      const st = blk.stmts[si];
+      const sk = st.kind;
+      if (
+        sk.kind === MSK.Retain ||
+        sk.kind === MSK.Release ||
+        sk.kind === MSK.DeclareLocal ||
+        sk.kind === MSK.GuardObj ||
+        sk.kind === MSK.Unguard ||
+        sk.kind === MSK.HandlerPop
+      ) {
+        nextStmts.push(st);
+        continue;
+      }
+      if (sk.kind === MSK.StoreLocal) {
+        const tok = `L:${sk.local}`;
+        bceDropProvenToken(pArr, pIdx, tok);
+        bceDropOriginKeyOrVal(oKeys, oVals, sk.local, tok);
+        bceDropOriginKeyOrVal(lenK, lenV, sk.local, tok);
+        while (ltK.length > 0) { ltK.pop(); ltArr.pop(); ltIdx.pop(); }
+        nextStmts.push(st);
+        continue;
+      }
+      if (sk.kind === MSK.StoreGlobal) {
+        const tok = `G:${sk.name}`;
+        bceDropProvenToken(pArr, pIdx, tok);
+        bceDropOriginKeyOrVal(oKeys, oVals, -1, tok);
+        bceDropOriginKeyOrVal(lenK, lenV, -1, tok);
+        while (ltK.length > 0) { ltK.pop(); ltArr.pop(); ltIdx.pop(); }
+        nextStmts.push(st);
+        continue;
+      }
+      if (sk.kind === MSK.Assign || sk.kind === MSK.Op) {
+        const op = sk.op;
+        if (op === null) {
+          nextStmts.push(st);
+          continue;
+        }
+        if (op.kind === OP.BoundsCheck) {
+          const ak = bceLookupOrigin(oKeys, oVals, op.a);
+          const ik = bceLookupOrigin(oKeys, oVals, op.b);
+          if (bceHasProven(pArr, pIdx, ak, ik)) {
+            eliminated += 1;
+            continue;
+          }
+          pArr.push(ak);
+          pIdx.push(ik);
+          nextStmts.push(st);
+          continue;
+        }
+        if (sk.kind === MSK.Assign && (op.kind === OP.RawLoad || op.kind === OP.Copy)) {
+          const dTok = `L:${sk.dst}`;
+          bceDropProvenToken(pArr, pIdx, dTok);
+          bceDropOriginKeyOrVal(oKeys, oVals, sk.dst, dTok);
+          bceSetOrigin(oKeys, oVals, sk.dst, bceLookupOrigin(oKeys, oVals, op.a));
+          nextStmts.push(st);
+          continue;
+        }
+        if (sk.kind === MSK.Assign && (op.kind === OP.RawLoadGlobal || op.kind === OP.LoadGlobal)) {
+          const dTok = `L:${sk.dst}`;
+          bceDropProvenToken(pArr, pIdx, dTok);
+          bceDropOriginKeyOrVal(oKeys, oVals, sk.dst, dTok);
+          bceSetOrigin(oKeys, oVals, sk.dst, `G:${op.s1}`);
+          nextStmts.push(st);
+          continue;
+        }
+        if (sk.kind === MSK.Assign && op.kind === OP.ConstInt) {
+          const dTok = `L:${sk.dst}`;
+          bceDropProvenToken(pArr, pIdx, dTok);
+          bceDropOriginKeyOrVal(oKeys, oVals, sk.dst, dTok);
+          bceSetOrigin(oKeys, oVals, sk.dst, `C:${op.s1}`);
+          nextStmts.push(st);
+          continue;
+        }
+        if (sk.kind === MSK.Assign && op.kind === OP.ArrayLength) {
+          const dTok = `L:${sk.dst}`;
+          bceDropProvenToken(pArr, pIdx, dTok);
+          bceDropOriginKeyOrVal(oKeys, oVals, sk.dst, dTok);
+          bceSetOrigin(lenK, lenV, sk.dst, bceLookupOrigin(oKeys, oVals, op.a));
+          nextStmts.push(st);
+          continue;
+        }
+        if (sk.kind === MSK.Assign && op.kind === OP.Binary && op.op2 === 8) {
+          let arrTok = "";
+          for (let li = 0; li < lenK.length; li++) {
+            if (lenK[li] === op.b) {
+              arrTok = lenV[li];
+              break;
+            }
+          }
+          const idxTok = bceLookupOrigin(oKeys, oVals, op.a);
+          if (arrTok.length > 0 && bceIsNonNegOrigin(idxTok, nonNegSlots)) {
+            ltK.push(sk.dst);
+            ltArr.push(arrTok);
+            ltIdx.push(idxTok);
+          }
+          const dTok = `L:${sk.dst}`;
+          bceDropProvenToken(pArr, pIdx, dTok);
+          bceDropOriginKeyOrVal(oKeys, oVals, sk.dst, dTok);
+          nextStmts.push(st);
+          continue;
+        }
+        if (bceIsLengthPreservingOp(op.kind)) {
+          if (sk.kind === MSK.Assign) {
+            const dTok = `L:${sk.dst}`;
+            bceDropProvenToken(pArr, pIdx, dTok);
+            bceDropOriginKeyOrVal(oKeys, oVals, sk.dst, dTok);
+          }
+          nextStmts.push(st);
+          continue;
+        }
+        if (
+          op.kind === OP.UpdateLocal ||
+          op.kind === OP.Bump ||
+          op.kind === OP.Compound ||
+          op.kind === OP.StrAppendLocal
+        ) {
+          const aTok = `L:${op.a}`;
+          bceDropProvenToken(pArr, pIdx, aTok);
+          bceDropOriginKeyOrVal(oKeys, oVals, op.a, aTok);
+          bceDropOriginKeyOrVal(lenK, lenV, op.a, aTok);
+          while (ltK.length > 0) { ltK.pop(); ltArr.pop(); ltIdx.pop(); }
+          if (sk.kind === MSK.Assign) {
+            const dTok = `L:${sk.dst}`;
+            bceDropProvenToken(pArr, pIdx, dTok);
+            bceDropOriginKeyOrVal(oKeys, oVals, sk.dst, dTok);
+          }
+          nextStmts.push(st);
+          continue;
+        }
+      }
+      // Conservative barrier: any call, array mutation, or unknown op may
+      // resize an array or mutate globals/aliases.
+      while (pArr.length > 0) {
+        pArr.pop();
+        pIdx.pop();
+      }
+      while (lenK.length > 0) {
+        lenK.pop();
+        lenV.pop();
+      }
+      while (ltK.length > 0) {
+        ltK.pop();
+        ltArr.pop();
+        ltIdx.pop();
+      }
+      if (sk.kind === MSK.Assign && sk.dst >= 0) {
+        const dTok = `L:${sk.dst}`;
+        bceDropOriginKeyOrVal(oKeys, oVals, sk.dst, dTok);
+      }
+      nextStmts.push(st);
+    }
+    blk.stmts = nextStmts;
+    const tkOut = blk.term.kind;
+    if (tkOut.kind === MTK.Branch) {
+      for (let li = ltK.length - 1; li >= 0; li--) {
+        if (ltK[li] === tkOut.cond) {
+          brFrom[tkOut.thenB] = bi;
+          brArr[tkOut.thenB] = ltArr[li];
+          brIdx[tkOut.thenB] = ltIdx[li];
+          break;
+        }
+      }
+    }
+    outArr[bi] = pArr;
+    outIdx[bi] = pIdx;
+    outOrigK[bi] = oKeys;
+    outOrigV[bi] = oVals;
+  }
+  return eliminated;
+}
+
 // Run the elision pass over every body in the program.
 export function optimizeProgram(program: MirProgram): void {
-  // Debug/ablation switch: ERIS_RC_OPT=off|A|B|C|D|E|...
+  // Debug/ablation switch: ERIS_RC_OPT=off|A|B|C|D|E|F|...
   // restricts which rules run (default: all). Used to bisect
   // mis-elisions; the language suite runs with all rules on.
   const ruleA = ruleEnabled("A");
@@ -1420,9 +1882,13 @@ export function optimizeProgram(program: MirProgram): void {
   const ruleC = ruleEnabled("C");
   const ruleD = ruleEnabled("D");
   const ruleE = ruleEnabled("E");
+  const ruleF = ruleEnabled("F");
   for (const body of program.bodies) {
     if (body.blocks.length > 0) {
       optimizeBodyWith(body, ruleA, ruleB, ruleC);
+      if (ruleF) {
+        optimizeBoundsChecks(body);
+      }
     }
   }
   if (ruleD) {

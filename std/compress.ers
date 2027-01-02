@@ -1,0 +1,706 @@
+// std:compress — Pure ErisScript compression and archive codecs (Roadmap #23 / Issue #26).
+// Implements RFC 1951 DEFLATE (inflate: stored + fixed Huffman + dynamic Huffman;
+// deflate: stored blocks), RFC 1950 zlib (with Adler-32), RFC 1952 gzip (with CRC-32
+// and ISIZE verification), and POSIX ustar tar packing/unpacking with zero external
+// dependencies.
+
+import { toU8 } from "std:bytes";
+import { crc32 } from "std:crypto";
+import { TextEncoder, TextDecoder } from "std:encoding";
+
+function u8Int(b: uint8): int {
+  return b + 0;
+}
+
+function readU16LE(data: uint8[], off: int): int {
+  if (off < 0 || off + 2 > data.length) {
+    throw new Error("unexpected end of compressed stream");
+  }
+  return u8Int(data[off]) | (u8Int(data[off + 1]) << 8);
+}
+
+function readU32LE(data: uint8[], off: int): int {
+  if (off < 0 || off + 4 > data.length) {
+    throw new Error("unexpected end of compressed stream");
+  }
+  return (u8Int(data[off])
+    | (u8Int(data[off + 1]) << 8)
+    | (u8Int(data[off + 2]) << 16)
+    | (u8Int(data[off + 3]) << 24)) & 0xFFFFFFFF;
+}
+
+function readU32BE(data: uint8[], off: int): int {
+  if (off < 0 || off + 4 > data.length) {
+    throw new Error("unexpected end of compressed stream");
+  }
+  return ((u8Int(data[off]) << 24)
+    | (u8Int(data[off + 1]) << 16)
+    | (u8Int(data[off + 2]) << 8)
+    | u8Int(data[off + 3])) & 0xFFFFFFFF;
+}
+
+function pushU16LE(out: uint8[], v: int): void {
+  out.push(toU8(v & 0xFF));
+  out.push(toU8((v >> 8) & 0xFF));
+}
+
+function pushU32LE(out: uint8[], v: int): void {
+  out.push(toU8(v & 0xFF));
+  out.push(toU8((v >> 8) & 0xFF));
+  out.push(toU8((v >> 16) & 0xFF));
+  out.push(toU8((v >> 24) & 0xFF));
+}
+
+function pushU32BE(out: uint8[], v: int): void {
+  out.push(toU8((v >> 24) & 0xFF));
+  out.push(toU8((v >> 16) & 0xFF));
+  out.push(toU8((v >> 8) & 0xFF));
+  out.push(toU8(v & 0xFF));
+}
+
+// RFC 1950 Adler-32 checksum.
+export function adler32(data: uint8[]): int {
+  let s1 = 1;
+  let s2 = 0;
+  for (let i = 0; i < data.length; i++) {
+    s1 = (s1 + u8Int(data[i])) % 65521;
+    s2 = (s2 + s1) % 65521;
+  }
+  return ((s2 << 16) | s1) & 0xFFFFFFFF;
+}
+
+class BitReader {
+  data: uint8[];
+  bytePos: int;
+  bitBuf: int;
+  bitCount: int;
+
+  constructor(data: uint8[], startOff: int) {
+    this.data = data;
+    this.bytePos = startOff;
+    this.bitBuf = 0;
+    this.bitCount = 0;
+  }
+
+  readBits(n: int): int {
+    while (this.bitCount < n) {
+      if (this.bytePos >= this.data.length) {
+        throw new Error("unexpected end of DEFLATE bitstream");
+      }
+      this.bitBuf = this.bitBuf | (u8Int(this.data[this.bytePos]) << this.bitCount);
+      this.bytePos = this.bytePos + 1;
+      this.bitCount = this.bitCount + 8;
+    }
+    const mask = (1 << n) - 1;
+    const val = this.bitBuf & mask;
+    this.bitBuf = this.bitBuf >> n;
+    this.bitCount = this.bitCount - n;
+    return val;
+  }
+
+  alignToByte(): void {
+    const drop = this.bitCount & 7;
+    if (drop > 0) {
+      this.bitBuf = this.bitBuf >> drop;
+      this.bitCount = this.bitCount - drop;
+    }
+  }
+
+  readAlignedByte(): int {
+    if (this.bitCount >= 8) {
+      const b = this.bitBuf & 0xFF;
+      this.bitBuf = this.bitBuf >> 8;
+      this.bitCount = this.bitCount - 8;
+      return b;
+    }
+    if (this.bytePos >= this.data.length) {
+      throw new Error("unexpected end of DEFLATE stream");
+    }
+    const b = u8Int(this.data[this.bytePos]);
+    this.bytePos = this.bytePos + 1;
+    return b;
+  }
+
+  bytesConsumed(): int {
+    return this.bytePos - (this.bitCount / 8);
+  }
+}
+
+class HuffTable {
+  maxBits: int;
+  counts: int[];
+  symbols: int[];
+
+  constructor(lengths: int[], maxBits: int) {
+    this.maxBits = maxBits;
+    this.counts = [];
+    for (let i = 0; i <= maxBits; i++) {
+      this.counts.push(0);
+    }
+    for (let i = 0; i < lengths.length; i++) {
+      const len = lengths[i];
+      if (len > 0 && len <= maxBits) {
+        this.counts[len] = this.counts[len] + 1;
+      }
+    }
+    const offsets: int[] = [];
+    for (let i = 0; i <= maxBits; i++) {
+      offsets.push(0);
+    }
+    let off = 0;
+    for (let bits = 1; bits <= maxBits; bits++) {
+      offsets[bits] = off;
+      off = off + this.counts[bits];
+    }
+    this.symbols = [];
+    for (let i = 0; i < lengths.length; i++) {
+      this.symbols.push(0);
+    }
+    for (let sym = 0; sym < lengths.length; sym++) {
+      const len = lengths[sym];
+      if (len > 0 && len <= maxBits) {
+        const idx = offsets[len];
+        this.symbols[idx] = sym;
+        offsets[len] = idx + 1;
+      }
+    }
+  }
+
+  decode(br: BitReader): int {
+    let code = 0;
+    let first = 0;
+    let index = 0;
+    for (let len = 1; len <= this.maxBits; len++) {
+      code = (code << 1) | br.readBits(1);
+      const count = this.counts[len];
+      if (code - count < first) {
+        return this.symbols[index + (code - first)];
+      }
+      index = index + count;
+      first = (first + count) << 1;
+    }
+    throw new Error("invalid Huffman code in DEFLATE stream");
+  }
+}
+
+function buildFixedLitLenTable(): HuffTable {
+  const lens: int[] = [];
+  for (let i = 0; i <= 143; i++) { lens.push(8); }
+  for (let i = 144; i <= 255; i++) { lens.push(9); }
+  for (let i = 256; i <= 279; i++) { lens.push(7); }
+  for (let i = 280; i <= 287; i++) { lens.push(8); }
+  return new HuffTable(lens, 9);
+}
+
+function buildFixedDistTable(): HuffTable {
+  const lens: int[] = [];
+  for (let i = 0; i < 32; i++) { lens.push(5); }
+  return new HuffTable(lens, 5);
+}
+
+function lenBaseTable(): int[] {
+  const t: int[] = [];
+  t.push(3); t.push(4); t.push(5); t.push(6); t.push(7); t.push(8); t.push(9); t.push(10);
+  t.push(11); t.push(13); t.push(15); t.push(17); t.push(19); t.push(23); t.push(27); t.push(31);
+  t.push(35); t.push(43); t.push(51); t.push(59); t.push(67); t.push(83); t.push(99); t.push(115);
+  t.push(131); t.push(163); t.push(195); t.push(227); t.push(258);
+  return t;
+}
+
+function lenExtraTable(): int[] {
+  const t: int[] = [];
+  for (let i = 0; i < 8; i++) { t.push(0); }
+  for (let i = 0; i < 4; i++) { t.push(1); }
+  for (let i = 0; i < 4; i++) { t.push(2); }
+  for (let i = 0; i < 4; i++) { t.push(3); }
+  for (let i = 0; i < 4; i++) { t.push(4); }
+  for (let i = 0; i < 4; i++) { t.push(5); }
+  t.push(0);
+  return t;
+}
+
+function distBaseTable(): int[] {
+  const t: int[] = [];
+  t.push(1); t.push(2); t.push(3); t.push(4); t.push(5); t.push(7); t.push(9); t.push(13);
+  t.push(17); t.push(25); t.push(33); t.push(49); t.push(65); t.push(97); t.push(129); t.push(193);
+  t.push(257); t.push(385); t.push(513); t.push(769); t.push(1025); t.push(1537); t.push(2049); t.push(3073);
+  t.push(4097); t.push(6145); t.push(8193); t.push(12289); t.push(16385); t.push(24577);
+  return t;
+}
+
+function distExtraTable(): int[] {
+  const t: int[] = [];
+  t.push(0); t.push(0); t.push(0); t.push(0);
+  for (let b = 1; b <= 13; b++) {
+    t.push(b);
+    t.push(b);
+  }
+  return t;
+}
+
+function codeLenOrderTable(): int[] {
+  const t: int[] = [];
+  t.push(16); t.push(17); t.push(18); t.push(0); t.push(8); t.push(7); t.push(9); t.push(6);
+  t.push(10); t.push(5); t.push(11); t.push(4); t.push(12); t.push(3); t.push(13); t.push(2);
+  t.push(14); t.push(1); t.push(15);
+  return t;
+}
+
+function inflateHuffmanBlock(
+  br: BitReader,
+  litTab: HuffTable,
+  distTab: HuffTable,
+  lenBase: int[],
+  lenExtra: int[],
+  distBase: int[],
+  distExtra: int[],
+  out: uint8[],
+): void {
+  while (true) {
+    const sym = litTab.decode(br);
+    if (sym < 256) {
+      out.push(toU8(sym));
+    } else if (sym === 256) {
+      return;
+    } else {
+      const lIdx = sym - 257;
+      if (lIdx < 0 || lIdx >= lenBase.length) {
+        throw new Error("invalid length symbol in DEFLATE stream");
+      }
+      const extraL = lenExtra[lIdx];
+      const matchLen = lenBase[lIdx] + (extraL > 0 ? br.readBits(extraL) : 0);
+      const dSym = distTab.decode(br);
+      if (dSym < 0 || dSym >= distBase.length) {
+        throw new Error("invalid distance symbol in DEFLATE stream");
+      }
+      const extraD = distExtra[dSym];
+      const dist = distBase[dSym] + (extraD > 0 ? br.readBits(extraD) : 0);
+      if (dist <= 0 || dist > out.length) {
+        throw new Error("invalid back-reference distance in DEFLATE stream");
+      }
+      for (let i = 0; i < matchLen; i++) {
+        out.push(out[out.length - dist]);
+      }
+    }
+  }
+}
+
+function inflateAt(data: uint8[], startOff: int): [uint8[], int] {
+  const br = new BitReader(data, startOff);
+  const out: uint8[] = [];
+  const lenBase = lenBaseTable();
+  const lenExtra = lenExtraTable();
+  const distBase = distBaseTable();
+  const distExtra = distExtraTable();
+  const order = codeLenOrderTable();
+
+  let bfinal = 0;
+  while (bfinal === 0) {
+    bfinal = br.readBits(1);
+    const btype = br.readBits(2);
+    if (btype === 0) {
+      br.alignToByte();
+      const b0 = br.readAlignedByte();
+      const b1 = br.readAlignedByte();
+      const n0 = br.readAlignedByte();
+      const n1 = br.readAlignedByte();
+      const blockLen = b0 | (b1 << 8);
+      const nlen = n0 | (n1 << 8);
+      if (((blockLen ^ 0xFFFF) & 0xFFFF) !== nlen) {
+        throw new Error("corrupt stored DEFLATE block length");
+      }
+      for (let i = 0; i < blockLen; i++) {
+        out.push(toU8(br.readAlignedByte()));
+      }
+    } else if (btype === 1) {
+      const litTab = buildFixedLitLenTable();
+      const distTab = buildFixedDistTable();
+      inflateHuffmanBlock(br, litTab, distTab, lenBase, lenExtra, distBase, distExtra, out);
+    } else if (btype === 2) {
+      const hlit = br.readBits(5) + 257;
+      const hdist = br.readBits(5) + 1;
+      const hclen = br.readBits(4) + 4;
+      const clLens: int[] = [];
+      for (let i = 0; i < 19; i++) {
+        clLens.push(0);
+      }
+      for (let i = 0; i < hclen; i++) {
+        clLens[order[i]] = br.readBits(3);
+      }
+      const clTab = new HuffTable(clLens, 7);
+      const total = hlit + hdist;
+      const lens: int[] = [];
+      while (lens.length < total) {
+        const sym = clTab.decode(br);
+        if (sym < 16) {
+          lens.push(sym);
+        } else if (sym === 16) {
+          if (lens.length === 0) {
+            throw new Error("invalid repeat code in dynamic Huffman header");
+          }
+          const rep = br.readBits(2) + 3;
+          const prev = lens[lens.length - 1];
+          for (let r = 0; r < rep; r++) {
+            lens.push(prev);
+          }
+        } else if (sym === 17) {
+          const rep = br.readBits(3) + 3;
+          for (let r = 0; r < rep; r++) {
+            lens.push(0);
+          }
+        } else if (sym === 18) {
+          const rep = br.readBits(7) + 11;
+          for (let r = 0; r < rep; r++) {
+            lens.push(0);
+          }
+        } else {
+          throw new Error("invalid code length symbol in dynamic Huffman header");
+        }
+      }
+      if (lens.length > total) {
+        throw new Error("dynamic Huffman code lengths exceed expected count");
+      }
+      const litLens: int[] = [];
+      for (let i = 0; i < hlit; i++) {
+        litLens.push(lens[i]);
+      }
+      const distLens: int[] = [];
+      for (let i = hlit; i < total; i++) {
+        distLens.push(lens[i]);
+      }
+      const litTab = new HuffTable(litLens, 15);
+      const distTab = new HuffTable(distLens, 15);
+      inflateHuffmanBlock(br, litTab, distTab, lenBase, lenExtra, distBase, distExtra, out);
+    } else {
+      throw new Error("invalid DEFLATE block type");
+    }
+  }
+  br.alignToByte();
+  return [out, br.bytesConsumed()];
+}
+
+// Decompress raw RFC 1951 DEFLATE bytes (stored, fixed Huffman, and dynamic Huffman).
+export function inflate(data: uint8[]): uint8[] {
+  const [out, _consumed] = inflateAt(data, 0);
+  return out;
+}
+
+// Compress bytes as RFC 1951 stored DEFLATE blocks (supports arbitrary length).
+export function deflateStored(data: uint8[]): uint8[] {
+  const out: uint8[] = [];
+  if (data.length === 0) {
+    out.push(toU8(1));
+    pushU16LE(out, 0);
+    pushU16LE(out, 0xFFFF);
+    return out;
+  }
+  let off = 0;
+  while (off < data.length) {
+    const rem = data.length - off;
+    const chunk = rem > 65535 ? 65535 : rem;
+    const isFinal = off + chunk >= data.length ? 1 : 0;
+    out.push(toU8(isFinal));
+    pushU16LE(out, chunk);
+    pushU16LE(out, (chunk ^ 0xFFFF) & 0xFFFF);
+    for (let i = 0; i < chunk; i++) {
+      out.push(data[off + i]);
+    }
+    off = off + chunk;
+  }
+  return out;
+}
+
+// Compress bytes into raw RFC 1951 DEFLATE format.
+export function deflate(data: uint8[]): uint8[] {
+  return deflateStored(data);
+}
+
+// Compress bytes into RFC 1950 zlib format.
+export function zlibCompress(data: uint8[]): uint8[] {
+  const out: uint8[] = [];
+  out.push(toU8(0x78));
+  out.push(toU8(0x01));
+  const body = deflateStored(data);
+  for (let i = 0; i < body.length; i++) {
+    out.push(body[i]);
+  }
+  pushU32BE(out, adler32(data));
+  return out;
+}
+
+// Decompress RFC 1950 zlib bytes and verify Adler-32 checksum.
+export function zlibDecompress(data: uint8[]): uint8[] {
+  if (data.length < 6) {
+    throw new Error("zlib stream too short");
+  }
+  const cmf = u8Int(data[0]);
+  const flg = u8Int(data[1]);
+  if ((cmf & 0x0F) !== 8) {
+    throw new Error("unsupported zlib compression method");
+  }
+  if (((cmf << 8) | flg) % 31 !== 0) {
+    throw new Error("invalid zlib header checksum");
+  }
+  if ((flg & 0x20) !== 0) {
+    throw new Error("zlib preset dictionaries are not supported");
+  }
+  const [out, consumed] = inflateAt(data, 2);
+  if (consumed + 4 > data.length) {
+    throw new Error("missing zlib Adler-32 trailer");
+  }
+  const expected = readU32BE(data, consumed);
+  const actual = adler32(out);
+  if (actual !== expected) {
+    throw new Error("zlib Adler-32 checksum mismatch");
+  }
+  return out;
+}
+
+// Compress bytes into RFC 1952 gzip format.
+export function gzipCompress(data: uint8[]): uint8[] {
+  const out: uint8[] = [];
+  out.push(toU8(0x1F));
+  out.push(toU8(0x8B));
+  out.push(toU8(0x08));
+  out.push(toU8(0x00));
+  pushU32LE(out, 0);
+  out.push(toU8(0x00));
+  out.push(toU8(0xFF));
+  const body = deflateStored(data);
+  for (let i = 0; i < body.length; i++) {
+    out.push(body[i]);
+  }
+  pushU32LE(out, crc32(data) & 0xFFFFFFFF);
+  pushU32LE(out, data.length & 0xFFFFFFFF);
+  return out;
+}
+
+// Decompress RFC 1952 gzip bytes and verify CRC-32 and ISIZE trailer.
+export function gzipDecompress(data: uint8[]): uint8[] {
+  if (data.length < 18) {
+    throw new Error("gzip stream too short");
+  }
+  if (u8Int(data[0]) !== 0x1F || u8Int(data[1]) !== 0x8B) {
+    throw new Error("invalid gzip magic bytes");
+  }
+  if (u8Int(data[2]) !== 8) {
+    throw new Error("unsupported gzip compression method");
+  }
+  const flg = u8Int(data[3]);
+  let pos = 10;
+  if ((flg & 0x04) !== 0) {
+    const xlen = readU16LE(data, pos);
+    pos = pos + 2 + xlen;
+  }
+  if ((flg & 0x08) !== 0) {
+    while (pos < data.length && u8Int(data[pos]) !== 0) {
+      pos = pos + 1;
+    }
+    pos = pos + 1;
+  }
+  if ((flg & 0x10) !== 0) {
+    while (pos < data.length && u8Int(data[pos]) !== 0) {
+      pos = pos + 1;
+    }
+    pos = pos + 1;
+  }
+  if ((flg & 0x02) !== 0) {
+    pos = pos + 2;
+  }
+  if (pos >= data.length) {
+    throw new Error("truncated gzip header");
+  }
+  const [out, consumed] = inflateAt(data, pos);
+  if (consumed + 8 > data.length) {
+    throw new Error("missing gzip trailer");
+  }
+  const expCrc = readU32LE(data, consumed);
+  const expSize = readU32LE(data, consumed + 4);
+  const actCrc = crc32(out) & 0xFFFFFFFF;
+  if (actCrc !== expCrc) {
+    throw new Error("gzip CRC-32 checksum mismatch");
+  }
+  if ((out.length & 0xFFFFFFFF) !== expSize) {
+    throw new Error("gzip ISIZE mismatch");
+  }
+  return out;
+}
+
+// One file entry inside a POSIX ustar tar archive.
+export class TarEntry {
+  name: string;
+  data: uint8[];
+  mode: int;
+
+  constructor(name: string, data: uint8[], mode: int = 420) {
+    this.name = name;
+    this.data = data;
+    this.mode = mode;
+  }
+}
+
+function writeTarString(hdr: uint8[], off: int, maxLen: int, s: string): void {
+  const enc = new TextEncoder();
+  const bs = enc.encode(s);
+  const n = bs.length < maxLen ? bs.length : maxLen;
+  for (let i = 0; i < n; i++) {
+    hdr[off + i] = bs[i];
+  }
+}
+
+function writeTarOctal(hdr: uint8[], off: int, width: int, value: int): void {
+  const digits: int[] = [];
+  let v = value;
+  const maxDigits = width - 1;
+  for (let i = 0; i < maxDigits; i++) {
+    digits.push(48 + (v & 7));
+    v = v >> 3;
+  }
+  for (let i = 0; i < maxDigits; i++) {
+    hdr[off + i] = toU8(digits[maxDigits - 1 - i]);
+  }
+  hdr[off + maxDigits] = toU8(0);
+}
+
+function readTarString(data: uint8[], off: int, maxLen: int): string {
+  const bs: uint8[] = [];
+  for (let i = 0; i < maxLen; i++) {
+    const b = u8Int(data[off + i]);
+    if (b === 0) {
+      break;
+    }
+    bs.push(toU8(b));
+  }
+  const dec = new TextDecoder();
+  return dec.decode(bs);
+}
+
+function readTarOctal(data: uint8[], off: int, width: int): int {
+  let val = 0;
+  for (let i = 0; i < width; i++) {
+    const b = u8Int(data[off + i]);
+    if (b === 0) {
+      break;
+    }
+    if (b === 32) {
+      continue;
+    }
+    if (b < 48 || b > 55) {
+      throw new Error("invalid octal field in tar header");
+    }
+    val = (val << 3) | (b - 48);
+  }
+  return val;
+}
+
+// Pack entries into a POSIX ustar tar archive.
+export function tarPack(entries: TarEntry[]): uint8[] {
+  const out: uint8[] = [];
+  for (let e = 0; e < entries.length; e++) {
+    const entry = entries[e];
+    const hdr: uint8[] = [];
+    for (let i = 0; i < 512; i++) {
+      hdr.push(toU8(0));
+    }
+    let namePart = entry.name;
+    let prefixPart = "";
+    if (entry.name.length > 100) {
+      const slash = entry.name.lastIndexOf("/");
+      if (slash > 0 && slash <= 155 && entry.name.length - slash - 1 <= 100) {
+        prefixPart = entry.name.slice(0, slash);
+        namePart = entry.name.slice(slash + 1, entry.name.length);
+      } else {
+        throw new Error("tar entry name too long for ustar header: " + entry.name);
+      }
+    }
+    writeTarString(hdr, 0, 100, namePart);
+    writeTarOctal(hdr, 100, 8, entry.mode);
+    writeTarOctal(hdr, 108, 8, 0);
+    writeTarOctal(hdr, 116, 8, 0);
+    writeTarOctal(hdr, 124, 12, entry.data.length);
+    writeTarOctal(hdr, 136, 12, 0);
+    for (let i = 148; i < 156; i++) {
+      hdr[i] = toU8(32);
+    }
+    hdr[156] = toU8(48);
+    writeTarString(hdr, 257, 6, "ustar");
+    hdr[263] = toU8(48);
+    hdr[264] = toU8(48);
+    if (prefixPart.length > 0) {
+      writeTarString(hdr, 345, 155, prefixPart);
+    }
+    let csum = 0;
+    for (let i = 0; i < 512; i++) {
+      csum = csum + u8Int(hdr[i]);
+    }
+    writeTarOctal(hdr, 148, 7, csum);
+    hdr[155] = toU8(32);
+    for (let i = 0; i < 512; i++) {
+      out.push(hdr[i]);
+    }
+    for (let i = 0; i < entry.data.length; i++) {
+      out.push(entry.data[i]);
+    }
+    const rem = entry.data.length % 512;
+    if (rem !== 0) {
+      const pad = 512 - rem;
+      for (let i = 0; i < pad; i++) {
+        out.push(toU8(0));
+      }
+    }
+  }
+  for (let i = 0; i < 1024; i++) {
+    out.push(toU8(0));
+  }
+  return out;
+}
+
+// Unpack a POSIX ustar tar archive into file entries (verifies header checksums).
+export function tarUnpack(archive: uint8[]): TarEntry[] {
+  const entries: TarEntry[] = [];
+  let off = 0;
+  while (off + 512 <= archive.length) {
+    let allZero = true;
+    for (let i = 0; i < 512; i++) {
+      if (u8Int(archive[off + i]) !== 0) {
+        allZero = false;
+        break;
+      }
+    }
+    if (allZero) {
+      break;
+    }
+    const storedCsum = readTarOctal(archive, off + 148, 8);
+    let calcCsum = 0;
+    for (let i = 0; i < 512; i++) {
+      if (i >= 148 && i < 156) {
+        calcCsum = calcCsum + 32;
+      } else {
+        calcCsum = calcCsum + u8Int(archive[off + i]);
+      }
+    }
+    if (calcCsum !== storedCsum) {
+      throw new Error("tar header checksum mismatch");
+    }
+    const name = readTarString(archive, off, 100);
+    const mode = readTarOctal(archive, off + 100, 8);
+    const size = readTarOctal(archive, off + 124, 12);
+    const typeFlag = u8Int(archive[off + 156]);
+    const prefix = readTarString(archive, off + 345, 155);
+    const fullName = prefix.length > 0 ? `${prefix}/${name}` : name;
+    off = off + 512;
+    if (size < 0 || off + size > archive.length) {
+      throw new Error("truncated tar entry payload");
+    }
+    if (typeFlag === 0 || typeFlag === 48) {
+      const payload: uint8[] = [];
+      for (let i = 0; i < size; i++) {
+        payload.push(archive[off + i]);
+      }
+      entries.push(new TarEntry(fullName, payload, mode));
+    }
+    const blocks = (size + 511) / 512;
+    off = off + blocks * 512;
+  }
+  return entries;
+}

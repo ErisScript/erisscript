@@ -1,0 +1,5 @@
+sum: 100
+for_of: 100
+get1: 20
+get_neg: -1
+get_oob: -1

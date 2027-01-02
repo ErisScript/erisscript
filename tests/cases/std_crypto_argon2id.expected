@@ -1,0 +1,2 @@
+blake2b_abc: true
+rfc9106_argon2id: true

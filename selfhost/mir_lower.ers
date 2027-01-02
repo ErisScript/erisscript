@@ -15,17 +15,18 @@ import {
   Program, Stmt, Expr, Function, Param, Pattern, PatternElem, PatternProp,
   TypeExpr, TypeAlias, ClassDecl, ClassMember, InterfaceDecl, InterfaceMember,
   VariableDeclaration, VariableDeclarator, ForInit, ForEachHead, CatchClause,
-  SwitchCase, Ident, Literal, ArrayElement, ObjectProperty, ObjectKey,
-  CallArgument, EK, SK, LK, PK, PEK, PPK, FEK, BOP, UOP, AOP, UPD, LOP,
+  SwitchCase, MatchPattern, MatchArm, Ident, Literal, ArrayElement,
+  ObjectProperty, ObjectKey,
+  CallArgument, EK, SK, LK, PK, PEK, PPK, MPK, FEK, BOP, UOP, AOP, UPD, LOP,
 } from "./parser.ers";
 import {
-  Ty, TY, TyField, CheckOutput, GenericCall, CFnInfo, typeEquals, typeToString,
+  Ty, TY, TyField, CheckOutput, GenericCall, CFnInfo, EnumInfo, EnumVariantInfo, typeEquals, typeToString,
   typeNullable, typeUnion, typeObject, tySimple, tyInner, tyMap, tyItems,
   tyFunction, tyNamed, tyValueStruct, tyTypeVar, spanTypeKey,
 } from "./checker.ers";
 import {
   isStringy, isHeapOwning, isNumeric, promoteNumeric, joinTypes,
-  fixValueTypes, resolveTypeExprAs, memberResultType, MProp, mpropIdent,
+  fixValueTypes, fixEnumTypes, resolveTypeExprAs, memberResultType, MProp, mpropIdent,
   unwrapType, checkSupportedType, containsTypevar, parseIntLiteral,
   typeNameOf, typeNameOfInner, unwrapLiteral,
 } from "./mir_types.ers";
@@ -131,6 +132,89 @@ export function collectPatternNames(pattern: Pattern, out: Set<string>): void {
         out.add(ident.name);
       }
     }
+  }
+}
+
+export function collectMatchPatternNames(pattern: MatchPattern, out: Set<string>): void {
+  if (pattern.kind === MPK.Binding) {
+    const ident = pattern.ident;
+    if (ident !== null) {
+      out.add(ident.name);
+    }
+    return;
+  }
+  if (pattern.kind === MPK.Object) {
+    for (const prop of pattern.props) {
+      collectMatchPatternNames(prop.pattern, out);
+    }
+    const rest = pattern.rest;
+    if (rest !== null) {
+      collectMatchPatternNames(rest, out);
+    }
+    return;
+  }
+  if (pattern.kind === MPK.Array) {
+    for (let i = 0; i < pattern.elements.length; i++) {
+      const elem = pattern.elements[i];
+      if (elem !== null) {
+        collectMatchPatternNames(elem, out);
+      }
+    }
+    const rest = pattern.rest;
+    if (rest !== null) {
+      collectMatchPatternNames(rest, out);
+    }
+    return;
+  }
+  if (pattern.kind === MPK.Or || pattern.kind === MPK.And) {
+    for (const alt of pattern.alternatives) {
+      collectMatchPatternNames(alt, out);
+    }
+    return;
+  }
+  if (pattern.kind === MPK.Not) {
+    const sub = pattern.sub;
+    if (sub !== null) {
+      collectMatchPatternNames(sub, out);
+    }
+    return;
+  }
+  if (pattern.kind === MPK.Variant) {
+    for (const arg of pattern.args) {
+      collectMatchPatternNames(arg, out);
+    }
+    return;
+  }
+}
+
+// Nested functions hiding in a match pattern's value expressions.
+export function collectNestedFunctionsMatchPattern(pattern: MatchPattern, out: NestedFn[]): void {
+  const valueExpr = pattern.valueExpr;
+  if (valueExpr !== null) {
+    collectNestedFunctionsExpr(valueExpr, out);
+  }
+  for (const prop of pattern.props) {
+    collectNestedFunctionsMatchPattern(prop.pattern, out);
+  }
+  for (let i = 0; i < pattern.elements.length; i++) {
+    const elem = pattern.elements[i];
+    if (elem !== null) {
+      collectNestedFunctionsMatchPattern(elem, out);
+    }
+  }
+  for (const alt of pattern.alternatives) {
+    collectNestedFunctionsMatchPattern(alt, out);
+  }
+  for (const arg of pattern.args) {
+    collectNestedFunctionsMatchPattern(arg, out);
+  }
+  const sub = pattern.sub;
+  if (sub !== null) {
+    collectNestedFunctionsMatchPattern(sub, out);
+  }
+  const rest = pattern.rest;
+  if (rest !== null) {
+    collectNestedFunctionsMatchPattern(rest, out);
   }
 }
 
@@ -434,6 +518,22 @@ export function collectNestedFunctionsExpr(expr: Expr, out: NestedFn[]): void {
     }
     if (alternate !== null) {
       collectNestedFunctionsExpr(alternate, out);
+    }
+  } else if (expr.kind === EK.Match) {
+    const disc = expr.matchDisc;
+    if (disc !== null) {
+      collectNestedFunctionsExpr(disc, out);
+    }
+    for (const arm of expr.matchArms) {
+      collectNestedFunctionsMatchPattern(arm.pattern, out);
+      const guard = arm.guard;
+      if (guard !== null) {
+        collectNestedFunctionsExpr(guard, out);
+      }
+      const body = arm.bodyExpr;
+      if (body !== null) {
+        collectNestedFunctionsExpr(body, out);
+      }
     }
   } else if (expr.kind === EK.Call) {
     const callee = expr.callee;
@@ -771,6 +871,28 @@ export class Analyzer {
       if (alternate !== null) {
         this.walkExpr(alternate);
       }
+    } else if (expr.kind === EK.Match) {
+      const disc = expr.matchDisc;
+      if (disc !== null) {
+        this.walkExpr(disc);
+      }
+      for (const arm of expr.matchArms) {
+        this.scopes.push(new Set<string>());
+        const names = new Set<string>();
+        collectMatchPatternNames(arm.pattern, names);
+        names.forEach((name) => {
+          this.declare(name);
+        });
+        const guard = arm.guard;
+        if (guard !== null) {
+          this.walkExpr(guard);
+        }
+        const body = arm.bodyExpr;
+        if (body !== null) {
+          this.walkExpr(body);
+        }
+        this.scopes.pop();
+      }
     } else if (expr.kind === EK.Call) {
       const callee = expr.callee;
       if (callee !== null) {
@@ -942,6 +1064,23 @@ export class TryB {
 
 // One body under construction: the static mirror of the old
 // codegen's per-function generation state.
+
+// One binding a match pattern will perform once its tests pass:
+// store a copy of the value in `srcLocal` (a slot local) into the
+// arm's variable `name`.
+class MatchBindReq {
+  name: string;
+  srcLocal: int;
+  srcTy: Ty;
+  span: Span;
+  constructor(name: string, srcLocal: int, srcTy: Ty, span: Span) {
+    this.name = name;
+    this.srcLocal = srcLocal;
+    this.srcTy = srcTy;
+    this.span = span;
+  }
+}
+
 export class BodyB {
   name: string;
   span: Span;
@@ -1336,6 +1475,8 @@ class Lowerer {
   genericCalls: Map<int, GenericCall>;
   cFunctions: Map<string, CFnInfo>;
   valueTypes: Map<string, TyField[]>;
+  enumInfos: Map<string, EnumInfo>;
+  enumReprCache: Map<string, Ty>? = null;
   fnDecls: MirFnDecl[] = [];
   declBySpan: Map<int, int> = new Map<int, int>();
   classes: MirClass[] = [];
@@ -1348,6 +1489,11 @@ class Lowerer {
   bodyBySpan: Map<int, int> = new Map<int, int>();
   fnBySpan: Map<int, Function> = new Map<int, Function>();
   classAst: Map<string, ClassDecl> = new Map<string, ClassDecl>();
+  // Issue #6: for each synthesized interface-default method
+  // (by fnDecl index), the parameter/return types resolved in
+  // the implementing class's context, applied by the body
+  // driver through FnBodySpec's signature overrides.
+  defaultSigOverrides: Map<int, [Ty[], Ty]> = new Map<int, [Ty[], Ty]>();
   globals: MirGlobal[] = [];
   programFns: Map<string, int> = new Map<string, int>();
   mainPlaceholder: int = 0;
@@ -1362,6 +1508,7 @@ class Lowerer {
     this.genericCalls = check.genericCalls;
     this.cFunctions = check.cFunctions;
     this.valueTypes = check.valueTypes;
+    this.enumInfos = check.enumInfos;
     this.sentinel = new Error("eris mir lowering failure");
     this.mainPlaceholder = this.newBodyPlaceholder();
   }
@@ -1379,13 +1526,54 @@ class Lowerer {
   exprTy(e: Expr): Ty {
     const exact = this.exprSpanTypes.get(spanTypeKey(e.span));
     if (exact !== null) {
-      return exact;
+      return this.fixEnum(exact);
     }
     const ty = this.exprTypes.get(e.span.start);
     if (ty === null) {
       return tySimple(TY.Never);
     }
-    return ty;
+    return this.fixEnum(ty);
+  }
+
+  // The checker's enum registry entry for a name (null when the
+  // name is not an enum).
+  enumInfo(name: string): EnumInfo? {
+    return this.enumInfos.get(name);
+  }
+
+  // Enum name -> MIR representation type (backing type for
+  // valued enums, the full ADT type otherwise), from the
+  // checker's registry.
+  enumReprMap(): Map<string, Ty> {
+    const cached = this.enumReprCache;
+    if (cached !== null) {
+      return cached;
+    }
+    const map = new Map<string, Ty>();
+    this.enumInfos.forEach((info, name) => {
+      map.set(name, info.isAdt ? info.ty : info.backing);
+    });
+    this.enumReprCache = map;
+    return map;
+  }
+
+  // Rewrite enum types in a checker-produced type into their
+  // MIR representation (see mir_types.fixEnumTypes).
+  fixEnum(ty: Ty): Ty {
+    if (this.enumReprCache === null && this.enumInfosEmpty()) {
+      return ty;
+    }
+    return fixEnumTypes(ty, this.enumReprMap(), this.valueTypes, new Set<string>());
+  }
+
+  // Whether the checker registered any enums. Emptiness is
+  // probed by iteration rather than a `Map.size` read: the
+  // bootstrap compiler (v1.2.1) rejects the `.size` form in
+  // this position (E4000 int64 -> bool), so it is avoided.
+  enumInfosEmpty(): bool {
+    let empty = true;
+    this.enumInfos.forEach(() => { empty = false; });
+    return empty;
   }
 
   exprPtr(b: BodyB, e: Expr): [int, Ty] {
@@ -1433,14 +1621,14 @@ class Lowerer {
   }
 
   resolveType(ty: TypeExpr): Ty {
-    return fixValueTypes(
+    return this.fixEnum(fixValueTypes(
       resolveTypeExprAs(ty, this.aliasMap(), new Map<string, Ty>()),
       this.valueTypes,
-    );
+    ));
   }
 
   resolveTypeSubst(ty: TypeExpr, subst: Map<string, Ty>): Ty {
-    return fixValueTypes(resolveTypeExprAs(ty, this.aliasMap(), subst), this.valueTypes);
+    return this.fixEnum(fixValueTypes(resolveTypeExprAs(ty, this.aliasMap(), subst), this.valueTypes));
   }
 
   checkSupported(ty: Ty, span: Span): void {
@@ -1638,6 +1826,153 @@ class Lowerer {
             this.programFns.set(fname.name, idx);
           }
         }
+      }
+    }
+    // Interface default implementations (issue #6): materialize
+    // each defaulted method an implementing class does not
+    // provide itself as a real method of that class.
+    this.synthesizeInterfaceDefaults();
+  }
+
+  // For every class, walk its own and inherited `implements`
+  // (and the interfaces' `extends` chains); for each
+  // defaulted interface method the class hierarchy does not
+  // provide, register the interface's default body as a
+  // method of the class, with its signature resolved in the
+  // class's context recorded as a body-build override.
+  synthesizeInterfaceDefaults(): void {
+    for (let ci = 0; ci < this.classes.length; ci++) {
+      const mc = this.classes[ci];
+      if (mc.isValue) {
+        continue;
+      }
+      const ast = this.classAst.get(mc.name);
+      if (ast === null) {
+        continue;
+      }
+      // Method names provided by the class or any ancestor.
+      const provided = new Set<string>();
+      {
+        let cur: ClassDecl? = ast;
+        const seen = new Set<string>();
+        while (cur !== null && !seen.has(cur.name.name)) {
+          seen.add(cur.name.name);
+          for (const m of cur.members) {
+            if (m.kind === 1) {
+              const mn = m.name;
+              if (mn !== null) {
+                provided.add(mn.name);
+              }
+            }
+          }
+          cur = this.superclassAst(cur);
+        }
+      }
+      const synthesized = new Set<string>();
+      // Walk the extends chain carrying the substitution that
+      // maps each ancestor's type parameters to types in this
+      // class's context.
+      let subst = new Map<string, Ty>();
+      for (const tp of ast.typeParams) {
+        subst.set(tp.name, tyTypeVar(tp.name));
+      }
+      let cur2: ClassDecl? = ast;
+      const seen2 = new Set<string>();
+      while (cur2 !== null && !seen2.has(cur2.name.name)) {
+        seen2.add(cur2.name.name);
+        for (const impl of cur2.implements) {
+          const implTy = this.resolveTypeSubst(impl, subst);
+          if (implTy.kind === TY.Named) {
+            this.addDefaultsFromInterface(mc, implTy, provided, synthesized, 0);
+          }
+        }
+        const ext = cur2.extendsTy;
+        const sup = this.superclassAst(cur2);
+        if (ext === null || sup === null) {
+          break;
+        }
+        const nextSubst = new Map<string, Ty>();
+        for (let i = 0; i < sup.typeParams.length; i++) {
+          const argTy = i < ext.args.length
+            ? this.resolveTypeSubst(ext.args[i], subst)
+            : tyTypeVar(sup.typeParams[i].name);
+          nextSubst.set(sup.typeParams[i].name, argTy);
+        }
+        subst = nextSubst;
+        cur2 = sup;
+      }
+    }
+  }
+
+  superclassAst(decl: ClassDecl): ClassDecl? {
+    const ext = decl.extendsTy;
+    if (ext === null || ext.kind !== 0 || ext.name.length === 0) {
+      return null;
+    }
+    return this.classAst.get(ext.name);
+  }
+
+  // `ifaceTy` is the interface instantiated with argument
+  // types already expressed in the implementing class's
+  // context.
+  addDefaultsFromInterface(
+    mc: MirClass,
+    ifaceTy: Ty,
+    provided: Set<string>,
+    synthesized: Set<string>,
+    depth: int,
+  ): void {
+    if (depth > 32) {
+      return;
+    }
+    const idxRaw = this.interfaceByName.get(ifaceTy.name);
+    if (idxRaw === null) {
+      return;
+    }
+    const decl = this.interfaces[idxRaw];
+    const paramNames: string[] = [];
+    for (const tp of decl.typeParams) {
+      paramNames.push(tp.name);
+    }
+    const subst = this.zipSubst(paramNames, ifaceTy.args);
+    for (const member of decl.members) {
+      if (member.kind !== 1) {
+        continue;
+      }
+      const defaultFn = member.defaultFn;
+      const mnameIdent = member.name;
+      if (defaultFn === null || mnameIdent === null) {
+        continue;
+      }
+      const mname = mnameIdent.name;
+      if (provided.has(mname) || synthesized.has(mname)) {
+        continue;
+      }
+      synthesized.add(mname);
+      const declIdx = this.registerFn(defaultFn, mc.name, false);
+      mc.members.push(mirMemberMethod(declIdx, false, member.span));
+      const paramTys: Ty[] = [];
+      for (const p of defaultFn.params) {
+        const pty = p.ty;
+        let resolved = pty !== null
+          ? this.resolveTypeSubst(pty, subst)
+          : tySimple(TY.Never);
+        if (p.optional) {
+          resolved = typeNullable(resolved);
+        }
+        paramTys.push(resolved);
+      }
+      const rt = defaultFn.returnType;
+      const retTy = rt !== null
+        ? this.resolveTypeSubst(rt, subst)
+        : tySimple(TY.Void);
+      this.defaultSigOverrides.set(declIdx, [paramTys, retTy]);
+      this.transcribeStmts(defaultFn.body);
+    }
+    for (const parentExpr of decl.extendsTy) {
+      const parentTy = this.resolveTypeSubst(parentExpr, subst);
+      if (parentTy.kind === TY.Named) {
+        this.addDefaultsFromInterface(mc, parentTy, provided, synthesized, depth + 1);
       }
     }
   }
@@ -2206,7 +2541,10 @@ class Lowerer {
       b.emit(stmtOp(opGenClassBodies(decl.name.name)), s.span);
       return;
     }
-    if (s.kind === SK.InterfaceDeclaration || s.kind === SK.TypeAliasDeclaration) {
+    if (s.kind === SK.InterfaceDeclaration || s.kind === SK.TypeAliasDeclaration
+      || s.kind === SK.EnumDeclaration) {
+      // Enum declarations are types only; the checker's registry
+      // (carried in the check output) describes them.
       return;
     }
     if (s.kind === SK.Return) {
@@ -2652,9 +2990,20 @@ class Lowerer {
 
   // Bind an owned value to a destructuring pattern's variables.
   bindPattern(b: BodyB, pattern: Pattern, value: int, span: Span): void {
+    this.bindPatternMode(b, pattern, value, span, false);
+  }
+
+  // bindPattern, or — with assign=true — the destructuring
+  // assignment form: pieces are stored into existing variables
+  // instead of declaring new ones.
+  bindPatternMode(b: BodyB, pattern: Pattern, value: int, span: Span, assign: bool): void {
     if (pattern.kind === PK.Identifier) {
       const ident = pattern.ident;
       if (ident === null) {
+        return;
+      }
+      if (assign) {
+        this.assignPatternLeaf(b, ident.name, value, span);
         return;
       }
       const ty = b.localTy(value);
@@ -2684,7 +3033,7 @@ class Lowerer {
               opArrayRest(value, i, elem),
               span,
             );
-            this.bindPattern(b, inner, rest, span);
+            this.bindPatternMode(b, inner, rest, span, assign);
             continue;
           }
           // Pattern element with an optional default.
@@ -2717,7 +3066,7 @@ class Lowerer {
             b.emit(stmtOp(opBoundsCheck(value, idx)), span);
             piece = b.produce(elem, opLoadElement(value, idx, elem, true), span);
           }
-          this.bindPatternPiece(b, inner, piece, element.def, span);
+          this.bindPatternPiece(b, inner, piece, element.def, span, assign);
         }
       } else if (sourceTy.kind === TY.Tuple) {
         const items = sourceTy.items;
@@ -2738,11 +3087,11 @@ class Lowerer {
             }
             const restTy = tyItems(TY.Tuple, restItems);
             const rest = b.produce(restTy, opTupleRest(value, fromIdx, restTy), span);
-            this.bindPattern(b, inner, rest, span);
+            this.bindPatternMode(b, inner, rest, span, assign);
             continue;
           }
           const piece = b.produce(items[i], opLoadTupleField(value, i), span);
-          this.bindPatternPiece(b, inner, piece, element.def, span);
+          this.bindPatternPiece(b, inner, piece, element.def, span, assign);
         }
       } else {
         this.fail(span, "cannot destructure a value of type `" + typeToString(sourceTy) + "`");
@@ -2763,9 +3112,20 @@ class Lowerer {
           continue;
         }
         const ft = fieldTyOf(sourceTy, property.key);
-        const pieceTy = ft === null ? tySimple(TY.Never) : ft;
-        const piece = b.produce(pieceTy, opLoadNamedField(value, property.key), span);
-        this.bindPatternPiece(b, inner, piece, property.def, span);
+        if (ft === null) {
+          // The field is absent from the source shape: only a
+          // default can produce the piece (the checker has already
+          // rejected the no-default case).
+          const def = property.def;
+          if (def === null) {
+            continue;
+          }
+          const [dv] = this.expr(b, def);
+          this.bindPatternMode(b, inner, dv, span, assign);
+          continue;
+        }
+        const piece = b.produce(ft, opLoadNamedField(value, property.key), span);
+        this.bindPatternPiece(b, inner, piece, property.def, span, assign);
       } else {
         // Rest.
         if (sourceTy.kind !== TY.Object) {
@@ -2782,8 +3142,12 @@ class Lowerer {
         const rest = b.produce(restTy, opObjectRest(value, restTy), span);
         const ident = property.ident;
         if (ident !== null) {
-          const local = b.declareVar(ident.name, restTy, span);
-          this.storeLocal(b, local, rest, span);
+          if (assign) {
+            this.assignPatternLeaf(b, ident.name, rest, span);
+          } else {
+            const local = b.declareVar(ident.name, restTy, span);
+            this.storeLocal(b, local, rest, span);
+          }
         }
       }
     }
@@ -2791,14 +3155,14 @@ class Lowerer {
     b.emit(stmtRelease(value), span);
   }
 
-  bindPatternPiece(b: BodyB, pattern: Pattern, piece: int, def: Expr?, span: Span): void {
+  bindPatternPiece(b: BodyB, pattern: Pattern, piece: int, def: Expr?, span: Span, assign: bool): void {
     if (def === null) {
-      this.bindPattern(b, pattern, piece, span);
+      this.bindPatternMode(b, pattern, piece, span, assign);
       return;
     }
     const pieceTy = b.localTy(piece);
     if (pieceTy.kind !== TY.Nullable) {
-      this.bindPattern(b, pattern, piece, span);
+      this.bindPatternMode(b, pattern, piece, span, assign);
       return;
     }
     const innerTy = unwrapType(pieceTy);
@@ -2819,7 +3183,38 @@ class Lowerer {
     b.goto(endBb, span);
     b.switchTo(endBb);
     const value = this.loadResult(b, result, span, false);
-    this.bindPattern(b, pattern, value, span);
+    this.bindPatternMode(b, pattern, value, span, assign);
+  }
+
+  // The leaf of a destructuring assignment: store the piece into
+  // an existing variable — a local when one is in scope, otherwise
+  // a global. The checker has already verified the name exists and
+  // is mutable.
+  assignPatternLeaf(b: BodyB, name: string, value: int, span: Span): void {
+    const varId = b.lookupVar(name);
+    if (varId !== -1) {
+      this.storeLocal(b, varId, value, span);
+      return;
+    }
+    const g = this.findGlobal(name);
+    if (g !== null) {
+      this.storeGlobal(b, name, g.ty, value, span);
+      return;
+    }
+    this.fail(span, "unknown variable `" + name + "`");
+  }
+
+  // `[a, b] = rhs` / `({x} = rhs)`: evaluate the RHS once, keep a
+  // copy as the expression's value, then store the pieces into the
+  // pattern's existing variables.
+  genPatternAssignment(b: BodyB, pattern: Pattern, value: Expr, span: Span): [int, Ty] {
+    // Take the discard flag before evaluating anything (as in
+    // genAssignment); the value is produced regardless.
+    b.discardResult = false;
+    const [v, vTy] = this.expr(b, value);
+    const result = b.produce(vTy, opCopy(v), span);
+    this.bindPatternMode(b, pattern, v, span, true);
+    return [result, vTy];
   }
 
   // ------------------------------------------------------------------
@@ -3324,8 +3719,42 @@ class Lowerer {
     b.popScope();
   }
 
+  // If `test` is a reference `EnumName.Variant`, the variant
+  // name; "" otherwise.
+  enumVariantRefName(test: Expr, enumName: string): string {
+    if (test.kind !== EK.Member || test.propKind !== 0) {
+      return "";
+    }
+    const object = test.object;
+    const prop = test.propIdent;
+    if (object === null || prop === null || object.kind !== EK.Identifier) {
+      return "";
+    }
+    const objIdent = object.ident;
+    if (objIdent === null || objIdent.name !== enumName) {
+      return "";
+    }
+    return prop.name;
+  }
+
   genSwitch(b: BodyB, discriminant: Expr, cases: SwitchCase[], span: Span): void {
-    const [disc, discTy] = this.expr(b, discriminant);
+    const [discRaw, rawDiscTy] = this.expr(b, discriminant);
+    // A discriminant the checker narrowed out of a nullable
+    // enum (a preceding `!== null` guard) still sits in a
+    // nullable-typed slot here; switch dispatch works on the
+    // enum itself, so unwrap it before storing. The checker
+    // only lets variant cases through when it proved the
+    // discriminant non-null (its recorded type is the enum).
+    let disc = discRaw;
+    let discTy = rawDiscTy;
+    if (rawDiscTy.kind === TY.Nullable) {
+      const inner = rawDiscTy.inner;
+      if (inner !== null && inner.kind === TY.Enum
+        && this.exprTy(discriminant).kind === TY.Enum) {
+        disc = this.convert(b, discRaw, inner, span);
+        discTy = inner;
+      }
+    }
     const discLocal = b.newLocal(null, discTy, LOK.Slot);
     this.storeResult(b, discLocal, disc, span);
     const endBb = b.newBlock();
@@ -3371,6 +3800,39 @@ class Lowerer {
       const test = cases[i].test;
       if (test === null) {
         continue;
+      }
+      if (discTy.kind === TY.Enum) {
+        // ADT enum: the test names a variant; compare the
+        // discriminant's `$tag` field with the variant ordinal
+        // instead of evaluating the test as a value.
+        const variantName = this.enumVariantRefName(test, discTy.name);
+        const info = this.enumInfo(discTy.name);
+        let ordinal = -1;
+        if (info !== null) {
+          for (const v of info.variants) {
+            if (v.name === variantName) {
+              ordinal = v.ordinal;
+              break;
+            }
+          }
+        }
+        if (ordinal !== -1) {
+          const tagVal = b.produceReg(
+            tySimple(TY.Int64),
+            opMemberGet(discVal, propNamed("$tag"), false),
+            span,
+            false,
+          );
+          const ordVal = b.produceReg(tySimple(TY.Int64), opConstInt(`${ordinal}`), span, false);
+          const eq = b.produceReg(tySimple(TY.Bool), opValuesEqual(tagVal, ordVal), span, false);
+          b.releaseTempsFrom(mark, span);
+          let next = defaultTarget;
+          if (order + 1 < testIndices.length) {
+            next = checkBbs[testIndices[order + 1]];
+          }
+          b.setTerm(termBranch(eq, bodyBbs[i], next), span);
+          continue;
+        }
       }
       const [testVal, testTy] = this.expr(b, test);
       let eq: int;
@@ -3450,6 +3912,627 @@ class Lowerer {
   }
 
   // ------------------------------------------------------------------
+  // `match` expressions (roadmap #01, TC39 shape)
+  //
+  // The discriminant is evaluated once into a slot local (the
+  // genSwitch discipline). Each arm lowers to: a chain of test
+  // blocks, a bind segment that materializes the pattern's
+  // bindings into the arm's variables, an optional guard, and the
+  // arm body, which stores into the shared result slot (the
+  // Conditional discipline). The checker proved the arms
+  // exhaustive, so the fall-through block is unreachable. Piece
+  // values extracted during tests live in unscoped slot locals,
+  // like genSwitch's discriminant slot.
+  // ------------------------------------------------------------------
+
+  genMatchExpr(b: BodyB, e: Expr): [int, Ty] {
+    const span = e.span;
+    const disc = e.matchDisc;
+    if (disc === null) {
+      return [b.newLocal(null, tySimple(TY.Never), LOK.Slot), tySimple(TY.Never)];
+    }
+    const [discVal, discTy] = this.expr(b, disc);
+    const discLocal = b.newLocal(null, discTy, LOK.Slot);
+    this.storeResult(b, discLocal, discVal, span);
+    const resultTy = this.exprTy(e);
+    const result = b.newLocal(null, resultTy, LOK.Slot);
+    if (resultTy.kind !== TY.Void) {
+      // The result slot starts zeroed rather than uninitialized;
+      // the checker proved some arm always stores into it.
+      const zero = b.produceReg(resultTy, opZero(), span, false);
+      b.storePlain(result, zero, span);
+    }
+    const endBb = b.newBlock();
+    const failBb = b.newBlock();
+    const arms = e.matchArms;
+    for (let i = 0; i < arms.length; i++) {
+      const entryBb = b.newBlock();
+      b.goto(entryBb, span);
+      b.switchTo(entryBb);
+      const failTarget = i + 1 < arms.length ? b.newBlock() : failBb;
+      this.genMatchArm(b, arms[i], discLocal, discTy, result, failTarget, endBb);
+      if (i + 1 < arms.length) {
+        b.switchTo(failTarget);
+      }
+    }
+    b.switchTo(failBb);
+    b.setTerm(termUnreachable(), span);
+    b.switchTo(endBb);
+    const v = this.loadResult(b, result, span, true);
+    return [v, resultTy];
+  }
+
+  genMatchArm(
+    b: BodyB,
+    arm: MatchArm,
+    discLocal: int,
+    discTy: Ty,
+    result: int,
+    failBb: int,
+    endBb: int,
+  ): void {
+    const span = arm.span;
+    const armDepth = b.scopes.length;
+    b.pushScope();
+    // Binding locals are shared by every alternative of an
+    // or-pattern (declared by the first alternative that binds the
+    // name; later alternatives store into the same local).
+    const armLocals = new Map<string, int>();
+    const pattern = arm.pattern;
+    if (arm.isDefault) {
+      // No tests, no bindings.
+    } else if (pattern.kind === MPK.Or) {
+      const afterBindBb = b.newBlock();
+      const alts = pattern.alternatives;
+      for (let j = 0; j < alts.length; j++) {
+        const altFailBb = j + 1 < alts.length ? b.newBlock() : failBb;
+        const binds: MatchBindReq[] = [];
+        this.genMatchTests(b, alts[j], discLocal, discTy, altFailBb, binds, armLocals);
+        this.genMatchBinds(b, binds, armLocals);
+        b.goto(afterBindBb, span);
+        if (j + 1 < alts.length) {
+          b.switchTo(altFailBb);
+        }
+      }
+      b.switchTo(afterBindBb);
+    } else {
+      const binds: MatchBindReq[] = [];
+      this.genMatchTests(b, pattern, discLocal, discTy, failBb, binds, armLocals);
+      this.genMatchBinds(b, binds, armLocals);
+    }
+    // Guard (bindings are in scope here), then the body.
+    let bodyBb = b.cur;
+    const guard = arm.guard;
+    if (guard !== null) {
+      bodyBb = b.newBlock();
+      const guardFailBb = b.newBlock();
+      const [gv] = this.exprReleasing(b, guard);
+      b.setTerm(termBranch(gv, bodyBb, guardFailBb), span);
+      b.switchTo(guardFailBb);
+      b.releaseScopesFrom(armDepth, span);
+      b.goto(failBb, span);
+      b.switchTo(bodyBb);
+    }
+    const body = arm.bodyExpr;
+    if (body !== null && !b.dead) {
+      const mark = b.temps.length;
+      const [bv] = this.expr(b, body);
+      this.storeBranchResult(b, result, bv, mark, span);
+      b.releaseScopesFrom(armDepth, span);
+      b.goto(endBb, span);
+    }
+    b.popScope();
+  }
+
+  // Emit the test chain for one pattern against the value in
+  // `srcLocal`. Entered in the current block; on success control
+  // falls through in the (new) current block, on failure it
+  // branches to `failBb`. Bindings are collected into `binds`,
+  // not yet materialized -- with one exception: an or-pattern
+  // materializes each alternative's bindings at the end of that
+  // alternative's own segment (via `armLocals`), because a bind
+  // request copied after the alternatives' join would read the
+  // piece local of an alternative whose tests never ran on this
+  // path, overwriting the matched alternative's value with an
+  // uninitialized slot.
+  genMatchTests(
+    b: BodyB,
+    pattern: MatchPattern,
+    srcLocal: int,
+    srcTy: Ty,
+    failBb: int,
+    binds: MatchBindReq[],
+    armLocals: Map<string, int>,
+  ): void {
+    const span = pattern.span;
+    switch (pattern.kind) {
+      case MPK.Literal: {
+        const nextBb = b.newBlock();
+        this.genMatchLiteralTest(b, pattern, srcLocal, srcTy, nextBb, failBb);
+        b.switchTo(nextBb);
+        return;
+      }
+      case MPK.Wildcard:
+        return;
+      case MPK.Binding: {
+        const ident = pattern.ident;
+        if (ident !== null) {
+          binds.push(new MatchBindReq(ident.name, srcLocal, srcTy, span));
+        }
+        return;
+      }
+      case MPK.Name: {
+        if (pattern.nameClass === 2) {
+          // A class/interface name: an instanceof test.
+          const nextBb = b.newBlock();
+          const srcVal = b.produceReg(srcTy, opRawLoad(srcLocal), span, false);
+          const target = pattern.path.length > 0 ? pattern.path[0].name : "";
+          const v = b.produce(tySimple(TY.Bool), opInstanceOf(srcVal, target), span);
+          b.setTerm(termBranch(v, nextBb, failBb), span);
+          b.switchTo(nextBb);
+          return;
+        }
+        if (pattern.nameClass === 3) {
+          // A bare enum variant name: the tag test only.
+          this.genMatchVariantTest(b, pattern, srcLocal, srcTy, failBb, binds, armLocals);
+          return;
+        }
+        // A value pattern: evaluate the path expression and
+        // compare it against the subject.
+        const valueExpr = pattern.valueExpr;
+        if (valueExpr === null) {
+          return;
+        }
+        const nextBb = b.newBlock();
+        const mark = b.temps.length;
+        const [testVal, testTy] = this.expr(b, valueExpr);
+        const eq = this.genMatchEquality(b, srcLocal, srcTy, testVal, testTy, span);
+        b.releaseTempsFrom(mark, span);
+        b.setTerm(termBranch(eq, nextBb, failBb), span);
+        b.switchTo(nextBb);
+        return;
+      }
+      case MPK.Variant: {
+        this.genMatchVariantTest(b, pattern, srcLocal, srcTy, failBb, binds, armLocals);
+        return;
+      }
+      case MPK.And: {
+        for (const sub of pattern.alternatives) {
+          this.genMatchTests(b, sub, srcLocal, srcTy, failBb, binds, armLocals);
+        }
+        return;
+      }
+      case MPK.Not: {
+        const sub = pattern.sub;
+        if (sub === null) {
+          return;
+        }
+        // The sub-pattern's failure is this pattern's success:
+        // run its tests with a local fail target, then branch to
+        // the arm's fail block on its success path. (The checker
+        // forbade bindings inside `not`, so nothing materializes.)
+        const subFailBb = b.newBlock();
+        const subBinds: MatchBindReq[] = [];
+        this.genMatchTests(b, sub, srcLocal, srcTy, subFailBb, subBinds, armLocals);
+        b.goto(failBb, span);
+        b.switchTo(subFailBb);
+        return;
+      }
+      case MPK.Or: {
+        const joinBb = b.newBlock();
+        const alts = pattern.alternatives;
+        for (let j = 0; j < alts.length; j++) {
+          const altFailBb = j + 1 < alts.length ? b.newBlock() : failBb;
+          const sub: MatchBindReq[] = [];
+          this.genMatchTests(b, alts[j], srcLocal, srcTy, altFailBb, sub, armLocals);
+          // Materialize THIS alternative's bindings here, at the
+          // end of its own test segment -- the same discipline
+          // genMatchArm applies to a top-level or-pattern. They
+          // must not be deferred past the join: a later
+          // alternative's request names a piece local that the
+          // path taken never stored, and copying it after the
+          // join would overwrite the matched alternative's
+          // binding with an uninitialized slot.
+          this.genMatchBinds(b, sub, armLocals);
+          b.goto(joinBb, span);
+          if (j + 1 < alts.length) {
+            b.switchTo(altFailBb);
+          }
+        }
+        b.switchTo(joinBb);
+        return;
+      }
+      case MPK.Object: {
+        const [objLocal, objTy] = this.genMatchUnwrap(b, srcLocal, srcTy, failBb, span);
+        for (const prop of pattern.props) {
+          const pieceTy = this.matchFieldTy(b, objTy, prop.key, span);
+          const srcVal = b.produceReg(objTy, opRawLoad(objLocal), span, false);
+          const piece = b.produceReg(
+            pieceTy, opMemberGet(srcVal, propNamed(prop.key), false), span, false,
+          );
+          const pieceLocal = b.newLocal(null, pieceTy, LOK.Slot);
+          b.storePlain(pieceLocal, piece, span);
+          this.genMatchTests(b, prop.pattern, pieceLocal, pieceTy, failBb, binds, armLocals);
+        }
+        const rest = pattern.rest;
+        if (rest !== null) {
+          const restTy = this.matchObjectRestTy(b, objTy, pattern, span);
+          const srcVal = b.produceReg(objTy, opRawLoad(objLocal), span, false);
+          const restVal = b.produceReg(restTy, opObjectRest(srcVal, restTy), span, false);
+          const restLocal = b.newLocal(null, restTy, LOK.Slot);
+          b.storePlain(restLocal, restVal, span);
+          this.genMatchTests(b, rest, restLocal, restTy, failBb, binds, armLocals);
+        }
+        return;
+      }
+      case MPK.Array: {
+        const [arrLocal, arrTy] = this.genMatchUnwrap(b, srcLocal, srcTy, failBb, span);
+        if (arrTy.kind === TY.Array) {
+          const elemTy = arrTy.inner ?? tySimple(TY.Never);
+          // Without a rest element the length must match exactly;
+          // with one, it is a lower bound.
+          const arrVal = b.produceReg(arrTy, opRawLoad(arrLocal), span, false);
+          const len = b.produceReg(tySimple(TY.Int64), opArrayLength(arrVal), span, false);
+          const want = b.produceReg(
+            tySimple(TY.Int64), opConstInt("" + pattern.elements.length), span, false,
+          );
+          const cmp = pattern.restPresent ? BOP.GreaterThanOrEqual : BOP.StrictEqual;
+          const ok = b.produceReg(
+            tySimple(TY.Bool), opBinary(cmp, len, want), span, false,
+          );
+          const nextBb = b.newBlock();
+          b.setTerm(termBranch(ok, nextBb, failBb), span);
+          b.switchTo(nextBb);
+          for (let i = 0; i < pattern.elements.length; i++) {
+            const elem = pattern.elements[i];
+            if (elem === null) {
+              continue;
+            }
+            const pieceLocal = this.genMatchArrayElem(b, arrLocal, arrTy, i, elemTy, span);
+            this.genMatchTests(b, elem, pieceLocal, elemTy, failBb, binds, armLocals);
+          }
+          const rest = pattern.rest;
+          if (rest !== null) {
+            const arrVal2 = b.produceReg(arrTy, opRawLoad(arrLocal), span, false);
+            const restVal = b.produceReg(
+              arrTy, opArrayRest(arrVal2, pattern.elements.length, elemTy), span, false,
+            );
+            const restLocal = b.newLocal(null, arrTy, LOK.Slot);
+            b.storePlain(restLocal, restVal, span);
+            this.genMatchTests(b, rest, restLocal, arrTy, failBb, binds, armLocals);
+          }
+          return;
+        }
+        if (arrTy.kind === TY.Tuple) {
+          for (let i = 0; i < pattern.elements.length; i++) {
+            const elem = pattern.elements[i];
+            if (elem === null) {
+              continue;
+            }
+            const itemTy = i < arrTy.items.length ? arrTy.items[i] : tySimple(TY.Never);
+            const srcVal = b.produceReg(arrTy, opRawLoad(arrLocal), span, false);
+            const piece = b.produceReg(itemTy, opLoadTupleField(srcVal, i), span, false);
+            const pieceLocal = b.newLocal(null, itemTy, LOK.Slot);
+            b.storePlain(pieceLocal, piece, span);
+            this.genMatchTests(b, elem, pieceLocal, itemTy, failBb, binds, armLocals);
+          }
+          const rest = pattern.rest;
+          if (rest !== null) {
+            const fromIdx = pattern.elements.length;
+            const restItems: Ty[] = [];
+            for (let j = fromIdx; j < arrTy.items.length; j++) {
+              restItems.push(arrTy.items[j]);
+            }
+            const restTy = tyItems(TY.Tuple, restItems);
+            const srcVal = b.produceReg(arrTy, opRawLoad(arrLocal), span, false);
+            const restVal = b.produceReg(restTy, opTupleRest(srcVal, fromIdx, restTy), span, false);
+            const restLocal = b.newLocal(null, restTy, LOK.Slot);
+            b.storePlain(restLocal, restVal, span);
+            this.genMatchTests(b, rest, restLocal, restTy, failBb, binds, armLocals);
+          }
+          return;
+        }
+        // The checker already rejected this match; just fail.
+        const deadBb = b.newBlock();
+        b.goto(failBb, span);
+        b.switchTo(deadBb);
+        return;
+      }
+      default:
+        return;
+    }
+  }
+
+  // An enum variant test: the discriminant's `$tag` must equal
+  // the variant's ordinal. For the extractor form, the payload
+  // fields are then extracted and matched positionally — or, when
+  // the single argument is an object pattern, by name against the
+  // variant's shape type. Written against the enum registry of
+  // issue #9 (see matchVariantData).
+  genMatchVariantTest(
+    b: BodyB,
+    pattern: MatchPattern,
+    srcLocal: int,
+    srcTy: Ty,
+    failBb: int,
+    binds: MatchBindReq[],
+    armLocals: Map<string, int>,
+  ): void {
+    const span = pattern.span;
+    const data = this.matchVariantData(pattern);
+    if (data === null) {
+      // The checker rejected this pattern; just fail.
+      const deadBb = b.newBlock();
+      b.goto(failBb, span);
+      b.switchTo(deadBb);
+      return;
+    }
+    const [ordinal, fields] = data;
+    const [objLocal, objTy] = this.genMatchUnwrap(b, srcLocal, srcTy, failBb, span);
+    const objVal = b.produceReg(objTy, opRawLoad(objLocal), span, false);
+    const tag = b.produceReg(
+      tySimple(TY.Int64), opMemberGet(objVal, propNamed("$tag"), false), span, false,
+    );
+    const want = b.produceReg(tySimple(TY.Int64), opConstInt("" + ordinal), span, false);
+    const eq = b.produceReg(
+      tySimple(TY.Bool), opBinary(BOP.StrictEqual, tag, want), span, false,
+    );
+    const nextBb = b.newBlock();
+    b.setTerm(termBranch(eq, nextBb, failBb), span);
+    b.switchTo(nextBb);
+    if (pattern.kind !== MPK.Variant) {
+      return;
+    }
+    if (pattern.args.length === 1 && pattern.args[0].kind === MPK.Object) {
+      const shapeTy = objTy.kind === TY.Enum && ordinal >= 0 && ordinal < objTy.items.length
+        ? objTy.items[ordinal]
+        : objTy;
+      this.genMatchTests(b, pattern.args[0], objLocal, shapeTy, failBb, binds, armLocals);
+      return;
+    }
+    for (let i = 0; i < pattern.args.length; i++) {
+      if (i >= fields.length) {
+        break;
+      }
+      const field = fields[i];
+      const srcVal = b.produceReg(objTy, opRawLoad(objLocal), span, false);
+      const piece = b.produceReg(
+        field.ty, opMemberGet(srcVal, propNamed(field.name), false), span, false,
+      );
+      const pieceLocal = b.newLocal(null, field.ty, LOK.Slot);
+      b.storePlain(pieceLocal, piece, span);
+      this.genMatchTests(b, pattern.args[i], pieceLocal, field.ty, failBb, binds, armLocals);
+    }
+  }
+
+  // The ordinal and payload fields of the variant a Name/Variant
+  // pattern denotes, via the enum registry (issue #9).
+  matchVariantData(pattern: MatchPattern): [int, TyField[]]? {
+    if (pattern.path.length !== 2) {
+      return null;
+    }
+    const info = this.enumInfos.get(pattern.path[0].name);
+    if (info === null) {
+      return null;
+    }
+    const variant = info.variant(pattern.path[1].name);
+    if (variant === null) {
+      return null;
+    }
+    return [variant.ordinal, variant.fields];
+  }
+
+  // The object-rest type for a match object pattern: the matched
+  // type's fields minus the pattern's named keys. For a union,
+  // the fields common to every member. Mirrors the destructuring
+  // lowering, including its refusal of class/interface values.
+  matchObjectRestTy(b: BodyB, srcTy: Ty, pattern: MatchPattern, span: Span): Ty {
+    const members: Ty[] = [];
+    if (srcTy.kind === TY.Union) {
+      for (const m of srcTy.items) {
+        members.push(m);
+      }
+    } else {
+      members.push(srcTy);
+    }
+    let restFields: TyField[]? = null;
+    for (const member of members) {
+      const fieldsOrNull = member.kind === TY.Object || member.kind === TY.ValueStruct
+        ? member.fields
+        : null;
+      if (fieldsOrNull === null) {
+        continue;
+      }
+      const fields: TyField[] = fieldsOrNull;
+      const remaining: TyField[] = [];
+      for (const f of fields) {
+        let used = false;
+        for (const prop of pattern.props) {
+          if (prop.key === f.name) {
+            used = true;
+          }
+        }
+        if (!used) {
+          remaining.push(f);
+        }
+      }
+      if (restFields === null) {
+        restFields = remaining;
+      } else {
+        const prev: TyField[] = restFields;
+        const intersect: TyField[] = [];
+        for (const f of prev) {
+          for (const g of remaining) {
+            if (g.name === f.name && typeEquals(g.ty, f.ty)) {
+              intersect.push(f);
+            }
+          }
+        }
+        restFields = intersect;
+      }
+    }
+    if (restFields === null) {
+      this.failUnsupported(span, "object rest patterns on class/interface values");
+      return tySimple(TY.Never);
+    }
+    return typeObject(restFields);
+  }
+
+  genMatchArrayElem(
+    b: BodyB,
+    arrLocal: int,
+    arrTy: Ty,
+    index: int,
+    elemTy: Ty,
+    span: Span,
+  ): int {
+    const arrVal = b.produceReg(arrTy, opRawLoad(arrLocal), span, false);
+    const idx = b.produceReg(tySimple(TY.Int64), opConstInt("" + index), span, false);
+    b.emit(stmtOp(opBoundsCheck(arrVal, idx)), span);
+    const piece = b.produceReg(elemTy, opLoadElement(arrVal, idx, elemTy, true), span, false);
+    const pieceLocal = b.newLocal(null, elemTy, LOK.Slot);
+    b.storePlain(pieceLocal, piece, span);
+    return pieceLocal;
+  }
+
+  // A structural pattern against a nullable value matches only
+  // the wrapped value; null falls through to `failBb`.
+  genMatchUnwrap(
+    b: BodyB,
+    srcLocal: int,
+    srcTy: Ty,
+    failBb: int,
+    span: Span,
+  ): [int, Ty] {
+    if (srcTy.kind !== TY.Nullable) {
+      return [srcLocal, srcTy];
+    }
+    const inner = srcTy.inner ?? tySimple(TY.Never);
+    const val = b.produceReg(srcTy, opRawLoad(srcLocal), span, false);
+    const present = b.produceReg(tySimple(TY.Bool), opNullablePresent(val), span, false);
+    const someBb = b.newBlock();
+    b.setTerm(termBranch(present, someBb, failBb), span);
+    b.switchTo(someBb);
+    const unwrapped = b.produceReg(inner, opUnwrapNullable(val, inner), span, false);
+    const pieceLocal = b.newLocal(null, inner, LOK.Slot);
+    b.storePlain(pieceLocal, unwrapped, span);
+    return [pieceLocal, inner];
+  }
+
+  // The equality test shared by literal and value patterns
+  // (nullable comparison at the nullable level, literal-union
+  // unwrapping otherwise, mirroring genSwitch's check blocks).
+  genMatchEquality(
+    b: BodyB,
+    srcLocal: int,
+    srcTy: Ty,
+    testVal: int,
+    testTy: Ty,
+    span: Span,
+  ): int {
+    const srcVal = b.produceReg(srcTy, opRawLoad(srcLocal), span, false);
+    if (srcTy.kind === TY.Nullable || testTy.kind === TY.Nullable) {
+      let l = srcVal;
+      let r = testVal;
+      if (srcTy.kind === TY.Nullable) {
+        r = this.convert(b, testVal, srcTy, span);
+      } else {
+        l = this.convert(b, srcVal, testTy, span);
+      }
+      return b.produceReg(tySimple(TY.Bool), opValuesEqual(l, r), span, false);
+    }
+    const discU = b.produceReg(testTy, opUnwrapLiteralUnion(srcVal, testTy), span, false);
+    const discUTy = b.localTy(discU);
+    const testU = b.produceReg(discUTy, opUnwrapLiteralUnion(testVal, discUTy), span, false);
+    return b.produceReg(tySimple(TY.Bool), opValuesEqual(discU, testU), span, false);
+  }
+
+  // One literal comparison, mirroring genSwitch's check blocks
+  // (check temporaries released in-block).
+  genMatchLiteralTest(
+    b: BodyB,
+    pattern: MatchPattern,
+    srcLocal: int,
+    srcTy: Ty,
+    matchBb: int,
+    failBb: int,
+  ): void {
+    const span = pattern.span;
+    const lit = pattern.literal;
+    if (lit === null) {
+      b.goto(matchBb, span);
+      return;
+    }
+    const mark = b.temps.length;
+    const [testVal, testTy] = this.genLiteral(b, lit, span);
+    const eq = this.genMatchEquality(b, srcLocal, srcTy, testVal, testTy, span);
+    b.releaseTempsFrom(mark, span);
+    b.setTerm(termBranch(eq, matchBb, failBb), span);
+  }
+
+  genMatchBinds(b: BodyB, binds: MatchBindReq[], armLocals: Map<string, int>): void {
+    for (const req of binds) {
+      const existing = armLocals.get(req.name);
+      let local: int;
+      if (existing === null) {
+        local = b.declareVar(req.name, req.srcTy, req.span);
+        armLocals.set(req.name, local);
+      } else {
+        local = existing;
+      }
+      const v = b.produce(req.srcTy, opCopy(req.srcLocal), req.span);
+      this.storeLocal(b, local, v, req.span);
+    }
+  }
+
+  // The type of one field of a matched value, mirroring
+  // memberGetTy's per-kind answers (the checker computed the
+  // binding types; this is the lowering-level field type).
+  matchFieldTy(b: BodyB, srcTy: Ty, key: string, span: Span): Ty {
+    if (srcTy.kind === TY.Object) {
+      const ft = fieldTyOf(srcTy, key);
+      if (ft !== null) {
+        return ft;
+      }
+    }
+    if (srcTy.kind === TY.ValueStruct) {
+      for (const f of srcTy.fields) {
+        if (f.name === key) {
+          return f.ty;
+        }
+      }
+      return tySimple(TY.Never);
+    }
+    if (srcTy.kind === TY.Union) {
+      const distinct: Ty[] = [];
+      for (const m of srcTy.items) {
+        const t = this.matchFieldTy(b, m, key, span);
+        if (t.kind !== TY.Never && !tyListContains(distinct, t)) {
+          distinct.push(t);
+        }
+      }
+      if (distinct.length === 0) {
+        return tySimple(TY.Never);
+      }
+      if (distinct.length === 1) {
+        return distinct[0];
+      }
+      let allLit = true;
+      for (const t of distinct) {
+        if (t.kind !== TY.StrLit && t.kind !== TY.BoolLit) {
+          allLit = false;
+        }
+      }
+      if (allLit) {
+        return typeUnion(distinct);
+      }
+      return distinct[0];
+    }
+    const t = this.tryNamedFieldTy(b, srcTy, key, span);
+    return t !== null ? t : tySimple(TY.Never);
+  }
+
+  // ------------------------------------------------------------------
   // for-of / for-in
   // ------------------------------------------------------------------
 
@@ -3522,6 +4605,15 @@ class Lowerer {
       const varId = b.declareVar(CTRL1 + "foreach", declared, span);
       return [true, varId, pattern];
     }
+    // Expression head with a destructuring pattern: iterate into a
+    // hidden slot; the pieces are assigned each round (see
+    // bindLoopPattern with assign=true).
+    const headPattern = head.pattern;
+    if (headPattern !== null) {
+      b.pushScope();
+      const varId = b.declareVar(CTRL1 + "foreach", elemTy, span);
+      return [true, varId, headPattern];
+    }
     // Expression head.
     const target = head.expr;
     if (target !== null && target.kind === EK.Identifier) {
@@ -3546,11 +4638,11 @@ class Lowerer {
     }
   }
 
-  bindLoopPattern(b: BodyB, pattern: Pattern?, varId: int, span: Span): void {
+  bindLoopPattern(b: BodyB, pattern: Pattern?, varId: int, span: Span, assign: bool): void {
     if (pattern !== null) {
       const ty = b.localTy(varId);
       const value = b.produce(ty, opCopy(varId), span);
-      this.bindPattern(b, pattern, value, span);
+      this.bindPatternMode(b, pattern, value, span, assign);
     }
   }
 
@@ -3588,7 +4680,7 @@ class Lowerer {
     const idxV2 = b.produceReg(tySimple(TY.Int64), opCopy(idx), span, false);
     const elem = b.produceReg(elemTy, opLoadElement(arr, idxV2, elemTy, true), span, false);
     this.storeLocal(b, varId, elem, span);
-    this.bindLoopPattern(b, pattern, varId, span);
+    this.bindLoopPattern(b, pattern, varId, span, head.kind === 1);
     b.loops.push(new LoopB(endBb, incrBb, b.scopes.length, b.temps.length, false));
     try {
       this.stmt(b, body);
@@ -3624,7 +4716,7 @@ class Lowerer {
     this.rebindEachVar(b, pushed, varId, pattern, span);
     const idxV2 = b.produceReg(tySimple(TY.Int64), opCopy(idx), span, false);
     this.storeLocal(b, varId, idxV2, span);
-    this.bindLoopPattern(b, pattern, varId, span);
+    this.bindLoopPattern(b, pattern, varId, span, head.kind === 1);
     b.loops.push(new LoopB(endBb, incrBb, b.scopes.length, b.temps.length, false));
     try {
       this.stmt(b, body);
@@ -3663,7 +4755,7 @@ class Lowerer {
     this.rebindEachVar(b, pushed, varId, pattern, span);
     const cpV = b.produceReg(tySimple(TY.Char32), opCopy(cp), span, false);
     this.storeLocal(b, varId, cpV, span);
-    this.bindLoopPattern(b, pattern, varId, span);
+    this.bindLoopPattern(b, pattern, varId, span, head.kind === 1);
     b.loops.push(new LoopB(endBb, condBb, b.scopes.length, b.temps.length, false));
     try {
       this.stmt(b, body);
@@ -3703,7 +4795,7 @@ class Lowerer {
     const idxV2 = b.produceReg(tySimple(TY.Int64), opCopy(idx), span, false);
     const item = b.produceReg(itemTy, opForEachMapNext(map, idxV2, keyTy, valTy, keysOnly), span, false);
     this.storeLocal(b, varId, item, span);
-    this.bindLoopPattern(b, pattern, varId, span);
+    this.bindLoopPattern(b, pattern, varId, span, head.kind === 1);
     b.loops.push(new LoopB(endBb, incrBb, b.scopes.length, b.temps.length, false));
     try {
       this.stmt(b, body);
@@ -3885,6 +4977,10 @@ class Lowerer {
       const target = e.target;
       const value = e.value;
       if (target !== null && value !== null) {
+        const pattern = e.pattern;
+        if (e.op === AOP.Assign && pattern !== null) {
+          return this.genPatternAssignment(b, pattern, value, e.span);
+        }
         return this.genAssignment(b, e.op, target, value, e.span);
       }
       return [-1, tySimple(TY.Never)];
@@ -3916,6 +5012,9 @@ class Lowerer {
       b.switchTo(endBb);
       const v = this.loadResult(b, result, e.span, true);
       return [v, resultTy];
+    }
+    if (e.kind === EK.Match) {
+      return this.genMatchExpr(b, e);
     }
     if (e.kind === EK.Call) {
       const callee = e.callee;
@@ -4270,6 +5369,30 @@ class Lowerer {
     return [-1, tySimple(TY.Never)];
   }
 
+  findStructOpOverload(structName: string, operator: int): int {
+    let suffix = "";
+    if (operator === BOP.Add) { suffix = "add"; }
+    else if (operator === BOP.Subtract) { suffix = "sub"; }
+    else if (operator === BOP.Multiply) { suffix = "mul"; }
+    else if (operator === BOP.Divide) { suffix = "div"; }
+    else if (operator === BOP.Remainder) { suffix = "rem"; }
+    else { return -1; }
+    let lastDollar = -1;
+    for (let i = 0; i < structName.length; i++) {
+      if (structName.slice(i, i + 1) === "$") { lastDollar = i; }
+    }
+    const opName = lastDollar >= 0
+      ? `${structName.slice(0, lastDollar + 1)}__op_${structName.slice(lastDollar + 1, structName.length)}_${suffix}`
+      : `__op_${structName}_${suffix}`;
+    for (let i = 0; i < this.fnDecls.length; i++) {
+      const d = this.fnDecls[i];
+      if (d.name !== null && d.name === opName && d.params.length === 2) {
+        return i;
+      }
+    }
+    return -1;
+  }
+
   genBinary(b: BodyB, operator: int, left: Expr, right: Expr, e: Expr): [int, Ty] {
     const span = e.span;
     if (operator === BOP.InstanceOf) {
@@ -4341,6 +5464,17 @@ class Lowerer {
         span,
       );
       return [v, resultTy];
+    }
+    if ((lty.kind === TY.ValueStruct || lty.kind === TY.Named)
+      && rty.kind === lty.kind
+      && lty.name === rty.name) {
+      const opDecl = this.findStructOpOverload(lty.name, operator);
+      if (opDecl >= 0) {
+        const resTy = this.exprTy(e);
+        const callArgs: MirCallArg[] = [callArgValue(l, span), callArgValue(r, span)];
+        const vOp = b.produce(resTy, opCallPlain(opDecl, callArgs), span);
+        return [vOp, resTy];
+      }
     }
     let resultTy: Ty;
     if (isPointerish(lty) || isPointerish(rty)) {
@@ -5777,6 +6911,30 @@ class Lowerer {
         }
         return this.exprTy(e);
       }
+      if (objTy.kind === TY.Enum) {
+        // Payload access on an ADT enum value (usually already
+        // narrowed to one variant's object view by the checker;
+        // this covers the enum-typed receiver directly): the
+        // field's type from the variant registry.
+        const info = this.enumInfo(objTy.name);
+        if (info !== null && info.isAdt) {
+          const distinct: Ty[] = [];
+          for (const v of info.variants) {
+            for (const f of v.fields) {
+              if (f.name === name) {
+                const ft = this.fixEnum(f.ty);
+                if (!tyListContains(distinct, ft)) {
+                  distinct.push(ft);
+                }
+              }
+            }
+          }
+          if (distinct.length >= 1) {
+            return distinct[0];
+          }
+        }
+        return this.exprTy(e);
+      }
       if (objTy.kind === TY.Union) {
         // Mirror codegen's `gen_union_member` result type exactly.
         const distinct: Ty[] = [];
@@ -5838,8 +6996,95 @@ class Lowerer {
     return this.exprTy(e);
   }
 
+  // `Enum.Variant` as a value (unit variants and valued enums).
+  genEnumVariantRef(b: BodyB, info: EnumInfo, variantName: string, span: Span): int {
+    let variant: EnumVariantInfo? = null;
+    for (const v of info.variants) {
+      if (v.name === variantName) {
+        variant = v;
+        break;
+      }
+    }
+    if (variant === null) {
+      this.fail(span, `enum \`${info.name}\` has no variant \`${variantName}\``);
+      return -1;
+    }
+    if (!info.isAdt) {
+      if (info.isString) {
+        return b.produce(info.backing, opConstString(variant.strValue), span);
+      }
+      return b.produce(info.backing, opConstInt(`${variant.intValue}`), span);
+    }
+    if (variant.hasPayload) {
+      // Not a value; only a switch case test names it, and
+      // genSwitch handles those without coming here.
+      this.fail(span, `variant \`${variantName}\` of enum \`${info.name}\` has a payload`);
+      return -1;
+    }
+    const enumTy = this.fixEnum(info.ty);
+    const variantTy = enumTy.items[variant.ordinal];
+    const tag = b.produce(tySimple(TY.Int64), opConstInt(`${variant.ordinal}`), span);
+    const fields: MirObjField[] = [new MirObjField("$tag", tag)];
+    for (const f of fields) {
+      b.consumeTemp(f.value);
+    }
+    const obj = b.produce(variantTy, opObjectLiteral(variantTy, fields), span);
+    return b.produce(enumTy, opConvert(obj, enumTy), span);
+  }
+
+  // `Enum.Variant(args)`: build the variant's object (tag first,
+  // then the payload values in declaration order) and convert it
+  // to the enum type.
+  genEnumConstruct(
+    b: BodyB,
+    info: EnumInfo,
+    variantName: string,
+    args: CallArgument[],
+    span: Span,
+  ): [int, Ty] {
+    let variant: EnumVariantInfo? = null;
+    for (const v of info.variants) {
+      if (v.name === variantName) {
+        variant = v;
+        break;
+      }
+    }
+    if (variant === null) {
+      this.fail(span, `enum \`${info.name}\` has no variant \`${variantName}\``);
+      return [-1, tySimple(TY.Never)];
+    }
+    const enumTy = this.fixEnum(info.ty);
+    const variantTy = enumTy.items[variant.ordinal];
+    const fields: MirObjField[] = [];
+    const tag = b.produce(tySimple(TY.Int64), opConstInt(`${variant.ordinal}`), span);
+    fields.push(new MirObjField("$tag", tag));
+    for (let i = 0; i < args.length; i++) {
+      const argument = args[i];
+      const [value] = this.expr(b, argument.expr);
+      fields.push(new MirObjField(variant.fields[i].name, value));
+    }
+    for (const f of fields) {
+      b.consumeTemp(f.value);
+    }
+    const obj = b.produce(variantTy, opObjectLiteral(variantTy, fields), span);
+    const v = b.produce(enumTy, opConvert(obj, enumTy), span);
+    return [v, enumTy];
+  }
+
   genMember(b: BodyB, object: Expr, memberExpr: Expr, optional: bool, e: Expr): int {
     const span = e.span;
+    // Enum variant reference through the enum name.
+    if (object.kind === EK.Identifier && !optional) {
+      const ident = object.ident;
+      if (ident !== null && b.lookupVar(ident.name) === -1 && b.lookupFn(ident.name) === -1
+        && this.findGlobal(ident.name) === null && memberExpr.propKind === 0) {
+        const info = this.enumInfo(ident.name);
+        const prop = memberExpr.propIdent;
+        if (info !== null && prop !== null) {
+          return this.genEnumVariantRef(b, info, prop.name, span);
+        }
+      }
+    }
     // Static member access through a class name.
     if (object.kind === EK.Identifier) {
       const ident = object.ident;
@@ -6035,6 +7280,20 @@ class Lowerer {
 
   genCall(b: BodyB, callee: Expr, arguments: CallArgument[], optional: bool, e: Expr): [int, Ty] {
     const span = e.span;
+    // `Enum.Variant(args)` constructs a payload variant.
+    if (callee.kind === EK.Member && callee.propKind === 0 && !optional) {
+      const object = callee.object;
+      const prop = callee.propIdent;
+      const objIdent = object !== null ? object.ident : null;
+      if (object !== null && object.kind === EK.Identifier && objIdent !== null
+        && prop !== null && b.lookupVar(objIdent.name) === -1
+        && b.lookupFn(objIdent.name) === -1 && this.findGlobal(objIdent.name) === null) {
+        const info = this.enumInfo(objIdent.name);
+        if (info !== null && info.isAdt) {
+          return this.genEnumConstruct(b, info, prop.name, arguments, span);
+        }
+      }
+    }
     if (callee.kind === EK.Member) {
       const object = callee.object;
       if (object !== null) {
@@ -7469,6 +8728,7 @@ export function lowerProgramRaw(program: Program, check: CheckOutput): [MirProgr
   out.globals = l.globals;
   out.cFunctions = check.cFunctions;
   out.valueTypes = check.valueTypes;
+  out.enumTypes = l.enumReprMap();
   return [out, []];
 }
 
@@ -7557,6 +8817,16 @@ function lowerDriver(l: Lowerer, program: Program): void {
       spec.classCtxArgs = cls.typeParams.map((n) => tyTypeVar(n));
       spec.typeParams = tp;
       spec.fnScopes = [l.programFns];
+      // Issue #6: a synthesized interface-default method
+      // carries its signature resolved in this class's
+      // context (its AST types are written against the
+      // interface's own type parameters).
+      const sigOv = l.defaultSigOverrides.get(declIdx);
+      if (sigOv !== null) {
+        const sigOvNN: [Ty[], Ty] = sigOv;
+        spec.sigOverrideTys = sigOvNN[0];
+        spec.sigOverrideRet = sigOvNN[1];
+      }
       l.buildFnBody(bodyId, spec);
     } else {
       const tp: string[] = [];

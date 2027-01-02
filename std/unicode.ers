@@ -1,0 +1,137 @@
+// std:unicode — Unicode display width, CJK/emoji classification, combining marks,
+// and width-aware truncation/padding (Roadmap #30 / Issue #33).
+
+// Returns true for Unicode combining marks / zero-width formatters that occupy 0 columns.
+export function isCombining(cp: int): bool {
+  return (cp >= 0x0300 && cp <= 0x036F)
+    || (cp >= 0x1AB0 && cp <= 0x1AFF)
+    || (cp >= 0x1DC0 && cp <= 0x1DFF)
+    || (cp >= 0x200B && cp <= 0x200F)
+    || (cp >= 0x202A && cp <= 0x202E)
+    || (cp >= 0x2060 && cp <= 0x2064)
+    || (cp >= 0x20D0 && cp <= 0x20FF)
+    || (cp >= 0xFE00 && cp <= 0xFE0F)
+    || cp === 0xFEFF
+    || (cp >= 0xFE20 && cp <= 0xFE2F)
+    || (cp >= 0xE0100 && cp <= 0xE01EF);
+}
+
+// Returns true for East Asian Wide/Fullwidth and common emoji presentation code points.
+export function isWideChar(cp: int): bool {
+  return cp >= 0x1100 && (
+    cp <= 0x115F
+    || cp === 0x2329
+    || cp === 0x232A
+    || (cp >= 0x2E80 && cp <= 0x303E)
+    || (cp >= 0x3040 && cp <= 0xA4CF)
+    || (cp >= 0xAC00 && cp <= 0xD7A3)
+    || (cp >= 0xF900 && cp <= 0xFAFF)
+    || (cp >= 0xFE10 && cp <= 0xFE19)
+    || (cp >= 0xFE30 && cp <= 0xFE6F)
+    || (cp >= 0xFF00 && cp <= 0xFF60)
+    || (cp >= 0xFFE0 && cp <= 0xFFE6)
+    || (cp >= 0x1F300 && cp <= 0x1F64F)
+    || (cp >= 0x1F680 && cp <= 0x1F6FF)
+    || (cp >= 0x1F900 && cp <= 0x1F9FF)
+    || (cp >= 0x1FA70 && cp <= 0x1FAFF)
+    || (cp >= 0x20000 && cp <= 0x2FFFD)
+    || (cp >= 0x30000 && cp <= 0x3FFFD)
+  );
+}
+
+// Display column width of a single Unicode scalar value (0, 1, or 2).
+export function charWidth(cp: int): int {
+  if (cp === 0 || (cp >= 0x0001 && cp <= 0x001F) || (cp >= 0x007F && cp <= 0x009F)) {
+    return 0;
+  }
+  if (isCombining(cp)) {
+    return 0;
+  }
+  if (isWideChar(cp)) {
+    return 2;
+  }
+  return 1;
+}
+
+// Total terminal/grid display width of a UTF-8 string.
+export function stringWidth(s: string): int {
+  let width = 0;
+  for (const ch of s) {
+    const cp = String.fromCodePoint(ch).codePointAt(0) ?? 0;
+    width = width + charWidth(cp);
+  }
+  return width;
+}
+
+// Truncate `s` so its display width does not exceed `maxCols` without splitting a code point.
+export function truncateWidth(s: string, maxCols: int): string {
+  if (maxCols <= 0) {
+    return "";
+  }
+  let used = 0;
+  let out = "";
+  for (const ch of s) {
+    const cs = String.fromCodePoint(ch);
+    const cp = cs.codePointAt(0) ?? 0;
+    const w = charWidth(cp);
+    if (used + w > maxCols) {
+      break;
+    }
+    out = out + cs;
+    used = used + w;
+  }
+  return out;
+}
+
+// Right-pad `s` with spaces until its display width reaches at least `targetCols`.
+export function padEndWidth(s: string, targetCols: int): string {
+  let w = stringWidth(s);
+  let out = s;
+  while (w < targetCols) {
+    out = out + " ";
+    w = w + 1;
+  }
+  return out;
+}
+
+// Left-pad `s` with spaces until its display width reaches at least `targetCols`.
+export function padStartWidth(s: string, targetCols: int): string {
+  let w = stringWidth(s);
+  let pad = "";
+  while (w < targetCols) {
+    pad = pad + " ";
+    w = w + 1;
+  }
+  return pad + s;
+}
+
+// Split a string into display-width-bounded lines (simple greedy wrapping for UI/TUI).
+export function wrapWidth(s: string, maxCols: int): string[] {
+  if (maxCols <= 0) {
+    return [s];
+  }
+  const lines: string[] = [];
+  let cur = "";
+  let used = 0;
+  for (const ch of s) {
+    const cs = String.fromCodePoint(ch);
+    if (cs === "\n") {
+      lines.push(cur);
+      cur = "";
+      used = 0;
+      continue;
+    }
+    const cp = cs.codePointAt(0) ?? 0;
+    const w = charWidth(cp);
+    if (used > 0 && used + w > maxCols) {
+      lines.push(cur);
+      cur = cs;
+      used = w;
+    } else {
+      cur = cur + cs;
+      used = used + w;
+    }
+  }
+  lines.push(cur);
+  return lines;
+}

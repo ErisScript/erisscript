@@ -1,0 +1,7 @@
+cmd_eq: true
+arr: array 3 SET world
+simple: simple OK
+error: error ERR bad
+int: int -42
+null: null true
+rt: true

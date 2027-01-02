@@ -1,0 +1,539 @@
+// selfhost/lint.ers — Static analysis linter (`eris lint`) (Roadmap #44 / Issue #47).
+// Checks: unused-import, unused-var, unreachable-code, empty-unsafe, broad-unsafe,
+// naming-convention, and rc-cycle-risk. Supports --fix (removes unused single-line
+// named imports) and --json output for CI/editor integration.
+
+import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "std:fs";
+import { writeStdout, writeStderr } from "std:io";
+
+export class LintFinding {
+  file: string;
+  line: int;
+  rule: string;
+  severity: string;
+  message: string;
+
+  constructor(file: string, line: int, rule: string, severity: string, message: string) {
+    this.file = file;
+    this.line = line;
+    this.rule = rule;
+    this.severity = severity;
+    this.message = message;
+  }
+}
+
+function isIdentChar(cp: int): bool {
+  return (cp >= 65 && cp <= 90)
+    || (cp >= 97 && cp <= 122)
+    || (cp >= 48 && cp <= 57)
+    || cp === 95
+    || cp === 36;
+}
+
+function isUpper(cp: int): bool {
+  return cp >= 65 && cp <= 90;
+}
+
+function isLower(cp: int): bool {
+  return cp >= 97 && cp <= 122;
+}
+
+function trimSpaces(s: string): string {
+  let a = 0;
+  let b = s.length;
+  while (a < b && (s.charAt(a) === " " || s.charAt(a) === "\t" || s.charAt(a) === "\r")) {
+    a = a + 1;
+  }
+  while (b > a && (s.charAt(b - 1) === " " || s.charAt(b - 1) === "\t" || s.charAt(b - 1) === "\r")) {
+    b = b - 1;
+  }
+  return s.slice(a, b);
+}
+
+function leadingIndent(s: string): int {
+  let n = 0;
+  while (n < s.length) {
+    const ch = s.charAt(n);
+    if (ch === " ") {
+      n = n + 1;
+    } else if (ch === "\t") {
+      n = n + 2;
+    } else {
+      break;
+    }
+  }
+  return n;
+}
+
+function extractFirstIdent(s: string): string {
+  const t = trimSpaces(s);
+  let i = 0;
+  while (i < t.length && isIdentChar(t.codePointAt(i) ?? 0)) {
+    i = i + 1;
+  }
+  return t.slice(0, i);
+}
+
+function indexOfFrom(s: string, needle: string, start: int): int {
+  if (start <= 0) {
+    return s.indexOf(needle);
+  }
+  if (start >= s.length) {
+    return -1;
+  }
+  const rel = s.slice(start, s.length).indexOf(needle);
+  return rel >= 0 ? start + rel : -1;
+}
+
+function countIdentWord(haystack: string, ident: string): int {
+  if (ident.length === 0) {
+    return 0;
+  }
+  let count = 0;
+  let pos = 0;
+  while (pos <= haystack.length - ident.length) {
+    const idx = indexOfFrom(haystack, ident, pos);
+    if (idx < 0) {
+      break;
+    }
+    const beforeOk = idx === 0 || !isIdentChar(haystack.codePointAt(idx - 1) ?? 0);
+    const afterIdx = idx + ident.length;
+    const afterOk = afterIdx >= haystack.length || !isIdentChar(haystack.codePointAt(afterIdx) ?? 0);
+    if (beforeOk && afterOk) {
+      count = count + 1;
+    }
+    pos = idx + ident.length;
+  }
+  return count;
+}
+
+function stripLineComment(line: string): string {
+  let inStr = "";
+  for (let i = 0; i < line.length; i++) {
+    const ch = line.charAt(i);
+    if (inStr.length > 0) {
+      if (ch === "\\") {
+        i = i + 1;
+      } else if (ch === inStr) {
+        inStr = "";
+      }
+      continue;
+    }
+    if (ch === "\"" || ch === "'" || ch === "`") {
+      inStr = ch;
+    } else if (ch === "/" && i + 1 < line.length && line.charAt(i + 1) === "/") {
+      return line.slice(0, i);
+    }
+  }
+  return line;
+}
+
+function escapeJson(s: string): string {
+  let out = "";
+  for (let i = 0; i < s.length; i++) {
+    const ch = s.charAt(i);
+    if (ch === "\\") { out = out + "\\\\"; }
+    else if (ch === "\"") { out = out + "\\\""; }
+    else if (ch === "\n") { out = out + "\\n"; }
+    else if (ch === "\r") { out = out + "\\r"; }
+    else if (ch === "\t") { out = out + "\\t"; }
+    else { out = out + ch; }
+  }
+  return out;
+}
+
+function stripTrailingSlash(p: string): string {
+  let end = p.length;
+  while (end > 1 && (p.charAt(end - 1) === "/" || p.charAt(end - 1) === "\\")) {
+    end = end - 1;
+  }
+  return p.slice(0, end);
+}
+
+function collectErsFiles(target: string, outFiles: string[]): void {
+  const clean = stripTrailingSlash(target);
+  const st = statSync(clean);
+  if (!st.isDirectory) {
+    outFiles.push(clean);
+    return;
+  }
+  const entries = readdirSync(clean);
+  for (let i = 0; i < entries.length; i++) {
+    const name = entries[i];
+    if (name.startsWith(".")) {
+      continue;
+    }
+    const child = clean === "/" ? `/${name}` : `${clean}/${name}`;
+    const childStat = statSync(child);
+    if (childStat.isDirectory) {
+      collectErsFiles(child, outFiles);
+    } else if (name.endsWith(".ers")) {
+      outFiles.push(child);
+    }
+  }
+}
+
+function isTerminatorLine(code: string): bool {
+  return code === "return;"
+    || code.startsWith("return ")
+    || code === "throw;"
+    || code.startsWith("throw ")
+    || code === "break;"
+    || code === "continue;";
+}
+
+function parseImportNames(trimmed: string): [string[], string, bool] {
+  // Single-line `import { a, b as c } from "mod";`
+  if (!trimmed.startsWith("import ") || !trimmed.includes("{") || !trimmed.includes("}") || !trimmed.includes(" from ")) {
+    return [[], "", false];
+  }
+  const lb = trimmed.indexOf("{");
+  const rb = trimmed.indexOf("}");
+  if (rb <= lb) {
+    return [[], "", false];
+  }
+  const inside = trimmed.slice(lb + 1, rb);
+  const modPart = trimmed.slice(rb + 1, trimmed.length);
+  const parts = inside.split(",");
+  const names: string[] = [];
+  for (let i = 0; i < parts.length; i++) {
+    const p = trimSpaces(parts[i]);
+    if (p.length === 0) { continue; }
+    const asIdx = p.indexOf(" as ");
+    const localName = asIdx >= 0 ? trimSpaces(p.slice(asIdx + 4, p.length)) : p;
+    if (localName.length > 0) {
+      names.push(localName);
+    }
+  }
+  return [names, modPart, true];
+}
+
+function filterSingleLineImport(rawLine: string, unused: Map<string, bool>): string {
+  const t = trimSpaces(rawLine);
+  const lb = t.indexOf("{");
+  const rb = t.indexOf("}");
+  const inside = t.slice(lb + 1, rb);
+  const parts = inside.split(",");
+  const kept: string[] = [];
+  for (let i = 0; i < parts.length; i++) {
+    const p = trimSpaces(parts[i]);
+    if (p.length === 0) { continue; }
+    const asIdx = p.indexOf(" as ");
+    const localName = asIdx >= 0 ? trimSpaces(p.slice(asIdx + 4, p.length)) : p;
+    if (unused.get(localName) === null) {
+      kept.push(p);
+    }
+  }
+  if (kept.length === 0) {
+    return "";
+  }
+  const indent = rawLine.slice(0, leadingIndent(rawLine));
+  return `${indent}${t.slice(0, lb + 1)} ${kept.join(", ")} ${t.slice(rb, t.length)}`;
+}
+
+function checkTypeName(file: string, lineNo: int, kind: string, rest: string, out: LintFinding[]): string {
+  const name = extractFirstIdent(rest);
+  if (name.length > 0 && !name.startsWith("_") && isLower(name.codePointAt(0) ?? 0)) {
+    out.push(new LintFinding(file, lineNo, "naming-convention", "warn", `${kind} '${name}' should start with an uppercase letter`));
+  }
+  return name;
+}
+
+export function lintFile(filePath: string, applyFix: bool): [LintFinding[], int] {
+  const raw = readFileSync(filePath);
+  const usesCrlf = raw.includes("\r\n");
+  const lines = raw.replaceAll("\r\n", "\n").split("\n");
+  const findings: LintFinding[] = [];
+  let fixedCount = 0;
+
+  // Build body text without comments and without import lines for unused-import checks.
+  const codeLines: string[] = [];
+  const nonImportBuf: string[] = [];
+  const fullCodeBuf: string[] = [];
+  const inBlockCommentStart = "/*";
+  let inBlockComment = false;
+
+  for (let i = 0; i < lines.length; i++) {
+    let line = lines[i];
+    if (inBlockComment) {
+      const endIdx = line.indexOf("*/");
+      if (endIdx >= 0) {
+        line = line.slice(endIdx + 2, line.length);
+        inBlockComment = false;
+      } else {
+        codeLines.push("");
+        continue;
+      }
+    }
+    const blkStart = line.indexOf(inBlockCommentStart);
+    if (blkStart >= 0) {
+      const blkEnd = indexOfFrom(line, "*/", blkStart + 2);
+      if (blkEnd >= 0) {
+        line = line.slice(0, blkStart) + line.slice(blkEnd + 2, line.length);
+      } else {
+        line = line.slice(0, blkStart);
+        inBlockComment = true;
+      }
+    }
+    const noCmt = stripLineComment(line);
+    codeLines.push(noCmt);
+    fullCodeBuf.push(noCmt);
+    const tr = trimSpaces(noCmt);
+    if (!tr.startsWith("import ")) {
+      nonImportBuf.push(noCmt);
+    }
+  }
+  const nonImportText = nonImportBuf.join("\n");
+  const fullCodeText = fullCodeBuf.join("\n");
+
+  const updatedLines: string[] = [];
+  const classNames: string[] = [];
+  const classBodies: string[] = [];
+  let curClassName = "";
+  let curClassDepth = -1;
+  let curClassBuf: string[] = [];
+  let braceDepth = 0;
+
+  let inUnsafe = false;
+  let unsafeStartLine = 0;
+  let unsafeDepth = 0;
+  let unsafeNonEmpty = 0;
+
+  let sawTerminator = false;
+  let terminatorIndent = -1;
+
+  for (let i = 0; i < lines.length; i++) {
+    const rawLine = lines[i];
+    const code = codeLines[i];
+    const tr = trimSpaces(code);
+    const lineNo = i + 1;
+    const indent = leadingIndent(code);
+    let keepLine = true;
+    let outLine = rawLine;
+
+    // 1. Unused single-line imports (+ optional --fix).
+    if (tr.startsWith("import ")) {
+      const [impNames, _mod, ok] = parseImportNames(tr);
+      if (ok && impNames.length > 0) {
+        const unusedMap = new Map<string, bool>();
+        for (let k = 0; k < impNames.length; k++) {
+          const nm = impNames[k];
+          if (!nm.startsWith("_") && countIdentWord(nonImportText, nm) === 0) {
+            unusedMap.set(nm, true);
+            if (!applyFix) {
+              findings.push(new LintFinding(filePath, lineNo, "unused-import", "warn", `unused import '${nm}'`));
+            }
+          }
+        }
+        if (applyFix) {
+          let anyUnused = false;
+          for (let k = 0; k < impNames.length; k++) {
+            if (unusedMap.get(impNames[k]) !== null) {
+              anyUnused = true;
+              fixedCount = fixedCount + 1;
+            }
+          }
+          if (anyUnused) {
+            const rewritten = filterSingleLineImport(rawLine, unusedMap);
+            if (rewritten.length === 0) {
+              keepLine = false;
+            } else {
+              outLine = rewritten;
+            }
+          }
+        }
+      }
+    }
+
+    // 2. Unused local variables (non-exported const/let).
+    if (tr.startsWith("const ") || tr.startsWith("let ")) {
+      const after = trimSpaces(tr.startsWith("const ") ? tr.slice(6, tr.length) : tr.slice(4, tr.length));
+      if (!after.startsWith("[") && !after.startsWith("{")) {
+        const vname = extractFirstIdent(after);
+        if (vname.length > 0 && !vname.startsWith("_") && countIdentWord(fullCodeText, vname) <= 1) {
+          findings.push(new LintFinding(filePath, lineNo, "unused-var", "warn", `unused variable '${vname}'`));
+        }
+      }
+    }
+
+    // 3. Naming conventions for types and functions.
+    let declRest = tr;
+    if (declRest.startsWith("export ")) {
+      declRest = trimSpaces(declRest.slice(7, declRest.length));
+    }
+    if (declRest.startsWith("async ")) {
+      declRest = trimSpaces(declRest.slice(6, declRest.length));
+    }
+    if (declRest.startsWith("class ")) {
+      const cname = checkTypeName(filePath, lineNo, "class", declRest.slice(6, declRest.length), findings);
+      if (curClassDepth < 0 && cname.length > 0) {
+        curClassName = cname;
+        curClassDepth = braceDepth;
+        curClassBuf = [];
+      }
+    } else if (declRest.startsWith("struct ")) {
+      checkTypeName(filePath, lineNo, "struct", declRest.slice(7, declRest.length), findings);
+    } else if (declRest.startsWith("interface ")) {
+      checkTypeName(filePath, lineNo, "interface", declRest.slice(10, declRest.length), findings);
+    } else if (declRest.startsWith("enum ")) {
+      checkTypeName(filePath, lineNo, "enum", declRest.slice(5, declRest.length), findings);
+    } else if (declRest.startsWith("function ")) {
+      const fname = extractFirstIdent(declRest.slice(9, declRest.length));
+      if (fname.length > 0 && !fname.startsWith("_") && isUpper(fname.codePointAt(0) ?? 0)) {
+        findings.push(new LintFinding(filePath, lineNo, "naming-convention", "warn", `function '${fname}' should start with a lowercase letter`));
+      }
+    }
+
+    // 4. Unreachable code check after unconditional return/throw/break/continue.
+    if (tr.length > 0) {
+      if (sawTerminator) {
+        if (tr.startsWith("}") || tr.startsWith("case ") || tr.startsWith("default:") || indent < terminatorIndent) {
+          sawTerminator = false;
+        } else {
+          findings.push(new LintFinding(filePath, lineNo, "unreachable-code", "warn", "unreachable statement after terminator"));
+          sawTerminator = false;
+        }
+      }
+      if (isTerminatorLine(tr) && !tr.includes("{") && tr.endsWith(";")) {
+        sawTerminator = true;
+        terminatorIndent = indent;
+      }
+    }
+
+    // 5. Track unsafe block size.
+    if (!inUnsafe && (tr.startsWith("unsafe {") || tr.includes(" unsafe {"))) {
+      inUnsafe = true;
+      unsafeStartLine = lineNo;
+      unsafeDepth = braceDepth;
+      unsafeNonEmpty = 0;
+      if (tr.includes("unsafe {}") || tr.includes("unsafe { }")) {
+        findings.push(new LintFinding(filePath, lineNo, "empty-unsafe", "warn", "empty unsafe block can be removed"));
+        inUnsafe = false;
+      }
+    } else if (inUnsafe && tr.length > 0 && tr !== "}") {
+      unsafeNonEmpty = unsafeNonEmpty + 1;
+    }
+
+    // Track brace depth for class and unsafe spans.
+    let delta = 0;
+    for (let c = 0; c < code.length; c++) {
+      const ch = code.charAt(c);
+      if (ch === "{") { delta = delta + 1; }
+      else if (ch === "}") { delta = delta - 1; }
+    }
+    if (curClassDepth >= 0 && lineNo > 0) {
+      curClassBuf.push(tr);
+    }
+    braceDepth = braceDepth + delta;
+    if (inUnsafe && braceDepth <= unsafeDepth) {
+      if (unsafeNonEmpty === 0) {
+        findings.push(new LintFinding(filePath, unsafeStartLine, "empty-unsafe", "warn", "empty unsafe block can be removed"));
+      } else if (unsafeNonEmpty > 15) {
+        findings.push(new LintFinding(filePath, unsafeStartLine, "broad-unsafe", "warn", `unsafe block spans ${unsafeNonEmpty} non-empty lines; narrow its scope`));
+      }
+      inUnsafe = false;
+    }
+    if (curClassDepth >= 0 && braceDepth <= curClassDepth) {
+      classNames.push(curClassName);
+      classBodies.push(curClassBuf.join("\n"));
+      curClassName = "";
+      curClassDepth = -1;
+      curClassBuf = [];
+    }
+
+    if (keepLine) {
+      updatedLines.push(outLine);
+    }
+  }
+
+  // 6. Heuristic RC cycle pattern warning: mutual class field references.
+  for (let a = 0; a < classNames.length; a++) {
+    for (let b = a + 1; b < classNames.length; b++) {
+      const na = classNames[a];
+      const nb = classNames[b];
+      if (classBodies[a].includes(`: ${nb}`) && classBodies[b].includes(`: ${na}`)) {
+        findings.push(
+          new LintFinding(filePath, 1, "rc-cycle-risk", "info", `classes '${na}' and '${nb}' reference each other; cycle collector handles cycles, but verify lifetime`),
+        );
+      }
+    }
+  }
+
+  if (applyFix && fixedCount > 0) {
+    const sep = usesCrlf ? "\r\n" : "\n";
+    writeFileSync(filePath, updatedLines.join(sep));
+  }
+  return [findings, fixedCount];
+}
+
+function renderJson(findings: LintFinding[]): string {
+  const lines: string[] = ["["];
+  for (let i = 0; i < findings.length; i++) {
+    const f = findings[i];
+    const comma = i + 1 < findings.length ? "," : "";
+    lines.push(
+      `  {"file":"${escapeJson(f.file)}","line":${f.line},"rule":"${escapeJson(f.rule)}","severity":"${escapeJson(f.severity)}","message":"${escapeJson(f.message)}"}${comma}`,
+    );
+  }
+  lines.push("]\n");
+  return lines.join("\n");
+}
+
+export function cmdLint(args: string[]): int {
+  let applyFix = false;
+  let jsonMode = false;
+  const inputs: string[] = [];
+
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === "--fix") {
+      applyFix = true;
+    } else if (a === "--json") {
+      jsonMode = true;
+    } else if (a.startsWith("-")) {
+      writeStderr(`error: unknown option for eris lint: ${a}\n`);
+      return 1;
+    } else {
+      inputs.push(a);
+    }
+  }
+  if (inputs.length === 0) {
+    writeStderr("usage: eris lint [--fix] [--json] <file-or-dir ...>\n");
+    return 1;
+  }
+
+  const files: string[] = [];
+  for (let i = 0; i < inputs.length; i++) {
+    if (!existsSync(inputs[i])) {
+      writeStderr(`error: file not found: ${inputs[i]}\n`);
+      return 1;
+    }
+    collectErsFiles(inputs[i], files);
+  }
+
+  const all: LintFinding[] = [];
+  let totalFixed = 0;
+  for (let i = 0; i < files.length; i++) {
+    const [fs, nf] = lintFile(files[i], applyFix);
+    totalFixed = totalFixed + nf;
+    for (let j = 0; j < fs.length; j++) {
+      all.push(fs[j]);
+    }
+  }
+
+  if (jsonMode) {
+    writeStdout(renderJson(all));
+  } else {
+    for (let i = 0; i < all.length; i++) {
+      const f = all[i];
+      writeStdout(`${f.file}:${f.line}: ${f.severity}[${f.rule}]: ${f.message}\n`);
+    }
+    if (applyFix && totalFixed > 0) {
+      writeStdout(`fixed ${totalFixed} unused import(s)\n`);
+    }
+    if (all.length === 0) {
+      writeStdout(`lint ok (${files.length} file(s))\n`);
+    }
+  }
+  return all.length === 0 ? 0 : 1;
+}

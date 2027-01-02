@@ -1,0 +1,169 @@
+// std:concurrency — Structured concurrency primitives: CancelToken,
+// CancelSource, deadline tracking, and TaskGroup (Roadmap #19 / Issue #22).
+
+import { now } from "std:time";
+
+// Shared cancellation state backing CancelSource and linked CancelTokens.
+class CancelState {
+  cancelled: bool = false;
+  reason: string = "";
+  listeners: (() => void)[] = [];
+}
+
+export class CancelToken {
+  state: CancelState;
+  deadlineMs: int;
+
+  constructor(state: CancelState, deadlineMs: int = 0) {
+    this.state = state;
+    this.deadlineMs = deadlineMs;
+  }
+
+  static none(): CancelToken {
+    return new CancelToken(new CancelState(), 0);
+  }
+
+  isCancelled(): bool {
+    if (this.state.cancelled) {
+      return true;
+    }
+    if (this.deadlineMs > 0 && now() >= this.deadlineMs) {
+      this.state.cancelled = true;
+      if (this.state.reason.length === 0) {
+        this.state.reason = "deadline exceeded";
+      }
+      return true;
+    }
+    return false;
+  }
+
+  reason(): string {
+    this.isCancelled();
+    return this.state.reason;
+  }
+
+  remainingMs(): int {
+    if (this.deadlineMs <= 0) {
+      return -1;
+    }
+    const rem = this.deadlineMs - now();
+    return rem > 0 ? rem : 0;
+  }
+
+  throwIfCancelled(): void {
+    if (!this.isCancelled()) {
+      return;
+    }
+    const msg = this.state.reason.length > 0 ? this.state.reason : "operation cancelled";
+    throw new Error(msg);
+  }
+
+  onCancel(cb: () => void): void {
+    if (this.isCancelled()) {
+      cb();
+      return;
+    }
+    this.state.listeners.push(cb);
+  }
+}
+
+export class CancelSource {
+  state: CancelState;
+  deadlineMs: int;
+
+  constructor(deadlineMs: int) {
+    this.state = new CancelState();
+    this.deadlineMs = deadlineMs;
+  }
+
+  static create(): CancelSource {
+    return new CancelSource(0);
+  }
+
+  static withTimeout(timeoutMs: int): CancelSource {
+    const ms = timeoutMs > 0 ? timeoutMs : 0;
+    return new CancelSource(now() + ms);
+  }
+
+  token(): CancelToken {
+    return new CancelToken(this.state, this.deadlineMs);
+  }
+
+  cancel(reason: string = "cancelled"): void {
+    if (this.state.cancelled) {
+      return;
+    }
+    this.state.cancelled = true;
+    this.state.reason = reason;
+    const cbs = this.state.listeners;
+    this.state.listeners = [];
+    for (let i = 0; i < cbs.length; i++) {
+      const cb = cbs[i];
+      cb();
+    }
+  }
+}
+
+// Structured task group: runs registered tasks under a shared CancelToken.
+// If any task throws, the group cancels sibling tasks via the shared token
+// and records the first error (re-throwing it on wait()).
+export class TaskGroup {
+  source: CancelSource;
+  tasks: ((tok: CancelToken) => void)[];
+  firstError: string;
+  hasError: bool;
+  completed: int;
+
+  constructor() {
+    this.source = CancelSource.create();
+    this.tasks = [];
+    this.firstError = "";
+    this.hasError = false;
+    this.completed = 0;
+  }
+
+  static withTimeout(timeoutMs: int): TaskGroup {
+    const g = new TaskGroup();
+    g.source = CancelSource.withTimeout(timeoutMs);
+    return g;
+  }
+
+  token(): CancelToken {
+    return this.source.token();
+  }
+
+  spawn(fn: (tok: CancelToken) => void): void {
+    this.tasks.push(fn);
+  }
+
+  cancel(reason: string = "group cancelled"): void {
+    this.source.cancel(reason);
+  }
+
+  runAll(): void {
+    const tok = this.source.token();
+    for (let i = 0; i < this.tasks.length; i++) {
+      if (tok.isCancelled()) {
+        break;
+      }
+      try {
+        const task = this.tasks[i];
+        task(tok);
+        this.completed = this.completed + 1;
+      } catch (e) {
+        if (!this.hasError) {
+          this.hasError = true;
+          this.firstError = e.message;
+        }
+        this.source.cancel(this.firstError);
+      }
+    }
+    if (this.hasError) {
+      throw new Error(this.firstError);
+    }
+  }
+
+  completedCount(): int {
+    return this.completed;
+  }
+}

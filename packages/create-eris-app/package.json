@@ -1,0 +1,16 @@
+{
+  "name": "create-eris-app",
+  "version": "0.1.0",
+  "description": "Scaffold standalone native desktop/web apps powered by ErisScript gpui-kit + Wasm.",
+  "type": "module",
+  "bin": {
+    "create-eris-app": "./bin/cli.js"
+  },
+  "exports": {
+    ".": "./src/index.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "license": "Apache-2.0"
+}

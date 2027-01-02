@@ -1,0 +1,9 @@
+align: 0 16 0 0
+str: hello arena
+grown: 2 1
+restored: true 2
+byte: 77
+reset: 0 true 2
+zeroed_reuse: 0 0
+shrink: 1 64
+withArena: 12

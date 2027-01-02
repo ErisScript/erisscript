@@ -1,0 +1,39 @@
+// Roadmap #05: valued enums — integer-backed (auto-increment
+// and explicit values), an explicit `int32` backing (the C
+// repr), and string-backed. A valued enum is assignable to its
+// backing type, never the other way around.
+enum Color { Red, Green = 4, Blue }
+enum Status: int32 { Ok = 200, NotFound = 404 }
+enum Dir { North = "N", South = "S" }
+
+console.log(Color.Red);
+console.log(Color.Green);
+console.log(Color.Blue);
+console.log(Status.Ok);
+console.log(Status.NotFound);
+console.log(Dir.North);
+console.log(Dir.South);
+
+// Enums flow into their backing type.
+let code: int32 = Status.NotFound;
+console.log(code);
+let n: int64 = Color.Blue;
+console.log(n);
+let s: string = Dir.South;
+console.log(s);
+
+// Equality is by value.
+let c: Color = Color.Green;
+console.log(c === Color.Green);
+console.log(c === Color.Red);
+
+// Exhaustive switch over a valued enum (no default needed).
+switch (c) {
+  case Color.Red: console.log("red"); break;
+  case Color.Green: console.log("green"); break;
+  case Color.Blue: console.log("blue"); break;
+}
+switch (Status.Ok) {
+  case Status.Ok: console.log("ok"); break;
+  case Status.NotFound: console.log("not found"); break;
+}

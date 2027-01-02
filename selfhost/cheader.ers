@@ -2,13 +2,13 @@
 // Preprocesses C headers via `cc -E -P`, extracts typedefs, value structs,
 // and `extern` function prototypes, and emits an ErisScript binding module.
 
-import { existsSync, writeFileSync, removeSync } from "std:fs";
+import { existsSync, mkdirSync, readFileSync, removeSync, statSync, writeFileSync } from "std:fs";
 import { env, pid, spawnSync } from "std:process";
 import { platform, tmpDir } from "std:os";
 import { join } from "std:path";
 import { now } from "std:time";
 import { rtParallelPreprocess } from "./runtime/std_glue.ers";
-import { detectInstallRoot } from "./pkg.ers";
+import { detectInstallRoot, erisHome } from "./pkg.ers";
 
 let gCheaderSeq: int = 0;
 let gExtraIncludeDirs: string[] = [];
@@ -45,14 +45,94 @@ function mergedIncludeEnv(): string {
   return parts.join(sep);
 }
 
+function cheaderDiskCacheDir(): string {
+  return join(erisHome(), "cheader-cache");
+}
+
+function hashFnv32Hex(s: string): string {
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) {
+    const cp = s.codePointAt(i) ?? 0;
+    h = ((h ^ cp) * 16777619) & 0xffffffff;
+  }
+  const hex = "0123456789abcdef";
+  let out = "";
+  for (let i = 7; i >= 0; i--) {
+    const nib = (h >> (i * 4)) & 15;
+    out = out + hex.slice(nib, nib + 1);
+  }
+  return out;
+}
+
+function resolveHeaderSig(header: string, incEnv: string): string {
+  const isWin = platform() === "win32";
+  const sep = isWin ? ";" : ":";
+  if (incEnv.length > 0) {
+    const dirs = incEnv.split(sep);
+    for (let i = 0; i < dirs.length; i++) {
+      if (dirs[i].length === 0) { continue; }
+      const p = join(dirs[i], header);
+      if (existsSync(p)) {
+        try {
+          const st = statSync(p);
+          return `${p}|${st.size}:${st.mtimeMs}`;
+        } catch (e) {}
+      }
+    }
+  }
+  return "";
+}
+
+function cheaderCacheKey(header: string, incEnv: string): string? {
+  if (env("ERIS_NO_CACHE") === "1") { return null; }
+  const hSig = resolveHeaderSig(header, incEnv);
+  if (hSig.length === 0) { return null; }
+  const raw = `v1|${platform()}|${header}|${incEnv}|${hSig}`;
+  return `${hashFnv32Hex(raw)}_${raw.length}`;
+}
+
+function loadCHeaderDiskCache(header: string, incEnv: string): string? {
+  const key = cheaderCacheKey(header, incEnv);
+  if (key === null) { return null; }
+  const dir = cheaderDiskCacheDir();
+  const metaPath = join(dir, `${key}.meta`);
+  const ppPath = join(dir, `${key}.pp`);
+  if (!existsSync(metaPath) || !existsSync(ppPath)) { return null; }
+  try {
+    const want = `v1|${platform()}|${header}|${incEnv}|${resolveHeaderSig(header, incEnv)}`;
+    if (readFileSync(metaPath) === want) {
+      return readFileSync(ppPath);
+    }
+  } catch (e) {}
+  return null;
+}
+
+function saveCHeaderDiskCache(header: string, incEnv: string, content: string): void {
+  const key = cheaderCacheKey(header, incEnv);
+  if (key === null) { return; }
+  const dir = cheaderDiskCacheDir();
+  try {
+    if (!existsSync(dir)) { mkdirSync(dir); }
+    const want = `v1|${platform()}|${header}|${incEnv}|${resolveHeaderSig(header, incEnv)}`;
+    writeFileSync(join(dir, `${key}.pp`), content);
+    writeFileSync(join(dir, `${key}.meta`), want);
+  } catch (e) {}
+}
+
 export function prefetchCHeaders(headers: string[]): void {
   if (env("ERIS_NO_PARALLEL") === "1" || headers.length < 2) {
     return;
   }
+  const incEnv = mergedIncludeEnv();
   const missing: string[] = [];
   for (let i = 0; i < headers.length; i++) {
     const h = headers[i];
     if (gPreprocessCache.get(h) === null) {
+      const disk = loadCHeaderDiskCache(h, incEnv);
+      if (disk !== null) {
+        gPreprocessCache.set(h, disk);
+        continue;
+      }
       let dup = false;
       for (let j = 0; j < missing.length; j++) {
         if (missing[j] === h) { dup = true; break; }
@@ -63,7 +143,6 @@ export function prefetchCHeaders(headers: string[]): void {
   if (missing.length < 2) {
     return;
   }
-  const incEnv = mergedIncludeEnv();
   const results = rtParallelPreprocess(missing, incEnv);
   if (results === null || results.length !== missing.length * 2) {
     return;
@@ -71,6 +150,7 @@ export function prefetchCHeaders(headers: string[]): void {
   for (let i = 0; i < missing.length; i++) {
     if (results[i * 2] === "OK") {
       gPreprocessCache.set(missing[i], results[i * 2 + 1]);
+      saveCHeaderDiskCache(missing[i], incEnv, results[i * 2 + 1]);
     }
   }
 }
@@ -294,33 +374,40 @@ function splitTypeAndName(decl: string): [string, string]? {
 
 export function generateCHeaderSource(header: string, wantedNames: string[]): [string?, string?] {
   const cached = gPreprocessCache.get(header);
+  const incEnv = mergedIncludeEnv();
   let stdoutText = "";
   if (cached !== null) {
     stdoutText = cached;
   } else {
-    const isWin = platform() === "win32";
-    const sep = isWin ? ";" : ":";
-    const cc = isWin ? "clang" : "cc";
-    const ccArgs: string[] = ["-E", "-P", "-x", "c"];
-    const incEnv = mergedIncludeEnv();
-    if (incEnv.length > 0) {
-      for (const d of incEnv.split(sep)) {
-        if (d.length > 0) {
-          ccArgs.push("-I");
-          ccArgs.push(d);
+    const disk = loadCHeaderDiskCache(header, incEnv);
+    if (disk !== null) {
+      stdoutText = disk;
+      gPreprocessCache.set(header, stdoutText);
+    } else {
+      const isWin = platform() === "win32";
+      const sep = isWin ? ";" : ":";
+      const cc = isWin ? "clang" : "cc";
+      const ccArgs: string[] = ["-E", "-P", "-x", "c"];
+      if (incEnv.length > 0) {
+        for (const d of incEnv.split(sep)) {
+          if (d.length > 0) {
+            ccArgs.push("-I");
+            ccArgs.push(d);
+          }
         }
       }
+      const tmpFile = join(tmpDir(), `eris_cheader_in_${pid()}_${now()}_${gCheaderSeq++}.c`);
+      writeFileSync(tmpFile, `#include <${header}>\n`);
+      ccArgs.push(tmpFile);
+      const res = spawnSync(cc, ccArgs);
+      try { removeSync(tmpFile); } catch (e) {}
+      if (res.status !== 0) {
+        return [null, `failed to preprocess C header '${header}': ${res.stderr.trim()}`];
+      }
+      stdoutText = res.stdout;
+      gPreprocessCache.set(header, stdoutText);
+      saveCHeaderDiskCache(header, incEnv, stdoutText);
     }
-    const tmpFile = join(tmpDir(), `eris_cheader_in_${pid()}_${now()}_${gCheaderSeq++}.c`);
-    writeFileSync(tmpFile, `#include <${header}>\n`);
-    ccArgs.push(tmpFile);
-    const res = spawnSync(cc, ccArgs);
-    try { removeSync(tmpFile); } catch (e) {}
-    if (res.status !== 0) {
-      return [null, `failed to preprocess C header '${header}': ${res.stderr.trim()}`];
-    }
-    stdoutText = res.stdout;
-    gPreprocessCache.set(header, stdoutText);
   }
   const wanted = new Map<string, bool>();
   for (const w of wantedNames) { wanted.set(w, true); }
