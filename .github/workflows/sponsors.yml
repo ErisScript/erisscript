@@ -26,7 +26,6 @@ jobs:
       - name: Generate sponsor cards and update READMEs
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          ERIS_STD_DIR: ${{ github.workspace }}/std
         run: eris run scripts/update_sponsors.ers
       - name: Commit and push updates if changed
         run: |

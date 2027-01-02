@@ -1495,7 +1495,7 @@ function iosBuildingMd(inputPath: string, appName: string): string {
     "        /path/to/erisscript/selfhost/runtime/$f.c -o $f.o",
     "    done",
     `    eris build ${inputPath} --target arm64-apple-ios --release -o app.o`,
-    "    llvm-objcopy --redefine-sym main=eris_program_main app.o",
+    "    llvm-objcopy --redefine-sym _main=_eris_program_main app.o",
     "    xcrun -sdk iphoneos ar rcs liberis_app.a *.o",
     "",
     "Copy liberis_app.a next to this project's Info.plist. The ErisScript entry",
@@ -1589,7 +1589,7 @@ function runIosIpa(
   }
   const renamedObj = join(work, "app-renamed.o");
   copyFileSync(appObj, renamedObj);
-  if (!runTool("llvm-objcopy", ["--redefine-sym", "main=eris_program_main", renamedObj], "rename the program entry (llvm-objcopy)")) {
+  if (!runTool("llvm-objcopy", ["--redefine-sym", "_main=_eris_program_main", renamedObj], "rename the program entry (llvm-objcopy)")) {
     return false;
   }
   objs.push(renamedObj);
@@ -1616,7 +1616,8 @@ function runIosIpa(
   if (!runTool("cp", ["-R", appPath, join(payloadDir, `${appName}.app`)], "stage the Payload directory")) {
     return false;
   }
-  const ipaPath = join(dirname(outDir), `${appName}-unsigned.ipa`);
+  const outAbs = canonicalize(outDir) ?? outDir;
+  const ipaPath = join(dirname(outAbs), `${appName}-unsigned.ipa`);
   if (existsSync(ipaPath)) {
     try {
       removeSync(ipaPath);

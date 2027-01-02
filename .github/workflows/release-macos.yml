@@ -132,7 +132,8 @@ jobs:
       - name: Download ErisScript bootstrap (macos-x64 host)
         run: |
           mkdir -p .bootstrap dist/bin
-          curl -fSL "https://github.com/${{ github.repository }}/releases/download/v1.2.1/erisscript-macos-x64.tar.gz" -o .bootstrap/eris.tar.gz \
+          curl -fSL "https://github.com/${{ github.repository }}/releases/download/v1.4.3/erisscript-macos-x64.tar.gz" -o .bootstrap/eris.tar.gz \
+            || curl -fSL "https://github.com/${{ github.repository }}/releases/download/v1.2.1/erisscript-macos-x64.tar.gz" -o .bootstrap/eris.tar.gz \
             || curl -fSL "https://github.com/${{ github.repository }}/releases/download/v1.2.0/erisscript-macos-x64.tar.gz" -o .bootstrap/eris.tar.gz \
             || curl -fSL "https://github.com/${{ github.repository }}/releases/download/v1.1.0/erisscript-macos-x64.tar.gz" -o .bootstrap/eris.tar.gz \
             || curl -fSL "https://github.com/${{ github.repository }}/releases/download/v1.0.0/erisscript-macos-x64.tar.gz" -o .bootstrap/eris.tar.gz

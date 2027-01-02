@@ -25,7 +25,6 @@ jobs:
       - name: Run benchmarks and record variance JSON
         env:
           ERIS: ${{ github.workspace }}/.bench-eris/bin/eris
-          ERIS_STD_DIR: ${{ github.workspace }}/std
         run: |
           python3 scripts/bench_check.py --eris "$ERIS" --runs 5 --warmup 1 --out bench-results-linux-x64.json
 
