@@ -108,6 +108,10 @@ export class ParseResult {
 
 type Handler = (res: ParseResult) => int;
 
+function invokeHandler(fn: Handler, res: ParseResult): int {
+  return fn(res);
+}
+
 export class Cli {
   prog: string;
   description: string;
@@ -368,7 +372,7 @@ export class Cli {
     if (res.command === "") {
       const rh = this.rootHandler;
       if (rh !== null) {
-        return rh(res);
+        return invokeHandler(rh, res);
       }
       console.log(this.helpText());
       return 0;
@@ -377,7 +381,7 @@ export class Cli {
     if (handler === null) {
       throw new Error("no handler registered for command: " + res.command);
     }
-    return handler(res);
+    return invokeHandler(handler, res);
   }
 
   optionUsage(spec: OptionSpec): string {
