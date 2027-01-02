@@ -1454,7 +1454,7 @@ function runIosIpa(
     return false;
   }
   const symRoot = join(work, "build");
-  if (!runTool("xcodebuild", ["-project", join(projDir, "project.pbxproj"), "-scheme", appName, "-sdk", "iphoneos", "-configuration", "Release", "CODE_SIGNING_ALLOWED=NO", `SYMROOT=${symRoot}`, "build"], "xcodebuild (unsigned)")) {
+  if (!runTool("xcodebuild", ["-project", projDir, "-scheme", appName, "-sdk", "iphoneos", "-configuration", "Release", "CODE_SIGNING_ALLOWED=NO", `SYMROOT=${symRoot}`, "build"], "xcodebuild (unsigned)")) {
     return false;
   }
   const appPath = join(symRoot, "Release-iphoneos", `${appName}.app`);
