@@ -1,5 +1,5 @@
 <div align="center">
-  <a href="https://erisscript.github.io/">
+  <a href="https://eris-script.pages.dev/">
     <img src="docs/images/erisscript-icon.png" alt="ErisScript" width="112" />
     <h2>ErisScript</h2>
   </a>
@@ -41,13 +41,13 @@
 | Android (Termux) | 下記の `curl` + `sh`（arm64・x64・x86向けにランタイムと標準ライブラリを配布中） |
 
 ```sh
-curl -fsSL https://github.com/ErisScript/erisscript/releases/download/v1.4.3/install.sh | sh
+curl -fsSL https://github.com/ErisScript/erisscript/releases/download/v1.5.1/install.sh | sh
 ```
 
-バージョンを固定する場合は `--version` を渡します（`ERIS_VERSION=v1.4.3` でも指定可能です）。
+バージョンを固定する場合は `--version` を渡します（`ERIS_VERSION=v1.5.1` でも指定可能です）。
 
 ```sh
-curl -fsSL https://github.com/ErisScript/erisscript/releases/download/v1.4.3/install.sh | sh -s -- --version v1.4.3
+curl -fsSL https://github.com/ErisScript/erisscript/releases/download/v1.5.1/install.sh | sh -s -- --version v1.5.1
 ```
 
 アーカイブを展開して `./install.sh` を実行する方法も利用できます。

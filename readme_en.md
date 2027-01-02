@@ -1,5 +1,5 @@
 <div align="center">
-  <a href="https://erisscript.github.io/">
+  <a href="https://eris-script.pages.dev/">
     <img src="docs/images/erisscript-icon.png" alt="ErisScript" width="112" />
     <h2>ErisScript</h2>
   </a>
@@ -41,13 +41,13 @@ All-in-One packages are available from [GitHub Releases](https://github.com/Eris
 | Android (Termux) | `curl` + `sh` below (runtime + `std` bundles for arm64 / x64 / x86) |
 
 ```sh
-curl -fsSL https://github.com/ErisScript/erisscript/releases/download/v1.4.3/install.sh | sh
+curl -fsSL https://github.com/ErisScript/erisscript/releases/download/v1.5.1/install.sh | sh
 ```
 
-To pin a version, pass `--version` (`ERIS_VERSION=v1.4.3` also works).
+To pin a version, pass `--version` (`ERIS_VERSION=v1.5.1` also works).
 
 ```sh
-curl -fsSL https://github.com/ErisScript/erisscript/releases/download/v1.4.3/install.sh | sh -s -- --version v1.4.3
+curl -fsSL https://github.com/ErisScript/erisscript/releases/download/v1.5.1/install.sh | sh -s -- --version v1.5.1
 ```
 
 Extracting the archive and running `./install.sh` also works.
