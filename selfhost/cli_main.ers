@@ -769,9 +769,14 @@ function runBuild(
   const cKey = buildCacheKey(inputPath, release, optLevel, targetTriple, cpu, includeDirs, witSig);
   const cManifest = join(cDir, `${cKey}.manifest`);
   const cObj = join(cDir, `${cKey}.obj`);
+  const cBin = withExeExt(join(cDir, `${cKey}.bin`));
+  const cBinMeta = join(cDir, `${cKey}.bin.meta`);
+  const canCacheBin = !isComp && !isWasm && !isForeignObj && cSources.length === 0;
+  let lastLinkSig = "";
   if (useCache && checkBuildCache(cManifest, cObj)) {
     const tCache = now();
     let okCached = false;
+    let binHit = false;
     if (isComp) {
       const coreTmp = join(tmpDir(), `eris-core-${pid()}.wasm`);
       okCached = linkWasmBinary(cObj, findWasmComponentRuntimeLib(), coreTmp, release, true, witPath.length === 0);
@@ -791,16 +796,41 @@ function runBuild(
         okCached = true;
       }
     } else {
-      const [extraObjs, cOk] = compileCSources(cSources, includeDirs, cFlags, release);
-      if (!cOk) {
-        return false;
-      }
       const rtLibCached = findRuntimeLib(release, platform() === "win32");
-      okCached = linkBinary(cObj, rtLibCached, outPath, release, linkLibs, linkDirs, extraObjs);
+      if (canCacheBin && existsSync(cBin) && existsSync(cBinMeta)) {
+        try {
+          const stRt = statSync(rtLibCached);
+          const wantSig = `v1|${rtLibCached}|${stRt.size}:${stRt.mtimeMs}|${linkLibs.join(",")}|${linkDirs.join(",")}`;
+          if (readFileSync(cBinMeta) === wantSig) {
+            copyFileSync(cBin, outPath);
+            if (platform() !== "win32") {
+              runSync("chmod", ["+x", outPath], "", []);
+            }
+            okCached = true;
+            binHit = true;
+          }
+        } catch (e) {}
+      }
+      if (!binHit) {
+        const [extraObjs, cOk] = compileCSources(cSources, includeDirs, cFlags, release);
+        if (!cOk) {
+          return false;
+        }
+        okCached = linkBinary(cObj, rtLibCached, outPath, release, linkLibs, linkDirs, extraObjs);
+        if (okCached && canCacheBin) {
+          try {
+            const stRt2 = statSync(rtLibCached);
+            const sig2 = `v1|${rtLibCached}|${stRt2.size}:${stRt2.mtimeMs}|${linkLibs.join(",")}|${linkDirs.join(",")}`;
+            copyFileSync(outPath, cBin);
+            writeFileSync(cBinMeta, sig2);
+          } catch (e) {}
+        }
+      }
     }
     const tDoneCached = now();
     if (showTimings) {
-      writeStderr(`[eris build] load=0ms check=0ms mir=0ms codegen=0ms cache_check=${tCache - tStart}ms link=${tDoneCached - tCache}ms total=${tDoneCached - tStart}ms (O${optLevel}, cached)\n`);
+      const tag = binHit ? "cached-bin" : "cached";
+      writeStderr(`[eris build] load=0ms check=0ms mir=0ms codegen=0ms cache_check=${tCache - tStart}ms link=${tDoneCached - tCache}ms total=${tDoneCached - tStart}ms (O${optLevel}, ${tag})\n`);
     }
     return okCached;
   }
@@ -903,10 +933,22 @@ function runBuild(
     }
     const rtLib = findRuntimeLib(release, platform() === "win32");
     ok = linkBinary(objPath, rtLib, outPath, release, linkLibs, linkDirs, extraObjs);
+    if (ok && useCache && canCacheBin) {
+      try {
+        const stRtCold = statSync(rtLib);
+        lastLinkSig = `v1|${rtLib}|${stRtCold.size}:${stRtCold.mtimeMs}|${linkLibs.join(",")}|${linkDirs.join(",")}`;
+      } catch (e) {}
+    }
   }
   const tLink = now();
   if (ok && useCache) {
     saveBuildCache(cDir, cManifest, cObj, objPath, depFiles);
+    if (canCacheBin && lastLinkSig.length > 0) {
+      try {
+        copyFileSync(outPath, cBin);
+        writeFileSync(cBinMeta, lastLinkSig);
+      } catch (e) {}
+    }
   }
   try {
     if (existsSync(objPath)) {
