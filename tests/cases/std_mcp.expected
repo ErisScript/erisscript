@@ -1,0 +1,5 @@
+init: true
+list: true
+call: true
+bad_tool: true
+ping: true
