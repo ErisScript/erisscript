@@ -61,6 +61,8 @@ Linux (x64) の動作要件: glibc 2.34 以上（Ubuntu 22.04 / Debian 12 / RHEL
 
 `eris check` はモジュール依存グラフと公開 API 指紋（`contentHash` / `apiHash`、循環 import・再 export・ファイル追加/削除対応）をキャッシュし、変更なし時は診断・終了コードをそのまま再生します。`--explain`（または `ERIS_CHECK_EXPLAIN=1`）で再チェック対象と理由を表示でき、`ERIS_NO_CACHE=1` でキャッシュを無効化できます。`eris test` は依存が変わらない成功済みの純粋テストのみを省略し（失敗テストや時刻・乱数・環境変数・ファイル・通信・FFI・`unsafe` に依存するテストは必ず再実行）、省略件数を表示します。
 
+C ヘッダは `import { foo } from "./c_dir/main.h";` のように相対パスで直接 import できます（同ディレクトリ内の `#include` を自動解決。既存の `c:...` も利用可。C 実装の `.c` / `.a` / `--link` 指定は引き続き別途必要）。型定義・可変性・エラー境界の詳細は [docs/error-handling.md](docs/error-handling.md) を参照してください（`const` 束縛された値型 `struct` の直接フィールド書き換えはコンパイルエラー。変更するなら `let`、共有参照なら `class`）。
+
 ---
 
 ## ベンチマークについて

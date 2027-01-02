@@ -8,6 +8,9 @@
 - Feat (test): `eris test` に `test-v1` 省略キャッシュを追加。依存が変わらない成功済みの純粋テストのみ `SKIP` して省略件数を表示し、失敗テストおよび時刻・乱数・環境変数・ファイル・通信・FFI・`unsafe` に依存し得るテストは必ず再実行（PR #258）
 - Test/CI: `tests/cases/map_linear_scaling.ers` と `scripts/verify_check_cache_parity.py`（Stage 0 null 絞り込み拒否＋`Map` 40k 件 `2.6ms`、および cold / unchanged / body-only / re-export 越し公開型エラー / エラー再生 / 循環 import / 破損回復 / 削除・再追加 / `ERIS_LANG=ja` 設定変更の `ERIS_NO_CACHE=1` 完全一致、Stage 4 テスト省略検証）を `ci.yml` に統合（PR #258: 152/152 passed, stage1/stage2 IR 決定性 OK）
 - Bench: `scripts/bench_incremental_check.py` を追加（12 モジュール構成 Linux x64 実測: `cold=9.1ms`, `unchanged=6.8ms`, `1-line body edit=8.3ms`, `public-type change=7.7ms`）
+- Feat (cheader): `import { ... } from "./c_dir/main.h";` 形式の相対パス C ヘッダ直接 import に対応。ヘッダの `dirname` を `-I` に自動追加し、正規化絶対パスキーで衝突・キャッシュ陳腐化を防止（既存の `c:...` も維持、C 実装リンクは別途指定）（#260）
+- Fix (checker): 直接 `const` 束縛された値型 `struct` のフィールド書き換え（`p.x = ...`, `p.x += ...`, `p.x++` 等）をコンパイルエラーにし、`let`（ローカル変更）または `class`（共有参照変更）へ誘導（`const arr: Vec2[]; arr[0].x = 42;` は維持）（#261）
+- Docs (lang): `class` / `struct` / `interface` / `type` の役割分担・値型コピーと `const` ルール・エラー 3 原則（C ABI / Wasm 境界で例外を跨がない指針）および直接 `.h` import 注意点を `docs/error-handling{,.en}.md` と `README.md` / `readme_en.md` に整理（#262）
 
 # v1.5.2
 

@@ -61,6 +61,8 @@ Linux (x64) requirement: glibc 2.34 or newer (Ubuntu 22.04 / Debian 12 / RHEL 9 
 
 `eris check` caches the module dependency graph together with separate content and public-API fingerprints (supporting re-exports, circular imports, additions, and deletions) and replays exact diagnostics and exit codes when unchanged. Use `--explain` (or `ERIS_CHECK_EXPLAIN=1`) to inspect why each file was rechecked, or `ERIS_NO_CACHE=1` to bypass caching. `eris test` skips only previously passed pure tests whose transitive dependencies are unchanged (always re-running failed tests and tests that may depend on time, randomness, environment variables, filesystem, networking, FFI, or `unsafe`) and reports the skipped count.
 
+C headers can be imported directly via relative paths such as `import { foo } from "./c_dir/main.h";` (same-directory `#include` directives are resolved automatically; `c:...` remains supported, and linking the C implementation via `.c` / `.a` / `--link` is still configured separately). See [docs/error-handling.en.md](docs/error-handling.en.md) for `class` / `struct` / `interface` / `type` roles, `const` value-struct rules (direct field writes on a `const` `struct` are rejected — use `let` locally or `class` for shared mutable state), and error-handling boundaries.
+
 ---
 
 ## About Benchmarks
