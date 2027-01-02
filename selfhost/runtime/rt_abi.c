@@ -371,8 +371,50 @@ void eris_panic_div_zero(void) {
     exit(1);
 }
 
-void eris_atomic_begin(void) {}
-void eris_atomic_end(void) {}
+#if defined(_MSC_VER)
+#define ERIS_ABI_TLS __declspec(thread)
+#else
+#define ERIS_ABI_TLS _Thread_local
+#endif
+
+static void *g_atomic_mu = NULL;
+static ERIS_ABI_TLS int32_t g_atomic_depth = 0;
+
+static void rt_atomic_mu_init(void) {
+#ifdef _MSC_VER
+    void *cur = InterlockedCompareExchangePointer(&g_atomic_mu, NULL, NULL);
+    if (cur) return;
+    void *m = eris_rt_mutex_new();
+    if (!m) eris_oom_abort("eris_atomic_mu", 0);
+    if (InterlockedCompareExchangePointer(&g_atomic_mu, m, NULL) != NULL) {
+        eris_rt_mutex_free(m);
+    }
+#else
+    if (__atomic_load_n(&g_atomic_mu, __ATOMIC_ACQUIRE)) return;
+    void *m = eris_rt_mutex_new();
+    if (!m) eris_oom_abort("eris_atomic_mu", 0);
+    void *expected = NULL;
+    if (!__atomic_compare_exchange_n(&g_atomic_mu, &expected, m, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        eris_rt_mutex_free(m);
+    }
+#endif
+}
+
+void eris_atomic_begin(void) {
+    if (g_atomic_depth == 0) {
+        rt_atomic_mu_init();
+        eris_rt_mutex_lock(g_atomic_mu);
+    }
+    g_atomic_depth++;
+}
+
+void eris_atomic_end(void) {
+    if (g_atomic_depth <= 0) return;
+    g_atomic_depth--;
+    if (g_atomic_depth == 0 && g_atomic_mu) {
+        eris_rt_mutex_unlock(g_atomic_mu);
+    }
+}
 
 double eris_pow_f64(double a, double b) { return pow(a, b); }
 double eris_math_round(double x) {
@@ -417,12 +459,6 @@ double eris_math_sign(double x) { return isnan(x) ? x : (x > 0.0 ? 1.0 : (x < 0.
 #define FLAG_GC_GRAY     128ULL
 #define FLAG_GC_WHITE    256ULL
 #define FLAG_GC_IN_WORK  512ULL
-
-#if defined(_MSC_VER)
-#define ERIS_ABI_TLS __declspec(thread)
-#else
-#define ERIS_ABI_TLS _Thread_local
-#endif
 
 static volatile int32_t g_cc_phase = 0;
 static void cc_on_retain(void *obj);
@@ -2873,6 +2909,7 @@ static void sched_post(TaskCb cb, void *ctx) {
     if (!cb) return;
     sched_init();
     TaskItem *it = (TaskItem *)malloc(sizeof(TaskItem));
+    if (!it) eris_oom_abort("sched_post", sizeof(TaskItem));
     it->cb = cb;
     it->ctx = ctx;
     it->next = NULL;
@@ -2920,7 +2957,9 @@ static void rt_release_promise(void *obj) {
 void *eris_promise_new(void) {
     void *obj = rt_alloc_obj(56, TAG_PROMISE);
     PromiseBox *pb = (PromiseBox *)calloc(1, sizeof(PromiseBox));
+    if (!pb) eris_oom_abort("eris_promise_new", sizeof(PromiseBox));
     pb->mu = eris_rt_mutex_new();
+    if (!pb->mu) eris_oom_abort("eris_promise_new_mu", 0);
     pb->state = PROM_PENDING;
     wr_ptr(obj, 48, pb);
     return obj;
@@ -3003,6 +3042,10 @@ void eris_promise_on_settle(void *obj, TaskCb cb, void *ctx) {
     eris_rt_mutex_lock(pb->mu);
     if (pb->state == PROM_PENDING) {
         Waiter *w = (Waiter *)malloc(sizeof(Waiter));
+        if (!w) {
+            eris_rt_mutex_unlock(pb->mu);
+            eris_oom_abort("eris_promise_on_settle", sizeof(Waiter));
+        }
         w->cb = cb;
         w->ctx = ctx;
         w->next = NULL;
@@ -3037,27 +3080,53 @@ void *eris_task_frame_promise(void *frame) {
     return p;
 }
 
+static uint64_t rt_u64_load_atomic(const void *p) {
+#ifdef _MSC_VER
+    return (uint64_t)InterlockedCompareExchange64((volatile LONG64 *)p, 0, 0);
+#else
+    return __atomic_load_n((const uint64_t *)p, __ATOMIC_ACQUIRE);
+#endif
+}
+
+static int rt_u64_cas_atomic(void *p, uint64_t *expected, uint64_t desired) {
+#ifdef _MSC_VER
+    LONG64 old = InterlockedCompareExchange64((volatile LONG64 *)p, (LONG64)desired, (LONG64)*expected);
+    if ((uint64_t)old == *expected) return 1;
+    *expected = (uint64_t)old;
+    return 0;
+#else
+    return __atomic_compare_exchange_n((uint64_t *)p, expected, desired, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+#endif
+}
+
 void eris_task_frame_retain(void *frame) {
     if (!frame) return;
-    uint64_t v = (uint64_t)rd_i64(frame, FRAME_STATE_OFF);
-    uint64_t rc = (v >> 32) + 1;
-    wr_i64(frame, FRAME_STATE_OFF, (int64_t)((rc << 32) | (v & 0xFFFFFFFFULL)));
+    uint8_t *slot = (uint8_t *)frame + FRAME_STATE_OFF;
+    uint64_t v = rt_u64_load_atomic(slot);
+    for (;;) {
+        uint64_t rc = (v >> 32) + 1;
+        uint64_t next = (rc << 32) | (v & 0xFFFFFFFFULL);
+        if (rt_u64_cas_atomic(slot, &v, next)) return;
+    }
 }
 
 void eris_task_frame_release(void *frame) {
     if (!frame) return;
-    uint64_t v = (uint64_t)rd_i64(frame, FRAME_STATE_OFF);
-    uint64_t rc = v >> 32;
-    if (rc > 1) {
-        rc--;
-        wr_i64(frame, FRAME_STATE_OFF, (int64_t)((rc << 32) | (v & 0xFFFFFFFFULL)));
-        return;
+    uint8_t *slot = (uint8_t *)frame + FRAME_STATE_OFF;
+    uint64_t v = rt_u64_load_atomic(slot);
+    for (;;) {
+        uint64_t rc = v >> 32;
+        if (rc <= 1) {
+            void *p = rd_ptr(frame, FRAME_PROMISE_OFF);
+            if (p) eris_release(p);
+            void *env = rd_ptr(frame, 24);
+            if (env) eris_release(env);
+            free(frame);
+            return;
+        }
+        uint64_t next = ((rc - 1) << 32) | (v & 0xFFFFFFFFULL);
+        if (rt_u64_cas_atomic(slot, &v, next)) return;
     }
-    void *p = rd_ptr(frame, FRAME_PROMISE_OFF);
-    if (p) eris_release(p);
-    void *env = rd_ptr(frame, 24);
-    if (env) eris_release(env);
-    free(frame);
 }
 
 void eris_task_finish(void *frame) {
