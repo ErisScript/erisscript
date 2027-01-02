@@ -1,9 +1,64 @@
-// selfhost/js_import.ers — AOT static analyzer for local `.js` imports (#72).
+// selfhost/js_import.ers — AOT static analyzer for local `.js`, `.ejs`, `.ts`, `.jsx` imports (#72).
 // Node modules, bare package specifiers, `node:*` built-ins, `eval`, `Function`,
 // prototype mutation, and untyped dynamic exports are explicitly rejected.
 // Never synthesizes `any`.
 
 import { existsSync, readFileSync } from "std:fs";
+
+export function isJsImportPath(p: string): bool {
+  return p.endsWith(".js")
+    || p.endsWith(".ejs")
+    || p.endsWith(".ts")
+    || p.endsWith(".jsx");
+}
+
+function escapeErisString(s: string): string {
+  let out = "";
+  for (let i = 0; i < s.length; i++) {
+    const ch = s.slice(i, i + 1);
+    if (ch === "\\") { out = out + "\\\\"; }
+    else if (ch === "\"") { out = out + "\\\""; }
+    else if (ch === "\n") { out = out + "\\n"; }
+    else if (ch === "\r") { out = out + "\\r"; }
+    else if (ch === "\t") { out = out + "\\t"; }
+    else { out = out + ch; }
+  }
+  return out;
+}
+
+function extractEjsScript(src: string): string {
+  let out = "";
+  let pos = 0;
+  while (pos < src.length) {
+    const open = src.slice(pos, src.length).indexOf("<%");
+    if (open < 0) { break; }
+    const start = pos + open;
+    let bodyStart = start + 2;
+    let isComment = false;
+    if (bodyStart < src.length) {
+      const sig = src.slice(bodyStart, bodyStart + 1);
+      if (sig === "#") {
+        isComment = true;
+        bodyStart++;
+      } else if (sig === "=" || sig === "-" || sig === "_") {
+        bodyStart++;
+      }
+    }
+    const close = src.slice(bodyStart, src.length).indexOf("%>");
+    if (close < 0) {
+      if (!isComment) {
+        out = out + src.slice(bodyStart, src.length) + "\n";
+      }
+      break;
+    }
+    const bodyEnd = bodyStart + close;
+    if (!isComment) {
+      out = out + src.slice(bodyStart, bodyEnd) + "\n";
+    }
+    pos = bodyEnd + 2;
+  }
+  return out;
+}
 
 function isForbiddenSpecifier(spec: string): bool {
   if (spec.startsWith("node:") || spec.includes("node_modules")) {
@@ -90,12 +145,17 @@ function extractExportedSignatureLine(line: string): [string?, string?] {
 
 export function generateJsImportSource(jsPath: string, spec: string): [string?, string?] {
   if (isForbiddenSpecifier(spec)) {
-    return [null, `Node modules and bare specifiers are unsupported ('${spec}'); import local relative .js files only`];
+    return [null, `Node modules and bare specifiers are unsupported ('${spec}'); import local relative .js/.ejs/.ts/.jsx files only`];
+  }
+  if (!isJsImportPath(jsPath)) {
+    return [null, `unsupported JS import extension ('${jsPath}'); expected .js, .ejs, .ts, or .jsx`];
   }
   if (!existsSync(jsPath)) {
     return [null, `local JS module not found: '${jsPath}'`];
   }
-  const src = readFileSync(jsPath);
+  const rawSrc = readFileSync(jsPath);
+  const isEjsTemplate = jsPath.endsWith(".ejs") && rawSrc.includes("<%");
+  const src = isEjsTemplate ? extractEjsScript(rawSrc) : rawSrc;
   const bad = checkForbiddenConstructs(src);
   if (bad !== null) {
     return [null, bad];
@@ -115,6 +175,10 @@ export function generateJsImportSource(jsPath: string, spec: string): [string?, 
     }
   }
   if (!sawExport) {
+    if (isEjsTemplate) {
+      const escaped = escapeErisString(rawSrc);
+      return [`export function templateSource(): string {\n  return "${escaped}";\n}\n`, null];
+    }
     return [null, `${jsPath}: static JS import error: no statically typed exports found`];
   }
   return [src, null];

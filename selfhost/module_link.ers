@@ -8,7 +8,7 @@ import { dirname, join, normalize } from "std:path";
 import { env } from "std:process";
 import { generateCHeaderSource, prefetchCHeaders } from "./cheader.ers";
 import { generateWasmImportSource } from "./wasm_import.ers";
-import { generateJsImportSource } from "./js_import.ers";
+import { generateJsImportSource, isJsImportPath } from "./js_import.ers";
 import { detectInstallRoot, resolveBare } from "./pkg.ers";
 import { Span, diagLang, messageFor, helpFor, renderRich } from "./diag.ers";
 import { LexError } from "./lexer.ers";
@@ -925,7 +925,7 @@ class ModuleLoader {
           const wanted: string[] = [];
           for (const pair of imp.names) { wanted.push(pair.a); }
           depIdx = this.loadWasm(rp, wanted);
-        } else if (rp.endsWith(".js")) {
+        } else if (isJsImportPath(rp)) {
           depIdx = this.loadJs(rp, imp.source);
         } else {
           depIdx = this.load(rp, "");
