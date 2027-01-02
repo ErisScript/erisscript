@@ -1,0 +1,6 @@
+pipeline: 4 12 18 24 30
+sum10: 55
+chain: 5 1 2 9 9
+find: 8
+pred: true true
+count: 5

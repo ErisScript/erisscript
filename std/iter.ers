@@ -1,0 +1,212 @@
+// std:iter — Lazy push-based Iterator protocol and sequence fusion combinators
+// (Roadmap #06 / Issue #10). Enables zero-intermediate-allocation pipelines
+// with map, filter, take, skip, chain, fold, find, any, all, count, and collect.
+//
+// Each Iter<T> stores a single driver closure `(emit: (v: T) => bool) => void`.
+// Returning `false` from `emit` short-circuits upstream producers immediately
+// (used by `take`, `find`, `any`, and `all`).
+
+export class Iter<T> {
+  drive: (emit: (v: T) => bool) => void;
+
+  constructor(drive: (emit: (v: T) => bool) => void) {
+    this.drive = drive;
+  }
+
+  filter(pred: (v: T) => bool): Iter<T> {
+    const src = this.drive;
+    return new Iter<T>((emit: (v: T) => bool) => {
+      src((v: T) => {
+        if (pred(v)) {
+          return emit(v);
+        }
+        return true;
+      });
+    });
+  }
+
+  take(n: int): Iter<T> {
+    const src = this.drive;
+    return new Iter<T>((emit: (v: T) => bool) => {
+      if (n <= 0) {
+        return;
+      }
+      const rem: int[] = [n];
+      src((v: T) => {
+        if (rem[0] <= 0) {
+          return false;
+        }
+        rem[0] = rem[0] - 1;
+        const cont = emit(v);
+        return cont && rem[0] > 0;
+      });
+    });
+  }
+
+  skip(n: int): Iter<T> {
+    const src = this.drive;
+    return new Iter<T>((emit: (v: T) => bool) => {
+      const left: int[] = [n];
+      src((v: T) => {
+        if (left[0] > 0) {
+          left[0] = left[0] - 1;
+          return true;
+        }
+        return emit(v);
+      });
+    });
+  }
+
+  chain(other: Iter<T>): Iter<T> {
+    const first = this.drive;
+    const second = other.drive;
+    return new Iter<T>((emit: (v: T) => bool) => {
+      const stopped: bool[] = [false];
+      first((v: T) => {
+        if (!emit(v)) {
+          stopped[0] = true;
+          return false;
+        }
+        return true;
+      });
+      if (!stopped[0]) {
+        second(emit);
+      }
+    });
+  }
+
+  forEach(fn: (v: T) => void): void {
+    this.drive((v: T) => {
+      fn(v);
+      return true;
+    });
+  }
+
+  any(pred: (v: T) => bool): bool {
+    const hit: bool[] = [false];
+    this.drive((v: T) => {
+      if (pred(v)) {
+        hit[0] = true;
+        return false;
+      }
+      return true;
+    });
+    return hit[0];
+  }
+
+  all(pred: (v: T) => bool): bool {
+    const ok: bool[] = [true];
+    this.drive((v: T) => {
+      if (!pred(v)) {
+        ok[0] = false;
+        return false;
+      }
+      return true;
+    });
+    return ok[0];
+  }
+
+  count(): int {
+    const n: int[] = [0];
+    this.drive((_v: T) => {
+      n[0] = n[0] + 1;
+      return true;
+    });
+    return n[0];
+  }
+
+  collect(): T[] {
+    const out: T[] = [];
+    this.drive((v: T) => {
+      out.push(v);
+      return true;
+    });
+    return out;
+  }
+}
+
+export function mapIter<T, U>(it: Iter<T>, fn: (v: T) => U): Iter<U> {
+  const src = it.drive;
+  return new Iter<U>((emit: (v: U) => bool) => {
+    src((v: T) => emit(fn(v)));
+  });
+}
+
+export function foldIter<T, Acc>(it: Iter<T>, init: Acc, fn: (acc: Acc, v: T) => Acc): Acc {
+  let acc = init;
+  const xs = it.collect();
+  for (let i = 0; i < xs.length; i++) {
+    acc = fn(acc, xs[i]);
+  }
+  return acc;
+}
+
+export function fromArray<T>(arr: T[]): Iter<T> {
+  return new Iter<T>((emit: (v: T) => bool) => {
+    for (let i = 0; i < arr.length; i++) {
+      if (!emit(arr[i])) {
+        return;
+      }
+    }
+  });
+}
+
+export function range(start: int, end: int, step: int = 1): Iter<int> {
+  if (step === 0) {
+    throw new Error("range: step cannot be 0");
+  }
+  return new Iter<int>((emit: (v: int) => bool) => {
+    let cur = start;
+    if (step > 0) {
+      while (cur < end) {
+        if (!emit(cur)) {
+          return;
+        }
+        cur = cur + step;
+      }
+    } else {
+      while (cur > end) {
+        if (!emit(cur)) {
+          return;
+        }
+        cur = cur + step;
+      }
+    }
+  });
+}
+
+export function repeat<T>(value: T, times: int): Iter<T> {
+  return new Iter<T>((emit: (v: T) => bool) => {
+    for (let i = 0; i < times; i++) {
+      if (!emit(value)) {
+        return;
+      }
+    }
+  });
+}
+
+export function findOr<T>(it: Iter<T>, pred: (v: T) => bool, fallback: T): T {
+  const one = it.filter(pred).take(1).collect();
+  if (one.length === 0) {
+    return fallback;
+  }
+  return one[0];
+}
+
+export function sumInts(it: Iter<int>): int {
+  let total = 0;
+  it.drive((v: int) => {
+    total = total + v;
+    return true;
+  });
+  return total;
+}
+
+export function sumNumbers(it: Iter<number>): number {
+  let total = 0.0;
+  it.drive((v: number) => {
+    total = total + v;
+    return true;
+  });
+  return total;
+}

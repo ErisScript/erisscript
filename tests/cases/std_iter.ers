@@ -1,0 +1,21 @@
+// std:iter: lazy Iterator combinators with zero intermediate arrays.
+import { fromArray, range, repeat, mapIter, findOr, sumInts } from "std:iter";
+
+const evens = range(0, 20).filter((x: int) => x % 2 === 0);
+const vals = mapIter<int, int>(evens, (x: int) => x * 3)
+  .skip(2)
+  .take(4)
+  .collect();
+console.log("pipeline:", vals.length, vals[0], vals[1], vals[2], vals[3]);
+
+const total = sumInts(range(1, 11));
+console.log("sum10:", total);
+
+const chained = fromArray<int>([1, 2]).chain(repeat<int>(9, 3)).collect();
+console.log("chain:", chained.length, chained[0], chained[1], chained[2], chained[4]);
+
+const found = findOr<int>(range(1, 100), (x: int) => x * x > 50, -1);
+console.log("find:", found);
+
+console.log("pred:", range(2, 10, 2).all((x: int) => x % 2 === 0), range(1, 5).any((x: int) => x === 3));
+console.log("count:", range(10, 0, -2).count());
