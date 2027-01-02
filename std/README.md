@@ -55,6 +55,9 @@ The compiler locates this directory in the following order:
 | `std:unicode` | Display width (CJK/Hangul/emoji/combining), truncation, padding, and wrapping |
 | `std:web` | Lightweight HTTP router, middleware pipeline, and request/response helpers |
 | `std:ws` | RFC 6455 WebSocket handshake, framing, masking, and codec helpers |
+| `std:dom` | Lightweight HTML/DOM element builder and `toHtml` / `mount` helpers |
+| `std:gc` | Incremental cycle GC pacing, pause caps, root limits, and FPS-driven collection |
+| `std:simd` | Explicit 128-bit SIMD vector structs (`F32x4`, `F64x2`, `I32x4`) and lane operations |
 
 ## Modules
 
