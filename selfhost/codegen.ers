@@ -431,6 +431,7 @@ class Codegen {
   currentFn: ptr<void> = null;
   currentFnName: string = "main";
   curDiScope: ptr<void> = null;
+  curNoFrame: bool = false;
   retTy: Ty = tySimple(TY.Void);
   isMainPreamble: bool = false;
   wasmInitFn: ptr<void> = null;
@@ -3533,6 +3534,38 @@ class Codegen {
     return selfCalls >= 2;
   }
 
+  // Release-mode frame-skip check for pure non-throwing leaf functions so
+  // hot helpers avoid eris_frame_push/pop overhead without losing Error.stack.
+  isNoFrameLeafFn(body: MirBody, info: FnInfo): bool {
+    if (this.checked || body.isAsync || this.wHasTypeSubst || info.isNative) { return false; }
+    if (body.prefix !== BP.None || body.blocks.length === 0) { return false; }
+    for (const blk of body.blocks) {
+      for (const st of blk.stmts) {
+        const k = st.kind;
+        if (k.kind === MSK.GuardCell || k.kind === MSK.GuardObj || k.kind === MSK.Unguard) {
+          return false;
+        }
+        const op = k.op;
+        if (op !== null) {
+          if (
+            op.kind === OP.CallPlain || op.kind === OP.CallC || op.kind === OP.CallValue ||
+            op.kind === OP.CallMember || op.kind === OP.CallGeneric || op.kind === OP.CallStatic ||
+            op.kind === OP.CallNative || op.kind === OP.ErrorNew || op.kind === OP.ConsoleBegin ||
+            op.kind === OP.ConsolePrint || op.kind === OP.Splice || op.kind === OP.PlaceCall ||
+            op.kind === OP.JsonCall || op.kind === OP.PromiseCall
+          ) {
+            return false;
+          }
+        }
+      }
+      const tk = blk.term.kind.kind;
+      if (tk !== MTK.Return && tk !== MTK.Goto && tk !== MTK.Branch && tk !== MTK.Unreachable) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   emitInlinePureSelfCall(bodyId: int, argVal: TVal, dstTy: Ty, span: Span): TVal {
     const body = this.mir.bodies[bodyId];
     const savedLocals = this.wLocals;
@@ -3689,6 +3722,7 @@ class Codegen {
     const savedSelfBody = this.wSelfRecBody;
     const savedSelfDecl = this.wSelfRecDecl;
     const savedSelfDepth = this.wSelfRecDepth;
+    const savedNoFrame = this.curNoFrame;
     const savedBB = this.ll.getInsertBlock();
     const isMainEntry = this.isMainPreamble;
     if (isMainEntry) {
@@ -4072,6 +4106,7 @@ class Codegen {
       this.wSelfRecDecl = -1;
       this.wSelfRecDepth = 0;
     }
+    this.curNoFrame = !this.checked && (this.wSelfRecBody >= 0 || this.isNoFrameLeafFn(body, info));
     let hasSetjmp = false;
     for (let bi = 0; bi < body.blocks.length; bi++) {
       const term = body.blocks[bi].term;
@@ -4191,9 +4226,11 @@ class Codegen {
       }
     }
 
-    const frName = this.stringLiteralBytes(info.name);
-    const frFile = this.stringLiteralBytes(this.sourceName);
-    this.callRuntime("eris_frame_push", null, [this.ll.ptrTy(), this.ll.i64Ty(), this.ll.ptrTy(), this.ll.i64Ty()], [frName[0], frName[1], frFile[0], frFile[1]]);
+    if (!this.curNoFrame) {
+      const frName = this.stringLiteralBytes(info.name);
+      const frFile = this.stringLiteralBytes(this.sourceName);
+      this.callRuntime("eris_frame_push", null, [this.ll.ptrTy(), this.ll.i64Ty(), this.ll.ptrTy(), this.ll.i64Ty()], [frName[0], frName[1], frFile[0], frFile[1]]);
+    }
 
     for (let i = 0; i < body.blocks.length; i++) {
       this.wBlocks.push(this.ll.appendBB(info.llvmFn, `bb${i}`));
@@ -4249,6 +4286,7 @@ class Codegen {
     this.wSelfRecBody = savedSelfBody;
     this.wSelfRecDecl = savedSelfDecl;
     this.wSelfRecDepth = savedSelfDepth;
+    this.curNoFrame = savedNoFrame;
     if (savedBB !== null) {
       this.ll.positionAtEnd(savedBB);
     }
@@ -4290,10 +4328,12 @@ class Codegen {
   }
 
   emitFrameSetLine(line: int): void {
+    if (this.curNoFrame) { return; }
     this.callRuntime("eris_frame_set_line", null, [this.ll.i32Ty()], [this.ll.constInt(this.ll.i32Ty(), line, false)]);
   }
 
   emitFramePop(): void {
+    if (this.curNoFrame) { return; }
     this.callRuntime("eris_frame_pop", null, [], []);
   }
 
