@@ -33,6 +33,7 @@ The compiler locates this directory in the following order:
 | `std:c` | C string boundary helpers (`CString`, `toCString`, `fromCString`) |
 | `std:encoding` | Strict UTF-8 `TextEncoder` / `TextDecoder` |
 | `std:regex` | Regular expressions (no flags, no look-around/backreferences) |
+| `std:compress` | Pure ErisScript DEFLATE, zlib, gzip, Adler-32, and POSIX ustar tar |
 | `std:channel` | Channels for `async` task communication |
 | `std:bytes` | Zero-copy `ByteSlice`, growable `ByteBuffer`, Hex/Base64 codecs |
 | `std:crypto` | SHA-256, HMAC-SHA256, CRC32, FNV-1a 64, constant-time equal, UUID v4/v7, OS CSPRNG |
