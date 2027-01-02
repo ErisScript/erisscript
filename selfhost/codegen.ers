@@ -6559,6 +6559,7 @@ class Codegen {
             this.ll.buildStore(this.ll.constInt(i8t, 0, false), this.gepBytes(obj, off, "stk.zb"));
             off += 1;
           }
+          this.ll.buildStore(this.ll.constInt(i64t, -1, false), this.gepBytes(obj, 0, "stk.imm"));
           this.ll.buildStore(this.ll.constInt(i64t, 4, false), this.gepBytes(obj, 8, "stk.tag"));
           this.storePtrAt(obj, STRUCT_DESC_OFF, cl.descGlobal);
         } else {
