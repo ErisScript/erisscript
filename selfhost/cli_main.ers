@@ -1616,7 +1616,8 @@ function runIosIpa(
   if (!runTool("cp", ["-R", appPath, join(payloadDir, `${appName}.app`)], "stage the Payload directory")) {
     return false;
   }
-  const ipaPath = join(dirname(outDir), `${appName}-unsigned.ipa`);
+  const outAbs = canonicalize(outDir) ?? outDir;
+  const ipaPath = join(dirname(outAbs), `${appName}-unsigned.ipa`);
   if (existsSync(ipaPath)) {
     try {
       removeSync(ipaPath);
