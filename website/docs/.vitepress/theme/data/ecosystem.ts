@@ -20,7 +20,7 @@ export const ECOSYSTEM_REPOS: RepoCard[] = [
   },
   {
     name: 'eris-wgpu',
-    version: 'v0.3.0',
+    version: 'v0.8.0',
     desc: l(
       'wgpu-native 2D GPU 描画ライブラリ（事前コンパイル済みブリッジ同梱）',
       'wgpu-native 2D GPU renderer with a precompiled bridge',
@@ -29,7 +29,7 @@ export const ECOSYSTEM_REPOS: RepoCard[] = [
   },
   {
     name: 'wgpui-kit',
-    version: 'v0.1.0',
+    version: 'v0.2.0',
     desc: l(
       'ハイブリッド即時／保持型 GPU UI ツールキット（30+ コンポーネント・JSX 対応）',
       'Hybrid immediate/retained GPU UI toolkit (30+ components, JSX)',
@@ -38,7 +38,7 @@ export const ECOSYSTEM_REPOS: RepoCard[] = [
   },
   {
     name: 'eriten',
-    version: 'v0.2.1',
+    version: 'v0.3.0',
     desc: l(
       'Ebiten v2 互換 2D ゲームエンジン（テキスト・ベクタ・オーディオ）',
       'Ebiten v2-compatible 2D game engine (text, vector, audio)',
