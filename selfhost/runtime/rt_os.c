@@ -1664,4 +1664,85 @@ char *eris_os_parallel_preprocess_c(const uint8_t *headers_packed, int64_t heade
     return packed;
 }
 
+/* ---- Dynamic library loading (std:ffi, Issue #31) ---- */
+#ifdef _WIN32
+static DWORD g_last_dl_err = 0;
+
+void *eris_os_dl_open_c(const char *path) {
+    if (!path || !path[0]) {
+        g_last_dl_err = 0;
+        return (void *)GetModuleHandleW(NULL);
+    }
+    int wn = MultiByteToWideChar(CP_UTF8, 0, path, -1, NULL, 0);
+    if (wn <= 0) {
+        g_last_dl_err = GetLastError();
+        return NULL;
+    }
+    wchar_t *wp = (wchar_t *)malloc((size_t)wn * sizeof(wchar_t));
+    if (!wp) {
+        g_last_dl_err = ERROR_OUTOFMEMORY;
+        return NULL;
+    }
+    MultiByteToWideChar(CP_UTF8, 0, path, -1, wp, wn);
+    HMODULE h = LoadLibraryW(wp);
+    g_last_dl_err = h ? 0 : GetLastError();
+    free(wp);
+    return (void *)h;
+}
+
+void *eris_os_dl_sym_c(void *handle, const char *symbol) {
+    if (!handle || !symbol) {
+        g_last_dl_err = ERROR_INVALID_PARAMETER;
+        return NULL;
+    }
+    FARPROC fn = GetProcAddress((HMODULE)handle, symbol);
+    g_last_dl_err = fn ? 0 : GetLastError();
+    return (void *)(uintptr_t)fn;
+}
+
+int32_t eris_os_dl_close_c(void *handle) {
+    if (!handle) return -1;
+    BOOL ok = FreeLibrary((HMODULE)handle);
+    g_last_dl_err = ok ? 0 : GetLastError();
+    return ok ? 0 : -1;
+}
+
+char *eris_os_dl_error_c(void) {
+    if (g_last_dl_err == 0) return NULL;
+    char buf[64];
+    snprintf(buf, sizeof(buf), "LoadLibrary/GetProcAddress error %lu", (unsigned long)g_last_dl_err);
+    size_t len = strlen(buf);
+    char *out = (char *)malloc(len + 1);
+    if (!out) return NULL;
+    memcpy(out, buf, len + 1);
+    return out;
+}
+#else
+#include <dlfcn.h>
+
+void *eris_os_dl_open_c(const char *path) {
+    return dlopen((!path || !path[0]) ? NULL : path, RTLD_LAZY);
+}
+
+void *eris_os_dl_sym_c(void *handle, const char *symbol) {
+    if (!handle || !symbol) return NULL;
+    return dlsym(handle, symbol);
+}
+
+int32_t eris_os_dl_close_c(void *handle) {
+    if (!handle) return -1;
+    return dlclose(handle) == 0 ? 0 : -1;
+}
+
+char *eris_os_dl_error_c(void) {
+    const char *e = dlerror();
+    if (!e) return NULL;
+    size_t len = strlen(e);
+    char *out = (char *)malloc(len + 1);
+    if (!out) return NULL;
+    memcpy(out, e, len + 1);
+    return out;
+}
+#endif
+
 void eris_os_free_c(void *p) { free(p); }

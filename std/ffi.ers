@@ -1,0 +1,117 @@
+// std:ffi — Dynamic library loading (dlopen / LoadLibraryW), symbol lookup,
+// and bitfield/alignment helpers (Roadmap #28 / Issue #31).
+
+import {
+  eris_os_dl_open_c,
+  eris_os_dl_sym_c,
+  eris_os_dl_close_c,
+  eris_os_dl_error_c,
+  eris_os_free_c,
+} from "c:runtime/rt_os.h";
+import { toCString, fromCString } from "std:c";
+
+function lastDlError(): string {
+  unsafe {
+    const p = eris_os_dl_error_c();
+    if (p === null) {
+      return "unknown dynamic library error";
+    }
+    const msg = fromCString(p);
+    eris_os_free_c(p);
+    return msg;
+  }
+}
+
+export class DynamicLibrary {
+  handle: ptr<void>?;
+  path: string;
+  owned: bool;
+
+  constructor(handle: ptr<void>, path: string, owned: bool) {
+    this.handle = handle;
+    this.path = path;
+    this.owned = owned;
+  }
+
+  // Load a shared library (.dll / .so / .dylib), or "" for the current process image.
+  static open(path: string): DynamicLibrary {
+    const cPath = toCString(path);
+    unsafe {
+      const h = eris_os_dl_open_c(cPath.ptr);
+      if (h === null) {
+        throw new Error(`DynamicLibrary.open(${path}): ${lastDlError()}`);
+      }
+      return new DynamicLibrary(h, path, path.length > 0);
+    }
+  }
+
+  // Look up an exported symbol address, or null if absent.
+  symbol(name: string): ptr<void>? {
+    const h = this.handle;
+    if (h === null) {
+      throw new Error("DynamicLibrary.symbol: library is closed");
+    }
+    const cName = toCString(name);
+    unsafe {
+      return eris_os_dl_sym_c(h, cName.ptr);
+    }
+  }
+
+  isOpen(): bool {
+    return this.handle !== null;
+  }
+
+  close(): void {
+    const h = this.handle;
+    if (h === null) {
+      return;
+    }
+    this.handle = null;
+    if (!this.owned) {
+      return;
+    }
+    unsafe {
+      eris_os_dl_close_c(h);
+    }
+  }
+}
+
+// ---- Bitfield & C ABI layout helpers ----
+
+export function bitMask(width: int): int {
+  if (width <= 0) {
+    return 0;
+  }
+  if (width >= 63) {
+    return -1;
+  }
+  return (1 << width) - 1;
+}
+
+export function getBitfield(word: int, offset: int, width: int): int {
+  if (offset < 0 || width <= 0) {
+    return 0;
+  }
+  return (word >> offset) & bitMask(width);
+}
+
+export function setBitfield(word: int, offset: int, width: int, value: int): int {
+  if (offset < 0 || width <= 0) {
+    return word;
+  }
+  const m = bitMask(width);
+  const shiftedMask = m << offset;
+  return (word & (shiftedMask ^ -1)) | ((value & m) << offset);
+}
+
+export function alignOffset(offset: int, align: int): int {
+  if (align <= 1) {
+    return offset;
+  }
+  const rem = offset % align;
+  return rem === 0 ? offset : offset + (align - rem);
+}
+
+export function structPad(offset: int, align: int): int {
+  return alignOffset(offset, align) - offset;
+}

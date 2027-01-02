@@ -48,6 +48,10 @@ int32_t eris_crypto_constant_time_equal_c(
 int64_t eris_gc_step(int64_t budget);
 int64_t eris_gc_collect(void);
 char *eris_os_parallel_preprocess_c(const uint8_t *headers_packed, int64_t headers_len, const char *inc_env);
+void *eris_os_dl_open_c(const char *path);
+void *eris_os_dl_sym_c(void *handle, const char *symbol);
+int32_t eris_os_dl_close_c(void *handle);
+char *eris_os_dl_error_c(void);
 void eris_os_free_c(void *p);
 
 #endif
