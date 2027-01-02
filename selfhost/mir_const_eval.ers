@@ -73,51 +73,49 @@ function foldBody(body: MirBody): int {
         } else if (op.kind === OP.ConstBool) {
           boolKnown.set(dst, op.flag);
         } else if (op.kind === OP.RawLoad || op.kind === OP.Copy) {
-          const iv = intKnown.get(op.a);
-          if (iv !== null) {
-            intKnown.set(dst, iv);
-          } else {
-            const bv = boolKnown.get(op.a);
-            if (bv !== null) {
-              boolKnown.set(dst, bv);
-            }
+          if (intKnown.has(op.a)) {
+            intKnown.set(dst, intKnown.get(op.a) ?? 0);
+          } else if (boolKnown.has(op.a)) {
+            boolKnown.set(dst, boolKnown.get(op.a) ?? false);
           }
         } else if (op.kind === OP.Binary) {
-          const av = intKnown.get(op.a);
-          const bv = intKnown.get(op.b);
-          if (av !== null && bv !== null) {
-            const iv = foldBinaryInt(op.op2, av, bv);
+          if (intKnown.has(op.a) && intKnown.has(op.b)) {
+            const avVal: int = intKnown.get(op.a) ?? 0;
+            const bvVal: int = intKnown.get(op.b) ?? 0;
+            const iv = foldBinaryInt(op.op2, avVal, bvVal);
             if (iv !== null) {
-              sk.op = opConstInt(`${iv}`);
-              intKnown.set(dst, iv);
+              const ivVal: int = iv;
+              sk.op = opConstInt(`${ivVal}`);
+              intKnown.set(dst, ivVal);
               folded++;
             } else {
-              const resB = foldBinaryBool(op.op2, av, bv);
+              const resB = foldBinaryBool(op.op2, avVal, bvVal);
               if (resB !== null) {
-                sk.op = opConstBool(resB);
-                boolKnown.set(dst, resB);
+                const bVal: bool = resB;
+                sk.op = opConstBool(bVal);
+                boolKnown.set(dst, bVal);
                 folded++;
               }
             }
           }
         } else if (op.kind === OP.Unary) {
-          const av = intKnown.get(op.a);
-          if (av !== null) {
-            if (op.op2 === UOP.Negate && isSafeInt(av)) {
-              const r = 0 - av;
+          if (intKnown.has(op.a)) {
+            const avVal: int = intKnown.get(op.a) ?? 0;
+            if (op.op2 === UOP.Negate && isSafeInt(avVal)) {
+              const r = 0 - avVal;
               sk.op = opConstInt(`${r}`);
               intKnown.set(dst, r);
               folded++;
             } else if (op.op2 === UOP.BitNot) {
-              const r = av ^ -1;
+              const r = avVal ^ -1;
               sk.op = opConstInt(`${r}`);
               intKnown.set(dst, r);
               folded++;
             }
-          } else {
-            const bv = boolKnown.get(op.a);
-            if (bv !== null && op.op2 === UOP.Not) {
-              const r = !bv;
+          } else if (boolKnown.has(op.a)) {
+            const bvVal: bool = boolKnown.get(op.a) ?? false;
+            if (op.op2 === UOP.Not) {
+              const r = !bvVal;
               sk.op = opConstBool(r);
               boolKnown.set(dst, r);
               folded++;
