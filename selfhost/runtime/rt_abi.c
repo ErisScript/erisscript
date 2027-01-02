@@ -49,6 +49,54 @@ static void crash_write_hex(uint64_t v) {
     crash_write_str(buf);
 }
 
+static void crash_write_dec(unsigned long long v) {
+    char buf[24];
+    int i = 0;
+    if (v == 0) {
+        buf[i++] = '0';
+    } else {
+        while (v > 0) {
+            buf[i++] = (char)('0' + (v % 10ULL));
+            v /= 10ULL;
+        }
+    }
+    char out[24];
+    for (int j = 0; j < i; j++) out[j] = buf[i - 1 - j];
+    out[i] = '\0';
+    crash_write_str(out);
+}
+
+static void eris_print_oom_hint(void) {
+    MEMORYSTATUSEX ms;
+    ms.dwLength = sizeof(ms);
+    if (GlobalMemoryStatusEx(&ms)) {
+        unsigned long long total_commit_mb = (unsigned long long)(ms.ullTotalPageFile / (1024ULL * 1024ULL));
+        unsigned long long avail_commit_mb = (unsigned long long)(ms.ullAvailPageFile / (1024ULL * 1024ULL));
+        unsigned long long used_commit_mb = total_commit_mb >= avail_commit_mb ? (total_commit_mb - avail_commit_mb) : 0ULL;
+        unsigned long long avail_phys_mb = (unsigned long long)(ms.ullAvailPhys / (1024ULL * 1024ULL));
+        crash_write_str("hint: Windows commit ");
+        crash_write_dec(used_commit_mb);
+        crash_write_str("/");
+        crash_write_dec(total_commit_mb);
+        crash_write_str(" MB used (avail ");
+        crash_write_dec(avail_commit_mb);
+        crash_write_str(" MB, avail RAM ");
+        crash_write_dec(avail_phys_mb);
+        crash_write_str(" MB) - system commit limit may be exhausted (e.g. concurrent builds or small pagefile)\n");
+    }
+}
+
+static void eris_oom_abort(const char *site, size_t bytes) {
+    if (bytes > 0) {
+        fprintf(stderr, "panic: out of memory (%s: bytes=%zu)\n", site, bytes);
+    } else {
+        fprintf(stderr, "panic: out of memory (%s)\n", site);
+    }
+    fflush(stderr);
+    eris_print_oom_hint();
+    exit(1);
+}
+
 static const char *win_exc_name(DWORD code) {
     switch (code) {
         case EXCEPTION_ACCESS_VIOLATION: return "ACCESS_VIOLATION";
@@ -61,15 +109,24 @@ static const char *win_exc_name(DWORD code) {
     }
 }
 
+static LPTOP_LEVEL_EXCEPTION_FILTER g_prev_unhandled_filter = NULL;
+
 static LONG WINAPI eris_win_crash_handler(EXCEPTION_POINTERS *ep) {
     if (!ep || !ep->ExceptionRecord) return EXCEPTION_CONTINUE_SEARCH;
     DWORD code = ep->ExceptionRecord->ExceptionCode;
+    if (code == 0xE06D7363UL) {
+        crash_write_str("fatal: unhandled C++ exception (0xE06D7363, likely std::bad_alloc in LLVM/native code)\n");
+        eris_print_oom_hint();
+        if (g_prev_unhandled_filter) return g_prev_unhandled_filter(ep);
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
     if (code != EXCEPTION_ACCESS_VIOLATION &&
         code != EXCEPTION_STACK_OVERFLOW &&
         code != EXCEPTION_ILLEGAL_INSTRUCTION &&
         code != EXCEPTION_INT_DIVIDE_BY_ZERO &&
         code != EXCEPTION_DATATYPE_MISALIGNMENT &&
         code != EXCEPTION_ARRAY_BOUNDS_EXCEEDED) {
+        if (g_prev_unhandled_filter) return g_prev_unhandled_filter(ep);
         return EXCEPTION_CONTINUE_SEARCH;
     }
     crash_write_str("\n[eris crash] ");
@@ -86,6 +143,7 @@ static LONG WINAPI eris_win_crash_handler(EXCEPTION_POINTERS *ep) {
         crash_write_str("]");
     }
     crash_write_str("\n");
+    if (g_prev_unhandled_filter) return g_prev_unhandled_filter(ep);
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
@@ -95,8 +153,18 @@ void eris_install_crash_handler(void) {
     const char *off = getenv("ERIS_NO_CRASH_HANDLER");
     if (off && off[0] == '1') return;
     g_crash_installed = 1;
-    SetUnhandledExceptionFilter(eris_win_crash_handler);
+    g_prev_unhandled_filter = SetUnhandledExceptionFilter(eris_win_crash_handler);
 }
+
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma section(".CRT$XCU", read)
+__declspec(allocate(".CRT$XCU")) static void (*eris_win_oom_init_ptr)(void) = eris_install_crash_handler;
+#else
+__attribute__((constructor))
+static void eris_win_oom_ctor(void) {
+    eris_install_crash_handler();
+}
+#endif
 #else
 #include <signal.h>
 #include <unistd.h>
@@ -124,6 +192,18 @@ static void crash_write_hex(uint64_t v) {
     }
     buf[18] = '\0';
     crash_write_str(buf);
+}
+
+static void eris_print_oom_hint(void) {}
+
+static void eris_oom_abort(const char *site, size_t bytes) {
+    if (bytes > 0) {
+        fprintf(stderr, "panic: out of memory (%s: bytes=%zu)\n", site, bytes);
+    } else {
+        fprintf(stderr, "panic: out of memory (%s)\n", site);
+    }
+    fflush(stderr);
+    exit(1);
 }
 
 static const char *unix_sig_name(int sig) {
@@ -415,9 +495,7 @@ static inline void wr_ptr(void *p, size_t off, void *v) {
 static void *rt_alloc_obj(size_t total, int64_t tag) {
     void *p = calloc(1, total);
     if (!p) {
-        fputs("panic: out of memory\n", stderr);
-        fflush(stderr);
-        exit(1);
+        eris_oom_abort("rt_alloc_obj", total);
     }
     wr_i64(p, OFF_RC, 1);
     wr_i64(p, OFF_TAG, tag);
@@ -1321,9 +1399,7 @@ static void *rt_alloc_str(int64_t cap) {
         } else {
             p = malloc(SSO_ALLOC_SIZE);
             if (!p) {
-                fputs("panic: out of memory\n", stderr);
-                fflush(stderr);
-                exit(1);
+                eris_oom_abort("rt_alloc_str_sso", SSO_ALLOC_SIZE);
             }
         }
         wr_i64(p, OFF_RC, 1);
@@ -1337,9 +1413,7 @@ static void *rt_alloc_str(int64_t cap) {
     }
     void *p = malloc(STR_BYTES + (size_t)cap + 1);
     if (!p) {
-        fputs("panic: out of memory\n", stderr);
-        fflush(stderr);
-        exit(1);
+        eris_oom_abort("rt_alloc_str", STR_BYTES + (size_t)cap + 1);
     }
     wr_i64(p, OFF_RC, 1);
     wr_i64(p, OFF_TAG, TAG_STRING);
@@ -1405,9 +1479,7 @@ void *eris_str_append(void *old_obj, const uint8_t *b, int64_t blen) {
         if (!b_aliases) {
             if (blen == 0) return old_obj;
             if (blen > INT64_MAX - alen - (int64_t)STR_BYTES - 1) {
-                fputs("panic: out of memory\n", stderr);
-                fflush(stderr);
-                exit(1);
+                eris_oom_abort("eris_str_append_overflow", 0);
             }
             int64_t total = alen + blen;
             if (total <= cap) {
@@ -1421,9 +1493,7 @@ void *eris_str_append(void *old_obj, const uint8_t *b, int64_t blen) {
             if (new_cap > INT64_MAX - (int64_t)STR_BYTES - 1) new_cap = total;
             void *grown = realloc(old_obj, STR_BYTES + (size_t)new_cap + 1);
             if (!grown) {
-                fputs("panic: out of memory\n", stderr);
-                fflush(stderr);
-                exit(1);
+                eris_oom_abort("eris_str_append", STR_BYTES + (size_t)new_cap + 1);
             }
             int64_t gf = rd_i64(grown, OFF_FLAGS);
             if ((gf & (int64_t)FLAG_SSO_SLOT) != 0) {
@@ -1816,7 +1886,7 @@ void eris_array_materialize(void *arr) {
         return;
     }
     void **slots = (void **)malloc((size_t)nparts * sizeof(void *));
-    if (!slots) { fputs("panic: out of memory\n", stderr); fflush(stderr); exit(1); }
+    if (!slots) { eris_oom_abort("eris_split_slots", (size_t)nparts * sizeof(void *)); }
     size_t slab_hdr = 48U;
     size_t slab_bytes = slab_hdr;
     for (int64_t i = 0; i < nparts; i++) {
@@ -1824,7 +1894,7 @@ void eris_array_materialize(void *arr) {
         slab_bytes += (STR_BYTES + seglen + 1U + 7U) & ~(size_t)7U;
     }
     uint8_t *slab = (uint8_t *)malloc(slab_bytes);
-    if (!slab) { free(slots); fputs("panic: out of memory\n", stderr); fflush(stderr); exit(1); }
+    if (!slab) { free(slots); eris_oom_abort("eris_split_slab", slab_bytes); }
     memset(slab, 0, slab_hdr);
     wr_i64(slab, OFF_RC, nparts);
     wr_i64(slab, OFF_TAG, TAG_SLAB);
@@ -1931,9 +2001,7 @@ void eris_array_reverse(void *arr) {
     uint8_t tmp[64];
     uint8_t *buf = (size_t)esize <= sizeof(tmp) ? tmp : (uint8_t *)malloc((size_t)esize);
     if (!buf) {
-        fputs("panic: out of memory\n", stderr);
-        fflush(stderr);
-        exit(1);
+        eris_oom_abort("eris_array_reverse", (size_t)esize);
     }
     int64_t lo = 0, hi = len - 1;
     while (lo < hi) {
@@ -1947,21 +2015,6 @@ void eris_array_reverse(void *arr) {
     }
     if (buf != tmp) free(buf);
 }
-static void eris_print_oom_hint(void) {
-#ifdef _WIN32
-    MEMORYSTATUSEX ms;
-    ms.dwLength = sizeof(ms);
-    if (GlobalMemoryStatusEx(&ms)) {
-        unsigned long long total_commit_mb = (unsigned long long)(ms.ullTotalPageFile / (1024ULL * 1024ULL));
-        unsigned long long avail_commit_mb = (unsigned long long)(ms.ullAvailPageFile / (1024ULL * 1024ULL));
-        unsigned long long used_commit_mb = total_commit_mb >= avail_commit_mb ? (total_commit_mb - avail_commit_mb) : 0ULL;
-        unsigned long long avail_phys_mb = (unsigned long long)(ms.ullAvailPhys / (1024ULL * 1024ULL));
-        fprintf(stderr,
-                "hint: commit %llu/%llu MB used (avail %llu MB, avail RAM %llu MB) — system commit limit may be exhausted (e.g. concurrent builds or small pagefile)\n",
-                used_commit_mb, total_commit_mb, avail_commit_mb, avail_phys_mb);
-    }
-#endif
-}
 
 void eris_array_push_repeat_byte(void *arr, int64_t count, uint8_t val) {
     if (!arr || count <= 0) return;
@@ -1974,7 +2027,7 @@ void eris_array_push_repeat_byte(void *arr, int64_t count, uint8_t val) {
         int64_t ncap = need >= 65536 ? need : (cap == 0 ? 8 : (cap >= 4096 ? cap * 4 : cap * 2));
         if (ncap < need) ncap = need;
         uint8_t *ndata = (uint8_t *)realloc(data, (size_t)ncap);
-        if (!ndata) { fprintf(stderr, "panic: out of memory (eris_array_push_repeat_byte: ncap=%lld)\n", (long long)ncap); eris_print_oom_hint(); fflush(stderr); exit(1); }
+        if (!ndata) { fprintf(stderr, "panic: out of memory (eris_array_push_repeat_byte: ncap=%lld)\n", (long long)ncap); fflush(stderr); eris_print_oom_hint(); exit(1); }
         data = ndata;
         wr_ptr(arr, ARR_DATA, data);
         wr_i64(arr, ARR_CAP, ncap);
@@ -1993,7 +2046,7 @@ void eris_array_push(void *arr, const void *elem_ptr) {
     if (len >= cap) {
         int64_t ncap = cap == 0 ? 8 : (cap >= 4096 ? cap * 4 : cap * 2);
         uint8_t *ndata = (uint8_t *)realloc(data, (size_t)ncap * (size_t)esize);
-        if (!ndata) { fprintf(stderr, "panic: out of memory (eris_array_push: ncap=%lld esize=%lld bytes=%zu)\n", (long long)ncap, (long long)esize, (size_t)ncap * (size_t)esize); eris_print_oom_hint(); fflush(stderr); exit(1); }
+        if (!ndata) { fprintf(stderr, "panic: out of memory (eris_array_push: ncap=%lld esize=%lld bytes=%zu)\n", (long long)ncap, (long long)esize, (size_t)ncap * (size_t)esize); fflush(stderr); eris_print_oom_hint(); exit(1); }
         data = ndata;
         wr_ptr(arr, ARR_DATA, data);
         wr_i64(arr, ARR_CAP, ncap);
@@ -2164,7 +2217,7 @@ void *eris_error_new_stack(const uint8_t *msg, int64_t len,
         cap += (size_t)f->nlen + (size_t)f->flen + 24;
     }
     char *buf = (char *)malloc(cap + 1);
-    if (!buf) { fputs("panic: out of memory\n", stderr); exit(1); }
+    if (!buf) { eris_oom_abort("eris_stack_trace", cap + 1); }
     size_t n = 0;
     n += (size_t)snprintf(buf + n, cap + 1 - n, "at %.*s (%.*s:%d)",
                           (int)tnlen, tname ? tname : "",
@@ -2350,7 +2403,7 @@ static void *rt_str_split_impl(const uint8_t *s, int64_t slen, const uint8_t *se
             if (!v || !buf || !offs) {
                 if (!owner_str) free(buf);
                 free(v); free(offs); free(arr);
-                fputs("panic: out of memory\n", stderr); fflush(stderr); exit(1);
+                eris_oom_abort("eris_split_view", 0);
             }
             if (owner_str) {
                 eris_retain(owner_str);
@@ -2813,7 +2866,7 @@ void *eris_task_frame_new(TaskCb poll, uint64_t size) {
     sched_init();
     if (size < FRAME_LOCALS_OFF) size = FRAME_LOCALS_OFF;
     void *frame = calloc(1, (size_t)size);
-    if (!frame) { fputs("panic: out of memory\n", stderr); exit(1); }
+    if (!frame) { eris_oom_abort("eris_async_frame", (size_t)size); }
     wr_ptr(frame, FRAME_POLL_OFF, (void *)poll);
     wr_ptr(frame, FRAME_PROMISE_OFF, eris_promise_new());
     wr_i64(frame, FRAME_STATE_OFF, (int64_t)(1ULL << 32));
@@ -3138,7 +3191,7 @@ static uint8_t map_put(void *obj, const uint8_t *key, const uint8_t *val) {
     if (len >= cap) {
         int64_t ncap = cap == 0 ? 8 : cap * 2;
         uint8_t *ne = (uint8_t *)realloc(entries, (size_t)ncap * stride);
-        if (!ne) { fputs("panic: out of memory\n", stderr); exit(1); }
+        if (!ne) { eris_oom_abort("eris_map_grow", (size_t)ncap * stride); }
         entries = ne;
         wr_ptr(obj, MAP_ENTRIES, entries);
         wr_i64(obj, MAP_CAP, ncap);
@@ -4290,7 +4343,7 @@ void *eris_iface_new(void *data, const void *vtable) {
 
 void *eris_alloc_bytes(uint64_t size) {
     void *p = calloc(1, size > 0 ? (size_t)size : 1);
-    if (!p) { fputs("panic: out of memory\n", stderr); exit(1); }
+    if (!p) { eris_oom_abort("eris_alloc_bytes", size > 0 ? (size_t)size : 1); }
     return p;
 }
 
