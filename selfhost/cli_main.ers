@@ -14,7 +14,11 @@ import { platform, tmpDir } from "std:os";
 import { basename, canonicalize, dirname, join, normalize } from "std:path";
 import { args, env, exit, pid, spawnSync, runSync } from "std:process";
 import { now } from "std:time";
-import { linkModules, linkModulesWithDeps, linkedModuleFiles } from "./module_link.ers";
+import { linkModules, linkModulesWithDeps, linkedModuleFiles, linkedModuleGraphNodes } from "./module_link.ers";
+import {
+  fastHashStr, loadCheckCache, saveCheckCache, planIncrementalCheck,
+  isImpureSource, testCacheIsValid, saveTestCachePass, clearTestCache,
+} from "./check_cache.ers";
 import { checkWithOutput, CheckError } from "./checker.ers";
 import { Span, diagLang, setDiagLang, messageFor, helpFor, renderRich, renderOneline, spanMatchesSource } from "./diag.ers";
 import { dumpProgram } from "./mir.ers";
@@ -40,7 +44,7 @@ import { rtProcessSelfExe } from "./runtime/std_glue.ers";
 
 function usage(): void {
   writeStderr("usage:\n");
-  writeStderr("  eris check [--lang <en|ja>] [--no-config] [--workspace] [<file.ers>]\n");
+  writeStderr("  eris check [--lang <en|ja>] [--explain] [--no-config] [--workspace] [<file.ers>]\n");
   writeStderr("  eris build [<file.ers>] [-o <out>] [--release|--debug] [-O0..-O3] [--target <triple>] [--sysroot <dir>] [--cpu <name>] [--wit <path>] [--world <name>] [--zed-api-version <ver>] [--wasm-custom-section <name=hex>] [--emit-ir] [--dump-mir] [--timings] [--link <lib>] [-L <dir>] [-I <dir>] [--workspace] [--no-config]\n");
   writeStderr("  eris build [<file.ers>] --target android-apk|ios-ipa [-o <out>] [--app-id <id>] [--app-name <name>]  (mobile packaging; see docs/mobile-packaging.md)\n");
   writeStderr("  eris run [<file.ers>] [--release|--debug] [--cpu <name>] [--link <lib>] [-L <dir>] [-I <dir>] [--no-config] [--] [args...]\n");
@@ -52,7 +56,7 @@ function usage(): void {
   writeStderr("  eris fmt [--write|-w] [--check] <file.ers ...>\n");
   writeStderr("  eris doc [--format md|json|html] [-o <out>] <file-or-dir ...>\n");
   writeStderr("  eris lint [--fix] [--json] <file-or-dir ...>\n");
-  writeStderr("  eris derive <file.ers> [--traits Eq,Clone,Debug,Hash,Json] [--type <Name>] [-o <out.ers>]\n");
+  writeStderr("  eris derive <file.ers> [--traits Eq,Clone,Debug,Hash,Json,Default] [--type <Name>] [-o <out.ers>]\n");
   writeStderr("  eris completions <bash|zsh|fish|powershell>\n");
   writeStderr("  eris lsp\n");
   writeStderr("  eris dap\n");
@@ -640,9 +644,10 @@ function linkBinary(objPath: string, rtLib: string, outBin: string, release: boo
 // module is recovered from its rebased span (module index =
 // span.start / 1000000, see module_link.ers); when the span does
 // not match that module's source, fall back to the one-line format.
-function reportCheckErrors(fallbackPath: string, errors: CheckError[]): void {
+function formatCheckErrors(fallbackPath: string, errors: CheckError[]): string {
   const lang = diagLang();
   const files = linkedModuleFiles();
+  let out = "";
   for (const e of errors) {
     const message = messageFor(e.code, e.args, lang) ?? e.message;
     const help = helpFor(e.code, e.args, lang) ?? e.help;
@@ -655,15 +660,92 @@ function reportCheckErrors(fallbackPath: string, errors: CheckError[]): void {
         rendered = renderRich(pair[0], pair[1], local, e.code, message, help, e.note);
       }
     }
-    writeStderr(rendered);
+    out += rendered;
   }
+  return out;
 }
 
-function runCheck(inputPath: string): bool {
-  const [program, linkErrs] = linkModules(inputPath);
+function reportCheckErrors(fallbackPath: string, errors: CheckError[]): void {
+  writeStderr(formatCheckErrors(fallbackPath, errors));
+}
+
+function compilerSignature(): string {
+  try {
+    const selfExe = rtProcessSelfExe();
+    if (selfExe.length > 0) {
+      try {
+        const stSelf = statSync(selfExe);
+        return `${stSelf.size}:${stSelf.mtimeMs}`;
+      } catch (e2) {
+        return hashBytesPair(readFileBytes(selfExe));
+      }
+    }
+  } catch (e) {}
+  return ERIS_VERSION;
+}
+
+function runCheck(inputPath: string, includeDirs: string[], explain: bool): bool {
+  const useCache = env("ERIS_NO_CACHE") !== "1";
+  const showExplain = explain || env("ERIS_CHECK_EXPLAIN") === "1";
+  const stdDir = env("ERIS_STD_DIR") ?? "";
+  const cInc = env("ERIS_C_INCLUDE") ?? "";
+  const canon = canonicalize(inputPath);
+  const normInput = canon !== null ? canon : normalize(inputPath);
+  const configSig = fastHashStr(`${diagLang()}|${stdDir}|${cInc}|${includeDirs.join(":")}`);
+  const compSig = compilerSignature();
+  const cDir = join(buildCacheDir(), "check-v1");
+  const cKey = fastHashStr(`${ERIS_VERSION}|${compSig}|${configSig}|${normInput}`);
+  const cPath = join(cDir, `${cKey}.cache`);
+
+  const [program, linkErrs, _deps] = linkModulesWithDeps(inputPath);
+  const curNodes = linkedModuleGraphNodes();
+
+  if (useCache && linkErrs.length === 0 && program !== null) {
+    const cacheExisted = existsSync(cPath);
+    const prev = loadCheckCache(cPath);
+    const plan = planIncrementalCheck(prev, cacheExisted, ERIS_VERSION, compSig, configSig, curNodes);
+    if (showExplain) {
+      if (plan.fullCheck) {
+        writeStderr(`[eris check-cache] full check: ${plan.fullReason}\n`);
+      }
+      for (let i = 0; i < curNodes.length; i++) {
+        const p = curNodes[i].path;
+        const r = plan.reasons.get(p) ?? "unchanged";
+        writeStderr(`[eris check-cache] ${p}: ${r}\n`);
+      }
+      if (prev !== null) {
+        prev.nodes.forEach((_n, oldP) => {
+          const r = plan.reasons.get(oldP);
+          if (r === "file-deleted") {
+            writeStderr(`[eris check-cache] ${oldP}: file-deleted\n`);
+          }
+        });
+      }
+    }
+    if (!plan.hasAnyChange && prev !== null) {
+      for (let i = 0; i < prev.stderrLines.length; i++) {
+        writeStderr(prev.stderrLines[i]);
+      }
+      return prev.exitCode === 0;
+    }
+    const checkOut = checkWithOutput(program);
+    const stderrText = checkOut.errors.length > 0 ? formatCheckErrors(inputPath, checkOut.errors) : "";
+    const exitCode = checkOut.errors.length > 0 ? 1 : 0;
+    if (stderrText.length > 0) {
+      writeStderr(stderrText);
+    }
+    saveCheckCache(cDir, cPath, ERIS_VERSION, compSig, configSig, normInput, curNodes, stderrText, exitCode);
+    return exitCode === 0;
+  }
+
   if (linkErrs.length > 0 || program === null) {
+    let errText = "";
     for (const e of linkErrs) {
-      writeStderr(`${e}\n`);
+      errText += `${e}\n`;
+    }
+    writeStderr(errText);
+    if (useCache) {
+      saveCheckCache(cDir, cPath, ERIS_VERSION, compSig, configSig, normInput, curNodes, errText, 1);
     }
     return false;
   }
@@ -1911,6 +1993,7 @@ function main(): void {
   let cliEmitIr = false;
   let cliDumpMir = false;
   let cliTimings = false;
+  let cliExplain = false;
   let cliWit = "";
   let cliWorld = "";
   let cliZedApiVersion = "";
@@ -2010,6 +2093,8 @@ function main(): void {
       cliDumpMir = true;
     } else if (a === "--timings") {
       cliTimings = true;
+    } else if (a === "--explain" || a === "--verbose-cache") {
+      cliExplain = true;
     } else if (a === "--no-config") {
       noConfig = true;
     } else if (a === "--version" || a === "-V") {
@@ -2219,8 +2304,12 @@ function main(): void {
     const cpuEnv = env("ERIS_CPU");
     const cpu = cliCpu.length > 0 ? cliCpu : ((cpuEnv !== null && cpuEnv.length > 0) ? cpuEnv : "");
     const optLevel = optOverride >= 0 ? optOverride : (release ? 3 : 0);
+    const useTestCache = env("ERIS_NO_CACHE") !== "1" && !cliBench && !cliUpdateSnapshots;
+    const testCacheDir = join(buildCacheDir(), "test-v1");
+    const testCompSig = compilerSignature();
     let passed = 0;
     let failed = 0;
+    let skipped = 0;
     for (let i = 0; i < files.length; i++) {
       const f = files[i];
       const linkLibs: string[] = [];
@@ -2249,6 +2338,24 @@ function main(): void {
       for (let j = 0; j < cliLibDirs.length; j++) { pushUnique(linkDirs, cliLibDirs[j]); }
       for (let j = 0; j < cliIncDirs.length; j++) { pushUnique(includeDirs, cliIncDirs[j]); }
       const t0 = now();
+      const testKey = fastHashStr(`${ERIS_VERSION}|${testCompSig}|${release ? "rel" : "dbg"}|O${optLevel}|${cpu}|${linkLibs.join(",")}|${linkDirs.join(",")}|${includeDirs.join(",")}|${cSources.join(",")}|${f}`);
+      const testCachePath = join(testCacheDir, `${testKey}.ok`);
+      const [_tp, tLinkErrs, tDeps] = linkModulesWithDeps(f);
+      let isPure = tLinkErrs.length === 0 && cSources.length === 0;
+      if (isPure) {
+        const tFiles = linkedModuleFiles();
+        for (let fi = 0; fi < tFiles.length; fi++) {
+          if (isImpureSource(tFiles[fi][1])) {
+            isPure = false;
+            break;
+          }
+        }
+      }
+      if (useTestCache && isPure && testCacheIsValid(testCachePath, testKey, tDeps)) {
+        skipped++;
+        writeStdout(`SKIP ${f} (cached)\n`);
+        continue;
+      }
       const binPath = withExeExt(join(tmpDir(), `eris-test-${pid()}-${i}`));
       const built = runBuild(f, binPath, release, optLevel, "", cpu, false, false, false, linkLibs, linkDirs, includeDirs, cSources, cFlags, "", "", "", []);
       let ok = false;
@@ -2272,13 +2379,21 @@ function main(): void {
       const elapsed = now() - t0;
       if (ok) {
         passed++;
+        if (useTestCache && isPure) {
+          saveTestCachePass(testCacheDir, testCachePath, testKey, tDeps);
+        }
         writeStdout(`PASS ${f} (${elapsed}ms)\n`);
       } else {
         failed++;
+        clearTestCache(testCachePath);
         writeStdout(`FAIL ${f} (${elapsed}ms)\n`);
       }
     }
-    writeStdout(`${passed} passed; ${failed} failed\n`);
+    if (skipped > 0) {
+      writeStdout(`${passed} passed; ${failed} failed; ${skipped} skipped\n`);
+    } else {
+      writeStdout(`${passed} passed; ${failed} failed\n`);
+    }
     exit(failed === 0 ? 0 : 1);
     return;
   }
@@ -2301,8 +2416,8 @@ function main(): void {
           failed++;
           continue;
         }
+        const incs: string[] = [];
         if (!noConfig) {
-          const incs: string[] = [];
           const [m, root] = loadProjectManifest(entry);
           if (m !== null) {
             for (let j = 0; j < m.build.includeDirs.length; j++) {
@@ -2318,9 +2433,10 @@ function main(): void {
           }
           setExtraIncludeDirs(incs);
         } else {
+          for (let j = 0; j < cliIncDirs.length; j++) { pushUnique(incs, cliIncDirs[j]); }
           setExtraIncludeDirs(cliIncDirs);
         }
-        if (runCheck(entry)) {
+        if (runCheck(entry, incs, cliExplain)) {
           passed++;
           writeStdout(`PASS ${memberDir}\n`);
         } else {
@@ -2344,8 +2460,8 @@ function main(): void {
       }
       file = entry;
     }
+    const incs: string[] = [];
     if (!noConfig) {
-      const incs: string[] = [];
       const [m, root] = loadProjectManifest(file);
       if (m !== null) {
         for (let i = 0; i < m.build.includeDirs.length; i++) {
@@ -2361,9 +2477,10 @@ function main(): void {
       }
       setExtraIncludeDirs(incs);
     } else {
+      for (let i = 0; i < cliIncDirs.length; i++) { pushUnique(incs, cliIncDirs[i]); }
       setExtraIncludeDirs(cliIncDirs);
     }
-    exit(runCheck(file) ? 0 : 1);
+    exit(runCheck(file, incs, cliExplain) ? 0 : 1);
     return;
   }
 

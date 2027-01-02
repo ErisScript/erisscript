@@ -7,6 +7,7 @@ import { readFileSync, existsSync } from "std:fs";
 import { dirname, join, normalize } from "std:path";
 import { env } from "std:process";
 import { generateCHeaderSource, prefetchCHeaders } from "./cheader.ers";
+import { CheckGraphNode, computeLocalApiHash, fastHashStr, finalizeApiHashes } from "./check_cache.ers";
 import { generateWasmImportSource } from "./wasm_import.ers";
 import { generateJsImportSource, isJsImportPath } from "./js_import.ers";
 import { detectInstallRoot, resolveBare } from "./pkg.ers";
@@ -1090,9 +1091,14 @@ class ModuleLoader {
 // against the file it actually belongs to (see spanMatchesSource
 // in diag.ers).
 let gLinkedFiles: [string, string][] = [];
+let gLinkedGraphNodes: CheckGraphNode[] = [];
 
 export function linkedModuleFiles(): [string, string][] {
   return gLinkedFiles;
+}
+
+export function linkedModuleGraphNodes(): CheckGraphNode[] {
+  return gLinkedGraphNodes;
 }
 
 export function linkModules(entryPath: string): [Program?, string[]] {
@@ -1104,11 +1110,22 @@ export function linkModulesWithDeps(entryPath: string): [Program?, string[], str
   const loader = new ModuleLoader();
   const entryIdx = loader.load(entryPath, "");
   const linked: [string, string][] = [];
+  const graphNodes: CheckGraphNode[] = [];
   for (const idx of loader.order) {
     const m = loader.mods[idx];
     linked.push([m.path, m.source]);
+    const depPaths: string[] = [];
+    for (const d of m.deps) {
+      depPaths.push(loader.mods[d.idx].path);
+    }
+    const contentH = fastHashStr(m.source);
+    const localApiH = computeLocalApiHash(m.program, m.source);
+    const hasReexp = m.program.exports.length > 0 && m.deps.length > 0;
+    graphNodes.push(new CheckGraphNode(m.path, contentH, localApiH, depPaths, hasReexp));
   }
+  finalizeApiHashes(graphNodes);
   gLinkedFiles = linked;
+  gLinkedGraphNodes = graphNodes;
   const deps: string[] = [];
   for (const m of loader.mods) {
     if (m.cName.length === 0 && m.path.length > 0) {

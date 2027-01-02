@@ -1,0 +1,17 @@
+// Regression test for O(1) hash Map/Set insertion and lookup (#248, v1.5.3 Stage 0).
+const m = new Map<int, int>();
+const n = 20000;
+for (let i = 0; i < n; i++) {
+  m.set(i, i * 3 + 7);
+}
+let ok = true;
+for (let i = 0; i < n; i++) {
+  const v = m.get(i);
+  if (v === null || v !== i * 3 + 7) {
+    ok = false;
+  }
+}
+console.log(m.size, ok);
+m.set(42, 999);
+console.log(m.get(42) ?? -1);
+console.log(m.delete(42), m.has(42), m.size);

@@ -1,0 +1,719 @@
+// selfhost/check_cache.ers — Dependency graph, dual fingerprints (content vs
+// public API), incremental `eris check` cache, explain reporting, and safe
+// pure-test skip cache for ErisScript v1.5.3.
+
+import { existsSync, mkdirSync, readFileSync, removeSync, writeFileSync } from "std:fs";
+import {
+  SK, TK, PK, PEK, PPK,
+  Program, Pattern, TypeExpr, Function, Param, ClassDecl,
+  InterfaceDecl, TypeAlias, EnumDecl,
+} from "./parser.ers";
+
+// ---- Fast deterministic 64-bit pair hash (no UTF-8 decode overhead via index loop) ----
+
+export function fastHashStr(s: string): string {
+  let h1 = 2166136261;
+  let h2 = 5381;
+  const n = s.length;
+  for (let i = 0; i < n; i++) {
+    const cp = s.codePointAt(i) ?? 0;
+    h1 = ((h1 ^ cp) * 16777619) % 4294967296;
+    if (h1 < 0) { h1 += 4294967296; }
+    h2 = ((h2 * 33) + cp) % 4294967296;
+    if (h2 < 0) { h2 += 4294967296; }
+  }
+  return `${n}-${h1}-${h2}`;
+}
+
+function escapeField(s: string): string {
+  return s.replaceAll("\\", "\\\\").replaceAll("\t", "\\t").replaceAll("\r", "\\r").replaceAll("\n", "\\n");
+}
+
+function unescapeField(s: string): string {
+  let out = "";
+  let i = 0;
+  while (i < s.length) {
+    const ch = s.charAt(i);
+    if (ch === "\\" && i + 1 < s.length) {
+      const nx = s.charAt(i + 1);
+      if (nx === "n") { out += "\n"; }
+      else if (nx === "r") { out += "\r"; }
+      else if (nx === "t") { out += "\t"; }
+      else if (nx === "\\") { out += "\\"; }
+      else { out += nx; }
+      i += 2;
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
+// ---- Public API AST serializer (excludes function/method bodies) ----
+
+function sigType(tyOpt: TypeExpr?): string {
+  if (tyOpt === null) { return "<infer>"; }
+  const ty: TypeExpr = tyOpt;
+  if (ty.kind === TK.Named) {
+    if (ty.args.length === 0) { return ty.name; }
+    const parts: string[] = [];
+    for (let i = 0; i < ty.args.length; i++) {
+      parts.push(sigType(ty.args[i]));
+    }
+    return `${ty.name}<${parts.join(",")}>`;
+  }
+  if (ty.kind === TK.Literal) {
+    const lit = ty.literal;
+    if (lit === null) { return "lit:null"; }
+    return `lit:${lit.kind}:${lit.valueText}`;
+  }
+  if (ty.kind === TK.Array) {
+    return `[${sigType(ty.inner)}]`;
+  }
+  if (ty.kind === TK.Nullable) {
+    return `${sigType(ty.inner)}?`;
+  }
+  if (ty.kind === TK.Union) {
+    const parts: string[] = [];
+    for (let i = 0; i < ty.types.length; i++) {
+      parts.push(sigType(ty.types[i]));
+    }
+    return `(${parts.join("|")})`;
+  }
+  if (ty.kind === TK.Tuple) {
+    const parts: string[] = [];
+    for (let i = 0; i < ty.types.length; i++) {
+      parts.push(sigType(ty.types[i]));
+    }
+    return `tup(${parts.join(",")})`;
+  }
+  if (ty.kind === TK.Object) {
+    const parts: string[] = [];
+    for (let i = 0; i < ty.members.length; i++) {
+      const m = ty.members[i];
+      parts.push(`${m.name}${m.optional ? "?" : ""}:${sigType(m.ty)}`);
+    }
+    return `{${parts.join(";")}}`;
+  }
+  if (ty.kind === TK.Function) {
+    const parts: string[] = [];
+    for (let i = 0; i < ty.fnParams.length; i++) {
+      parts.push(sigType(ty.fnParams[i].ty));
+    }
+    return `(${parts.join(",")})=>${sigType(ty.fnReturn)}`;
+  }
+  return `tk${ty.kind}`;
+}
+
+function collectPatternNames(p: Pattern, out: string[]): void {
+  if (p.kind === PK.Identifier) {
+    const id = p.ident;
+    if (id !== null) { out.push(id.name); }
+    return;
+  }
+  if (p.kind === PK.Array) {
+    for (let i = 0; i < p.elements.length; i++) {
+      const el = p.elements[i];
+      if (el.kind === PEK.Pattern || el.kind === PEK.Rest) {
+        const inner = el.pattern;
+        if (inner !== null) { collectPatternNames(inner, out); }
+      }
+    }
+    return;
+  }
+  if (p.kind === PK.Object) {
+    for (let i = 0; i < p.props.length; i++) {
+      const pr = p.props[i];
+      const val = pr.pattern;
+      if (pr.kind === PPK.Field && val !== null) {
+        collectPatternNames(val, out);
+      } else if (pr.kind === PPK.Rest) {
+        const rid = pr.ident;
+        if (rid !== null) { out.push(rid.name); }
+      }
+    }
+  }
+}
+
+function sigParams(params: Param[]): string {
+  const parts: string[] = [];
+  for (let i = 0; i < params.length; i++) {
+    const p = params[i];
+    const flag = `${p.rest ? "..." : ""}${p.optional ? "?" : ""}${p.def !== null ? "=" : ""}`;
+    parts.push(`${flag}${sigType(p.ty)}`);
+  }
+  return parts.join(",");
+}
+
+function sigFunction(fn: Function, pubName: string): string {
+  const tpParts: string[] = [];
+  for (let i = 0; i < fn.typeParams.length; i++) {
+    const b = i < fn.typeParamBounds.length ? fn.typeParamBounds[i] : null;
+    tpParts.push(b !== null ? `${fn.typeParams[i].name}:${sigType(b)}` : fn.typeParams[i].name);
+  }
+  const mod = `${fn.isAsync ? "async " : ""}${fn.isNative ? "native " : ""}`;
+  return `fn ${mod}${pubName}<${tpParts.join(",")}>(${sigParams(fn.params)}):${sigType(fn.returnType)}`;
+}
+
+function sigClass(cl: ClassDecl, pubName: string): string {
+  const tpParts: string[] = [];
+  for (let i = 0; i < cl.typeParams.length; i++) {
+    const b = i < cl.typeParamBounds.length ? cl.typeParamBounds[i] : null;
+    tpParts.push(b !== null ? `${cl.typeParams[i].name}:${sigType(b)}` : cl.typeParams[i].name);
+  }
+  const implParts: string[] = [];
+  for (let i = 0; i < cl.implements.length; i++) {
+    implParts.push(sigType(cl.implements[i]));
+  }
+  const mParts: string[] = [];
+  for (let i = 0; i < cl.members.length; i++) {
+    const m = cl.members[i];
+    const mn = m.name;
+    const mName = mn !== null ? mn.name : "";
+    if (m.kind === 0) {
+      const hasInit = m.init !== null ? "=" : "";
+      mParts.push(`${m.isStatic ? "static " : ""}f ${mName}${m.optional ? "?" : ""}:${sigType(m.ty)}${hasInit}`);
+    } else if (m.kind === 1) {
+      const mf = m.func;
+      if (mf !== null) {
+        mParts.push(`${m.isStatic ? "static " : ""}m ${sigFunction(mf, mName)}`);
+      }
+    }
+  }
+  return `${cl.isValue ? "struct" : "class"} ${pubName}<${tpParts.join(",")}> ext(${sigType(cl.extendsTy)}) imp(${implParts.join(",")}) {${mParts.join(";")}}`;
+}
+
+function sigInterface(itf: InterfaceDecl, pubName: string): string {
+  const tpParts: string[] = [];
+  for (let i = 0; i < itf.typeParams.length; i++) {
+    const b = i < itf.typeParamBounds.length ? itf.typeParamBounds[i] : null;
+    tpParts.push(b !== null ? `${itf.typeParams[i].name}:${sigType(b)}` : itf.typeParams[i].name);
+  }
+  const extParts: string[] = [];
+  for (let i = 0; i < itf.extendsTy.length; i++) {
+    extParts.push(sigType(itf.extendsTy[i]));
+  }
+  const mParts: string[] = [];
+  for (let i = 0; i < itf.members.length; i++) {
+    const m = itf.members[i];
+    if (m.kind === 0) {
+      mParts.push(`f ${m.nameStr}${m.optional ? "?" : ""}:${sigType(m.ty)}`);
+    } else {
+      const mn = m.name;
+      const mName = mn !== null ? mn.name : m.nameStr;
+      mParts.push(`m ${mName}(${sigParams(m.params)}):${sigType(m.returnType)}`);
+    }
+  }
+  return `iface ${pubName}<${tpParts.join(",")}> ext(${extParts.join(",")}) {${mParts.join(";")}}`;
+}
+
+function sigAlias(ta: TypeAlias, pubName: string): string {
+  const tpParts: string[] = [];
+  for (let i = 0; i < ta.typeParams.length; i++) {
+    const b = i < ta.typeParamBounds.length ? ta.typeParamBounds[i] : null;
+    tpParts.push(b !== null ? `${ta.typeParams[i].name}:${sigType(b)}` : ta.typeParams[i].name);
+  }
+  return `type ${pubName}<${tpParts.join(",")}>=${sigType(ta.target)}`;
+}
+
+function sigEnum(en: EnumDecl, pubName: string): string {
+  const vParts: string[] = [];
+  for (let i = 0; i < en.variants.length; i++) {
+    const v = en.variants[i];
+    vParts.push(`${v.name.name}${v.hasValue ? `=${v.valueIsString ? "s" : "n"}${v.valueNegative ? "-" : ""}${v.valueText}` : ""}`);
+  }
+  return `enum ${pubName}:${sigType(en.backing)}{${vParts.join(",")}}`;
+}
+
+// Compute the module's own (local) public API surface hash.
+// Re-exported names imported from other modules are recorded via `exportPairs`
+// and folded in transitively by computeTransitiveApiHashes().
+export function computeLocalApiHash(prog: Program, source: string): string {
+  const expMap = new Map<string, string>();
+  for (let i = 0; i < prog.exports.length; i++) {
+    const pr = prog.exports[i];
+    expMap.set(pr.b, pr.a);
+  }
+  const entries: string[] = [];
+  for (let i = 0; i < prog.body.length; i++) {
+    const st = prog.body[i];
+    if (st.kind === SK.FunctionDeclaration) {
+      const fn = st.func;
+      if (fn !== null && fn.name !== null) {
+        const pub = expMap.get(fn.name.name);
+        if (pub !== null) {
+          entries.push(sigFunction(fn, pub));
+        }
+      }
+    } else if (st.kind === SK.ClassDeclaration) {
+      const cl = st.classDecl;
+      if (cl !== null) {
+        const pub = expMap.get(cl.name.name);
+        if (pub !== null) {
+          entries.push(sigClass(cl, pub));
+        }
+      }
+    } else if (st.kind === SK.InterfaceDeclaration) {
+      const itf = st.interfaceDecl;
+      if (itf !== null) {
+        const pub = expMap.get(itf.name.name);
+        if (pub !== null) {
+          entries.push(sigInterface(itf, pub));
+        }
+      }
+    } else if (st.kind === SK.TypeAlias) {
+      const ta = st.typeAlias;
+      if (ta !== null) {
+        const pub = expMap.get(ta.name.name);
+        if (pub !== null) {
+          entries.push(sigAlias(ta, pub));
+        }
+      }
+    } else if (st.kind === SK.EnumDeclaration) {
+      const en = st.enumDecl;
+      if (en !== null) {
+        const pub = expMap.get(en.name.name);
+        if (pub !== null) {
+          entries.push(sigEnum(en, pub));
+        }
+      }
+    } else if (st.kind === SK.VariableDeclaration) {
+      const vd = st.decl;
+      if (vd !== null) {
+        for (let di = 0; di < vd.declarations.length; di++) {
+          const d = vd.declarations[di];
+          const names: string[] = [];
+          collectPatternNames(d.pattern, names);
+          for (let ni = 0; ni < names.length; ni++) {
+            const pub = expMap.get(names[ni]);
+            if (pub !== null) {
+              // For unannotated exported bindings, fold the initializer slice
+              // so inferred public type changes invalidate dependents.
+              let initSig = "";
+              const initExpr = d.init;
+              if (d.ty === null && initExpr !== null) {
+                if (initExpr.span.start >= 0 && initExpr.span.end <= source.length && initExpr.span.end >= initExpr.span.start) {
+                  initSig = `=${fastHashStr(source.slice(initExpr.span.start, initExpr.span.end))}`;
+                }
+              }
+              entries.push(`var ${vd.kind} ${pub}:${sigType(d.ty)}${initSig}`);
+            }
+          }
+        }
+      }
+    }
+  }
+  // Record explicit re-export mappings (export { local as exported }).
+  for (let i = 0; i < prog.exports.length; i++) {
+    const pr = prog.exports[i];
+    entries.push(`reexp:${pr.a}=${pr.b}`);
+  }
+  // Record imported symbol bindings used by re-exports so transitive shape changes propagate.
+  for (let i = 0; i < prog.imports.length; i++) {
+    const imp = prog.imports[i];
+    for (let j = 0; j < imp.names.length; j++) {
+      const pr = imp.names[j];
+      const pub = expMap.get(pr.b);
+      if (pub !== null) {
+        entries.push(`reexp_from:${imp.source}:${pr.a}->${pub}`);
+      }
+    }
+  }
+  entries.sort();
+  return fastHashStr(entries.join("\n"));
+}
+
+// ---- Graph node & cache state ----
+
+export class CheckGraphNode {
+  path: string;
+  contentHash: string;
+  localApiHash: string;
+  apiHash: string;
+  deps: string[];
+  hasReexport: bool;
+  constructor(path: string, contentHash: string, localApiHash: string, deps: string[], hasReexport: bool) {
+    this.path = path;
+    this.contentHash = contentHash;
+    this.localApiHash = localApiHash;
+    this.apiHash = localApiHash;
+    this.deps = deps;
+    this.hasReexport = hasReexport;
+  }
+}
+
+export class CheckCacheState {
+  version: string = "";
+  compilerSig: string = "";
+  configSig: string = "";
+  entryPath: string = "";
+  exitCode: int = 0;
+  nodes: Map<string, CheckGraphNode> = new Map<string, CheckGraphNode>();
+  stderrLines: string[] = [];
+}
+
+export class CheckPlan {
+  fullCheck: bool = false;
+  fullReason: string = "";
+  recheckPaths: string[] = [];
+  reasons: Map<string, string> = new Map<string, string>();
+  unchangedCount: int = 0;
+  hasAnyChange: bool = false;
+}
+
+// Fixed-point transitive API hash computation (cycle-safe for circular imports).
+export function finalizeApiHashes(nodes: CheckGraphNode[]): void {
+  const byPath = new Map<string, CheckGraphNode>();
+  for (let i = 0; i < nodes.length; i++) {
+    byPath.set(nodes[i].path, nodes[i]);
+  }
+  // Iterate up to nodes.length passes (terminates early when converged).
+  const maxIter = nodes.length > 0 ? nodes.length + 1 : 1;
+  for (let it = 0; it < maxIter; it++) {
+    let changed = false;
+    for (let i = 0; i < nodes.length; i++) {
+      const n = nodes[i];
+      if (!n.hasReexport) {
+        continue;
+      }
+      const depParts: string[] = [n.localApiHash];
+      for (let d = 0; d < n.deps.length; d++) {
+        const depNode = byPath.get(n.deps[d]);
+        if (depNode !== null) {
+          depParts.push(`${depNode.path}:${depNode.apiHash}`);
+        } else {
+          depParts.push(`${n.deps[d]}:<missing>`);
+        }
+      }
+      const nextHash = fastHashStr(depParts.join("|"));
+      if (nextHash !== n.apiHash) {
+        n.apiHash = nextHash;
+        changed = true;
+      }
+    }
+    if (!changed) {
+      break;
+    }
+  }
+}
+
+export function loadCheckCache(cachePath: string): CheckCacheState? {
+  if (!existsSync(cachePath)) {
+    return null;
+  }
+  try {
+    const raw = readFileSync(cachePath);
+    const lines = raw.split("\n");
+    if (lines.length < 2 || lines[0] !== "eris-check-cache-v1") {
+      return null;
+    }
+    const hdr = lines[1].split("\t");
+    if (hdr.length !== 5 || hdr[0] !== "H") {
+      return null;
+    }
+    const st = new CheckCacheState();
+    st.version = hdr[1];
+    st.compilerSig = hdr[2];
+    st.configSig = hdr[3];
+    st.entryPath = unescapeField(hdr[4]);
+    let sawStatus = false;
+    for (let i = 2; i < lines.length; i++) {
+      const ln = lines[i];
+      if (ln.length === 0) { continue; }
+      const cols = ln.split("\t");
+      const tag = cols[0];
+      if (tag === "N") {
+        if (cols.length !== 5) { return null; }
+        const p = unescapeField(cols[1]);
+        const depsRaw = cols[4];
+        const deps: string[] = [];
+        if (depsRaw.length > 0) {
+          const dp = depsRaw.split("|");
+          for (let j = 0; j < dp.length; j++) {
+            if (dp[j].length > 0) { deps.push(unescapeField(dp[j])); }
+          }
+        }
+        const node = new CheckGraphNode(p, cols[2], cols[3], deps, false);
+        node.apiHash = cols[3];
+        st.nodes.set(p, node);
+      } else if (tag === "D") {
+        if (cols.length !== 2) { return null; }
+        st.stderrLines.push(unescapeField(cols[1]));
+      } else if (tag === "S") {
+        if (cols.length !== 2) { return null; }
+        const parsed = parseInt(cols[1]);
+        if (parsed === null || (parsed !== 0 && parsed !== 1)) { return null; }
+        st.exitCode = parsed;
+        sawStatus = true;
+      } else {
+        return null;
+      }
+    }
+    if (!sawStatus) {
+      return null;
+    }
+    return st;
+  } catch (e) {
+    return null;
+  }
+}
+
+export function saveCheckCache(
+  cacheDir: string,
+  cachePath: string,
+  version: string,
+  compilerSig: string,
+  configSig: string,
+  entryPath: string,
+  nodes: CheckGraphNode[],
+  stderrText: string,
+  exitCode: int,
+): void {
+  try {
+    if (!existsSync(cacheDir)) {
+      mkdirSync(cacheDir);
+    }
+    const out: string[] = [];
+    out.push("eris-check-cache-v1");
+    out.push(`H\t${version}\t${compilerSig}\t${configSig}\t${escapeField(entryPath)}`);
+    for (let i = 0; i < nodes.length; i++) {
+      const n = nodes[i];
+      const depEnc: string[] = [];
+      for (let j = 0; j < n.deps.length; j++) {
+        depEnc.push(escapeField(n.deps[j]));
+      }
+      out.push(`N\t${escapeField(n.path)}\t${n.contentHash}\t${n.apiHash}\t${depEnc.join("|")}`);
+    }
+    if (stderrText.length > 0) {
+      out.push(`D\t${escapeField(stderrText)}`);
+    }
+    out.push(`S\t${exitCode}`);
+    writeFileSync(cachePath, out.join("\n") + "\n");
+  } catch (e) {}
+}
+
+export function planIncrementalCheck(
+  prev: CheckCacheState?,
+  cacheExisted: bool,
+  version: string,
+  compilerSig: string,
+  configSig: string,
+  curNodes: CheckGraphNode[],
+): CheckPlan {
+  const plan = new CheckPlan();
+  if (prev === null) {
+    plan.fullCheck = true;
+    plan.fullReason = cacheExisted ? "cache-corrupt" : "cache-miss";
+    plan.hasAnyChange = true;
+    for (let i = 0; i < curNodes.length; i++) {
+      plan.recheckPaths.push(curNodes[i].path);
+      plan.reasons.set(curNodes[i].path, plan.fullReason);
+    }
+    return plan;
+  }
+  if (prev.version !== version) {
+    plan.fullCheck = true;
+    plan.fullReason = "compiler-version-changed";
+  } else if (prev.compilerSig !== compilerSig) {
+    plan.fullCheck = true;
+    plan.fullReason = "compiler-changed";
+  } else if (prev.configSig !== configSig) {
+    plan.fullCheck = true;
+    plan.fullReason = "config-changed";
+  }
+  if (plan.fullCheck) {
+    plan.hasAnyChange = true;
+    for (let i = 0; i < curNodes.length; i++) {
+      plan.recheckPaths.push(curNodes[i].path);
+      plan.reasons.set(curNodes[i].path, plan.fullReason);
+    }
+    return plan;
+  }
+
+  // Build reverse dependency map (dep -> importers) over current graph.
+  const revDeps = new Map<string, string[]>();
+  const curByPath = new Map<string, CheckGraphNode>();
+  for (let i = 0; i < curNodes.length; i++) {
+    curByPath.set(curNodes[i].path, curNodes[i]);
+  }
+  for (let i = 0; i < curNodes.length; i++) {
+    const n = curNodes[i];
+    for (let j = 0; j < n.deps.length; j++) {
+      const dep = n.deps[j];
+      const existing = revDeps.get(dep);
+      if (existing !== null) {
+        existing.push(n.path);
+      } else {
+        revDeps.set(dep, [n.path]);
+      }
+    }
+  }
+
+  const queue: string[] = [];
+  const queued = new Set<string>();
+
+  // Detect deleted files from previous graph.
+  prev.nodes.forEach((_oldNode, oldPath) => {
+    if (!curByPath.has(oldPath)) {
+      plan.hasAnyChange = true;
+      plan.reasons.set(oldPath, "file-deleted");
+      const importers = revDeps.get(oldPath);
+      if (importers !== null) {
+        for (let i = 0; i < importers.length; i++) {
+          const imp = importers[i];
+          if (!queued.has(imp)) {
+            queued.add(imp);
+            queue.push(imp);
+            plan.reasons.set(imp, `dep-deleted:${oldPath}`);
+          }
+        }
+      }
+    }
+  });
+
+  // Detect added, body-changed, and API-changed files.
+  for (let i = 0; i < curNodes.length; i++) {
+    const cur = curNodes[i];
+    const old = prev.nodes.get(cur.path);
+    if (old === null) {
+      plan.hasAnyChange = true;
+      if (!queued.has(cur.path)) {
+        queued.add(cur.path);
+        plan.recheckPaths.push(cur.path);
+      }
+      plan.reasons.set(cur.path, "file-added");
+      queue.push(cur.path);
+    } else if (old.apiHash !== cur.apiHash) {
+      plan.hasAnyChange = true;
+      if (!queued.has(cur.path)) {
+        queued.add(cur.path);
+        plan.recheckPaths.push(cur.path);
+      }
+      plan.reasons.set(cur.path, "api-changed");
+      queue.push(cur.path);
+    } else if (old.contentHash !== cur.contentHash) {
+      plan.hasAnyChange = true;
+      if (!queued.has(cur.path)) {
+        queued.add(cur.path);
+        plan.recheckPaths.push(cur.path);
+      }
+      plan.reasons.set(cur.path, "body-changed");
+      // Body-only change: do NOT enqueue reverse dependents!
+    }
+  }
+
+  // Propagate API changes / additions / deletions transitively (cycle-safe BFS).
+  let qi = 0;
+  while (qi < queue.length) {
+    const src = queue[qi];
+    qi++;
+    const importers = revDeps.get(src);
+    if (importers === null) { continue; }
+    for (let j = 0; j < importers.length; j++) {
+      const imp = importers[j];
+      if (!queued.has(imp)) {
+        queued.add(imp);
+        plan.recheckPaths.push(imp);
+        plan.reasons.set(imp, `dep-api-changed:${src}`);
+        queue.push(imp);
+      }
+    }
+  }
+
+  for (let i = 0; i < curNodes.length; i++) {
+    const p = curNodes[i].path;
+    if (!queued.has(p)) {
+      plan.reasons.set(p, "unchanged");
+      plan.unchangedCount++;
+    }
+  }
+  return plan;
+}
+
+// ---- Stage 4: Conservative purity check for safe test skipping ----
+
+export function isImpureSource(source: string): bool {
+  // Forbidden std imports (time, randomness, env/process, fs, net/http/ws/redis/sqlite/mcp, ffi).
+  if (source.includes("\"std:time\"") || source.includes("'std:time'")) { return true; }
+  if (source.includes("\"std:fs\"") || source.includes("'std:fs'")) { return true; }
+  if (source.includes("\"std:net\"") || source.includes("'std:net'")) { return true; }
+  if (source.includes("\"std:http\"") || source.includes("'std:http'")) { return true; }
+  if (source.includes("\"std:ws\"") || source.includes("'std:ws'")) { return true; }
+  if (source.includes("\"std:redis\"") || source.includes("'std:redis'")) { return true; }
+  if (source.includes("\"std:sqlite\"") || source.includes("'std:sqlite'")) { return true; }
+  if (source.includes("\"std:mcp\"") || source.includes("'std:mcp'")) { return true; }
+  if (source.includes("\"std:ffi\"") || source.includes("'std:ffi'")) { return true; }
+  if (source.includes("\"std:process\"") || source.includes("'std:process'")) { return true; }
+  if (source.includes("\"std:crypto\"") || source.includes("'std:crypto'")) { return true; }
+  // C / Wasm / JS interop imports.
+  if (source.includes("\"c:") || source.includes("'c:")) { return true; }
+  // Builtin side-effectful / non-deterministic constructs.
+  if (source.includes("unsafe ") || source.includes("unsafe{")) { return true; }
+  if (source.includes("Math.random")) { return true; }
+  if (source.includes("now(") || source.includes("sleep(") || source.includes("Date")) { return true; }
+  if (source.includes("env(") || source.includes("args(")) { return true; }
+  return false;
+}
+
+export function testCacheIsValid(cachePath: string, wantSig: string, deps: string[]): bool {
+  if (!existsSync(cachePath)) {
+    return false;
+  }
+  try {
+    const raw = readFileSync(cachePath);
+    const lines = raw.split("\n");
+    if (lines.length < 3 || lines[0] !== "eris-test-ok-v1") {
+      return false;
+    }
+    if (lines[1] !== wantSig) {
+      return false;
+    }
+    const recorded = new Map<string, string>();
+    for (let i = 2; i < lines.length; i++) {
+      const ln = lines[i];
+      if (ln.length === 0) { continue; }
+      const tab = ln.indexOf("\t");
+      if (tab <= 0) { return false; }
+      recorded.set(unescapeField(ln.slice(tab + 1)), ln.slice(0, tab));
+    }
+    if (recorded.size !== deps.length || deps.length === 0) {
+      return false;
+    }
+    for (let i = 0; i < deps.length; i++) {
+      const dp = deps[i];
+      if (!existsSync(dp)) { return false; }
+      const wantHash = recorded.get(dp);
+      if (wantHash === null) { return false; }
+      const curHash = fastHashStr(readFileSync(dp));
+      if (curHash !== wantHash) { return false; }
+    }
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
+export function saveTestCachePass(cacheDir: string, cachePath: string, sig: string, deps: string[]): void {
+  if (deps.length === 0) { return; }
+  try {
+    if (!existsSync(cacheDir)) {
+      mkdirSync(cacheDir);
+    }
+    const lines: string[] = ["eris-test-ok-v1", sig];
+    for (let i = 0; i < deps.length; i++) {
+      const dp = deps[i];
+      if (!existsSync(dp)) { return; }
+      lines.push(`${fastHashStr(readFileSync(dp))}\t${escapeField(dp)}`);
+    }
+    writeFileSync(cachePath, lines.join("\n") + "\n");
+  } catch (e) {}
+}
+
+export function clearTestCache(cachePath: string): void {
+  try {
+    if (existsSync(cachePath)) {
+      removeSync(cachePath);
+    }
+  } catch (e) {}
+}
