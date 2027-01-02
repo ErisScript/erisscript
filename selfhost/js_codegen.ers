@@ -1,7 +1,7 @@
-// selfhost/js_codegen.ers — ErisScript -> ESM JavaScript output target (`--target js`, #71).
-// Runs after module linking & static type checking (zero `any` anywhere).
-// Strips TS-style type annotations and type-only declarations (struct/interface/type)
-// while rejecting native-only constructs (c: headers, declare function) explicitly.
+// selfhost/js_codegen.ers — ErisScript -> JS / EJS / TS / JSX output target (#71).
+// Supports `--target js|ejs|ts|jsx` (and infers format from `.js`/`.ejs`/`.ts`/`.jsx` output path).
+// Strips TS-style type annotations for js/ejs/jsx, converts `struct` to `interface` for ts,
+// wraps script output in EJS tags for ejs, and rejects native-only constructs explicitly.
 
 import { readFileSync, writeFileSync } from "std:fs";
 
@@ -87,14 +87,85 @@ function matchKeywordAt(src: string, pos: int, kw: string): bool {
   return true;
 }
 
-export function emitJsFromSource(src: string): [string?, string?] {
+export function isJsOutputTarget(target: string): bool {
+  return target === "js"
+    || target === "ejs"
+    || target === "ts"
+    || target === "jsx";
+}
+
+export function resolveJsOutputFormat(target: string, outPath: string): string {
+  if (target === "ejs" || target === "ts" || target === "jsx") {
+    return target;
+  }
+  if (outPath.endsWith(".ejs")) { return "ejs"; }
+  if (outPath.endsWith(".ts")) { return "ts"; }
+  if (outPath.endsWith(".jsx")) { return "jsx"; }
+  return "js";
+}
+
+function emitTsFromSource(src: string): string {
+  let out = "// Emitted by ErisScript (--target ts)\n";
+  let i = 0;
+  while (i < src.length) {
+    const ch = src.slice(i, i + 1);
+    const two = i + 1 < src.length ? src.slice(i, i + 2) : "";
+    if (two === "//") {
+      const nl = src.slice(i, src.length).indexOf("\n");
+      if (nl < 0) { out = out + src.slice(i, src.length); break; }
+      out = out + src.slice(i, i + nl + 1);
+      i = i + nl + 1;
+      continue;
+    }
+    if (two === "/*") {
+      const end = src.slice(i + 2, src.length).indexOf("*/");
+      if (end < 0) { out = out + src.slice(i, src.length); break; }
+      out = out + src.slice(i, i + 2 + end + 2);
+      i = i + 2 + end + 2;
+      continue;
+    }
+    if (ch === "\"" || ch === "'" || ch === "`") {
+      const q = ch;
+      let j = i + 1;
+      while (j < src.length) {
+        const sc = src.slice(j, j + 1);
+        if (sc === "\\" && j + 1 < src.length) { j = j + 2; continue; }
+        j++;
+        if (sc === q) { break; }
+      }
+      out = out + src.slice(i, j);
+      i = j;
+      continue;
+    }
+    if (matchKeywordAt(src, i, "struct")) {
+      out = out + "interface";
+      i = i + 6;
+      continue;
+    }
+    if (matchKeywordAt(src, i, "unsafe")) {
+      i = i + 6;
+      continue;
+    }
+    out = out + ch;
+    i++;
+  }
+  return out;
+}
+
+export function emitTargetFromSource(src: string, format: string): [string?, string?] {
+  if (!isJsOutputTarget(format)) {
+    return [null, `unsupported JS-family output format '${format}'; expected js, ejs, ts, or jsx`];
+  }
   if (src.includes("\"c:") || src.includes("'c:")) {
-    return [null, "--target js does not support C header imports ('c:...')" ];
+    return [null, `--target ${format} does not support C header imports ('c:...')`];
   }
   if (src.includes("declare function ")) {
-    return [null, "--target js does not support 'declare function' native bindings"];
+    return [null, `--target ${format} does not support 'declare function' native bindings`];
   }
-  let out = "// Emitted by ErisScript (--target js)\n";
+  if (format === "ts") {
+    return [emitTsFromSource(src), null];
+  }
+  let body = "";
   let i = 0;
   let inTernary = 0;
   let expectTypeColon = false;
@@ -106,10 +177,10 @@ export function emitJsFromSource(src: string): [string?, string?] {
     if (two === "//") {
       const nl = src.slice(i, src.length).indexOf("\n");
       if (nl < 0) {
-        out = out + src.slice(i, src.length);
+        body = body + src.slice(i, src.length);
         break;
       }
-      out = out + src.slice(i, i + nl + 1);
+      body = body + src.slice(i, i + nl + 1);
       i = i + nl + 1;
       continue;
     }
@@ -117,10 +188,10 @@ export function emitJsFromSource(src: string): [string?, string?] {
     if (two === "/*") {
       const end = src.slice(i + 2, src.length).indexOf("*/");
       if (end < 0) {
-        out = out + src.slice(i, src.length);
+        body = body + src.slice(i, src.length);
         break;
       }
-      out = out + src.slice(i, i + 2 + end + 2);
+      body = body + src.slice(i, i + 2 + end + 2);
       i = i + 2 + end + 2;
       continue;
     }
@@ -134,7 +205,7 @@ export function emitJsFromSource(src: string): [string?, string?] {
         j++;
         if (sc === q) { break; }
       }
-      out = out + src.slice(i, j);
+      body = body + src.slice(i, j);
       i = j;
       expectTypeColon = false;
       continue;
@@ -168,14 +239,14 @@ export function emitJsFromSource(src: string): [string?, string?] {
       if (next !== "?" && next !== ".") {
         inTernary++;
       }
-      out = out + ch;
+      body = body + ch;
       i++;
       continue;
     }
     if (ch === ":") {
       if (inTernary > 0) {
         inTernary--;
-        out = out + ch;
+        body = body + ch;
         i++;
         continue;
       }
@@ -185,19 +256,19 @@ export function emitJsFromSource(src: string): [string?, string?] {
         expectTypeColon = false;
         continue;
       }
-      out = out + ch;
+      body = body + ch;
       i++;
       continue;
     }
     if (ch === ")" || ch === "]") {
       expectTypeColon = true;
-      out = out + ch;
+      body = body + ch;
       i++;
       continue;
     }
     if (ch === "{" || ch === ";" || ch === "," || ch === "=") {
       expectTypeColon = false;
-      out = out + ch;
+      body = body + ch;
       i++;
       continue;
     }
@@ -205,25 +276,37 @@ export function emitJsFromSource(src: string): [string?, string?] {
       let j = i;
       while (j < src.length && isIdentChar(src.slice(j, j + 1))) { j++; }
       const word = src.slice(i, j);
-      out = out + word;
+      body = body + word;
       i = j;
       if (word !== "return" && word !== "case" && word !== "default" && word !== "else") {
         expectTypeColon = true;
       }
       continue;
     }
-    out = out + ch;
+    body = body + ch;
     i++;
   }
-  return [out, null];
+  if (format === "ejs") {
+    return [`<%# Emitted by ErisScript (--target ejs) %>\n<%\n${body}\n%>\n`, null];
+  }
+  return [`// Emitted by ErisScript (--target ${format})\n${body}`, null];
+}
+
+export function emitJsFromSource(src: string): [string?, string?] {
+  return emitTargetFromSource(src, "js");
+}
+
+export function emitJsTargetFile(inputPath: string, outPath: string, target: string): string? {
+  const format = resolveJsOutputFormat(target, outPath);
+  const src = readFileSync(inputPath);
+  const [emitted, err] = emitTargetFromSource(src, format);
+  if (err !== null || emitted === null) {
+    return err !== null ? err : `failed to emit ${format} output`;
+  }
+  writeFileSync(outPath, emitted);
+  return null;
 }
 
 export function emitJsFile(inputPath: string, outPath: string): string? {
-  const src = readFileSync(inputPath);
-  const [js, err] = emitJsFromSource(src);
-  if (err !== null || js === null) {
-    return err !== null ? err : "failed to emit JavaScript";
-  }
-  writeFileSync(outPath, js);
-  return null;
+  return emitJsTargetFile(inputPath, outPath, "js");
 }
