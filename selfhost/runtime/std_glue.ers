@@ -23,6 +23,7 @@ import {
   eris_os_io_read_line_c,
   eris_os_io_read_all_c,
   eris_os_io_read_exact_c,
+  eris_os_io_binary_mode_c,
   eris_os_time_now_ms_c,
   eris_os_time_sleep_c,
   eris_os_path_canonicalize_c,
@@ -202,6 +203,12 @@ export function rtIoReadExact(buf: uint8[], len: int): int {
   unsafe {
     return eris_os_io_read_exact_c(&buf[0], n);
   }
+}
+
+// Put stdin/stdout into binary mode (the Windows CRT text mode would
+// translate the LSP byte stream). No-op on POSIX and wasm.
+export function rtIoSetBinaryMode(): void {
+  unsafe { eris_os_io_binary_mode_c(); }
 }
 
 export function rtPathCanonicalize(path: string): string? {

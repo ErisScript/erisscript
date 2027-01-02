@@ -1,0 +1,3 @@
+enum_variant_value.check.ers:2:11: error [E3000]: variant `Circle` of enum `Shape` has a payload; construct it as `Shape.Circle(...)`
+const s = Shape.Circle;
+          ^^^^^^^^^^^^

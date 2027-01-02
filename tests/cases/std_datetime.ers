@@ -1,0 +1,100 @@
+// std:datetime (roadmap #26): leap years, date arithmetic,
+// zone conversion at DST boundaries (US / EU / southern
+// hemisphere), ISO 8601 parse & format, and durations.
+// Expected values cross-checked against the IANA tz database.
+import {
+  isLeapYear, daysInMonth, weekdayOf, dayOfYear, addDays, addMonths,
+  daysBetween, zone, zoneNames, offsetAt, toLocal, fromLocal,
+  formatIso, parseIso, parseDurationMs, formatDurationMs, LocalDateTime,
+} from "std:datetime";
+
+console.log(isLeapYear(2000), isLeapYear(1900), isLeapYear(2024), isLeapYear(2025));
+console.log(daysInMonth(2024, 2), daysInMonth(2025, 2), daysInMonth(2025, 4));
+console.log(dayOfYear(2025, 12, 31), dayOfYear(2024, 12, 31), dayOfYear(2025, 3, 1));
+console.log(weekdayOf(1970, 1, 1), weekdayOf(2025, 12, 26));
+
+const a1 = addDays(2025, 12, 31, 1);
+console.log(a1.year, a1.month, a1.day);
+const a2 = addDays(2024, 2, 28, 1);
+console.log(a2.year, a2.month, a2.day);
+const a3 = addDays(2025, 3, 1, -1);
+console.log(a3.year, a3.month, a3.day);
+const m1 = addMonths(2025, 1, 31, 1);
+console.log(m1.year, m1.month, m1.day);
+const m2 = addMonths(2024, 1, 31, 1);
+console.log(m2.year, m2.month, m2.day);
+const m3 = addMonths(2025, 12, 15, 2);
+console.log(m3.year, m3.month, m3.day);
+console.log(daysBetween({ year: 2025, month: 1, day: 1 }, { year: 2026, month: 1, day: 1 }));
+
+console.log(zoneNames().length);
+
+function show(zname: string, epochMs: int): void {
+  const l: LocalDateTime = toLocal(zone(zname), epochMs);
+  console.log(l.year, l.month, l.day, l.hour, l.minute, l.second, l.offsetMin, l.isDst, l.abbrev);
+}
+
+// America/New_York: spring forward 2025-03-09, fall back 2025-11-02
+show("America/New_York", 1741503599000);
+show("America/New_York", 1741503600000);
+show("America/New_York", 1762063199000);
+show("America/New_York", 1762063200000);
+// Europe/London & Berlin: EU transitions 2025-03-30 / 2025-10-26 01:00 UTC
+show("Europe/London", 1743296399000);
+show("Europe/London", 1743296400000);
+show("Europe/London", 1761440399000);
+show("Europe/London", 1761440400000);
+show("Europe/Berlin", 1743296400000);
+show("Europe/Berlin", 1761440400000);
+// Australia/Sydney: DST ends 2025-04-06, starts 2025-10-05 (local)
+show("Australia/Sydney", 1743868799000);
+show("Australia/Sydney", 1743868800000);
+show("Australia/Sydney", 1759593599000);
+show("Australia/Sydney", 1759593600000);
+// Pacific/Auckland: ends 2025-04-06, starts 2025-09-28 (local)
+show("Pacific/Auckland", 1743861599000);
+show("Pacific/Auckland", 1743861600000);
+show("Pacific/Auckland", 1758981599000);
+show("Pacific/Auckland", 1758981600000);
+// Fixed zones and other US zones
+show("Asia/Tokyo", 1766736000000);
+show("Asia/Kolkata", 1766736000000);
+show("America/Chicago", 1749988800000);
+show("America/Denver", 1736942400000);
+show("America/Los_Angeles", 1749988800000);
+
+console.log(fromLocal(zone("America/New_York"), 2025, 6, 15, 12, 0, 0, 0));
+console.log(fromLocal(zone("Australia/Sydney"), 2025, 1, 15, 12, 0, 0, 0));
+console.log(fromLocal(zone("Asia/Tokyo"), 2025, 12, 26, 17, 0, 0, 0));
+
+console.log(formatIso(1766736000000, zone("Asia/Tokyo")));
+console.log(formatIso(1766736000000, zone("UTC")));
+console.log(formatIso(1741503600000, zone("America/New_York")));
+
+console.log(parseIso("2025-12-26T08:00:00.000Z"));
+console.log(parseIso("2025-12-26T17:00:00+09:00"));
+console.log(parseIso("2025-03-09T03:00:00-04:00"));
+console.log(parseIso("1970-01-01"));
+console.log(parseIso("2025-12-26T08:00:00.5Z"));
+
+console.log(parseDurationMs("P1DT2H3M4.5S"));
+console.log(parseDurationMs("P2W"));
+console.log(parseDurationMs("PT15M"));
+console.log(parseDurationMs("-PT1H"));
+console.log(formatDurationMs(93784500));
+console.log(formatDurationMs(0));
+console.log(formatDurationMs(1209600000));
+console.log(formatDurationMs(-3600000));
+console.log(formatDurationMs(90061000));
+
+function errMsg(f: () => void): string {
+  try {
+    f();
+    return "no-throw";
+  } catch (e) {
+    return e.message;
+  }
+}
+console.log(errMsg(() => { parseIso("bogus"); }));
+console.log(errMsg(() => { parseDurationMs("P1Y"); }));
+console.log(errMsg(() => { zone("Nowhere/Special"); }));

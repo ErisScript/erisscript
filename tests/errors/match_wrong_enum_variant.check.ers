@@ -1,0 +1,12 @@
+enum Shape {
+  Point,
+  Circle(radius: int),
+  Rect(w: int, h: int),
+}
+enum Color { Red, Green, Blue }
+function f(c: Color): int {
+  return match (c) {
+    when Shape.Circle(let r): 1;
+    default: 0
+  };
+}

@@ -1,0 +1,17 @@
+f32_add_sum: 36
+f32_sub_sum: 16
+f32_mul_sum: 70
+f32_fma_sum: 74
+f32_dot: 70
+f32_clamp_sum: 13
+f64_dot: 26
+f64_fma: 11 29
+f64_mul: 6 20
+i32_add_sum: 110
+i32_sub_sum: 90
+i32_mul_sum: 300
+i32_and_sum: 29
+i32_or_sum: 18
+i32_xor_sum: 20
+i32_min_sum: 10
+i32_max_sum: 100

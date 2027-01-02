@@ -1,0 +1,34 @@
+// Regression test for branch/loop range bounds-check elimination (#17).
+function sumLoop(xs: int[]): int {
+  let total = 0;
+  for (let i = 0; i < xs.length; i++) {
+    total = total + xs[i];
+  }
+  return total;
+}
+
+function sumForOf(xs: int[]): int {
+  let total = 0;
+  for (const x of xs) {
+    total = total + x;
+  }
+  return total;
+}
+
+function safeGet(xs: int[], i: int): int {
+  if (i >= 0 && i < xs.length) {
+    return xs[i];
+  }
+  return -1;
+}
+
+function runBceTests(): void {
+  const xs: int[] = [10, 20, 30, 40];
+  console.log("sum:", sumLoop(xs));
+  console.log("for_of:", sumForOf(xs));
+  console.log("get1:", safeGet(xs, 1));
+  console.log("get_neg:", safeGet(xs, -1));
+  console.log("get_oob:", safeGet(xs, 4));
+}
+
+runBceTests();

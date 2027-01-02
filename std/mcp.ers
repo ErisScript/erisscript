@@ -1,0 +1,173 @@
+// std:mcp — Model Context Protocol (MCP) JSON-RPC 2.0 server SDK
+// (Roadmap #53 / Issue #56). Supports server capabilities, tool registration,
+// `initialize`, `ping`, `tools/list`, and `tools/call` dispatch.
+
+function escapeJson(s: string): string {
+  let out = "";
+  for (let i = 0; i < s.length; i++) {
+    const ch = s.charAt(i);
+    if (ch === "\\") { out = out + "\\\\"; }
+    else if (ch === "\"") { out = out + "\\\""; }
+    else if (ch === "\n") { out = out + "\\n"; }
+    else if (ch === "\r") { out = out + "\\r"; }
+    else if (ch === "\t") { out = out + "\\t"; }
+    else { out = out + ch; }
+  }
+  return out;
+}
+
+export class McpTool {
+  name: string;
+  description: string;
+  inputSchemaJson: string;
+  handler: (argsJson: string) => string;
+
+  constructor(
+    name: string,
+    description: string,
+    inputSchemaJson: string,
+    handler: (argsJson: string) => string,
+  ) {
+    this.name = name;
+    this.description = description;
+    this.inputSchemaJson = inputSchemaJson;
+    this.handler = handler;
+  }
+}
+
+function invokeTool(fn: (argsJson: string) => string, argsJson: string): string {
+  return fn(argsJson);
+}
+
+function jsonRpcResult(idRaw: string, resultJson: string): string {
+  return `{"jsonrpc":"2.0","id":${idRaw},"result":${resultJson}}`;
+}
+
+function jsonRpcError(idRaw: string, code: int, message: string): string {
+  return `{"jsonrpc":"2.0","id":${idRaw},"error":{"code":${code},"message":"${escapeJson(message)}"}}`;
+}
+
+// Extract the raw JSON value string of a top-level string field `"key":"value"`.
+function findJsonStringField(obj: string, key: string): string {
+  const needle = `"${key}"`;
+  const kIdx = obj.indexOf(needle);
+  if (kIdx < 0) {
+    return "";
+  }
+  let p = kIdx + needle.length;
+  while (p < obj.length && (obj.charAt(p) === " " || obj.charAt(p) === "\t" || obj.charAt(p) === ":")) {
+    p = p + 1;
+  }
+  if (p >= obj.length || obj.charAt(p) !== "\"") {
+    return "";
+  }
+  p = p + 1;
+  let out = "";
+  while (p < obj.length) {
+    const ch = obj.charAt(p);
+    if (ch === "\\" && p + 1 < obj.length) {
+      out = out + obj.charAt(p + 1);
+      p = p + 2;
+      continue;
+    }
+    if (ch === "\"") {
+      return out;
+    }
+    out = out + ch;
+    p = p + 1;
+  }
+  return out;
+}
+
+// Extract raw JSON token for `"id": <value>` (string or integer), defaulting to `"null"`.
+function findJsonIdRaw(obj: string): string {
+  const kIdx = obj.indexOf(`"id"`);
+  if (kIdx < 0) {
+    return "null";
+  }
+  let p = kIdx + 4;
+  while (p < obj.length && (obj.charAt(p) === " " || obj.charAt(p) === "\t" || obj.charAt(p) === ":")) {
+    p = p + 1;
+  }
+  if (p >= obj.length) {
+    return "null";
+  }
+  if (obj.charAt(p) === "\"") {
+    let end = p + 1;
+    while (end < obj.length && obj.charAt(end) !== "\"") {
+      if (obj.charAt(end) === "\\") { end = end + 1; }
+      end = end + 1;
+    }
+    return end < obj.length ? obj.slice(p, end + 1) : "null";
+  }
+  let end = p;
+  while (end < obj.length) {
+    const ch = obj.charAt(end);
+    if (ch === "," || ch === "}" || ch === " " || ch === "\t" || ch === "\r" || ch === "\n") {
+      break;
+    }
+    end = end + 1;
+  }
+  return end > p ? obj.slice(p, end) : "null";
+}
+
+export class McpServer {
+  name: string;
+  version: string;
+  tools: McpTool[];
+
+  constructor(name: string, version: string) {
+    this.name = name;
+    this.version = version;
+    this.tools = [];
+  }
+
+  registerTool(tool: McpTool): void {
+    this.tools.push(tool);
+  }
+
+  listToolsJson(): string {
+    const parts: string[] = [];
+    for (let i = 0; i < this.tools.length; i++) {
+      const t = this.tools[i];
+      parts.push(
+        `{"name":"${escapeJson(t.name)}","description":"${escapeJson(t.description)}","inputSchema":${t.inputSchemaJson}}`,
+      );
+    }
+    return `{"tools":[${parts.join(",")}]}`;
+  }
+
+  handleRequest(requestJson: string): string {
+    const idRaw = findJsonIdRaw(requestJson);
+    const method = findJsonStringField(requestJson, "method");
+    if (method.length === 0) {
+      return jsonRpcError(idRaw, -32600, "Invalid Request: missing method");
+    }
+    if (method === "initialize") {
+      const res = `{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"${escapeJson(this.name)}","version":"${escapeJson(this.version)}"}}`;
+      return jsonRpcResult(idRaw, res);
+    }
+    if (method === "ping") {
+      return jsonRpcResult(idRaw, "{}");
+    }
+    if (method === "tools/list") {
+      return jsonRpcResult(idRaw, this.listToolsJson());
+    }
+    if (method === "tools/call") {
+      const toolName = findJsonStringField(requestJson, "name");
+      for (let i = 0; i < this.tools.length; i++) {
+        const t = this.tools[i];
+        if (t.name === toolName) {
+          try {
+            const text = invokeTool(t.handler, requestJson);
+            return jsonRpcResult(idRaw, `{"content":[{"type":"text","text":"${escapeJson(text)}"}]}`);
+          } catch (e) {
+            return jsonRpcResult(idRaw, `{"content":[{"type":"text","text":"${escapeJson(e.message)}"}],"isError":true}`);
+          }
+        }
+      }
+      return jsonRpcError(idRaw, -32602, "Unknown tool: " + toolName);
+    }
+    return jsonRpcError(idRaw, -32601, "Method not found: " + method);
+  }
+}

@@ -1,0 +1,25 @@
+class Pair {
+  a: int = 0;
+  b: int = 0;
+}
+
+function compute(flag: bool, x: int): int {
+  const p = new Pair();
+  if (flag) {
+    p.a = x + 3;
+    p.b = x * 2;
+  } else {
+    p.a = x - 1;
+    p.b = x + 10;
+  }
+  return p.a + p.b;
+}
+
+function main(): void {
+  const r1 = compute(true, 4);
+  const r2 = compute(false, 4);
+  console.log(r1);
+  console.log(r2);
+}
+
+main();

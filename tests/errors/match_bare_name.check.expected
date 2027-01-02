@@ -1,0 +1,3 @@
+match_bare_name.check.ers:3:10: error [E3000]: `something` does not name a value, class, or enum variant in a match pattern; to bind the matched value, write `let something`
+    when something: "x";
+         ^^^^^^^^^

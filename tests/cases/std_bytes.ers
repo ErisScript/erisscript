@@ -1,0 +1,114 @@
+// std:bytes regression suite: ByteBuffer write widths in both
+// endiannesses read back through ByteSlice, slice clamping and
+// search, bounds errors, and the Hex/Base64 codecs (including
+// padding and invalid-input errors).
+import { ByteBuffer, ByteSlice, toHex, fromHex, toBase64, fromBase64, toU8 } from "std:bytes";
+
+// --- write/read roundtrip, all widths ---
+const buf = ByteBuffer.create();
+buf.writeU8(0xab)
+  .writeU16LE(0x1234)
+  .writeU16BE(0x1234)
+  .writeU32LE(0x01020304)
+  .writeU32BE(0x01020304)
+  .writeI64LE(-2)
+  .writeI64BE(-2);
+console.log(buf.length());
+const sl = buf.asSlice();
+console.log(sl.readU16LE(1));
+console.log(sl.readU16BE(3));
+console.log(sl.readU32LE(5));
+console.log(sl.readU32BE(9));
+console.log(sl.readI64LE(13));
+console.log(sl.readI64BE(21));
+console.log(sl.at(0) + 0);
+console.log(buf.hex());
+
+// --- utf8 helpers ---
+const text = ByteBuffer.create();
+text.writeUtf8("eris");
+console.log(text.toUtf8());
+console.log(text.asSlice().toUtf8());
+console.log(text.length());
+text.clear();
+console.log(text.length());
+
+// --- slices: clamping, equality, search ---
+const data = fromHex("00112233441122");
+const view = ByteSlice.from(data);
+console.log(view.length());
+const sub = view.slice(4, 7);
+console.log(sub.length());
+console.log(sub.hex());
+console.log(view.slice(0, 4).equals(ByteSlice.from(fromHex("00112233"))));
+console.log(view.slice(0, 4).equals(view.slice(0, 3)));
+console.log(view.startsWith(fromHex("0011")));
+console.log(view.startsWith(fromHex("1100")));
+console.log(view.indexOf(fromHex("4411"), 0));
+console.log(view.indexOf(fromHex("ff"), 0));
+console.log(view.slice(100, 200).length());
+console.log(view.slice(-5, 2).hex());
+
+// --- bounds errors ---
+let atThrew = false;
+try {
+  view.at(7);
+} catch (e) {
+  atThrew = true;
+}
+console.log(atThrew);
+let readThrew = false;
+try {
+  view.readU32LE(5);
+} catch (e) {
+  readThrew = true;
+}
+console.log(readThrew);
+
+// --- hex codec ---
+console.log(toHex(fromHex("deadBEEF")));
+console.log(fromHex("").length);
+let oddThrew = false;
+try {
+  fromHex("abc");
+} catch (e) {
+  oddThrew = true;
+}
+console.log(oddThrew);
+let hexThrew = false;
+try {
+  fromHex("zz");
+} catch (e) {
+  hexThrew = true;
+}
+console.log(hexThrew);
+
+// --- base64 codec, all padding shapes ---
+console.log(toBase64(fromHex("66")));
+console.log(toBase64(fromHex("666f")));
+console.log(toBase64(fromHex("666f6f")));
+console.log(toBase64(fromHex("")));
+console.log(toHex(fromBase64("Zg==")));
+console.log(toHex(fromBase64("Zm8=")));
+console.log(toHex(fromBase64("Zm9v")));
+console.log(toHex(fromBase64(" Zm9v\n")));
+let b64Threw = false;
+try {
+  fromBase64("Zg=");
+} catch (e) {
+  b64Threw = true;
+}
+console.log(b64Threw);
+let b64BadThrew = false;
+try {
+  fromBase64("Z*==");
+} catch (e) {
+  b64BadThrew = true;
+}
+console.log(b64BadThrew);
+
+// --- toU8 wraps modulo 256 ---
+console.log(toU8(0) + 0);
+console.log(toU8(255) + 0);
+console.log(toU8(256) + 0);
+console.log(toU8(511) + 0);

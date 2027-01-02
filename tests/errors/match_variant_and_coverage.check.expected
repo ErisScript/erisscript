@@ -1,0 +1,4 @@
+match_variant_and_coverage.check.ers:7:17: error [E3018]: non-exhaustive switch: missing Circle, Rect
+  return match (s) {
+                ^
+help: add the missing cases or a `default` case

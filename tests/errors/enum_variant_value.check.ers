@@ -1,0 +1,2 @@
+enum Shape { Point, Circle(radius: float64) }
+const s = Shape.Circle;

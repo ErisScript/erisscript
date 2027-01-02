@@ -1,0 +1,152 @@
+name: Mobile Packaging (Android APK / iOS)
+
+# Verifies the `eris build --target android-apk` / `--target ios-ipa`
+# packaging targets from docs/mobile-packaging.md. Manual dispatch plus PRs
+# that touch the mobile packaging code. The iOS job builds an UNSIGNED
+# project/IPA only; distribution signing uses the owner's Apple account.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "selfhost/cli_main.ers"
+      - "selfhost/mobile/**"
+      - ".github/workflows/mobile.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  android-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux LLVM-18 toolchain
+        run: |
+          sudo apt-get update
+          if ! apt-cache policy llvm-18 | grep -qE 'Candidate:\s+[^\s(]'; then
+            sudo apt-get install -y wget lsb-release software-properties-common gnupg
+            wget -qO /tmp/llvm.sh https://apt.llvm.org/llvm.sh
+            chmod +x /tmp/llvm.sh
+            sudo /tmp/llvm.sh 18
+          fi
+          sudo apt-get install -y llvm-18 llvm-18-dev libclang-18-dev clang-18 lld-18
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: "platform-tools"
+
+      - name: Install Android platform / build-tools
+        run: |
+          sdkmanager "platforms;android-34" "build-tools;34.0.0"
+          echo "ANDROID_HOME=$ANDROID_SDK_ROOT" >> "$GITHUB_ENV"
+
+      - name: Setup Android NDK
+        uses: nttld/setup-ndk@v1
+        id: setup-ndk
+        with:
+          ndk-version: r26d
+
+      - name: Build self-hosted C ABI runtime
+        run: |
+          bash ./selfhost/runtime/build.sh "dist/lib/liberis_rt_self.a"
+
+      - name: Download ErisScript bootstrap (v1.2.1)
+        run: |
+          mkdir -p .bootstrap dist/bin
+          curl -fSL "https://github.com/${{ github.repository }}/releases/download/v1.2.1/erisscript-linux-x64.tar.gz" -o .bootstrap/eris.tar.gz
+          tar -xzf .bootstrap/eris.tar.gz -C .bootstrap
+          rm -f ".bootstrap/erisscript-linux-x64/lib/libedit.so.2" ".bootstrap/erisscript-linux-x64/lib/libtinfo.so.6" || true
+          chmod +x ".bootstrap/erisscript-linux-x64/bin/eris"
+
+      - name: Build ErisScript compiler
+        env:
+          ERIS_RUNTIME: ${{ github.workspace }}/dist/lib/liberis_rt_self.a
+          ERIS_STD_DIR: ${{ github.workspace }}/std
+          ERIS_C_INCLUDE: ${{ github.workspace }}/selfhost:/usr/lib/llvm-18/include:/usr/include
+        run: |
+          "./.bootstrap/erisscript-linux-x64/bin/eris" build selfhost/cli_main.ers --release -L /usr/lib/llvm-18/lib --link LLVM-18 -o dist/bin/eris_stage1
+          ERIS_NO_CACHE=1 ./dist/bin/eris_stage1 build selfhost/cli_main.ers --release -L /usr/lib/llvm-18/lib --link LLVM-18 -o dist/bin/eris
+          rm -f dist/bin/eris_stage1
+
+      - name: Package examples/hello.ers as an APK
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: |
+          ./dist/bin/eris build examples/hello.ers --target android-apk --release -o hello.apk
+          ls -lh hello.apk
+
+      - name: Verify the APK (signature + badging)
+        run: |
+          BT="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"
+          java -jar "$BT/lib/apksigner.jar" verify --print-certs hello.apk
+          "$BT/aapt2" dump badging hello.apk | head -5
+          unzip -l hello.apk | grep liberis_app.so
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: eris-hello-android-apk
+          path: hello.apk
+
+  ios-ipa:
+    # Intel macOS runner: the published bootstrap asset is macos-x64, matching
+    # .github/workflows/release-macos.yml. The compiler build mirrors that
+    # workflow's non-cross path.
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install macOS LLVM-18 toolchain
+        run: |
+          brew install llvm@18
+
+      - name: Build self-hosted C ABI runtime
+        run: |
+          CC=clang CFLAGS="-O3 -Wall" bash ./selfhost/runtime/build.sh "dist/lib/liberis_rt_self.a"
+
+      - name: Download ErisScript bootstrap (macos-x64 host)
+        run: |
+          mkdir -p .bootstrap dist/bin
+          curl -fSL "https://github.com/${{ github.repository }}/releases/download/v1.2.1/erisscript-macos-x64.tar.gz" -o .bootstrap/eris.tar.gz \
+            || curl -fSL "https://github.com/${{ github.repository }}/releases/download/v1.2.0/erisscript-macos-x64.tar.gz" -o .bootstrap/eris.tar.gz \
+            || curl -fSL "https://github.com/${{ github.repository }}/releases/download/v1.1.0/erisscript-macos-x64.tar.gz" -o .bootstrap/eris.tar.gz \
+            || curl -fSL "https://github.com/${{ github.repository }}/releases/download/v1.0.0/erisscript-macos-x64.tar.gz" -o .bootstrap/eris.tar.gz
+          tar -xzf .bootstrap/eris.tar.gz -C .bootstrap
+          chmod +x ".bootstrap/erisscript-macos-x64/bin/eris"
+
+      - name: Build ErisScript compiler (macOS)
+        env:
+          ERIS_RUNTIME: ${{ github.workspace }}/dist/lib/liberis_rt_self.a
+          ERIS_STD_DIR: ${{ github.workspace }}/std
+        run: |
+          set -euo pipefail
+          LLVM_PREFIX="$(brew --prefix llvm@18)"
+          mkdir -p .bootstrap/shim
+          printf '#!/bin/bash\nargs=()\nfor a in "$@"; do\n  case "$a" in\n    -Wl,--gc-sections) args+=("-Wl,-dead_strip") ;;\n    -Wl,-s|-s) ;;\n    *) args+=("$a") ;;\n  esac\ndone\nargs+=("-Wl,-rpath,@executable_path/../lib")\nexec /usr/bin/clang "${args[@]}"\n' > .bootstrap/shim/cc
+          chmod +x .bootstrap/shim/cc
+          export PATH="$PWD/.bootstrap/shim:$PATH"
+          export DYLD_LIBRARY_PATH="$LLVM_PREFIX/lib"
+          export ERIS_STD_DIR="${{ github.workspace }}/std"
+          export ERIS_C_INCLUDE="${{ github.workspace }}/selfhost:$LLVM_PREFIX/include:$(xcrun --show-sdk-path)/usr/include"
+          "./.bootstrap/erisscript-macos-x64/bin/eris" build selfhost/cli_main.ers --release --emit-ir > dist/cli_main.ll
+          "$LLVM_PREFIX/bin/clang" -O3 -Wno-override-module -c dist/cli_main.ll -o dist/cli_main.o
+          /usr/bin/clang dist/cli_main.o dist/lib/liberis_rt_self.a \
+            -L "$LLVM_PREFIX/lib" -lLLVM-18 -lm -lpthread \
+            -Wl,-dead_strip -Wl,-rpath,@executable_path/../lib -o dist/bin/eris
+          rm -f dist/cli_main.ll dist/cli_main.o
+
+      - name: Package examples/hello.ers for iOS (unsigned)
+        run: |
+          export PATH="$(brew --prefix llvm@18)/bin:$PATH"
+          ./dist/bin/eris build examples/hello.ers --target ios-ipa --release -o hello-ios
+          ls -R hello-ios
+          ls -lh hello-unsigned.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: eris-hello-ios-unsigned
+          path: |
+            hello-unsigned.ipa
+            hello-ios

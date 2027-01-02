@@ -1,0 +1,17 @@
+// Freestanding / bare-metal ErisScript sample (zero heap allocation, zero std imports).
+// Compile to an object file with:
+//   eris build examples/baremetal/kernel.ers --target thumbv7em-none-eabihf --release -o kernel.o
+// or for RISC-V:
+//   eris build examples/baremetal/kernel.ers --target riscv32-unknown-none-elf --release -o kernel.o
+
+export function kernelAdd(a: int, b: int): int {
+  return a + b;
+}
+
+export function kernelCompute(n: int): int {
+  let acc = 0;
+  for (let i = 1; i <= n; i++) {
+    acc = acc + i;
+  }
+  return acc;
+}

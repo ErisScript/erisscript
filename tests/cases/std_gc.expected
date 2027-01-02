@@ -1,0 +1,5 @@
+threshold_ok: true
+max_pause_us: 1500
+reclaimed_positive: true
+roots_drained: true
+pause_nonneg: true

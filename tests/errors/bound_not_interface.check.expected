@@ -1,0 +1,3 @@
+bound_not_interface.check.ers:3:22: error [E3000]: the constraint of type parameter `T` must be an interface, found `NotAnInterface`
+function f<T extends NotAnInterface>(x: T): T {
+                     ^^^^^^^^^^^^^^

@@ -1,0 +1,333 @@
+// std:math — Pure ErisScript linear algebra (Vec2/Vec3/Vec4, Mat4, Quat)
+// and deterministic Xoshiro256++ PRNG (Roadmap #27 / Issue #30).
+
+export const PI: number = 3.14159265358979323846;
+export const TAU: number = 6.28318530717958647692;
+
+export function degToRad(deg: number): number {
+  return deg * (PI / 180.0);
+}
+
+export function radToDeg(rad: number): number {
+  return rad * (180.0 / PI);
+}
+
+export function clamp(v: number, lo: number, hi: number): number {
+  if (v < lo) { return lo; }
+  if (v > hi) { return hi; }
+  return v;
+}
+
+export function lerp(a: number, b: number, t: number): number {
+  return a + (b - a) * t;
+}
+
+export function approxEq(a: number, b: number, eps: number = 1e-6): bool {
+  const d = a - b;
+  return (d < 0.0 ? -d : d) <= eps;
+}
+
+// ---- Vec2 / Vec3 / Vec4 ----
+
+export struct Vec2 {
+  x: number;
+  y: number;
+}
+
+export function vec2Add(a: Vec2, b: Vec2): Vec2 {
+  return { x: a.x + b.x, y: a.y + b.y };
+}
+
+export function vec2Sub(a: Vec2, b: Vec2): Vec2 {
+  return { x: a.x - b.x, y: a.y - b.y };
+}
+
+export function vec2Scale(a: Vec2, s: number): Vec2 {
+  return { x: a.x * s, y: a.y * s };
+}
+
+export function vec2Dot(a: Vec2, b: Vec2): number {
+  return a.x * b.x + a.y * b.y;
+}
+
+export function vec2Length(a: Vec2): number {
+  return Math.sqrt(vec2Dot(a, a));
+}
+
+export function vec2Normalize(a: Vec2): Vec2 {
+  const len = vec2Length(a);
+  if (len === 0.0) { return { x: 0.0, y: 0.0 }; }
+  return vec2Scale(a, 1.0 / len);
+}
+
+export function vec2Lerp(a: Vec2, b: Vec2, t: number): Vec2 {
+  return { x: lerp(a.x, b.x, t), y: lerp(a.y, b.y, t) };
+}
+
+export struct Vec3 {
+  x: number;
+  y: number;
+  z: number;
+}
+
+export function vec3Add(a: Vec3, b: Vec3): Vec3 {
+  return { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z };
+}
+
+export function vec3Sub(a: Vec3, b: Vec3): Vec3 {
+  return { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z };
+}
+
+export function vec3Scale(a: Vec3, s: number): Vec3 {
+  return { x: a.x * s, y: a.y * s, z: a.z * s };
+}
+
+export function vec3Dot(a: Vec3, b: Vec3): number {
+  return a.x * b.x + a.y * b.y + a.z * b.z;
+}
+
+export function vec3Cross(a: Vec3, b: Vec3): Vec3 {
+  return {
+    x: a.y * b.z - a.z * b.y,
+    y: a.z * b.x - a.x * b.z,
+    z: a.x * b.y - a.y * b.x,
+  };
+}
+
+export function vec3Length(a: Vec3): number {
+  return Math.sqrt(vec3Dot(a, a));
+}
+
+export function vec3Normalize(a: Vec3): Vec3 {
+  const len = vec3Length(a);
+  if (len === 0.0) { return { x: 0.0, y: 0.0, z: 0.0 }; }
+  return vec3Scale(a, 1.0 / len);
+}
+
+export function vec3Lerp(a: Vec3, b: Vec3, t: number): Vec3 {
+  return { x: lerp(a.x, b.x, t), y: lerp(a.y, b.y, t), z: lerp(a.z, b.z, t) };
+}
+
+export struct Vec4 {
+  x: number;
+  y: number;
+  z: number;
+  w: number;
+}
+
+export function vec4Dot(a: Vec4, b: Vec4): number {
+  return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+}
+
+// ---- Mat4 (column-major, 16 floats) ----
+
+export class Mat4 {
+  m: number[];
+
+  constructor(m: number[]) {
+    this.m = m;
+  }
+
+  static identity(): Mat4 {
+    const m: number[] = [];
+    for (let i = 0; i < 16; i++) {
+      m.push(i % 5 === 0 ? 1.0 : 0.0);
+    }
+    return new Mat4(m);
+  }
+
+  static translation(tx: number, ty: number, tz: number): Mat4 {
+    const r = Mat4.identity();
+    r.m[12] = tx;
+    r.m[13] = ty;
+    r.m[14] = tz;
+    return r;
+  }
+
+  static scaling(sx: number, sy: number, sz: number): Mat4 {
+    const r = Mat4.identity();
+    r.m[0] = sx;
+    r.m[5] = sy;
+    r.m[10] = sz;
+    return r;
+  }
+
+  static rotationY(rad: number): Mat4 {
+    const c = Math.cos(rad);
+    const s = Math.sin(rad);
+    const r = Mat4.identity();
+    r.m[0] = c;
+    r.m[2] = -s;
+    r.m[8] = s;
+    r.m[10] = c;
+    return r;
+  }
+
+  static perspective(fovRad: number, aspect: number, near: number, far: number): Mat4 {
+    const f = 1.0 / Math.tan(fovRad * 0.5);
+    const m: number[] = [];
+    for (let i = 0; i < 16; i++) { m.push(0.0); }
+    m[0] = f / aspect;
+    m[5] = f;
+    m[10] = (far + near) / (near - far);
+    m[11] = -1.0;
+    m[14] = (2.0 * far * near) / (near - far);
+    return new Mat4(m);
+  }
+
+  mul(other: Mat4): Mat4 {
+    const a = this.m;
+    const b = other.m;
+    const out: number[] = [];
+    for (let i = 0; i < 16; i++) { out.push(0.0); }
+    for (let col = 0; col < 4; col++) {
+      for (let row = 0; row < 4; row++) {
+        out[col * 4 + row] =
+          a[0 * 4 + row] * b[col * 4 + 0]
+          + a[1 * 4 + row] * b[col * 4 + 1]
+          + a[2 * 4 + row] * b[col * 4 + 2]
+          + a[3 * 4 + row] * b[col * 4 + 3];
+      }
+    }
+    return new Mat4(out);
+  }
+
+  mulVec4(v: Vec4): Vec4 {
+    const a = this.m;
+    return {
+      x: a[0] * v.x + a[4] * v.y + a[8] * v.z + a[12] * v.w,
+      y: a[1] * v.x + a[5] * v.y + a[9] * v.z + a[13] * v.w,
+      z: a[2] * v.x + a[6] * v.y + a[10] * v.z + a[14] * v.w,
+      w: a[3] * v.x + a[7] * v.y + a[11] * v.z + a[15] * v.w,
+    };
+  }
+}
+
+// ---- Quaternion ----
+
+export struct Quat {
+  x: number;
+  y: number;
+  z: number;
+  w: number;
+}
+
+export function quatIdentity(): Quat {
+  return { x: 0.0, y: 0.0, z: 0.0, w: 1.0 };
+}
+
+export function quatFromAxisAngle(axis: Vec3, rad: number): Quat {
+  const n = vec3Normalize(axis);
+  const half = rad * 0.5;
+  const s = Math.sin(half);
+  return { x: n.x * s, y: n.y * s, z: n.z * s, w: Math.cos(half) };
+}
+
+export function quatNormalize(q: Quat): Quat {
+  const len = Math.sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
+  if (len === 0.0) { return quatIdentity(); }
+  const inv = 1.0 / len;
+  return { x: q.x * inv, y: q.y * inv, z: q.z * inv, w: q.w * inv };
+}
+
+export function quatMul(a: Quat, b: Quat): Quat {
+  return {
+    x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+    y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+    z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+    w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+  };
+}
+
+export function quatRotateVec3(q: Quat, v: Vec3): Vec3 {
+  const u: Vec3 = { x: q.x, y: q.y, z: q.z };
+  const t = vec3Scale(vec3Cross(u, v), 2.0);
+  return vec3Add(vec3Add(v, vec3Scale(t, q.w)), vec3Cross(u, t));
+}
+
+// ---- Xoshiro256++ deterministic PRNG ----
+
+// Logical right shift for signed int64.
+function lshr64(x: int, k: int): int {
+  if (k <= 0) { return x; }
+  return (x >> k) & ((1 << (64 - k)) - 1);
+}
+
+function rotl64u(x: int, k: int): int {
+  return (x << k) | lshr64(x, 64 - k);
+}
+
+function wrapAdd64(a: int, b: int): int {
+  const lo = (a & 0xffffffff) + (b & 0xffffffff);
+  const hi = (lshr64(a, 32) + lshr64(b, 32) + lshr64(lo, 32)) & 0xffffffff;
+  return (hi << 32) | (lo & 0xffffffff);
+}
+
+function wrapMul32(x: int, y: int): int {
+  const x0 = x & 0xffff;
+  const x1 = (x >> 16) & 0xffff;
+  const y0 = y & 0xffff;
+  const y1 = (y >> 16) & 0xffff;
+  return (x0 * y0 + (((x0 * y1 + x1 * y0) & 0xffff) << 16)) & 0xffffffff;
+}
+
+function wrapMul64(a: int, b: int): int {
+  const a0 = a & 0xffffffff;
+  const a1 = lshr64(a, 32);
+  const b0 = b & 0xffffffff;
+  const b1 = lshr64(b, 32);
+  // Split into 16-bit limbs so every partial product fits safely in signed int64.
+  const a00 = a0 & 0xffff;
+  const a01 = a0 >> 16;
+  const b00 = b0 & 0xffff;
+  const b01 = b0 >> 16;
+  const p0 = a00 * b00;
+  const mid1 = a00 * b01;
+  const mid2 = a01 * b00;
+  const mid = (p0 >> 16) + (mid1 & 0xffff) + (mid2 & 0xffff);
+  const lo = (p0 & 0xffff) | ((mid & 0xffff) << 16);
+  const carry = (mid >> 16) + (mid1 >> 16) + (mid2 >> 16) + a01 * b01;
+  const hi = (carry + wrapMul32(a0, b1) + wrapMul32(a1, b0)) & 0xffffffff;
+  return (hi << 32) | lo;
+}
+
+function splitMix64Next(state: int[]): int {
+  let z = wrapAdd64(state[0], -7046029254386353131);
+  state[0] = z;
+  z = wrapMul64(z ^ lshr64(z, 30), -4658895280553007687);
+  z = wrapMul64(z ^ lshr64(z, 27), -7723592293110705685);
+  return z ^ lshr64(z, 31);
+}
+
+export class Xoshiro256PlusPlus {
+  s0: int;
+  s1: int;
+  s2: int;
+  s3: int;
+
+  constructor(seed: int) {
+    const sm: int[] = [seed];
+    this.s0 = splitMix64Next(sm);
+    this.s1 = splitMix64Next(sm);
+    this.s2 = splitMix64Next(sm);
+    this.s3 = splitMix64Next(sm);
+  }
+
+  nextInt(): int {
+    const res = wrapAdd64(rotl64u(wrapAdd64(this.s0, this.s3), 23), this.s0);
+    const t = this.s1 << 17;
+    this.s2 = this.s2 ^ this.s0;
+    this.s3 = this.s3 ^ this.s1;
+    this.s1 = this.s1 ^ this.s2;
+    this.s0 = this.s0 ^ this.s3;
+    this.s2 = this.s2 ^ t;
+    this.s3 = rotl64u(this.s3, 45);
+    return res;
+  }
+
+  // Uniform float64 in [0, 1).
+  nextFloat(): number {
+    const v = lshr64(this.nextInt(), 11);
+    return v * (1.0 / 9007199254740992.0);
+  }
+}

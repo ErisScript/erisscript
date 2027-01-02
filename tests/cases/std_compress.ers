@@ -1,0 +1,37 @@
+// std:compress: adler32, DEFLATE, zlib, gzip, and POSIX ustar tar round-trips.
+import {
+  adler32, deflate, inflate, zlibCompress, zlibDecompress,
+  gzipCompress, gzipDecompress, TarEntry, tarPack, tarUnpack,
+} from "std:compress";
+import { TextEncoder, TextDecoder } from "std:encoding";
+
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+
+const msg = "ErisScript compress test! ";
+let longMsg = "";
+for (let i = 0; i < 40; i++) {
+  longMsg = longMsg + msg;
+}
+const raw = enc.encode(longMsg);
+
+console.log(adler32(enc.encode("Wikipedia")));
+
+const def = deflate(raw);
+console.log(dec.decode(inflate(def)) === longMsg);
+
+const z = zlibCompress(raw);
+console.log(dec.decode(zlibDecompress(z)) === longMsg);
+
+const gz = gzipCompress(raw);
+console.log(dec.decode(gzipDecompress(gz)) === longMsg);
+
+const emptyGz = gzipCompress(enc.encode(""));
+console.log(gzipDecompress(emptyGz).length);
+
+const tar = tarPack([
+  new TarEntry("hello.txt", enc.encode("hello world"), 420),
+  new TarEntry("sub/data.txt", raw, 420),
+]);
+const files = tarUnpack(tar);
+console.log(files.length, files[0].name, dec.decode(files[0].data), files[1].name, dec.decode(files[1].data) === longMsg);

@@ -1,0 +1,6 @@
+vec1: true
+vec2: true
+alice_pub: true
+bob_pub: true
+shared_eq: true
+shared_ok: true

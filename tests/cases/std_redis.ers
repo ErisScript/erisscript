@@ -1,0 +1,21 @@
+// std:redis: RESP2 command encoding and decoding round-trips.
+import { RespValue, encodeResp, encodeCommand, decodeResp } from "std:redis";
+
+const cmd = encodeCommand(["SET", "hello", "world"]);
+console.log("cmd_eq:", cmd === "*3\r\n$3\r\nSET\r\n$5\r\nhello\r\n$5\r\nworld\r\n");
+
+const decoded = decodeResp(cmd);
+console.log("arr:", decoded.kind, decoded.items.length, decoded.items[0].text, decoded.items[2].text);
+
+const ok = decodeResp("+OK\r\n");
+console.log("simple:", ok.kind, ok.text);
+
+const err = decodeResp("-ERR bad\r\n");
+console.log("error:", err.kind, err.text);
+
+const num = decodeResp(":-42\r\n");
+console.log("int:", num.kind, num.num);
+
+const nilVal = decodeResp("$-1\r\n");
+console.log("null:", nilVal.kind, encodeResp(nilVal) === "$-1\r\n");
+console.log("rt:", encodeResp(RespValue.intVal(7)) === ":7\r\n");

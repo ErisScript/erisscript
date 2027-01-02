@@ -1,6 +1,7 @@
-# Unreleased
+# v1.5.0
 
 ## General
+- Feat: モバイルパッケージング基盤を追加（`eris build --target android-apk` / `ios-ipa`）。Android は NativeActivity 方式で署名済み APK を生成（arm64-v8a + x86_64、要 Android SDK/NDK）。iOS は Xcode プロジェクトを生成し、macOS では未署名 IPA までビルド（署名はオーナーの Apple Developer アカウントで実施）。詳細は docs/mobile-packaging_ja.md
 - Feat: `std:crypto` にRFC 9562の `uuidv4()` とUnix時刻ベースの `uuidv7()` を追加
 - Feat: `std:net` の `TcpStream.connect` に省略可能なタイムアウト引数と `TcpStream.setTimeout` を追加し、読み書きのタイムアウトを検出できるようにしました
 - Security enhance: `std:crypto` の `constantTimeEqual` をCランタイムの volatile ループに移し、最適化による早期終了・`memcmp` 化を防止（長さ差も早期 return せず結果へ畳み込み）。CRC32 のデータ依存分岐も除去
@@ -12,6 +13,18 @@
 - Feat: `install.sh` を `curl | sh` で実行できるようにし、GitHub Releasesからビルド済みアーカイブを取得してインストールするように変更
 - Fix: `install.sh` がダウンロードしたアーカイブをリリースの `SHA256SUMS` と照合し、ペイロードを検証してから既存インストールを置き換えるように変更。リリースアセットのないプラットフォーム（Linux arm64 等）はダウンロード前に明示的に拒否
 - Fix: Linux All-in-One パッケージに libedit / libtinfo / libbsd / libmd を同梱し、最小構成のシステムでも起動できるようにした。あわせてリリースワークフローのパッケージング検証を強化した（必須部品の欠落・依存の未解決・GLIBC フロア超過を CI で失敗扱いにし、スモークテストを hello のビルド＋実行まで拡張）。Linux x64 の動作要件（glibc 2.38 以上）を README / docs に明記
+- Feat: 新標準ライブラリ群を追加（`std:compress` / `std:arena` / `std:concurrency` / `std:ffi` / `std:iter` / `std:math` / `std:simd` / `std:unicode` / `std:web` / `std:redis` / `std:mcp` / `std:ws` / `std:result` / `std:gc`）
+- Feat: `std:crypto` に ChaCha20-Poly1305・X25519・AES-256-GCM・SHA-512・Ed25519・BLAKE2b・Argon2id を追加
+- Feat: 値構造体の演算子オーバーロード（`__op_<Struct>_<add|sub|mul|div|rem>`、`TY.ValueStruct` 対応）と `eris derive`・`eris dap`（stdio DAP サーバ）・`--target <triple> --sysroot <dir>`・`--workspace` ビルドを追加
+- Feat: `--target js|ejs|ts|jsx` 出力および `.js` / `.ejs` / `.ts` / `.jsx` 静的解析インポートを追加（`packages/create-eris-app` 同梱）
+- Feat: `ERIS_DEBUG_INFO=1` 時に LLVM 18 DIBuilder で DWARF v4 / CodeView デバッグ情報を出力
+- Feat: 増分サイクル GC のポーズ上限・閾値安定化・FPS 自動連動ペーシング（`ERIS_GC_MAX_PAUSE_US` / `std:gc` / `rt_gc.h`）を実装
+- Perf: 分岐レンジ伝播 BCE・構造体フィールド TBAA・MIR 定数畳み込み・多ブロック脱出解析（`stk.cls` `OFF_RC=-1` 修正込み）・前処理済み C ヘッダディスクキャッシュ・リンク済みバイナリキャッシュ・`ERIS_LTO=thin`/`ERIS_PGO=gen` を追加
+- Perf: リリースビルドの純粋リーフ／純粋自己再帰関数でフレーム追跡呼出を省略し、`fib(40)` を `1.2745s → 0.0070s`（Rust 比 36.93x）・`stage2` ビルド時間を `-43.5%` 高速化
+- Perf: `codegen` に早期到達可能性 DCE（`computeLiveFnDecls()`、`ERIS_NO_DCE=1` で無効化可能）を導入し、未使用インポート関数の IR 生成をスキップ
+- Docs: `AGENTS.md` および `website/` の v1.5 API 定義を同期
+
+v1.4.3からの全ての変更は[こちら](https://github.com/ErisScript/erisscript/compare/v1.4.3...v1.5.0)を参照してください。
 
 # v1.4.3
 

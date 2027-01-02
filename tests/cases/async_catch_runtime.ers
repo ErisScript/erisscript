@@ -1,0 +1,88 @@
+// Issue #86: throws raised inside C runtime helpers (here the JSON
+// parser behind JSON.parse) longjmp via eris_throw; inside async
+// functions they must still reach try/catch.
+async function jsonFail(): bool {
+  try {
+    const v = JSON.parse<int>("{oops");
+    console.log(v);
+    return false;
+  } catch (e) {
+    return true;
+  }
+}
+
+// A try that completes normally must not disturb the handler
+// state: a runtime throw in a later try of the same invocation is
+// still caught (the poll guard survives normal try exits).
+async function twoTries(): string {
+  let out = "";
+  try {
+    out += "a";
+  } catch (e) {
+    out += "X";
+  }
+  const arr: int[] = [1];
+  try {
+    const v = arr[7];
+    console.log(v);
+    out += "Y";
+  } catch (e) {
+    out += "b";
+  }
+  return out;
+}
+
+// An uncaught runtime throw rejects the async function's promise;
+// the awaiter observes it as a normal rejection.
+async function failBounds(): int {
+  const a: int[] = [1];
+  return a[3];
+}
+
+console.log(await jsonFail());
+console.log(await twoTries());
+try {
+  await failBounds();
+  console.log("not reached");
+} catch (e) {
+  console.log("outer: " + e.message);
+}
+
+// A runtime throw after an await (in a resumed poll) in a body
+// with no try region rejects the promise the same way.
+async function failAfterAwait(): int {
+  await Promise.resolve(1);
+  const a: int[] = [1];
+  return a[3];
+}
+
+// An inner async function's uncaught runtime throw rejects its
+// promise; an outer async function's try/catch around the await
+// observes the rejection.
+async function outerCatches(): string {
+  try {
+    const v = await failBounds();
+    console.log(v);
+    return "no throw";
+  } catch (e) {
+    return "inner: " + e.message;
+  }
+}
+
+// A promise that is never awaited must still not take the
+// process down when its body throws at runtime.
+async function failSilent(): int {
+  const a: int[] = [1];
+  return a[9];
+}
+
+try {
+  await failAfterAwait();
+  console.log("not reached");
+} catch (e) {
+  console.log("outer2: " + e.message);
+}
+console.log(await outerCatches());
+console.log("before");
+failSilent();
+console.log("after");
