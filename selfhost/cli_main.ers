@@ -384,23 +384,33 @@ function linkWasmBinary(objPath: string, wasmRtLib: string, outWasm: string, rel
     return false;
   }
 
-  // Prefer bundled lld in ERIS_HOME/bin, then wasm-ld / lld on PATH.
+  // Prefer bundled lld next to the compiler binary (detectInstallRoot) or in
+  // ERIS_HOME/bin, then wasm-ld / lld / lld-18 on PATH (#249).
   const lldName = isWin ? "lld.exe" : "lld";
-  const bundledLld = join(erisHome(), "bin", lldName);
-  if (existsSync(bundledLld)) {
-    const res = spawnSync(bundledLld, lldArgs);
-    if (res.status !== 0) {
-      writeStderr(`wasm link failed:\n${res.stdout}${res.stderr}\n`);
-      return false;
-    }
-    return true;
-  }
+  const wasmLdName = isWin ? "wasm-ld.exe" : "wasm-ld";
   const wasmLdArgs: string[] = [];
   for (let i = 2; i < lldArgs.length; i++) {
     wasmLdArgs.push(lldArgs[i]);
   }
+  const bundledCandidates: string[] = [join(erisHome(), "bin", lldName)];
+  const root = detectInstallRoot();
+  if (root !== null) {
+    bundledCandidates.push(join(root, "bin", lldName));
+    bundledCandidates.push(join(root, "bin", wasmLdName));
+  }
+  for (const cand of bundledCandidates) {
+    if (!existsSync(cand)) { continue; }
+    const isWasmLd = cand.endsWith(wasmLdName);
+    const res = spawnSync(cand, isWasmLd ? wasmLdArgs : lldArgs);
+    if (res.status !== 0) {
+      writeStderr(`wasm link failed:\n${res.stdout}${res.stderr}\n`);
+      return false;
+    }
+    if (!isComponent) { tryRunWasmOpt(outWasm, release, isWin); }
+    return true;
+  }
   try {
-    const resWasmLd = spawnSync(isWin ? "wasm-ld.exe" : "wasm-ld", wasmLdArgs);
+    const resWasmLd = spawnSync(wasmLdName, wasmLdArgs);
     if (resWasmLd.status === 0) {
       if (!isComponent) { tryRunWasmOpt(outWasm, release, isWin); }
       return true;
