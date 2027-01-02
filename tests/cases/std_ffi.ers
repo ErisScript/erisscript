@@ -16,6 +16,12 @@ if (platform() === "windows") {
   const k32 = DynamicLibrary.open("kernel32.dll");
   console.log("sym_ok:", k32.symbol("GetCurrentProcessId") !== null);
   k32.close();
+} else if (platform() === "macos") {
+  const lib = DynamicLibrary.open("libSystem.B.dylib");
+  console.log("sym_ok:", lib.symbol("strlen") !== null);
+  lib.close();
 } else {
-  console.log("sym_ok:", selfLib.symbol("eris_os_dl_open_c") !== null);
+  const lib = DynamicLibrary.open("libc.so.6");
+  console.log("sym_ok:", lib.symbol("strlen") !== null);
+  lib.close();
 }
