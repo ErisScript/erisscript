@@ -155,7 +155,19 @@ jobs:
           export ERIS_STD_DIR="${{ github.workspace }}/std"
           export ERIS_C_INCLUDE="${{ github.workspace }}/selfhost:$LLVM_PREFIX/include:$(xcrun --show-sdk-path)/usr/include"
 
-          MallocNanoZone=0 "./.bootstrap/erisscript-macos-x64/bin/eris" build selfhost/cli_main.ers --release --emit-ir > dist/cli_main.ll
+          ir_ok=0
+          for attempt in 1 2 3; do
+            echo "macOS bootstrap IR emit attempt $attempt/3"
+            if "./.bootstrap/erisscript-macos-x64/bin/eris" build selfhost/cli_main.ers --release --emit-ir > dist/cli_main.ll; then
+              ir_ok=1
+              break
+            fi
+            echo "attempt $attempt failed; retrying..." >&2
+          done
+          if [ "$ir_ok" != "1" ]; then
+            echo "error: failed to emit cli_main.ll after 3 attempts" >&2
+            exit 1
+          fi
 
           if [ "${{ matrix.cross }}" = "true" ]; then
             sed -E '/^target (triple|datalayout) =/d' dist/cli_main.ll > dist/cli_main_arm64.ll
