@@ -37,7 +37,7 @@ import { rtProcessSelfExe } from "./runtime/std_glue.ers";
 function usage(): void {
   writeStderr("usage:\n");
   writeStderr("  eris check [--lang <en|ja>] [--no-config] [<file.ers>]\n");
-  writeStderr("  eris build [<file.ers>] [-o <out>] [--release|--debug] [-O0..-O3] [--target <triple>] [--cpu <name>] [--wit <path>] [--world <name>] [--zed-api-version <ver>] [--wasm-custom-section <name=hex>] [--emit-ir] [--dump-mir] [--timings] [--link <lib>] [-L <dir>] [-I <dir>] [--no-config]\n");
+  writeStderr("  eris build [<file.ers>] [-o <out>] [--release|--debug] [-O0..-O3] [--target <triple>] [--sysroot <dir>] [--cpu <name>] [--wit <path>] [--world <name>] [--zed-api-version <ver>] [--wasm-custom-section <name=hex>] [--emit-ir] [--dump-mir] [--timings] [--link <lib>] [-L <dir>] [-I <dir>] [--no-config]\n");
   writeStderr("  eris build [<file.ers>] --target android-apk|ios-ipa [-o <out>] [--app-id <id>] [--app-name <name>]  (mobile packaging; see docs/mobile-packaging.md)\n");
   writeStderr("  eris run [<file.ers>] [--release|--debug] [--cpu <name>] [--link <lib>] [-L <dir>] [-I <dir>] [--no-config] [--] [args...]\n");
   writeStderr("  eris test [<file-or-dir>] [--filter <substr>] [--bench] [--update-snapshots] [--release] [--no-config]\n");
@@ -653,6 +653,86 @@ function emitWasmComponentFromCore(
   }
 }
 
+let gSysroot: string = "";
+
+function linkCrossWithSysroot(
+  objPath: string,
+  targetTriple: string,
+  sysroot: string,
+  outPath: string,
+  release: bool,
+  linkLibs: string[],
+  linkDirs: string[],
+  includeDirs: string[],
+  cSources: string[],
+  cFlags: string[],
+): bool {
+  const rtDir = findMobileRuntimeSrcDir();
+  if (rtDir.length === 0) {
+    writeStderr("error: --sysroot cross-linking requires runtime C sources (selfhost/runtime) in the working tree or ErisScript install\n");
+    return false;
+  }
+  const workDir = join(tmpDir(), `eris-cross-${pid()}`);
+  if (!ensureDir(workDir)) {
+    return false;
+  }
+  const optFlag = release ? "-O3" : "-O0";
+  const objs: string[] = [objPath];
+  const rtNames = mobileRuntimeSources();
+  for (let i = 0; i < rtNames.length; i++) {
+    const src = join(rtDir, `${rtNames[i]}.c`);
+    if (!existsSync(src)) {
+      writeStderr(`error: runtime source not found: ${src}\n`);
+      return false;
+    }
+    const obj = join(workDir, `${rtNames[i]}.o`);
+    if (!runTool("clang", [`--target=${targetTriple}`, `--sysroot=${sysroot}`, optFlag, "-c", src, "-o", obj], `compile ${rtNames[i]}.c for ${targetTriple}`)) {
+      return false;
+    }
+    objs.push(obj);
+  }
+  for (let i = 0; i < cSources.length; i++) {
+    const cArgs: string[] = [`--target=${targetTriple}`, `--sysroot=${sysroot}`, optFlag];
+    for (let j = 0; j < includeDirs.length; j++) {
+      cArgs.push(`-I${includeDirs[j]}`);
+    }
+    for (let j = 0; j < cFlags.length; j++) {
+      cArgs.push(cFlags[j]);
+    }
+    const obj = join(workDir, `user_${i}.o`);
+    cArgs.push("-c");
+    cArgs.push(cSources[i]);
+    cArgs.push("-o");
+    cArgs.push(obj);
+    if (!runTool("clang", cArgs, `compile ${cSources[i]} for ${targetTriple}`)) {
+      return false;
+    }
+    objs.push(obj);
+  }
+  const lArgs: string[] = [`--target=${targetTriple}`, `--sysroot=${sysroot}`];
+  for (let i = 0; i < objs.length; i++) {
+    lArgs.push(objs[i]);
+  }
+  for (let i = 0; i < linkDirs.length; i++) {
+    lArgs.push(`-L${linkDirs[i]}`);
+  }
+  for (let i = 0; i < linkLibs.length; i++) {
+    lArgs.push(`-l${linkLibs[i]}`);
+  }
+  if (targetTriple.includes("windows")) {
+    lArgs.push("-lws2_32");
+    lArgs.push("-lbcrypt");
+    lArgs.push("-ladvapi32");
+  } else {
+    lArgs.push("-lm");
+    lArgs.push("-lpthread");
+    lArgs.push("-ldl");
+  }
+  lArgs.push("-o");
+  lArgs.push(outPath);
+  return runTool("clang", lArgs, `link cross binary for ${targetTriple}`);
+}
+
 function runBuild(
   inputPath: string,
   outPath: string,
@@ -699,8 +779,12 @@ function runBuild(
     } else if (isWasm) {
       okCached = linkWasmBinary(cObj, findWasmRuntimeLib(), outPath, release, false, true);
     } else if (isForeignObj) {
-      copyFileSync(cObj, outPath);
-      okCached = true;
+      if (gSysroot.length > 0) {
+        okCached = linkCrossWithSysroot(cObj, targetTriple, gSysroot, outPath, release, linkLibs, linkDirs, includeDirs, cSources, cFlags);
+      } else {
+        copyFileSync(cObj, outPath);
+        okCached = true;
+      }
     } else {
       const [extraObjs, cOk] = compileCSources(cSources, includeDirs, cFlags, release);
       if (!cOk) {
@@ -795,8 +879,12 @@ function runBuild(
   } else if (isWasm) {
     ok = linkWasmBinary(objPath, findWasmRuntimeLib(), outPath, release, false, true);
   } else if (isForeignObj) {
-    copyFileSync(objPath, outPath);
-    ok = true;
+    if (gSysroot.length > 0) {
+      ok = linkCrossWithSysroot(objPath, targetTriple, gSysroot, outPath, release, linkLibs, linkDirs, includeDirs, cSources, cFlags);
+    } else {
+      copyFileSync(objPath, outPath);
+      ok = true;
+    }
   } else {
     const [extraObjs, cOk] = compileCSources(cSources, includeDirs, cFlags, release);
     if (!cOk) {
@@ -1698,6 +1786,7 @@ function main(): void {
   let hasCliRelease = false;
   let optOverride = -1;
   let cliTarget = "";
+  let cliSysroot = "";
   let cliCpu = "";
   let cliFilter = "";
   let cliBench = false;
@@ -1748,6 +1837,11 @@ function main(): void {
       cliTarget = normalizeTarget(args[i]);
     } else if (a.startsWith("--target=")) {
       cliTarget = normalizeTarget(a.slice(9));
+    } else if (a === "--sysroot" && i + 1 < args.length) {
+      i++;
+      cliSysroot = args[i];
+    } else if (a.startsWith("--sysroot=")) {
+      cliSysroot = a.slice(10);
     } else if (a === "--cpu" && i + 1 < args.length) {
       i++;
       cliCpu = args[i];
@@ -2221,6 +2315,8 @@ function main(): void {
       return;
     }
 
+    const sysrootEnv = env("ERIS_SYSROOT");
+    gSysroot = cliSysroot.length > 0 ? cliSysroot : ((sysrootEnv !== null && sysrootEnv.length > 0) ? sysrootEnv : "");
     exit(runBuild(file, outPath, release, optLevel, targetTriple, cpu, emitIr, doDumpMir, showTimings, linkLibs, linkDirs, includeDirs, cSources, cFlags, witPath, worldName, zedApiVersion, cliCustomSections) ? 0 : 1);
     return;
   }
