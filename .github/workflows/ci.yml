@@ -61,6 +61,8 @@ jobs:
           bash scripts/verify_v120.sh
           bash tests/run_tests.sh --cases-only
           bash scripts/verify_wit_component.sh
+          python3 scripts/verify_check_cache_parity.py "$ERIS"
+          python3 scripts/bench_incremental_check.py "$ERIS"
       - name: Self-host determinism check (stage1 vs stage2 --emit-ir)
         env:
           ERIS_RUNTIME: ${{ github.workspace }}/selfhost/runtime/build/liberis_rt_self.a

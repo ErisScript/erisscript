@@ -7,6 +7,7 @@ import { readFileSync, existsSync } from "std:fs";
 import { dirname, join, normalize } from "std:path";
 import { env } from "std:process";
 import { generateCHeaderSource, prefetchCHeaders } from "./cheader.ers";
+import { CheckGraphNode, computeLocalApiHash, fastHashStr, finalizeApiHashes } from "./check_cache.ers";
 import { generateWasmImportSource } from "./wasm_import.ers";
 import { generateJsImportSource, isJsImportPath } from "./js_import.ers";
 import { detectInstallRoot, resolveBare } from "./pkg.ers";
@@ -1090,9 +1091,14 @@ class ModuleLoader {
 // against the file it actually belongs to (see spanMatchesSource
 // in diag.ers).
 let gLinkedFiles: [string, string][] = [];
+let gLinkedGraphNodes: CheckGraphNode[] = [];
 
 export function linkedModuleFiles(): [string, string][] {
   return gLinkedFiles;
+}
+
+export function linkedModuleGraphNodes(): CheckGraphNode[] {
+  return gLinkedGraphNodes;
 }
 
 export function linkModules(entryPath: string): [Program?, string[]] {
@@ -1104,11 +1110,22 @@ export function linkModulesWithDeps(entryPath: string): [Program?, string[], str
   const loader = new ModuleLoader();
   const entryIdx = loader.load(entryPath, "");
   const linked: [string, string][] = [];
+  const graphNodes: CheckGraphNode[] = [];
   for (const idx of loader.order) {
     const m = loader.mods[idx];
     linked.push([m.path, m.source]);
+    const depPaths: string[] = [];
+    for (const d of m.deps) {
+      depPaths.push(loader.mods[d.idx].path);
+    }
+    const contentH = fastHashStr(m.source);
+    const localApiH = computeLocalApiHash(m.program, m.source);
+    const hasReexp = m.program.exports.length > 0 && m.deps.length > 0;
+    graphNodes.push(new CheckGraphNode(m.path, contentH, localApiH, depPaths, hasReexp));
   }
+  finalizeApiHashes(graphNodes);
   gLinkedFiles = linked;
+  gLinkedGraphNodes = graphNodes;
   const deps: string[] = [];
   for (const m of loader.mods) {
     if (m.cName.length === 0 && m.path.length > 0) {
@@ -1138,6 +1155,43 @@ export function linkModulesWithDeps(entryPath: string): [Program?, string[], str
     }
   }
 
+  // Pre-populate exportFinals across all modules (fixed-point so circular
+  // imports and re-exports resolve regardless of post-order traversal).
+  for (const idx of loader.order) {
+    const isEntry = idx === entryIdx;
+    const mod = loader.mods[idx];
+    const finals = new Map<string, string>();
+    for (const pair of mod.program.exports) {
+      if (hasName(mod.topNames, pair.b)) {
+        finals.set(pair.a, isEntry ? pair.b : `${mod.prefix}${pair.b}`);
+      }
+    }
+    mod.exportFinals = finals;
+  }
+  const maxExpIter = loader.order.length + 1;
+  for (let it = 0; it < maxExpIter; it++) {
+    let changed = false;
+    for (const idx of loader.order) {
+      const mod = loader.mods[idx];
+      for (const pair of mod.program.exports) {
+        if (mod.exportFinals.has(pair.a)) { continue; }
+        for (const dep of mod.deps) {
+          const dmod = loader.mods[dep.idx];
+          for (const impPair of dep.imp.names) {
+            if (impPair.b === pair.b) {
+              const fnm = dmod.exportFinals.get(impPair.a);
+              if (fnm !== null) {
+                mod.exportFinals.set(pair.a, fnm);
+                changed = true;
+              }
+            }
+          }
+        }
+      }
+    }
+    if (!changed) { break; }
+  }
+
   const mergedBody: Stmt[] = [];
   let spanOff = 0;
   for (const idx of loader.order) {
@@ -1160,16 +1214,6 @@ export function linkModulesWithDeps(entryPath: string): [Program?, string[], str
         }
       }
     }
-    const finals = new Map<string, string>();
-    for (const pair of mod.program.exports) {
-      const mapped = map.get(pair.b);
-      if (mapped !== null) {
-        finals.set(pair.a, mapped);
-      } else if (hasName(mod.topNames, pair.b)) {
-        finals.set(pair.a, isEntry ? pair.b : `${mod.prefix}${pair.b}`);
-      }
-    }
-    mod.exportFinals = finals;
 
     const renamer = new Renamer(map);
     for (const st of mod.program.body) {
