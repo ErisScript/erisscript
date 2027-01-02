@@ -1,0 +1,124 @@
+name: QA (TSan & Parser Fuzz Smoke)
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 3 * * 1"
+  pull_request:
+    branches: [dev]
+    paths:
+      - "selfhost/runtime/**"
+      - "scripts/fuzz_smoke.py"
+      - ".github/workflows/qa-tsan-and-boundaries.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  tsan-runtime:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compile C runtime with ThreadSanitizer (TSan)
+        run: |
+          mkdir -p /tmp/eris-tsan
+          for f in rt_abi rt_os sync_shim wasm_host rt_net; do
+            cc -std=gnu11 -O1 -g -fno-omit-frame-pointer \
+              -fsanitize=thread \
+              -Wall -Wextra -Wno-unused-parameter -Wno-unused-function \
+              -c "selfhost/runtime/${f}.c" -o "/tmp/eris-tsan/${f}.o"
+          done
+
+      - name: Run multi-threaded RC / mutex / boundary TSan test
+        env:
+          TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
+        run: |
+          cat <<'EOF' > /tmp/eris-tsan/smoke_tsan.c
+          #include <assert.h>
+          #include <pthread.h>
+          #include <stdint.h>
+          #include <stdio.h>
+          #include <string.h>
+
+          void *eris_str_new(const uint8_t *p, int64_t len);
+          void eris_retain(void *obj);
+          void eris_release(void *obj);
+          void eris_mark_shared(void *obj);
+          void *eris_rt_mutex_new(void);
+          void eris_rt_mutex_lock(void *m);
+          void eris_rt_mutex_unlock(void *m);
+          void eris_rt_mutex_free(void *m);
+          int32_t eris_crypto_constant_time_equal_c(const uint8_t *a, int64_t alen, const uint8_t *b, int64_t blen);
+
+          typedef struct {
+            void *shared_str;
+            void *mu;
+            int64_t count;
+          } Ctx;
+
+          static void *worker(void *arg) {
+            Ctx *c = (Ctx *)arg;
+            for (int i = 0; i < 4000; i++) {
+              eris_retain(c->shared_str);
+              eris_rt_mutex_lock(c->mu);
+              c->count++;
+              eris_rt_mutex_unlock(c->mu);
+              eris_release(c->shared_str);
+            }
+            return NULL;
+          }
+
+          int main(void) {
+            /* Boundary checks on constant-time compare */
+            assert(eris_crypto_constant_time_equal_c(NULL, 0, NULL, 0) == 1);
+            assert(eris_crypto_constant_time_equal_c(NULL, 1, NULL, 1) == 0);
+            assert(eris_crypto_constant_time_equal_c((const uint8_t *)"abc", 3, (const uint8_t *)"abc", 3) == 1);
+            assert(eris_crypto_constant_time_equal_c((const uint8_t *)"abc", 3, (const uint8_t *)"abd", 3) == 0);
+            assert(eris_crypto_constant_time_equal_c((const uint8_t *)"abc", 3, (const uint8_t *)"ab", 2) == 0);
+
+            Ctx ctx;
+            ctx.shared_str = eris_str_new((const uint8_t *)"shared-payload-0123456789abcdef012345", 37);
+            eris_mark_shared(ctx.shared_str);
+            ctx.mu = eris_rt_mutex_new();
+            assert(ctx.mu != NULL);
+            ctx.count = 0;
+
+            pthread_t th[4];
+            for (int i = 0; i < 4; i++) assert(pthread_create(&th[i], NULL, worker, &ctx) == 0);
+            for (int i = 0; i < 4; i++) assert(pthread_join(th[i], NULL) == 0);
+            assert(ctx.count == 16000);
+            eris_rt_mutex_free(ctx.mu);
+            eris_release(ctx.shared_str);
+            puts("TSan runtime RC/mutex/boundary OK");
+            return 0;
+          }
+          EOF
+          cc -std=gnu11 -O1 -g -fno-omit-frame-pointer \
+            -fsanitize=thread \
+            /tmp/eris-tsan/smoke_tsan.c \
+            /tmp/eris-tsan/rt_abi.o \
+            /tmp/eris-tsan/rt_os.o \
+            /tmp/eris-tsan/sync_shim.o \
+            /tmp/eris-tsan/wasm_host.o \
+            /tmp/eris-tsan/rt_net.o \
+            -lpthread -ldl -lm \
+            -o /tmp/eris-tsan/smoke_tsan
+          /tmp/eris-tsan/smoke_tsan
+
+  fuzz-parser-smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install released ErisScript (v1.5.0)
+        run: |
+          mkdir -p /tmp/eris-fuzz-bin
+          curl -fSL "https://github.com/${{ github.repository }}/releases/download/v1.5.0/erisscript-linux-x64.tar.gz" -o /tmp/eris.tar.gz
+          tar -xzf /tmp/eris.tar.gz -C /tmp/eris-fuzz-bin
+      - name: Run deterministic parser/checker fuzz smoke suite
+        env:
+          ERIS: /tmp/eris-fuzz-bin/erisscript-linux-x64/bin/eris
+          ERIS_STD_DIR: /tmp/eris-fuzz-bin/erisscript-linux-x64/std
+        run: python3 scripts/fuzz_smoke.py "$ERIS" 10
