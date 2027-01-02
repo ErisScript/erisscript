@@ -1,0 +1,187 @@
+// std:simd — Explicit fixed-width SIMD vector types (f32x4, f64x2, i32x4).
+// Value structs with flat contiguous scalar lanes designed for LLVM SLP auto-vectorization.
+
+export struct F32x4 {
+  x: float32;
+  y: float32;
+  z: float32;
+  w: float32;
+}
+
+export struct F64x2 {
+  x: number;
+  y: number;
+}
+
+export struct I32x4 {
+  x: int32;
+  y: int32;
+  z: int32;
+  w: int32;
+}
+
+// ---- F32x4 (128-bit 4-lane float32) ----
+
+export function f32x4(x: float32, y: float32, z: float32, w: float32): F32x4 {
+  return { x: x, y: y, z: z, w: w };
+}
+
+export function f32x4Splat(v: float32): F32x4 {
+  return { x: v, y: v, z: v, w: v };
+}
+
+export function f32x4Add(a: F32x4, b: F32x4): F32x4 {
+  return { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z, w: a.w + b.w };
+}
+
+export function f32x4Sub(a: F32x4, b: F32x4): F32x4 {
+  return { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z, w: a.w - b.w };
+}
+
+export function f32x4Mul(a: F32x4, b: F32x4): F32x4 {
+  return { x: a.x * b.x, y: a.y * b.y, z: a.z * b.z, w: a.w * b.w };
+}
+
+export function f32x4Div(a: F32x4, b: F32x4): F32x4 {
+  return { x: a.x / b.x, y: a.y / b.y, z: a.z / b.z, w: a.w / b.w };
+}
+
+export function f32x4Fma(a: F32x4, b: F32x4, c: F32x4): F32x4 {
+  return {
+    x: a.x * b.x + c.x,
+    y: a.y * b.y + c.y,
+    z: a.z * b.z + c.z,
+    w: a.w * b.w + c.w,
+  };
+}
+
+export function f32x4Dot(a: F32x4, b: F32x4): number {
+  return (a.x + 0.0) * (b.x + 0.0)
+    + (a.y + 0.0) * (b.y + 0.0)
+    + (a.z + 0.0) * (b.z + 0.0)
+    + (a.w + 0.0) * (b.w + 0.0);
+}
+
+export function f32x4Sum(a: F32x4): number {
+  return (a.x + 0.0) + (a.y + 0.0) + (a.z + 0.0) + (a.w + 0.0);
+}
+
+export function f32x4Min(a: F32x4, b: F32x4): F32x4 {
+  return {
+    x: a.x < b.x ? a.x : b.x,
+    y: a.y < b.y ? a.y : b.y,
+    z: a.z < b.z ? a.z : b.z,
+    w: a.w < b.w ? a.w : b.w,
+  };
+}
+
+export function f32x4Max(a: F32x4, b: F32x4): F32x4 {
+  return {
+    x: a.x > b.x ? a.x : b.x,
+    y: a.y > b.y ? a.y : b.y,
+    z: a.z > b.z ? a.z : b.z,
+    w: a.w > b.w ? a.w : b.w,
+  };
+}
+
+export function f32x4Clamp(v: F32x4, lo: F32x4, hi: F32x4): F32x4 {
+  return f32x4Min(f32x4Max(v, lo), hi);
+}
+
+// ---- F64x2 (128-bit 2-lane float64) ----
+
+export function f64x2(x: number, y: number): F64x2 {
+  return { x: x, y: y };
+}
+
+export function f64x2Splat(v: number): F64x2 {
+  return { x: v, y: v };
+}
+
+export function f64x2Add(a: F64x2, b: F64x2): F64x2 {
+  return { x: a.x + b.x, y: a.y + b.y };
+}
+
+export function f64x2Sub(a: F64x2, b: F64x2): F64x2 {
+  return { x: a.x - b.x, y: a.y - b.y };
+}
+
+export function f64x2Mul(a: F64x2, b: F64x2): F64x2 {
+  return { x: a.x * b.x, y: a.y * b.y };
+}
+
+export function f64x2Div(a: F64x2, b: F64x2): F64x2 {
+  return { x: a.x / b.x, y: a.y / b.y };
+}
+
+export function f64x2Fma(a: F64x2, b: F64x2, c: F64x2): F64x2 {
+  return { x: a.x * b.x + c.x, y: a.y * b.y + c.y };
+}
+
+export function f64x2Dot(a: F64x2, b: F64x2): number {
+  return a.x * b.x + a.y * b.y;
+}
+
+export function f64x2Min(a: F64x2, b: F64x2): F64x2 {
+  return { x: a.x < b.x ? a.x : b.x, y: a.y < b.y ? a.y : b.y };
+}
+
+export function f64x2Max(a: F64x2, b: F64x2): F64x2 {
+  return { x: a.x > b.x ? a.x : b.x, y: a.y > b.y ? a.y : b.y };
+}
+
+// ---- I32x4 (128-bit 4-lane int32) ----
+
+export function i32x4(x: int32, y: int32, z: int32, w: int32): I32x4 {
+  return { x: x, y: y, z: z, w: w };
+}
+
+export function i32x4Splat(v: int32): I32x4 {
+  return { x: v, y: v, z: v, w: v };
+}
+
+export function i32x4Add(a: I32x4, b: I32x4): I32x4 {
+  return { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z, w: a.w + b.w };
+}
+
+export function i32x4Sub(a: I32x4, b: I32x4): I32x4 {
+  return { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z, w: a.w - b.w };
+}
+
+export function i32x4Mul(a: I32x4, b: I32x4): I32x4 {
+  return { x: a.x * b.x, y: a.y * b.y, z: a.z * b.z, w: a.w * b.w };
+}
+
+export function i32x4And(a: I32x4, b: I32x4): I32x4 {
+  return { x: a.x & b.x, y: a.y & b.y, z: a.z & b.z, w: a.w & b.w };
+}
+
+export function i32x4Or(a: I32x4, b: I32x4): I32x4 {
+  return { x: a.x | b.x, y: a.y | b.y, z: a.z | b.z, w: a.w | b.w };
+}
+
+export function i32x4Xor(a: I32x4, b: I32x4): I32x4 {
+  return { x: a.x ^ b.x, y: a.y ^ b.y, z: a.z ^ b.z, w: a.w ^ b.w };
+}
+
+export function i32x4Sum(a: I32x4): int {
+  return (a.x + 0) + (a.y + 0) + (a.z + 0) + (a.w + 0);
+}
+
+export function i32x4Min(a: I32x4, b: I32x4): I32x4 {
+  return {
+    x: a.x < b.x ? a.x : b.x,
+    y: a.y < b.y ? a.y : b.y,
+    z: a.z < b.z ? a.z : b.z,
+    w: a.w < b.w ? a.w : b.w,
+  };
+}
+
+export function i32x4Max(a: I32x4, b: I32x4): I32x4 {
+  return {
+    x: a.x > b.x ? a.x : b.x,
+    y: a.y > b.y ? a.y : b.y,
+    z: a.z > b.z ? a.z : b.z,
+    w: a.w > b.w ? a.w : b.w,
+  };
+}

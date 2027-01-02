@@ -1,0 +1,43 @@
+// std:simd: F32x4, F64x2, and I32x4 vector operations.
+import {
+  f32x4, f32x4Splat, f32x4Add, f32x4Sub, f32x4Mul, f32x4Fma, f32x4Dot, f32x4Sum, f32x4Clamp,
+  f64x2, f64x2Add, f64x2Mul, f64x2Fma, f64x2Dot,
+  i32x4, i32x4Splat, i32x4Add, i32x4Sub, i32x4Mul, i32x4And, i32x4Or, i32x4Xor, i32x4Sum, i32x4Min, i32x4Max,
+} from "std:simd";
+
+function runTests(): void {
+  const a = f32x4(1.0, 2.0, 3.0, 4.0);
+  const b = f32x4(5.0, 6.0, 7.0, 8.0);
+  const c = f32x4Splat(1.0);
+  console.log("f32_add_sum:", f32x4Sum(f32x4Add(a, b)));
+  console.log("f32_sub_sum:", f32x4Sum(f32x4Sub(b, a)));
+  console.log("f32_mul_sum:", f32x4Sum(f32x4Mul(a, b)));
+  console.log("f32_fma_sum:", f32x4Sum(f32x4Fma(a, b, c)));
+  console.log("f32_dot:", f32x4Dot(a, b));
+  const lo = f32x4Splat(0.0);
+  const hi = f32x4Splat(6.0);
+  const negOne = f32x4Sub(f32x4Splat(0.0), f32x4Splat(1.0)).x;
+  const cl = f32x4Clamp(f32x4(negOne, 2.0, 5.0, 10.0), lo, hi);
+  console.log("f32_clamp_sum:", f32x4Sum(cl));
+
+  const d1 = f64x2(3.0, 4.0);
+  const d2 = f64x2(2.0, 5.0);
+  console.log("f64_dot:", f64x2Dot(d1, d2));
+  const df = f64x2Fma(d1, d2, f64x2Add(d1, d2));
+  console.log("f64_fma:", df.x, df.y);
+  const dm = f64x2Mul(d1, d2);
+  console.log("f64_mul:", dm.x, dm.y);
+
+  const i1 = i32x4(1, 2, 3, 4);
+  const i2 = i32x4(10, 20, 30, 40);
+  console.log("i32_add_sum:", i32x4Sum(i32x4Add(i1, i2)));
+  console.log("i32_sub_sum:", i32x4Sum(i32x4Sub(i2, i1)));
+  console.log("i32_mul_sum:", i32x4Sum(i32x4Mul(i1, i2)));
+  console.log("i32_and_sum:", i32x4Sum(i32x4And(i32x4Splat(15), i32x4(3, 5, 9, 12))));
+  console.log("i32_or_sum:", i32x4Sum(i32x4Or(i32x4(1, 2, 4, 8), i32x4Splat(1))));
+  console.log("i32_xor_sum:", i32x4Sum(i32x4Xor(i32x4(3, 5, 7, 9), i32x4Splat(3))));
+  console.log("i32_min_sum:", i32x4Sum(i32x4Min(i1, i2)));
+  console.log("i32_max_sum:", i32x4Sum(i32x4Max(i1, i2)));
+}
+
+runTests();
