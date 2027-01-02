@@ -7858,7 +7858,10 @@ export class Checker {
       const promoted = this.promoteNumeric(left, right);
       return promoted !== null ? promoted : tySimple(TY.Never);
     }
-    if (left.kind === TY.Named && right.kind === TY.Named && left.name === right.name && this.valueDecls.has(left.name)) {
+    if ((left.kind === TY.ValueStruct || left.kind === TY.Named)
+      && right.kind === left.kind
+      && left.name === right.name
+      && this.valueDecls.has(left.name)) {
       const opName = this.structOpOverloadName(left.name, operator);
       if (opName !== null) {
         const sym = this.lookup(opName);

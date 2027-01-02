@@ -5465,7 +5465,9 @@ class Lowerer {
       );
       return [v, resultTy];
     }
-    if (lty.kind === TY.Named && rty.kind === TY.Named && lty.name === rty.name) {
+    if ((lty.kind === TY.ValueStruct || lty.kind === TY.Named)
+      && rty.kind === lty.kind
+      && lty.name === rty.name) {
       const opDecl = this.findStructOpOverload(lty.name, operator);
       if (opDecl >= 0) {
         const resTy = this.exprTy(e);
