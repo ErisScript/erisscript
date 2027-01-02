@@ -20,7 +20,7 @@ jobs:
         run: |
           ERIS_TMP="${RUNNER_TEMP}/erisscript"
           mkdir -p "$ERIS_TMP"
-          curl -fSL "https://github.com/ErisScript/erisscript/releases/download/v1.4.3/erisscript-linux-x64.tar.gz" -o "$ERIS_TMP/eris.tar.gz"
+          curl -fSL "https://github.com/ErisScript/erisscript/releases/download/v1.5.0/erisscript-linux-x64.tar.gz" -o "$ERIS_TMP/eris.tar.gz"
           tar -xzf "$ERIS_TMP/eris.tar.gz" -C "$ERIS_TMP"
           echo "$ERIS_TMP/erisscript-linux-x64/bin" >> "$GITHUB_PATH"
       - name: Generate sponsor cards and update READMEs
