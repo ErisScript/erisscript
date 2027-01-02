@@ -1,0 +1,38 @@
+// RFC 7693 BLAKE2b and RFC 9106 §5.3 Argon2id test vectors.
+import { toU8 } from "std:bytes";
+import { blake2b, argon2id } from "std:crypto";
+
+function bytesToHex(bs: uint8[]): string {
+  const hex = "0123456789abcdef";
+  let out = "";
+  for (let i = 0; i < bs.length; i++) {
+    const b = bs[i] + 0;
+    out = out + hex.slice((b >> 4) & 15, ((b >> 4) & 15) + 1) + hex.slice(b & 15, (b & 15) + 1);
+  }
+  return out;
+}
+
+function fillBytes(n: int, v: int): uint8[] {
+  const out: uint8[] = [];
+  for (let i = 0; i < n; i++) { out.push(toU8(v)); }
+  return out;
+}
+
+function runTests(): void {
+  const abc: uint8[] = [toU8(97), toU8(98), toU8(99)];
+  console.log("blake2b_abc:", bytesToHex(blake2b(abc, 64)) === "ba80a53f981c4d0d6a2797b69f12f6e94c212f14685ac4b74b12bb6fdbffa2d17d87c5392aab792dc252d5de4533cc9518d38aa8dbf1925ab92386edd4009923");
+
+  const tag = argon2id(
+    fillBytes(32, 1),
+    fillBytes(16, 2),
+    fillBytes(8, 3),
+    fillBytes(12, 4),
+    3,
+    32,
+    4,
+    32,
+  );
+  console.log("rfc9106_argon2id:", bytesToHex(tag) === "0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659");
+}
+
+runTests();
