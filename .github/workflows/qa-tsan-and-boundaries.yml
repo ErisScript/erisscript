@@ -50,20 +50,44 @@ jobs:
           void eris_rt_mutex_lock(void *m);
           void eris_rt_mutex_unlock(void *m);
           void eris_rt_mutex_free(void *m);
+          void eris_atomic_begin(void);
+          void eris_atomic_end(void);
+          void *eris_map_new(uint64_t kk, uint64_t ks, uint64_t vk, uint64_t vs);
+          void eris_map_set(void *obj, const uint8_t *key, const uint8_t *val);
+          uint8_t eris_map_get(const void *obj, const uint8_t *key, uint8_t *out);
+          void *eris_array_new(int64_t esize, int64_t ekind);
+          void eris_array_push(void *arr, const void *elem_ptr);
           int32_t eris_crypto_constant_time_equal_c(const uint8_t *a, int64_t alen, const uint8_t *b, int64_t blen);
 
           typedef struct {
             void *shared_str;
             void *mu;
-            int64_t count;
+            void *shared_map;
+            void *shared_arr;
+            int64_t atomic_count;
+            int64_t mu_count;
           } Ctx;
 
+          typedef struct {
+            Ctx *ctx;
+            int tid;
+          } WorkerArg;
+
           static void *worker(void *arg) {
-            Ctx *c = (Ctx *)arg;
+            WorkerArg *wa = (WorkerArg *)arg;
+            Ctx *c = wa->ctx;
+            int64_t base = (int64_t)wa->tid * 10000;
             for (int i = 0; i < 4000; i++) {
+              int64_t k = base + i;
+              int64_t v = k * 3 + 1;
               eris_retain(c->shared_str);
+              eris_atomic_begin();
+              c->atomic_count++;
+              eris_map_set(c->shared_map, (const uint8_t *)&k, (const uint8_t *)&v);
+              eris_array_push(c->shared_arr, &k);
+              eris_atomic_end();
               eris_rt_mutex_lock(c->mu);
-              c->count++;
+              c->mu_count++;
               eris_rt_mutex_unlock(c->mu);
               eris_release(c->shared_str);
             }
@@ -83,15 +107,36 @@ jobs:
             eris_mark_shared(ctx.shared_str);
             ctx.mu = eris_rt_mutex_new();
             assert(ctx.mu != NULL);
-            ctx.count = 0;
+            ctx.shared_map = eris_map_new(2, 8, 2, 8);
+            eris_mark_shared(ctx.shared_map);
+            ctx.shared_arr = eris_array_new(8, 2);
+            eris_mark_shared(ctx.shared_arr);
+            ctx.atomic_count = 0;
+            ctx.mu_count = 0;
 
             pthread_t th[4];
-            for (int i = 0; i < 4; i++) assert(pthread_create(&th[i], NULL, worker, &ctx) == 0);
+            WorkerArg args[4];
+            for (int i = 0; i < 4; i++) {
+              args[i].ctx = &ctx;
+              args[i].tid = i;
+              assert(pthread_create(&th[i], NULL, worker, &args[i]) == 0);
+            }
             for (int i = 0; i < 4; i++) assert(pthread_join(th[i], NULL) == 0);
-            assert(ctx.count == 16000);
+            assert(ctx.atomic_count == 16000);
+            assert(ctx.mu_count == 16000);
+            for (int t = 0; t < 4; t++) {
+              for (int i = 0; i < 4000; i++) {
+                int64_t k = (int64_t)t * 10000 + i;
+                int64_t got = -1;
+                assert(eris_map_get(ctx.shared_map, (const uint8_t *)&k, (uint8_t *)&got) == 1);
+                assert(got == k * 3 + 1);
+              }
+            }
+            eris_release(ctx.shared_arr);
+            eris_release(ctx.shared_map);
             eris_rt_mutex_free(ctx.mu);
             eris_release(ctx.shared_str);
-            puts("TSan runtime RC/mutex/boundary OK");
+            puts("TSan multi-core RC/mutex/atomic/Map/Array OK");
             return 0;
           }
           EOF
