@@ -53,10 +53,10 @@ jobs:
         run: |
           bash ./selfhost/runtime/build.sh "dist/lib/liberis_rt_self.a"
 
-      - name: Download ErisScript bootstrap (v1.2.1)
+      - name: Download ErisScript bootstrap (v1.4.3)
         run: |
           mkdir -p .bootstrap dist/bin
-          curl -fSL "https://github.com/${{ github.repository }}/releases/download/v1.2.1/erisscript-linux-x64.tar.gz" -o .bootstrap/eris.tar.gz
+          curl -fSL "https://github.com/${{ github.repository }}/releases/download/v1.4.3/erisscript-linux-x64.tar.gz" -o .bootstrap/eris.tar.gz
           tar -xzf .bootstrap/eris.tar.gz -C .bootstrap
           rm -f ".bootstrap/erisscript-linux-x64/lib/libedit.so.2" ".bootstrap/erisscript-linux-x64/lib/libtinfo.so.6" || true
           chmod +x ".bootstrap/erisscript-linux-x64/bin/eris"
@@ -109,7 +109,8 @@ jobs:
       - name: Download ErisScript bootstrap (macos-x64 host)
         run: |
           mkdir -p .bootstrap dist/bin
-          curl -fSL "https://github.com/${{ github.repository }}/releases/download/v1.2.1/erisscript-macos-x64.tar.gz" -o .bootstrap/eris.tar.gz \
+          curl -fSL "https://github.com/${{ github.repository }}/releases/download/v1.4.3/erisscript-macos-x64.tar.gz" -o .bootstrap/eris.tar.gz \
+            || curl -fSL "https://github.com/${{ github.repository }}/releases/download/v1.2.1/erisscript-macos-x64.tar.gz" -o .bootstrap/eris.tar.gz \
             || curl -fSL "https://github.com/${{ github.repository }}/releases/download/v1.2.0/erisscript-macos-x64.tar.gz" -o .bootstrap/eris.tar.gz \
             || curl -fSL "https://github.com/${{ github.repository }}/releases/download/v1.1.0/erisscript-macos-x64.tar.gz" -o .bootstrap/eris.tar.gz \
             || curl -fSL "https://github.com/${{ github.repository }}/releases/download/v1.0.0/erisscript-macos-x64.tar.gz" -o .bootstrap/eris.tar.gz
