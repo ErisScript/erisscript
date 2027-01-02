@@ -44,6 +44,17 @@ The compiler locates this directory in the following order:
 | `std:http` | Lightweight HTTP/1.1 client and server built on `std:net`, plus an HTTPS client |
 | `std:sqlite` | Direct `c:sqlite3.h` SQLite database wrapper (`--link sqlite3`) |
 | `std:collections` | `Comparable<T>` interface and generic ordering helpers on bounded type parameters |
+| `std:arena` | Bump-allocated `Arena`, `ArenaSlice`, `ArenaMark`, and `withArena` scoped reuse |
+| `std:concurrency` | `CancelToken`, `CancelSource`, `TaskGroup`, and timeout deadlines |
+| `std:ffi` | Dynamic library loading (`dlopen`/`dlsym`), callback registries, and bitfield helpers |
+| `std:iter` | Push-based lazy `Iter<T>` pipelines with early termination |
+| `std:math` | `Vec2`/`Vec3`/`Vec4`, `Mat4`, `Quat`, and deterministic `Xoshiro256PlusPlus` PRNG |
+| `std:mcp` | JSON-RPC 2.0 / Model Context Protocol (MCP) message and server helpers |
+| `std:redis` | RESP2 / RESP3 protocol codec and command builders |
+| `std:result` | Result helper utilities for explicit error-value workflows |
+| `std:unicode` | Display width (CJK/Hangul/emoji/combining), truncation, padding, and wrapping |
+| `std:web` | Lightweight HTTP router, middleware pipeline, and request/response helpers |
+| `std:ws` | RFC 6455 WebSocket handshake, framing, masking, and codec helpers |
 
 ## Modules
 
