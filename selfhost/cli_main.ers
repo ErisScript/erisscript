@@ -158,11 +158,15 @@ function buildCacheKey(inputPath: string, release: bool, optLevel: int, targetTr
   try {
     const selfExe = rtProcessSelfExe();
     if (selfExe.length > 0) {
-      // Content hash of the compiler binary itself. args[0] cannot locate it:
-      // args[0] is the subcommand ("build" / "run"), not the executable path,
-      // so the previous size:mtime signature of args[0] was effectively always
-      // empty and the cache never discriminated the compiler (issue #90).
-      binSig = hashBytesPair(readFileBytes(selfExe));
+      // Fast signature of the compiler binary itself via statSync(selfExe)
+      // instead of reading and hashing the entire ~6.7 MB executable on every
+      // warm build (#215). Falls back to content hash if stat fails.
+      try {
+        const stSelf = statSync(selfExe);
+        binSig = `${stSelf.size}:${stSelf.mtimeMs}`;
+      } catch (e2) {
+        binSig = hashBytesPair(readFileBytes(selfExe));
+      }
     }
   } catch (e) {}
   const raw = `${ERIS_VERSION}|${binSig}|${platform()}|${tgt}|${cpu}|${release ? "rel" : "dbg"}|O${optLevel}|${extraInc}|${inc}|${witSig}|${normInput}`;
@@ -811,8 +815,9 @@ function runBuild(
           const stRt = statSync(rtLibCached);
           const wantSig = `v1|${rtLibCached}|${stRt.size}:${stRt.mtimeMs}|${linkLibs.join(",")}|${linkDirs.join(",")}`;
           if (readFileSync(cBinMeta) === wantSig) {
+            const outExisted = existsSync(outPath);
             copyFileSync(cBin, outPath);
-            if (platform() !== "win32") {
+            if (platform() !== "win32" && !outExisted) {
               runSync("chmod", ["+x", outPath], "", []);
             }
             okCached = true;

@@ -49,8 +49,10 @@ jobs:
         run: |
           cat <<'EOF' > /tmp/eris-san/smoke_gc.c
           #include <assert.h>
+          #include <pthread.h>
           #include <stdint.h>
           #include <stdio.h>
+          #include <string.h>
 
           void eris_gc_set_threshold(int64_t min_roots, int64_t max_roots);
           void eris_gc_set_step_budget(int64_t budget);
@@ -60,6 +62,44 @@ jobs:
           int64_t eris_gc_get_threshold(void);
           int64_t eris_gc_step(int64_t budget);
           int64_t eris_gc_collect(void);
+          void eris_atomic_begin(void);
+          void eris_atomic_end(void);
+          void *eris_task_frame_new(void (*poll)(void *), uint64_t size);
+          void eris_task_frame_retain(void *frame);
+          void eris_task_frame_release(void *frame);
+          void *eris_str_new(const uint8_t *p, int64_t len);
+          void *eris_array_new(int64_t esize, int64_t ekind);
+          void eris_array_push(void *arr, const void *elem);
+          void eris_release(void *obj);
+          void *eris_os_process_spawn_sync(void *prog, void *argv, void *cwd, void *env, uint8_t inherit_stdio);
+
+          static int64_t read_i64_at(const void *p, size_t off) {
+            int64_t v = 0;
+            memcpy(&v, (const uint8_t *)p + off, sizeof(v));
+            return v;
+          }
+          static void *read_ptr_at(const void *p, size_t off) {
+            void *v = NULL;
+            memcpy(&v, (const uint8_t *)p + off, sizeof(v));
+            return v;
+          }
+
+          static int64_t g_counter = 0;
+          static void dummy_poll(void *ctx) { (void)ctx; }
+
+          static void *atomic_worker(void *arg) {
+            void *frame = arg;
+            for (int i = 0; i < 2000; i++) {
+              eris_atomic_begin();
+              eris_atomic_begin(); /* nested recursion must not deadlock */
+              g_counter++;
+              eris_atomic_end();
+              eris_atomic_end();
+              eris_task_frame_retain(frame);
+              eris_task_frame_release(frame);
+            }
+            return NULL;
+          }
 
           int main(void) {
             eris_gc_set_threshold(128, 8192);
@@ -74,7 +114,33 @@ jobs:
             assert(eris_gc_get_roots_len() == 0);
             assert(eris_gc_step(256) == 0);
             assert(eris_gc_collect() == 0);
-            puts("ASAN/UBSAN runtime GC smoke OK");
+
+            void *frame = eris_task_frame_new(dummy_poll, 64);
+            pthread_t th[4];
+            for (int i = 0; i < 4; i++) assert(pthread_create(&th[i], NULL, atomic_worker, frame) == 0);
+            for (int i = 0; i < 4; i++) assert(pthread_join(th[i], NULL) == 0);
+            assert(g_counter == 8000);
+            eris_task_frame_release(frame);
+
+            /* Large interleaved stdout+stderr (>128KB each) must not deadlock */
+            void *sh = eris_str_new((const uint8_t *)"/bin/sh", 7);
+            void *argv = eris_array_new(8, 15 /* EK_STRING */);
+            void *a1 = eris_str_new((const uint8_t *)"-c", 2);
+            const char *cmd = "i=0; while [ $i -lt 4000 ]; do echo 0123456789abcdef0123456789abcdef; echo ABCDEF0123456789ABCDEF0123456789 >&2; i=$((i+1)); done";
+            void *a2 = eris_str_new((const uint8_t *)cmd, (int64_t)strlen(cmd));
+            eris_array_push(argv, &a1); /* transfers ownership */
+            eris_array_push(argv, &a2); /* transfers ownership */
+            void *res = eris_os_process_spawn_sync(sh, argv, NULL, NULL, 0);
+            assert(res != NULL);
+            void **slots = (void **)read_ptr_at(res, 80 /* ARR_DATA */);
+            assert(slots != NULL);
+            assert(read_i64_at(slots[1], 48 /* STR_LEN */) == 4000 * 33);
+            assert(read_i64_at(slots[2], 48 /* STR_LEN */) == 4000 * 33);
+            eris_release(res);
+            eris_release(argv);
+            eris_release(sh);
+
+            puts("ASAN/UBSAN runtime GC + atomic + spawn OK");
             return 0;
           }
           EOF

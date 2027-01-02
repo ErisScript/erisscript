@@ -1,0 +1,47 @@
+// Macrobenchmark: 120Hz GC frame pacing & cyclic allocation churn (#220).
+import {
+  gcConfigure,
+  gcTickFrame,
+  gcLastPauseUs,
+  gcLastReclaimed,
+  gcCollect,
+} from "std:gc";
+import { now } from "std:time";
+
+class FrameNode {
+  id: int = 0;
+  next: FrameNode? = null;
+}
+
+function allocCycles(count: int): void {
+  for (let i = 0; i < count; i++) {
+    const a = new FrameNode();
+    const b = new FrameNode();
+    a.id = i;
+    b.id = i + 1;
+    a.next = b;
+    b.next = a;
+  }
+}
+
+function main(): void {
+  gcConfigure(256, 8192, 128, 120, 800);
+  const frames = 300;
+  let maxPause = 0;
+  let totalReclaimed = 0;
+  const t0 = now();
+  for (let f = 0; f < frames; f++) {
+    allocCycles(32);
+    const r = gcTickFrame(8333);
+    totalReclaimed += r;
+    const p = gcLastPauseUs();
+    if (p > maxPause) {
+      maxPause = p;
+    }
+  }
+  totalReclaimed += gcCollect();
+  const elapsedMs = now() - t0;
+  console.log(`frames=${frames} elapsed_ms=${elapsedMs} max_pause_us=${maxPause} reclaimed=${totalReclaimed} last_reclaimed=${gcLastReclaimed()}`);
+}
+
+main();

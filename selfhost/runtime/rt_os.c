@@ -477,9 +477,10 @@ static int win_drain_pipe_avail(HANDLE h, char **buf, size_t *len, size_t *cap) 
         return -1; /* Pipe closed / broken */
     }
     if (avail == 0) return 0;
+    if (avail > SIZE_MAX - *len - 1) { free(*buf); *buf = NULL; return -1; }
     if (*len + avail + 1 > *cap) {
         char *nb = (char *)rt_grow_buf(*buf, cap, *len + avail + 1);
-        if (!nb) { *buf = NULL; return -1; }
+        if (!nb) { free(*buf); *buf = NULL; return -1; }
         *buf = nb;
     }
     DWORD nr = 0;
@@ -873,6 +874,7 @@ static void read_two_fds(int fd0, int fd1, char **buf0, size_t *len0, char **buf
                 if (*cp == 0 || *np + 128 > *cp) {
                     char *nb = (char *)rt_grow_buf(*bp, cp, *np + 4096);
                     if (!nb) {
+                        free(*bp);
                         *bp = NULL;
                         pfds[i].fd = -1;
                         open_cnt--;
@@ -900,10 +902,15 @@ void *eris_os_process_spawn_sync(void *prog_obj, void *argv_arr, void *cwd_obj,
                                  void *env_arr, uint8_t inherit_stdio) {
     int ep[2], op[2], rp[2];
     if (pipe(ep) != 0) return NULL;
+    fcntl(ep[0], F_SETFD, FD_CLOEXEC);
     fcntl(ep[1], F_SETFD, FD_CLOEXEC);
     if (!inherit_stdio) {
         if (pipe(op) != 0) { close(ep[0]); close(ep[1]); return NULL; }
         if (pipe(rp) != 0) { close(ep[0]); close(ep[1]); close(op[0]); close(op[1]); return NULL; }
+        fcntl(op[0], F_SETFD, FD_CLOEXEC);
+        fcntl(op[1], F_SETFD, FD_CLOEXEC);
+        fcntl(rp[0], F_SETFD, FD_CLOEXEC);
+        fcntl(rp[1], F_SETFD, FD_CLOEXEC);
     }
     int64_t alen = obj_arr_len(argv_arr);
     void *const *adata = (void *const *)obj_arr_data(argv_arr);
@@ -937,6 +944,7 @@ void *eris_os_process_spawn_sync(void *prog_obj, void *argv_arr, void *cwd_obj,
             void *const *edata = (void *const *)obj_arr_data(env_arr);
             for (int64_t i = 0; i < elen; i++) {
                 char *kv = obj_to_cstr(edata ? edata[i] : NULL);
+                if (!kv) continue;
                 char *eq = strchr(kv, '=');
                 if (eq) { *eq = '\0'; setenv(kv, eq + 1, 1); }
                 eris_free_cstr(kv);
@@ -950,14 +958,15 @@ void *eris_os_process_spawn_sync(void *prog_obj, void *argv_arr, void *cwd_obj,
     }
     close(ep[1]);
     char mark = 0;
-    ssize_t mr = read(ep[0], &mark, 1);
+    ssize_t mr;
+    do { mr = read(ep[0], &mark, 1); } while (mr < 0 && errno == EINTR);
     close(ep[0]);
     for (int64_t i = 0; i <= alen; i++) eris_free_cstr(av[i]);
     free(av);
     if (cwd) eris_free_cstr(cwd);
     if (pid < 0 || mr > 0) {
         if (!inherit_stdio) { close(op[0]); close(op[1]); close(rp[0]); close(rp[1]); }
-        if (pid > 0) { int st; waitpid(pid, &st, 0); }
+        if (pid > 0) { int st; while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {} }
         return NULL;
     }
     size_t on = 0, en = 0;
@@ -968,7 +977,7 @@ void *eris_os_process_spawn_sync(void *prog_obj, void *argv_arr, void *cwd_obj,
         close(op[0]); close(rp[0]);
     }
     int st = 0;
-    waitpid(pid, &st, 0);
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
     int code = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
     char cbuf[32];
     int cn = snprintf(cbuf, sizeof(cbuf), "%d", code);

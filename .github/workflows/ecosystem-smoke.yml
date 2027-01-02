@@ -1,0 +1,47 @@
+name: Ecosystem Integration Smoke
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 4 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  ecosystem-smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install released ErisScript (v1.5.0)
+        run: |
+          mkdir -p /tmp/eris-eco-bin
+          curl -fSL "https://github.com/${{ github.repository }}/releases/download/v1.5.0/erisscript-linux-x64.tar.gz" -o /tmp/eris.tar.gz
+          tar -xzf /tmp/eris.tar.gz -C /tmp/eris-eco-bin
+          echo "/tmp/eris-eco-bin/erisscript-linux-x64/bin" >> "$GITHUB_PATH"
+          echo "ERIS_STD_DIR=/tmp/eris-eco-bin/erisscript-linux-x64/std" >> "$GITHUB_ENV"
+
+      - name: Verify org package version consistency
+        run: |
+          if [ -f scripts/check_ecosystem_versions.py ]; then
+            python3 scripts/check_ecosystem_versions.py
+          else
+            echo "check_ecosystem_versions.py not present yet (PR #227)"
+          fi
+
+      - name: Check official ecosystem packages
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/eris-eco
+          for repo in eris-wgpu wgpui-kit eriten eris-phaser; do
+            echo "=== Cloning $repo ==="
+            git clone --depth 1 "https://github.com/ErisScript/${repo}.git" "/tmp/eris-eco/${repo}"
+            entry="$(python3 -c "import re, pathlib; s = pathlib.Path('/tmp/eris-eco/${repo}/eris.toml').read_text(); m = re.search(r'^(?:entry|main)\\s*=\\s*\"([^\"]+)\"', s, re.M); print(m.group(1) if m else '')")"
+            echo "  entry=$entry"
+            if [ -n "$entry" ] && [ -f "/tmp/eris-eco/${repo}/${entry}" ]; then
+              eris check "/tmp/eris-eco/${repo}/${entry}"
+              echo "  PASS eris check ${repo}/${entry}"
+            fi
+          done

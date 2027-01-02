@@ -52,11 +52,11 @@ jobs:
             CLANG=clang-18 AR=llvm-ar-18 bash ./selfhost/runtime/wasm/build_wasm.sh "dist/lib/liberis_rt_wasm.a"
           fi
 
-      - name: Download ErisScript bootstrap (v1.4.3)
+      - name: Download ErisScript bootstrap (v1.5.0)
         if: matrix.build_compiler
         run: |
           mkdir -p .bootstrap dist/bin
-          curl -fSL "https://github.com/${{ github.repository }}/releases/download/v1.4.3/erisscript-${{ matrix.name }}.tar.gz" -o .bootstrap/eris.tar.gz
+          curl -fSL "https://github.com/${{ github.repository }}/releases/download/v1.5.0/erisscript-${{ matrix.name }}.tar.gz" -o .bootstrap/eris.tar.gz
           tar -xzf .bootstrap/eris.tar.gz -C .bootstrap
           # Remove bundled libedit/libtinfo from older build if present so runner GLIBC matches.
           rm -f ".bootstrap/erisscript-${{ matrix.name }}/lib/libedit.so.2" ".bootstrap/erisscript-${{ matrix.name }}/lib/libtinfo.so.6" || true
@@ -99,36 +99,62 @@ jobs:
 
             # lld is required at runtime (eris invokes it for every build), so a
             # missing linker must fail the release instead of shipping silently.
-            for lld_bin in /usr/lib/llvm-18/bin/ld.lld /usr/lib/llvm-18/bin/lld; do
-              if [ ! -e "$lld_bin" ]; then
-                echo "error: required linker not found: $lld_bin" >&2
-                exit 1
-              fi
-              cp -L "$lld_bin" "$PKG/bin/$(basename "$lld_bin")"
-              chmod +x "$PKG/bin/$(basename "$lld_bin")"
-            done
-            for so in /usr/lib/llvm-18/lib/libLLVM-18.so* /usr/lib/x86_64-linux-gnu/libLLVM-18.so* /usr/lib/llvm-18/lib/libLLVM.so.18* /usr/lib/x86_64-linux-gnu/libLLVM.so.18*; do
-              if [ -e "$so" ]; then
-                cp -L "$so" "$PKG/lib/"
-              fi
-            done
-            if ! ls "$PKG"/lib/libLLVM-18.so* "$PKG"/lib/libLLVM.so.18* >/dev/null 2>&1; then
-              echo "error: libLLVM-18 was not copied into the bundle" >&2
+            # Copy ld.lld once and symlink lld -> ld.lld to avoid duplicating ~5 MB.
+            if [ ! -e /usr/lib/llvm-18/bin/ld.lld ]; then
+              echo "error: required linker not found: /usr/lib/llvm-18/bin/ld.lld" >&2
               exit 1
             fi
-            # Bundle the full LLVM runtime dependency closure so the package
-            # also starts on minimal systems: libLLVM needs libedit/libtinfo,
-            # libedit needs libbsd -> libmd, and libxml2 on Ubuntu 24.04 needs
-            # libicuuc -> libicudata and liblzma. Their GLIBC requirements stay
-            # within the documented bundle floor (2.38); the ceiling check below
-            # fails the build if that ever changes.
-            for dep in libxml2.so.* libicuuc.so.* libicudata.so.* liblzma.so.* libzstd.so.* libffi.so.* libedit.so.* libtinfo.so.* libbsd.so.* libmd.so.*; do
-              for f in /usr/lib/x86_64-linux-gnu/$dep; do
-                if [ -e "$f" ]; then
-                  cp -L "$f" "$PKG/lib/"
-                fi
-              done
+            cp -L /usr/lib/llvm-18/bin/ld.lld "$PKG/bin/ld.lld"
+            chmod +x "$PKG/bin/ld.lld"
+            ln -sf ld.lld "$PKG/bin/lld"
+            # Copy libLLVM once and symlink aliases so we don't duplicate ~117 MB.
+            llvm_real=""
+            for cand in /usr/lib/llvm-18/lib/libLLVM.so.18.1 /usr/lib/x86_64-linux-gnu/libLLVM.so.18.1 /usr/lib/llvm-18/lib/libLLVM-18.so /usr/lib/x86_64-linux-gnu/libLLVM-18.so; do
+              if [ -e "$cand" ]; then
+                llvm_real="$(readlink -f "$cand")"
+                break
+              fi
             done
+            if [ -z "$llvm_real" ]; then
+              echo "error: libLLVM-18 was not found" >&2
+              exit 1
+            fi
+            llvm_base="$(basename "$llvm_real")"
+            cp -L "$llvm_real" "$PKG/lib/$llvm_base"
+            for alias in libLLVM.so.18.1 libLLVM-18.so; do
+              if [ "$alias" != "$llvm_base" ]; then
+                ln -sf "$llvm_base" "$PKG/lib/$alias"
+              fi
+            done
+            # Bundle the full LLVM runtime dependency closure (resolving only
+            # libraries actually needed by eris/ld.lld, preserving symlinks so
+            # we never duplicate libicudata or pull unused ICU major versions).
+            SYSTEM_LIBS=" linux-vdso.so.1 ld-linux-x86-64.so.2 ld-linux.so.2 libc.so.6 libm.so.6 libdl.so.2 libpthread.so.0 librt.so.1 libz.so.1 libstdc++.so.6 libgcc_s.so.1 "
+            copy_dep_closure() {
+              local changed=1
+              while [ "$changed" = "1" ]; do
+                changed=0
+                for elf in "$PKG/bin/eris" "$PKG/bin/ld.lld" "$PKG"/lib/*.so*; do
+                  [ -f "$elf" ] && [ ! -L "$elf" ] || continue
+                  while read -r soname _ path _; do
+                    [ -n "$soname" ] && [ -n "$path" ] && [ "$path" != "not" ] || continue
+                    case "$SYSTEM_LIBS" in *" $soname "*) continue ;; esac
+                    [ -e "$PKG/lib/$soname" ] && continue
+                    real="$(readlink -f "$path")"
+                    real_base="$(basename "$real")"
+                    if [ ! -e "$PKG/lib/$real_base" ]; then
+                      cp -L "$real" "$PKG/lib/$real_base"
+                      chmod +w "$PKG/lib/$real_base"
+                      changed=1
+                    fi
+                    if [ "$soname" != "$real_base" ]; then
+                      ln -sf "$real_base" "$PKG/lib/$soname"
+                    fi
+                  done < <(ldd "$elf" 2>/dev/null | grep '=>')
+                done
+              done
+            }
+            copy_dep_closure
             for need in libedit.so.2 libtinfo.so.6 libbsd.so.0 libmd.so.0; do
               if ! ls "$PKG/lib/$need" >/dev/null 2>&1; then
                 echo "error: required runtime library was not bundled: $need" >&2
@@ -140,7 +166,7 @@ jobs:
             # Bundled libraries must find each other in the same directory:
             # libLLVM -> libxml2 -> libicuuc/liblzma and libedit -> libbsd -> libmd.
             for so in "$PKG"/lib/*.so*; do
-              if [ -f "$so" ]; then
+              if [ -f "$so" ] && [ ! -L "$so" ]; then
                 patchelf --set-rpath '$ORIGIN' "$so"
               fi
             done
@@ -148,7 +174,6 @@ jobs:
             # --- Bundle verification: fail loudly, never ship a broken bundle ---
             # (1) Every dependency of the shipped binaries must resolve either
             #     inside the bundle or from the documented base-system set.
-            SYSTEM_LIBS=" linux-vdso.so.1 ld-linux-x86-64.so.2 ld-linux.so.2 libc.so.6 libm.so.6 libdl.so.2 libpthread.so.0 librt.so.1 libz.so.1 libstdc++.so.6 libgcc_s.so.1 "
             for bin in "$PKG/bin/eris" "$PKG/bin/ld.lld"; do
               ldd_out="$(ldd "$PWD/$bin")"
               printf '%s\n' "$ldd_out"
@@ -275,12 +300,12 @@ jobs:
             llvm-ar rcs dist\lib\liberis_rt_wasm_component.a rt_wasm_comp.o
           }
 
-      - name: Download ErisScript bootstrap (v1.4.3)
+      - name: Download ErisScript bootstrap (v1.5.0)
         if: matrix.build_compiler
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path ".bootstrap" | Out-Null
-          $url = "https://github.com/${{ github.repository }}/releases/download/v1.4.3/erisscript-windows-x64.zip"
+          $url = "https://github.com/${{ github.repository }}/releases/download/v1.5.0/erisscript-windows-x64.zip"
           Invoke-WebRequest -Uri $url -OutFile ".bootstrap\eris.zip"
           Expand-Archive -Path ".bootstrap\eris.zip" -DestinationPath ".bootstrap" -Force
 
@@ -332,7 +357,8 @@ jobs:
             }
             # The linker is required at runtime (eris invokes it for every build),
             # so a missing tool must fail the release instead of shipping silently.
-            foreach ($tool in @("lld-link.exe", "ld.lld.exe", "lld.exe")) {
+            # Only lld-link.exe and lld.exe are invoked on Windows; skip ld.lld.exe (~88.5 MB duplicate).
+            foreach ($tool in @("lld-link.exe", "lld.exe")) {
               $tp = Join-Path "$llvmPrefix\bin" $tool
               if (-not (Test-Path $tp)) {
                 throw "Required linker tool missing from LLVM prefix: $tp"

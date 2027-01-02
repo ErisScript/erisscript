@@ -3,10 +3,16 @@ name: CI (Multi-OS Zero-Rust Self-Host Build)
 on:
   pull_request:
     branches: [main, dev]
+    paths-ignore:
+      - "website/**"
+      - "docs/**"
+      - "**.md"
+      - "LICENSE"
+      - "sponsors.json"
   workflow_dispatch:
 
 env:
-  ERIS_BOOTSTRAP_TAG: v1.4.3
+  ERIS_BOOTSTRAP_TAG: v1.5.0
 
 jobs:
   linux-x64:
@@ -55,6 +61,21 @@ jobs:
           bash scripts/verify_v120.sh
           bash tests/run_tests.sh --cases-only
           bash scripts/verify_wit_component.sh
+      - name: Self-host determinism check (stage1 vs stage2 --emit-ir)
+        env:
+          ERIS_RUNTIME: ${{ github.workspace }}/selfhost/runtime/build/liberis_rt_self.a
+          ERIS_STD_DIR: ${{ github.workspace }}/std
+          ERIS_WASM_RUNTIME: ${{ github.workspace }}/selfhost/runtime/wasm/build/liberis_rt_wasm.a
+          ERIS_WASM_COMPONENT_RUNTIME: ${{ github.workspace }}/selfhost/runtime/wasm/build/liberis_rt_wasm_component.a
+          ERIS_C_INCLUDE: ${{ github.workspace }}/selfhost:/usr/lib/llvm-18/include:/usr/include
+        run: |
+          set -euo pipefail
+          ERIS_NO_CACHE=1 ./eris_stage1 build selfhost/cli_main.ers --release --emit-ir > /tmp/stage1.ll
+          ERIS_NO_CACHE=1 ./eris_stage2 build selfhost/cli_main.ers --release --emit-ir > /tmp/stage2.ll
+          sha256sum /tmp/stage1.ll /tmp/stage2.ll
+          diff -u /tmp/stage1.ll /tmp/stage2.ll
+          echo "self-host determinism OK: stage1 and stage2 emit identical IR"
+          rm -f /tmp/stage1.ll /tmp/stage2.ll
 
   windows-x64:
     runs-on: windows-latest

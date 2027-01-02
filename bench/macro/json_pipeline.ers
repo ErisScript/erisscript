@@ -1,0 +1,29 @@
+// Macrobenchmark: JSON parse + aggregate + stringify pipeline (#220).
+import { parse, stringify } from "std:json";
+import { now } from "std:time";
+
+interface MetricRow {
+  id: int;
+  score: int;
+  active: bool;
+}
+
+function main(): void {
+  const sample = "{\"id\":42,\"score\":97,\"active\":true}";
+  const iters = 5000;
+  let total = 0;
+  let outLen = 0;
+  const t0 = now();
+  for (let i = 0; i < iters; i++) {
+    const row = parse<MetricRow>(sample);
+    if (row.active) {
+      total += row.score + (i % 7);
+    }
+    const enc = stringify<MetricRow>(row);
+    outLen += enc.length;
+  }
+  const elapsedMs = now() - t0;
+  console.log(`iters=${iters} elapsed_ms=${elapsedMs} total=${total} out_len=${outLen}`);
+}
+
+main();
