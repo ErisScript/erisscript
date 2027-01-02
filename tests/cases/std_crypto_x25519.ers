@@ -1,0 +1,56 @@
+// RFC 7748 X25519 test vectors (§5.2 and §6.1).
+import { toU8 } from "std:bytes";
+import { x25519, x25519PublicKey } from "std:crypto";
+
+function hexToBytes(hex: string): uint8[] {
+  const out: uint8[] = [];
+  const digits = "0123456789abcdef";
+  for (let i = 0; i < hex.length; i += 2) {
+    const hi = digits.indexOf(hex.slice(i, i + 1));
+    const lo = digits.indexOf(hex.slice(i + 1, i + 2));
+    out.push(toU8((hi << 4) | lo));
+  }
+  return out;
+}
+
+function bytesToHex(bs: uint8[]): string {
+  const hex = "0123456789abcdef";
+  let out = "";
+  for (let i = 0; i < bs.length; i++) {
+    const b = bs[i] + 0;
+    out = out + hex.slice((b >> 4) & 15, ((b >> 4) & 15) + 1) + hex.slice(b & 15, (b & 15) + 1);
+  }
+  return out;
+}
+
+function checkVec(label: string, scalarHex: string, uHex: string, expectedHex: string): void {
+  const got = bytesToHex(x25519(hexToBytes(scalarHex), hexToBytes(uHex)));
+  console.log(label, got === expectedHex);
+}
+
+function checkAgreement(): void {
+  const alicePriv = hexToBytes("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
+  const bobPriv = hexToBytes("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb");
+  const alicePub = x25519PublicKey(alicePriv);
+  const bobPub = x25519PublicKey(bobPriv);
+  console.log("alice_pub:", bytesToHex(alicePub) === "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a");
+  console.log("bob_pub:", bytesToHex(bobPub) === "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f");
+  const sharedA = bytesToHex(x25519(alicePriv, bobPub));
+  const sharedB = bytesToHex(x25519(bobPriv, alicePub));
+  console.log("shared_eq:", sharedA === sharedB);
+  console.log("shared_ok:", sharedA === "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742");
+}
+
+checkVec(
+  "vec1:",
+  "a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4",
+  "e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c",
+  "c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552",
+);
+checkVec(
+  "vec2:",
+  "4b66e9d4d1b4673c5ad22691957d6af5c11b6421e0ea01d42ca4169e7918ba0d",
+  "e5210f12786811d3f4b7959d0538ae2c31dbe7106fc03c3efc4cd549c715a493",
+  "95cbde9476e8907d7aade45cb4b873f88b595a68799fa152e6f8f7647aac7957",
+);
+checkAgreement();

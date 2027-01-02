@@ -573,3 +573,200 @@ export function chacha20Poly1305Open(
   }
   return chacha20Xor(key, 1, nonce, ct);
 }
+
+// ---- RFC 7748: X25519 Elliptic Curve Diffie-Hellman (Curve25519) ----
+
+function gfZero(): int[] {
+  const o: int[] = [];
+  for (let i = 0; i < 16; i++) {
+    o.push(0);
+  }
+  return o;
+}
+
+function gfOne(): int[] {
+  const o = gfZero();
+  o[0] = 1;
+  return o;
+}
+
+function gf121665(): int[] {
+  const o = gfZero();
+  o[0] = 0xdb41;
+  o[1] = 1;
+  return o;
+}
+
+function gfCar(o: int[]): void {
+  for (let i = 0; i < 16; i++) {
+    o[i] = o[i] + 65536;
+    const c = o[i] >> 16;
+    const carry = c - 1;
+    if (i < 15) {
+      o[i + 1] = o[i + 1] + carry;
+    } else {
+      o[0] = o[0] + carry * 38;
+    }
+    o[i] = o[i] - (c << 16);
+  }
+}
+
+function gfSel(p: int[], q: int[], b: int): void {
+  const mask = ~(b - 1);
+  for (let i = 0; i < 16; i++) {
+    const t = mask & (p[i] ^ q[i]);
+    p[i] = p[i] ^ t;
+    q[i] = q[i] ^ t;
+  }
+}
+
+function gfAdd(o: int[], a: int[], b: int[]): void {
+  for (let i = 0; i < 16; i++) {
+    o[i] = a[i] + b[i];
+  }
+}
+
+function gfSub(o: int[], a: int[], b: int[]): void {
+  for (let i = 0; i < 16; i++) {
+    o[i] = a[i] - b[i];
+  }
+}
+
+function gfMul(o: int[], a: int[], b: int[]): void {
+  const t: int[] = [];
+  for (let i = 0; i < 31; i++) {
+    t.push(0);
+  }
+  for (let i = 0; i < 16; i++) {
+    for (let j = 0; j < 16; j++) {
+      t[i + j] = t[i + j] + a[i] * b[j];
+    }
+  }
+  for (let i = 0; i < 15; i++) {
+    t[i] = t[i] + 38 * t[i + 16];
+  }
+  for (let i = 0; i < 16; i++) {
+    o[i] = t[i];
+  }
+  gfCar(o);
+  gfCar(o);
+}
+
+function gfSqr(o: int[], a: int[]): void {
+  gfMul(o, a, a);
+}
+
+function gfInv(o: int[], i: int[]): void {
+  const c: int[] = [];
+  for (let a = 0; a < 16; a++) {
+    c.push(i[a]);
+  }
+  for (let a = 253; a >= 0; a--) {
+    gfSqr(c, c);
+    if (a !== 2 && a !== 4) {
+      gfMul(c, c, i);
+    }
+  }
+  for (let a = 0; a < 16; a++) {
+    o[a] = c[a];
+  }
+}
+
+function gfUnpack(n: uint8[]): int[] {
+  const o = gfZero();
+  for (let i = 0; i < 16; i++) {
+    o[i] = (n[2 * i] + 0) + ((n[2 * i + 1] + 0) << 8);
+  }
+  // Mask high bit of 255-bit u-coordinate per RFC 7748 §5.
+  o[15] = o[15] & 0x7fff;
+  return o;
+}
+
+function gfPack(n: int[]): uint8[] {
+  const m = gfZero();
+  const t: int[] = [];
+  for (let i = 0; i < 16; i++) {
+    t.push(n[i]);
+  }
+  gfCar(t);
+  gfCar(t);
+  gfCar(t);
+  for (let j = 0; j < 2; j++) {
+    m[0] = t[0] - 0xffed;
+    for (let i = 1; i < 15; i++) {
+      m[i] = t[i] - 0xffff - ((m[i - 1] >> 16) & 1);
+      m[i - 1] = m[i - 1] & 0xffff;
+    }
+    m[15] = t[15] - 0x7fff - ((m[14] >> 16) & 1);
+    const b = (m[15] >> 16) & 1;
+    m[14] = m[14] & 0xffff;
+    gfSel(t, m, 1 - b);
+  }
+  const out: uint8[] = [];
+  for (let i = 0; i < 16; i++) {
+    out.push(toU8(t[i] & 0xff));
+    out.push(toU8((t[i] >> 8) & 0xff));
+  }
+  return out;
+}
+
+// Compute X25519 scalar multiplication: scalar (32 bytes) * uCoord (32 bytes).
+export function x25519(scalar: uint8[], uCoord: uint8[]): uint8[] {
+  const z: uint8[] = [];
+  for (let i = 0; i < 32; i++) {
+    z.push(scalar[i]);
+  }
+  z[31] = toU8(((z[31] + 0) & 127) | 64);
+  z[0] = toU8((z[0] + 0) & 248);
+
+  const x = gfUnpack(uCoord);
+  const a = gfOne();
+  const b: int[] = [];
+  for (let i = 0; i < 16; i++) {
+    b.push(x[i]);
+  }
+  const c = gfZero();
+  const d = gfOne();
+  const e = gfZero();
+  const f = gfZero();
+  const c121665 = gf121665();
+
+  for (let i = 254; i >= 0; i--) {
+    const r = ((z[i >> 3] + 0) >> (i & 7)) & 1;
+    gfSel(a, b, r);
+    gfSel(c, d, r);
+    gfAdd(e, a, c);
+    gfSub(a, a, c);
+    gfAdd(c, b, d);
+    gfSub(b, b, d);
+    gfSqr(d, e);
+    gfSqr(f, a);
+    gfMul(a, c, a);
+    gfMul(c, b, e);
+    gfAdd(e, a, c);
+    gfSub(a, a, c);
+    gfSqr(b, a);
+    gfSub(c, d, f);
+    gfMul(a, c, c121665);
+    gfAdd(a, a, d);
+    gfMul(c, c, a);
+    gfMul(a, d, f);
+    gfMul(d, b, x);
+    gfSqr(b, e);
+    gfSel(a, b, r);
+    gfSel(c, d, r);
+  }
+  gfInv(c, c);
+  gfMul(a, a, c);
+  return gfPack(a);
+}
+
+// Derive the 32-byte X25519 public key from a 32-byte secret scalar (basepoint u = 9).
+export function x25519PublicKey(secretKey: uint8[]): uint8[] {
+  const base: uint8[] = [];
+  base.push(toU8(9));
+  for (let i = 1; i < 32; i++) {
+    base.push(0);
+  }
+  return x25519(secretKey, base);
+}
