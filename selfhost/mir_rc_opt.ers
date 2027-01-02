@@ -927,6 +927,51 @@ function isSafeScalarInitBody(program: MirProgram, body: MirBody, depth: int): b
   return true;
 }
 
+function blockInCycle(body: MirBody, start: int): bool {
+  const n = body.blocks.length;
+  const visited: bool[] = [];
+  for (let i = 0; i < n; i++) {
+    visited.push(false);
+  }
+  const stack: int[] = [];
+  const startTk = body.blocks[start].term.kind;
+  if (startTk.kind === MTK.Goto) {
+    stack.push(startTk.target);
+  } else if (startTk.kind === MTK.Branch) {
+    stack.push(startTk.thenB);
+    stack.push(startTk.elseB);
+  } else if (startTk.kind === MTK.Setjmp) {
+    stack.push(startTk.target);
+    stack.push(startTk.landing);
+  } else if (startTk.kind === MTK.Suspend) {
+    stack.push(startTk.target);
+  }
+  while (stack.length > 0) {
+    const cur = stack[stack.length - 1];
+    stack.pop();
+    if (cur === start) {
+      return true;
+    }
+    if (cur < 0 || cur >= n || visited[cur]) {
+      continue;
+    }
+    visited[cur] = true;
+    const tk = body.blocks[cur].term.kind;
+    if (tk.kind === MTK.Goto) {
+      stack.push(tk.target);
+    } else if (tk.kind === MTK.Branch) {
+      stack.push(tk.thenB);
+      stack.push(tk.elseB);
+    } else if (tk.kind === MTK.Setjmp) {
+      stack.push(tk.target);
+      stack.push(tk.landing);
+    } else if (tk.kind === MTK.Suspend) {
+      stack.push(tk.target);
+    }
+  }
+  return false;
+}
+
 function optimizeStackEscapes(program: MirProgram): int {
   const simpleClasses = new Set<string>();
   let simpleCount = 0;
@@ -972,9 +1017,11 @@ function optimizeStackEscapes(program: MirProgram): int {
     if (body.blocks.length === 0 || body.isAsync) {
       continue;
     }
+    const allowCrossBlock = !bodyHasSetjmp(body);
     const analysis = analyze(body);
     const removals: [int, int][] = [];
     for (let bi = 0; bi < body.blocks.length; bi++) {
+      const canCrossBlock = allowCrossBlock && !blockInCycle(body, bi);
       const blk = body.blocks[bi];
       for (let si = 0; si < blk.stmts.length; si++) {
         const sk = blk.stmts[si].kind;
@@ -1013,7 +1060,7 @@ function optimizeStackEscapes(program: MirProgram): int {
               continue;
             } else if (ust.kind === MSK.StoreLocal && ust.src === cur) {
               const target = ust.local;
-              if (u.block !== bi || target < 0 || target >= body.locals.length || body.locals[target].kind !== LOK.Slot) {
+              if ((!canCrossBlock && u.block !== bi) || target < 0 || target >= body.locals.length || body.locals[target].kind !== LOK.Slot) {
                 safe = false;
                 break;
               }
@@ -1040,7 +1087,7 @@ function optimizeStackEscapes(program: MirProgram): int {
               }
             } else if (ust.kind === MSK.StoreLocal && ust.local === cur) {
               // The single StoreLocal into `cur` (already validated when added).
-              if (u.block !== bi) {
+              if (!canCrossBlock && u.block !== bi) {
                 safe = false;
                 break;
               }
@@ -1053,7 +1100,7 @@ function optimizeStackEscapes(program: MirProgram): int {
               if ((uop.kind === OP.RawLoad || uop.kind === OP.Copy) && uop.a === cur) {
                 const nextId = ust.dst;
                 const nDefs = analysis.defs.get(nextId);
-                if (u.block !== bi || nDefs === null || nDefs.length !== 1) {
+                if ((!canCrossBlock && u.block !== bi) || nDefs === null || nDefs.length !== 1) {
                   safe = false;
                   break;
                 }
