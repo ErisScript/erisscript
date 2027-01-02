@@ -167,7 +167,7 @@ function renderRelease(release: Release, index: number, lang: Lang): string {
 
 function renderPage(releases: Release[], lang: Lang): string {
   const ja = lang === 'ja'
-  const latest = releases[0]?.version ?? 'v1.5.0'
+  const latest = releases[0]?.version ?? 'v1.5.1'
   const repoUrl = 'https://github.com/ErisScript/erisscript'
   const changelogUrl = `${repoUrl}/blob/dev/CHANGELOG.md`
 
