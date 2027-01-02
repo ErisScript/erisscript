@@ -457,6 +457,8 @@ class Codegen {
   genFnInfos: Map<string, FnInfo> = new Map<string, FnInfo>();
   hasAsync: bool = false;
   mainOnlyGlobals: Set<string> = new Set<string>();
+  liveFnDecls: Set<int> = new Set<int>();
+  useEarlyDce: bool = false;
   wBodiesDone: Set<int> = new Set<int>();
   wClassesDone: Set<string> = new Set<string>();
   wSelfRecBody: int = -1;
@@ -2742,8 +2744,124 @@ class Codegen {
     return info;
   }
 
+  // ---- Early reachability DCE (#196) ----
+  computeLiveFnDecls(): void {
+    const liveBodies = new Set<int>();
+    const queue: int[] = [];
+    const declBySpan = new Map<int, int>();
+    const nDecls = this.mir.fnDecls.length;
+    const nBodies = this.mir.bodies.length;
+    for (let i = 0; i < nDecls; i++) {
+      declBySpan.set(this.mir.fnDecls[i].span.start, i);
+    }
+
+    if (this.mir.main >= 0 && this.mir.main < nBodies) {
+      liveBodies.add(this.mir.main);
+      queue.push(this.mir.main);
+    }
+    for (const c of this.mir.classes) {
+      if (c.ctorInit >= 0 && c.ctorInit < nBodies && !liveBodies.has(c.ctorInit)) {
+        liveBodies.add(c.ctorInit);
+        queue.push(c.ctorInit);
+      }
+      for (const m of c.members) {
+        if (m.decl >= 0 && m.decl < nDecls) {
+          this.liveFnDecls.add(m.decl);
+          const mbOpt = this.mir.fnDecls[m.decl].body;
+          if (mbOpt !== null) {
+            const mbi: int = mbOpt;
+            if (mbi >= 0 && mbi < nBodies && !liveBodies.has(mbi)) {
+              liveBodies.add(mbi);
+              queue.push(mbi);
+            }
+          }
+        }
+      }
+    }
+    for (let i = 0; i < nDecls; i++) {
+      const d = this.mir.fnDecls[i];
+      const dNameOpt = d.name;
+      const dName = dNameOpt !== null ? dNameOpt : "";
+      let isRoot = d.isNative || d.isMethod || dName === "main";
+      if (!isRoot && this.isWasmTarget) {
+        const parts = dName.split("$");
+        const tail = parts[parts.length - 1];
+        if (
+          this.wasmExports.has(dName)
+          || this.wasmExports.has(tail)
+          || tail === "eris_web_frame"
+          || (dName.length > 0 && !dName.includes("$"))
+        ) {
+          isRoot = true;
+        }
+      }
+      if (isRoot) {
+        this.liveFnDecls.add(i);
+        const dbOpt = d.body;
+        if (dbOpt !== null) {
+          const dbi: int = dbOpt;
+          if (dbi >= 0 && dbi < nBodies && !liveBodies.has(dbi)) {
+            liveBodies.add(dbi);
+            queue.push(dbi);
+          }
+        }
+      }
+    }
+
+    while (queue.length > 0) {
+      const bi = queue[queue.length - 1];
+      queue.pop();
+      const b = this.mir.bodies[bi];
+      for (const blk of b.blocks) {
+        for (const st of blk.stmts) {
+          const op = st.kind.op;
+          if (op === null) { continue; }
+          if (op.kind === OP.GenFnBody || op.kind === OP.DeclareFn) {
+            continue;
+          }
+          let targetDecl = -1;
+          if (op.kind === OP.CallPlain || op.kind === OP.CallC) {
+            targetDecl = op.num;
+          } else if (op.kind === OP.CallGeneric) {
+            if (declBySpan.has(op.num)) {
+              targetDecl = declBySpan.get(op.num) ?? -1;
+            }
+          } else if (op.kind === OP.FnValue) {
+            if (declBySpan.has(op.num)) {
+              targetDecl = declBySpan.get(op.num) ?? -1;
+            } else {
+              targetDecl = op.num;
+            }
+          } else if (op.kind === OP.MakeClosure || op.kind === OP.Splice) {
+            const cbi = op.num;
+            if (cbi >= 0 && cbi < nBodies && !liveBodies.has(cbi)) {
+              liveBodies.add(cbi);
+              queue.push(cbi);
+            }
+            continue;
+          }
+          if (targetDecl >= 0 && targetDecl < nDecls && !this.liveFnDecls.has(targetDecl)) {
+            this.liveFnDecls.add(targetDecl);
+            const tbOpt = this.mir.fnDecls[targetDecl].body;
+            if (tbOpt !== null) {
+              const tbi: int = tbOpt;
+              if (tbi >= 0 && tbi < nBodies && !liveBodies.has(tbi)) {
+                liveBodies.add(tbi);
+                queue.push(tbi);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
   // ---- Program generation ----
   generate(): void {
+    this.useEarlyDce = env("ERIS_NO_DCE") !== "1";
+    if (this.useEarlyDce) {
+      this.computeLiveFnDecls();
+    }
     for (const c of this.mir.classes) {
       this.classDecls.set(c.name, c);
     }
@@ -2764,6 +2882,9 @@ class Codegen {
         if (this.mir.bodies[bi].prefix === BP.Env) {
           continue;
         }
+      }
+      if (this.useEarlyDce && !this.liveFnDecls.has(i)) {
+        continue;
       }
       this.declareFn(i);
     }
@@ -7860,6 +7981,9 @@ class Codegen {
         return tvVoid(tySimple(TY.Void));
       }
       case OP.GenFnBody: {
+        if (this.useEarlyDce && !this.liveFnDecls.has(op.num)) {
+          return tvVoid(tySimple(TY.Void));
+        }
         const info = this.declareFn(op.num);
         const decl = this.mir.fnDecls[op.num];
         const bIdx = decl.body;
@@ -7869,6 +7993,9 @@ class Codegen {
         return tvVoid(tySimple(TY.Void));
       }
       case OP.DeclareFn: {
+        if (this.useEarlyDce && !this.liveFnDecls.has(op.num)) {
+          return tvVoid(tySimple(TY.Void));
+        }
         this.declareFn(op.num);
         return tvVoid(tySimple(TY.Void));
       }
