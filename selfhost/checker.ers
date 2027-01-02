@@ -688,6 +688,7 @@ export class Symbol {
   fnSig: FnSig?;
   declSpan: int;
   hasDeclSpan: bool;
+  fnDepth: int;
   constructor(id: int, ty: Ty, kind: int, mutable: bool, assigned: bool) {
     this.id = id;
     this.ty = ty;
@@ -697,6 +698,7 @@ export class Symbol {
     this.fnSig = null;
     this.declSpan = 0;
     this.hasDeclSpan = false;
+    this.fnDepth = 0;
   }
 }
 
@@ -1747,6 +1749,8 @@ export class Checker {
   genericCalls: Map<int, GenericCall> = new Map<int, GenericCall>();
   scopes: Scope[] = [];
   narrowed: Map<int, Ty> = new Map<int, Ty>();
+  capturedMutated: Set<int> = new Set<int>();
+  nestedAssigned: Set<string> = new Set<string>();
   nextId: int = 1;
   functionStack: FunctionCtx[] = [];
   asyncStack: bool[] = [];
@@ -1849,6 +1853,7 @@ export class Checker {
 
   insertSymbol(name: string, ty: Ty, kind: int, mutable: bool, assigned: bool): Symbol {
     const symbol = new Symbol(this.newId(), ty, kind, mutable, assigned);
+    symbol.fnDepth = this.functionStack.length;
     const scope = this.scopes[this.scopes.length - 1];
     scope.symbols.set(name, symbol);
     return symbol;
@@ -1916,6 +1921,7 @@ export class Checker {
     copy.fnSig = symbol.fnSig;
     copy.declSpan = symbol.declSpan;
     copy.hasDeclSpan = symbol.hasDeclSpan;
+    copy.fnDepth = symbol.fnDepth;
     return copy;
   }
 
@@ -1938,6 +1944,9 @@ export class Checker {
       if (symbol !== null) {
         const updated = this.cloneSymbol(symbol);
         updated.assigned = true;
+        if (symbol.fnDepth < this.functionStack.length) {
+          this.capturedMutated.add(symbol.id);
+        }
         this.scopes[i].symbols.set(name, updated);
         return;
       }
@@ -6947,7 +6956,19 @@ export class Checker {
     fnCtx.expected = expectedRet;
     this.functionStack.push(fnCtx);
     this.asyncStack.push(func.isAsync);
+    const savedNestedAssigned = this.nestedAssigned;
+    const nextNestedAssigned = new Set<string>();
+    for (const stmt of func.body) {
+      if (stmt.kind === SK.FunctionDeclaration) {
+        const nf = stmt.func;
+        if (nf !== null) {
+          this.collectAssignedNamesInStmts(nf.body, nextNestedAssigned);
+        }
+      }
+    }
+    this.nestedAssigned = nextNestedAssigned;
     this.checkStatements(func.body);
+    this.nestedAssigned = savedNestedAssigned;
     this.asyncStack.pop();
     const ctx = this.functionStack.pop() ?? fnCtx;
     if (thisPushed) {
@@ -7340,6 +7361,235 @@ export class Checker {
     this.narrowed.set(id, nonNull);
   }
 
+  isPureBuiltinCall(expr: Expr): bool {
+    const callee = expr.callee;
+    if (callee === null) {
+      return true;
+    }
+    const calleeIdent = callee.ident;
+    if (callee.kind === EK.Identifier && calleeIdent !== null && calleeIdent.name === "Error") {
+      const sym = this.lookup("Error");
+      return sym !== null && sym.kind === SK3.Builtin;
+    }
+    if (callee.kind === EK.Member && callee.propKind === 0) {
+      const obj = callee.object;
+      const objIdent = obj !== null ? obj.ident : null;
+      if (obj !== null && obj.kind === EK.Identifier && objIdent !== null) {
+        const nm = objIdent.name;
+        if (nm === "console" && this.isBuiltinNamed("console", "::console")) { return true; }
+        if (nm === "Math" && this.isBuiltinNamed("Math", "::math")) { return true; }
+        if (nm === "String" && this.isBuiltinNamed("String", "::string")) { return true; }
+        if (nm === "JSON" && this.isBuiltinNamed("JSON", "::json")) { return true; }
+        if (this.enumDecls.has(nm) && this.lookup(nm) === null) { return true; }
+      }
+    }
+    return false;
+  }
+
+  invalidateNarrowingOnCall(): void {
+    if (this.narrowed.size === 0) {
+      return;
+    }
+    // Mutable module-scope variables may be reassigned by any non-pure call
+    // (direct, indirect, imported, or callback).
+    if (this.scopes.length >= 2) {
+      this.scopes[1].symbols.forEach((symbol, _name) => {
+        if (symbol.mutable && this.narrowed.has(symbol.id)) {
+          this.narrowed.delete(symbol.id);
+        }
+      });
+    }
+    // Locals captured and mutated by a nested function or closure (already
+    // checked or hoisted in the current function) may also be reassigned.
+    if (this.capturedMutated.size > 0) {
+      this.capturedMutated.forEach((id) => {
+        if (this.narrowed.has(id)) {
+          this.narrowed.delete(id);
+        }
+      });
+    }
+    if (this.nestedAssigned.size > 0) {
+      for (let i = 2; i < this.scopes.length; i++) {
+        this.scopes[i].symbols.forEach((symbol, name) => {
+          if (symbol.mutable && this.nestedAssigned.has(name) && this.narrowed.has(symbol.id)) {
+            this.narrowed.delete(symbol.id);
+          }
+        });
+      }
+    }
+  }
+
+  collectAssignedNamesInExpr(expr: Expr, out: Set<string>): void {
+    switch (expr.kind) {
+      case EK.Assignment: {
+        const target = expr.target;
+        if (target !== null && target.kind === EK.Identifier) {
+          const ti = target.ident;
+          if (ti !== null) { out.add(ti.name); }
+        }
+        const value = expr.value;
+        if (value !== null) { this.collectAssignedNamesInExpr(value, out); }
+        if (target !== null) { this.collectAssignedNamesInExpr(target, out); }
+        break;
+      }
+      case EK.Update: {
+        const argument = expr.argument;
+        if (argument !== null && argument.kind === EK.Identifier) {
+          const ai = argument.ident;
+          if (ai !== null) { out.add(ai.name); }
+        }
+        break;
+      }
+      case EK.Call: {
+        const callee = expr.callee;
+        if (callee !== null) { this.collectAssignedNamesInExpr(callee, out); }
+        for (const a of expr.args) { this.collectAssignedNamesInExpr(a.expr, out); }
+        break;
+      }
+      case EK.New: {
+        const callee = expr.callee;
+        if (callee !== null) { this.collectAssignedNamesInExpr(callee, out); }
+        for (const a of expr.args) { this.collectAssignedNamesInExpr(a.expr, out); }
+        break;
+      }
+      case EK.Binary:
+      case EK.Logical: {
+        const left = expr.left;
+        const right = expr.right;
+        if (left !== null) { this.collectAssignedNamesInExpr(left, out); }
+        if (right !== null) { this.collectAssignedNamesInExpr(right, out); }
+        break;
+      }
+      case EK.Unary: {
+        const argument = expr.argument;
+        if (argument !== null) { this.collectAssignedNamesInExpr(argument, out); }
+        break;
+      }
+      case EK.Conditional: {
+        const cond = expr.condition;
+        const cons = expr.consequent;
+        const alt = expr.alternate;
+        if (cond !== null) { this.collectAssignedNamesInExpr(cond, out); }
+        if (cons !== null) { this.collectAssignedNamesInExpr(cons, out); }
+        if (alt !== null) { this.collectAssignedNamesInExpr(alt, out); }
+        break;
+      }
+      case EK.Member: {
+        const obj = expr.object;
+        if (obj !== null) { this.collectAssignedNamesInExpr(obj, out); }
+        if (expr.propKind === 1) {
+          const pe = expr.propExpr;
+          if (pe !== null) { this.collectAssignedNamesInExpr(pe, out); }
+        }
+        break;
+      }
+      case EK.Array: {
+        for (const el of expr.elements) { this.collectAssignedNamesInExpr(el.expr, out); }
+        break;
+      }
+      case EK.Template: {
+        for (const part of expr.expressions) { this.collectAssignedNamesInExpr(part, out); }
+        break;
+      }
+      case EK.ArrowFunction: {
+        const ae = expr.arrowExpr;
+        if (expr.arrowBodyKind === 0 && ae !== null) {
+          this.collectAssignedNamesInExpr(ae, out);
+        } else {
+          this.collectAssignedNamesInStmts(expr.body, out);
+        }
+        break;
+      }
+      case EK.Function: {
+        const func = expr.func;
+        if (func !== null) {
+          this.collectAssignedNamesInStmts(func.body, out);
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  collectAssignedNamesInStmts(stmts: Stmt[], out: Set<string>): void {
+    for (const stmt of stmts) {
+      switch (stmt.kind) {
+        case SK.Expression: {
+          const se = stmt.expr;
+          if (se !== null) { this.collectAssignedNamesInExpr(se, out); }
+          break;
+        }
+        case SK.VariableDeclaration: {
+          const decl = stmt.decl;
+          if (decl !== null) {
+            for (const d of decl.declarations) {
+              const init = d.init;
+              if (init !== null) { this.collectAssignedNamesInExpr(init, out); }
+            }
+          }
+          break;
+        }
+        case SK.FunctionDeclaration: {
+          const func = stmt.func;
+          if (func !== null) {
+            this.collectAssignedNamesInStmts(func.body, out);
+          }
+          break;
+        }
+        case SK.Return: {
+          const sv = stmt.value;
+          if (sv !== null) { this.collectAssignedNamesInExpr(sv, out); }
+          break;
+        }
+        case SK.If: {
+          const cond = stmt.condition;
+          const cons = stmt.consequent;
+          const alt = stmt.alternate;
+          if (cond !== null) { this.collectAssignedNamesInExpr(cond, out); }
+          if (cons !== null) { this.collectAssignedNamesInStmts([cons], out); }
+          if (alt !== null) { this.collectAssignedNamesInStmts([alt], out); }
+          break;
+        }
+        case SK.Block:
+        case SK.Unsafe: {
+          this.collectAssignedNamesInStmts(stmt.body, out);
+          break;
+        }
+        case SK.While:
+        case SK.DoWhile: {
+          const cond = stmt.condition;
+          const cons = stmt.consequent;
+          if (cond !== null) { this.collectAssignedNamesInExpr(cond, out); }
+          if (cons !== null) { this.collectAssignedNamesInStmts([cons], out); }
+          break;
+        }
+        case SK.For: {
+          const cond = stmt.condition;
+          const upd = stmt.update;
+          const cons = stmt.consequent;
+          if (cond !== null) { this.collectAssignedNamesInExpr(cond, out); }
+          if (upd !== null) { this.collectAssignedNamesInExpr(upd, out); }
+          if (cons !== null) { this.collectAssignedNamesInStmts([cons], out); }
+          break;
+        }
+        case SK.Try: {
+          this.collectAssignedNamesInStmts(stmt.body, out);
+          const handler = stmt.handler;
+          if (handler !== null) {
+            this.collectAssignedNamesInStmts(handler.body, out);
+          }
+          if (stmt.hasFinalizer) {
+            this.collectAssignedNamesInStmts(stmt.finalizer, out);
+          }
+          break;
+        }
+        default:
+          break;
+      }
+    }
+  }
+
   statementExits(stmt: Stmt): bool {
     switch (stmt.kind) {
       case SK.Return:
@@ -7485,7 +7735,11 @@ export class Checker {
           return expected;
         }
         const arg = this.checkExpr(argument);
-        return this.unaryResult(expr.op, arg, expr.span);
+        const res = this.unaryResult(expr.op, arg, expr.span);
+        if (expr.op === 7) { // UOP.Await
+          this.invalidateNarrowingOnCall();
+        }
+        return res;
       }
       case EK.Update: {
         const argument = expr.argument;
@@ -7615,12 +7869,20 @@ export class Checker {
       }
       case EK.Match:
         return this.checkMatchExpr(expr, expected);
-      case EK.Call:
-        return this.checkCall(expr);
+      case EK.Call: {
+        const ret = this.checkCall(expr);
+        if (!this.isPureBuiltinCall(expr)) {
+          this.invalidateNarrowingOnCall();
+        }
+        return ret;
+      }
       case EK.Member:
         return this.checkMember(expr);
-      case EK.New:
-        return this.checkNew(expr);
+      case EK.New: {
+        const ret = this.checkNew(expr);
+        this.invalidateNarrowingOnCall();
+        return ret;
+      }
       default:
         return tySimple(TY.Never);
     }
