@@ -1,0 +1,16 @@
+// std:unicode: display width for ASCII, CJK, combining marks, truncation, padding, and wrapping.
+import {
+  isCombining, isWideChar, charWidth, stringWidth,
+  truncateWidth, padEndWidth, padStartWidth, wrapWidth,
+} from "std:unicode";
+
+console.log("ascii:", stringWidth("hello"));
+console.log("cjk:", stringWidth("日本語"));
+console.log("mixed:", stringWidth("a日b"));
+console.log("combining:", isCombining(0x0301), stringWidth("e\u0301"));
+console.log("wide_cp:", isWideChar(0x3042), isWideChar(0x0041), charWidth(0x1F600));
+console.log("trunc:", truncateWidth("a日本語", 4));
+console.log("padEnd:", padEndWidth("日", 4).length, stringWidth(padEndWidth("日", 4)));
+console.log("padStart:", padStartWidth("日", 4).length, stringWidth(padStartWidth("日", 4)));
+const wrapped = wrapWidth("日本語AB", 4);
+console.log("wrap:", wrapped.length, wrapped[0], wrapped[1]);
