@@ -1,3 +1,18 @@
+# v1.5.2
+
+## General
+- Fix (soundness): 関数・クロージャ・メソッド呼び出しおよび `new` / `await` を跨いだ際に、変更可能なモジュール変数（`scopes[1]`）およびネスト関数・クロージャ（ホイスティング宣言含む）から代入され得るローカル変数の null 絞り込みを無効化するように修正。サイレントな `0` 読み取りや `--release` での SIGSEGV を防止（#241 / PR #244）
+- Fix (codegen): `if (n === null) return;` 等で絞り込まれた `int64?` / `float64?` などの nullable オペランドに対する比較・算術・単項演算で、`i8` の presence タグを参照していた不具合を修正（`emitBinary` / `emitUnary` で `unwrapNullable` を適用）。あわせて `Default` derive トレイト導出と `generics_nullable_result.ers` 回帰テストを追加（#219 / PR #254）
+- Perf (runtime): `Map` / `Set` の線形探索（O(n^2)）を、挿入順と既存 ABI オフセットを維持したままオープンアドレス法ハッシュテーブル（SplitMix64 + FNV-1a、負荷率 70% で 2 倍リサイズ、CC/解放時の `buckets` 解放漏れなし）へ置換。20,000 件挿入 `230ms -> 1.96ms`（117 倍）、400,000 件挿入 `65.71ms`（lookup `34.61ms`）（#248 / PR #251）
+- Fix (runtime): 深い再帰による無言の `SIGSEGV` を防ぐため、POSIX（`sigaltstack` + `SA_ONSTACK` + `RLIMIT_STACK` 境界判定）および Windows（`SetThreadStackGuarantee` + `EXCEPTION_STACK_OVERFLOW`）で `panic: stack overflow` と直近最大 16 フレーム（`at fn (file:line)`）を stderr へ出力して非ゼロ終了するように修正（#242 / PR #245）
+- Fix (ci/linux): Linux x64 プリビルドのビルド環境を `ubuntu-24.04` から `ubuntu-22.04` へ変更し、GLIBC 要件を `GLIBC_2.38` から **`GLIBC_2.34`**（Ubuntu 22.04 / Debian 12 / RHEL 9 以降）へ引き下げ。`scripts/audit_glibc.py` による全 ELF 検査および `ubuntu:22.04` / `debian:12` クリーンコンテナでの `env -i` 起動・ビルド・実行スモークを追加。`README.md` / `readme_en.md` / `docs/build-and-packages{,_ja}.md` を更新（#212 / PR #255）
+- Fix (dist/wasm): `linkWasmBinary()` が `detectInstallRoot()` 基準の `bin/lld` および `bin/wasm-ld` を優先検索するよう修正し、Linux パッケージに `bin/wasm-ld -> ld.lld` シンボリックリンクを同梱（サイズ増 0 バイト）＋ `env -i` `--target wasm32` スモークを追加（#249 / PR #252）
+- Perf (compiler): ビルドキャッシュ manifest を `v2`（`size\tmtimeMs\thash\tdepPath`）へ拡張し、サイズ・mtime 一致かつ 1 秒以上経過した依存ファイルの全読み込み・UTF-8 ハッシュ計算をスキップ。`O3` パイプラインで重複していた `,function(slp-vectorizer,slp-vectorizer,instcombine)` を整理して `default<O3>`（`ERIS_OPT_PIPELINE` / `ERIS_EXTRA_SLP=1` で切替可）へ変更し、`scripts/bench_compile.py` を追加（#215 / PR #246）
+- Feat (dx): `eris lsp` の `textDocument/definition` / `hover` を相対インポート横断（オープンバッファ優先）に、`textDocument/references` をオープン中全ファイル横断に拡張。`scripts/test_lsp_dap.py` にマルチファイル診断および `ERIS_DEBUG_INFO=1` DWARF 検証を追加し、`qa-dx.yml` で PR ビルドの `eris_dx` に対して実行（#218 / PR #247）
+- Test (concurrency): `qa-tsan-and-boundaries.yml` に 4 スレッド同時 `atomic` カウンタ / `Map` / `Array` / `mutex` のマルチコア TSan ストレス検証を追加（#250 / PR #253）
+
+v1.5.1からの全ての変更は[こちら](https://github.com/ErisScript/erisscript/compare/v1.5.1...v1.5.2)を参照してください。
+
 # v1.5.1
 
 ## General
