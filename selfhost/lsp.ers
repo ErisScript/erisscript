@@ -677,7 +677,69 @@ function containsStr(arr: string[], target: string): bool {
   return false;
 }
 
-function handleHover(text: string, lineIdx: int, colIdx: int): string {
+function pathToUri(p: string): string {
+  const norm = p.replaceAll("\\", "/");
+  if (norm.startsWith("/")) {
+    return `file://${norm}`;
+  }
+  return `file:///${norm}`;
+}
+
+function resolveImportedSymbol(
+  uri: string,
+  text: string,
+  word: string,
+  docs: Map<string, string>,
+): [string, DocSymbol]? {
+  const parsed = parse(text);
+  const prog = parsed[0];
+  if (prog === null) {
+    return null;
+  }
+  const baseDir = dirname(uriToPath(uri));
+  for (let i = 0; i < prog.imports.length; i++) {
+    const imp = prog.imports[i];
+    if (!imp.source.startsWith("./") && !imp.source.startsWith("../")) {
+      continue;
+    }
+    let exportedName = "";
+    for (let j = 0; j < imp.names.length; j++) {
+      const pr = imp.names[j];
+      const localName = pr.b.length > 0 ? pr.b : pr.a;
+      if (localName === word) {
+        exportedName = pr.a;
+        break;
+      }
+    }
+    if (exportedName.length === 0) {
+      continue;
+    }
+    let targetPath = join(baseDir, imp.source);
+    if (!targetPath.endsWith(".ers") && !existsSync(targetPath) && existsSync(`${targetPath}.ers`)) {
+      targetPath = `${targetPath}.ers`;
+    }
+    const targetUri = pathToUri(targetPath);
+    let targetTextOpt = docs.get(targetUri);
+    if (targetTextOpt === null && existsSync(targetPath)) {
+      try {
+        targetTextOpt = readFileSync(targetPath);
+      } catch (e) {}
+    }
+    if (targetTextOpt === null) {
+      continue;
+    }
+    const syms = collectSymbols(targetTextOpt);
+    for (let k = 0; k < syms.length; k++) {
+      if (syms[k].name === exportedName) {
+        const pair: [string, DocSymbol] = [targetUri, syms[k]];
+        return pair;
+      }
+    }
+  }
+  return null;
+}
+
+function handleHover(uri: string, text: string, lineIdx: int, colIdx: int, docs: Map<string, string>): string {
   const word = wordAt(text, lineIdx, colIdx);
   if (word.length === 0) {
     return "null";
@@ -688,6 +750,12 @@ function handleHover(text: string, lineIdx: int, colIdx: int): string {
       const md = `\`\`\`erisscript\n${syms[i].detail}\n\`\`\``;
       return `{"contents":{"kind":"markdown","value":${jsonStr(md)}}}`;
     }
+  }
+  const imported = resolveImportedSymbol(uri, text, word, docs);
+  if (imported !== null) {
+    const sym = imported[1];
+    const md = `\`\`\`erisscript\n${sym.detail}\n\`\`\``;
+    return `{"contents":{"kind":"markdown","value":${jsonStr(md)}}}`;
   }
   if (containsStr(PRIMITIVE_TYPES, word)) {
     const md = `\`\`\`erisscript\ntype ${word}\n\`\`\`\nErisScript primitive/FFI type.`;
@@ -704,7 +772,7 @@ function handleHover(text: string, lineIdx: int, colIdx: int): string {
   return "null";
 }
 
-function handleDefinition(uri: string, text: string, lineIdx: int, colIdx: int): string {
+function handleDefinition(uri: string, text: string, lineIdx: int, colIdx: int, docs: Map<string, string>): string {
   const word = wordAt(text, lineIdx, colIdx);
   if (word.length === 0) {
     return "null";
@@ -715,6 +783,12 @@ function handleDefinition(uri: string, text: string, lineIdx: int, colIdx: int):
       const s = syms[i];
       return `{"uri":${jsonStr(uri)},"range":{"start":{"line":${s.line},"character":${s.col}},"end":{"line":${s.line},"character":${s.col + s.name.length}}}}`;
     }
+  }
+  const imported = resolveImportedSymbol(uri, text, word, docs);
+  if (imported !== null) {
+    const targetUri = imported[0];
+    const s = imported[1];
+    return `{"uri":${jsonStr(targetUri)},"range":{"start":{"line":${s.line},"character":${s.col}},"end":{"line":${s.line},"character":${s.col + s.name.length}}}}`;
   }
   return "null";
 }
@@ -735,14 +809,9 @@ function isValidIdentName(name: string): bool {
   return true;
 }
 
-function handleReferences(uri: string, text: string, lineIdx: int, colIdx: int): string {
-  const word = wordAt(text, lineIdx, colIdx);
-  if (word.length === 0) {
-    return "[]";
-  }
-  const lexed = tokenize(text);
+function collectRefsInDoc(docUri: string, docText: string, word: string, items: string[]): void {
+  const lexed = tokenize(docText);
   const tokens: Token[] = lexed[0];
-  const items: string[] = [];
   for (let i = 0; i < tokens.length; i++) {
     const tok = tokens[i];
     if (tok.kind !== K.Ident) {
@@ -752,13 +821,27 @@ function handleReferences(uri: string, text: string, lineIdx: int, colIdx: int):
     if (len !== word.length) {
       continue;
     }
-    if (text.slice(tok.span.start, tok.span.end) !== word) {
+    if (docText.slice(tok.span.start, tok.span.end) !== word) {
       continue;
     }
     const line0 = tok.span.line - 1;
     const col0 = tok.span.col - 1;
-    items.push(`{"uri":${jsonStr(uri)},"range":{"start":{"line":${line0},"character":${col0}},"end":{"line":${line0},"character":${col0 + len}}}}`);
+    items.push(`{"uri":${jsonStr(docUri)},"range":{"start":{"line":${line0},"character":${col0}},"end":{"line":${line0},"character":${col0 + len}}}}`);
   }
+}
+
+function handleReferences(uri: string, text: string, lineIdx: int, colIdx: int, docs: Map<string, string>): string {
+  const word = wordAt(text, lineIdx, colIdx);
+  if (word.length === 0) {
+    return "[]";
+  }
+  const items: string[] = [];
+  collectRefsInDoc(uri, text, word, items);
+  docs.forEach((docText, docUri) => {
+    if (docUri !== uri) {
+      collectRefsInDoc(docUri, docText, word, items);
+    }
+  });
   return `[${items.join(",")}]`;
 }
 
@@ -1205,7 +1288,7 @@ export function cmdLsp(): int {
           if (uri !== null && ln !== null && ch !== null) {
             const txt = docs.get(uri);
             if (txt !== null) {
-              res = handleHover(txt, ln, ch);
+              res = handleHover(uri, txt, ln, ch, docs);
             }
           }
         }
@@ -1225,7 +1308,7 @@ export function cmdLsp(): int {
           if (uri !== null && ln !== null && ch !== null) {
             const txt = docs.get(uri);
             if (txt !== null) {
-              res = handleDefinition(uri, txt, ln, ch);
+              res = handleDefinition(uri, txt, ln, ch, docs);
             }
           }
         }
@@ -1245,7 +1328,7 @@ export function cmdLsp(): int {
           if (uri !== null && ln !== null && ch !== null) {
             const txt = docs.get(uri);
             if (txt !== null) {
-              res = handleReferences(uri, txt, ln, ch);
+              res = handleReferences(uri, txt, ln, ch, docs);
             }
           }
         }
