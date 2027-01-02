@@ -862,7 +862,12 @@ function resolveRegistryVersion(pkg: RegistryPkg, wantVersion: string): string {
 let lastRegistrySha256: string = "";
 let lastRegistryTarball: string = "";
 
-function ensureRegistryDep(name: string, wantVersion: string): [string, string, string, string] {
+function ensureRegistryDepPinned(
+  name: string,
+  wantVersion: string,
+  pinnedVer: string,
+  pinnedSha256: string,
+): [string, string, string, string] {
   lastRegistrySha256 = "";
   lastRegistryTarball = "";
   if (name.length === 0) {
@@ -881,10 +886,18 @@ function ensureRegistryDep(name: string, wantVersion: string): [string, string, 
   } catch (e) {
     return ["", "", "", `registry metadata parse error for '${name}': ${e.message}`];
   }
-  const resolvedVer = resolveRegistryVersion(pkg, wantVersion);
+  const targetWant = pinnedVer.length > 0 ? pinnedVer : wantVersion;
+  const resolvedVer = resolveRegistryVersion(pkg, targetWant);
+  if (pinnedVer.length > 0 && resolvedVer !== pinnedVer) {
+    return ["", "", "", `locked version '${pinnedVer}' for '${name}' is unavailable (resolved '${resolvedVer}')`];
+  }
   const vinfo = pkg.versions.get(resolvedVer);
   if (vinfo === null) {
     return ["", "", "", `registry package '${name}' has no version '${resolvedVer}' (latest: ${pkg.latest})`];
+  }
+  const expectedSha = pinnedSha256.length > 0 ? pinnedSha256.toLowerCase() : vinfo.sha256.toLowerCase();
+  if (pinnedSha256.length > 0 && vinfo.sha256.length > 0 && vinfo.sha256.toLowerCase() !== pinnedSha256.toLowerCase()) {
+    return ["", "", "", `sha256 mismatch for ${name}@${resolvedVer}: lockfile expects ${pinnedSha256}, registry has ${vinfo.sha256}`];
   }
   const regRoot = join(storeRoot(), "registry");
   if (!existsSync(regRoot)) {
@@ -893,7 +906,7 @@ function ensureRegistryDep(name: string, wantVersion: string): [string, string, 
   const dest = join(regRoot, `${name}-${resolvedVer}`);
   const srcLabel = `registry+${base}#${name}@${resolvedVer}`;
   if (existsSync(dest)) {
-    lastRegistrySha256 = vinfo.sha256.toLowerCase();
+    lastRegistrySha256 = expectedSha;
     lastRegistryTarball = vinfo.tarball;
     return [dest, resolvedVer, srcLabel, ""];
   }
@@ -903,13 +916,13 @@ function ensureRegistryDep(name: string, wantVersion: string): [string, string, 
     if (derr.length > 0) {
       return ["", "", "", `failed to download ${name}@${resolvedVer}: ${derr}`];
     }
-    if (vinfo.sha256.length > 0) {
+    if (expectedSha.length > 0) {
       const digest = bytesToHex(sha256(readFileBytes(tgzPath)));
-      if (digest !== vinfo.sha256.toLowerCase()) {
+      if (digest !== expectedSha) {
         try { removeSync(tgzPath); } catch (e) {}
-        return ["", "", "", `sha256 mismatch for ${name}@${resolvedVer}: expected ${vinfo.sha256}, got ${digest}`];
+        return ["", "", "", `sha256 mismatch for ${name}@${resolvedVer}: expected ${expectedSha}, got ${digest}`];
       }
-      lastRegistrySha256 = vinfo.sha256.toLowerCase();
+      lastRegistrySha256 = expectedSha;
     }
     lastRegistryTarball = vinfo.tarball;
     ensureDirRecursive(dest);
@@ -938,6 +951,65 @@ function ensureRegistryDep(name: string, wantVersion: string): [string, string, 
   return ["", "", "", `registry package '${name}@${resolvedVer}' has neither tarball nor repository`];
 }
 
+function ensureRegistryDep(name: string, wantVersion: string): [string, string, string, string] {
+  return ensureRegistryDepPinned(name, wantVersion, "", "");
+}
+
+export class LockPin {
+  name: string = "";
+  version: string = "";
+  source: string = "";
+  url: string = "";
+  sha256: string = "";
+}
+
+function commitLockPin(pins: Map<string, LockPin>, cur: LockPin, hasCur: bool): void {
+  if (hasCur && cur.name.length > 0) {
+    pins.set(cur.name, cur);
+  }
+}
+
+export function parseLockPins(text: string): Map<string, LockPin> {
+  const pins = new Map<string, LockPin>();
+  const lines = text.replaceAll("\r\n", "\n").split("\n");
+  let cur = new LockPin();
+  let hasCur = false;
+  for (let i = 0; i < lines.length; i++) {
+    const tr = lines[i].trim();
+    if (tr === "[[package]]") {
+      commitLockPin(pins, cur, hasCur);
+      cur = new LockPin();
+      hasCur = true;
+      continue;
+    }
+    if (!hasCur || tr.length === 0 || tr.startsWith("#")) {
+      continue;
+    }
+    const eq = findCharOutsideQuotes(tr, "=");
+    if (eq <= 0) {
+      continue;
+    }
+    const key = tr.slice(0, eq).trim();
+    const val = unquote(tr.slice(eq + 1, tr.length).trim());
+    if (val === null) {
+      continue;
+    }
+    if (key === "name") {
+      cur.name = val;
+    } else if (key === "version") {
+      cur.version = val;
+    } else if (key === "source") {
+      cur.source = val;
+    } else if (key === "url") {
+      cur.url = val;
+    } else if (key === "sha256") {
+      cur.sha256 = val.toLowerCase();
+    }
+  }
+  commitLockPin(pins, cur, hasCur);
+  return pins;
+}
+
 function resolveDepList(
   root: string,
   deps: Dep[],
@@ -945,11 +1017,12 @@ function resolveDepList(
   visitedVer: Map<string, string>,
   resolved: ResolvedDep[],
   lockChunks: string[],
+  lockPins: Map<string, LockPin>?,
 ): string {
   for (const dep of deps) {
-    const prevVer = visitedVer.get(dep.name);
+    const prevVer = visitedVer.get(dep.name) ?? "";
     if (visited.get(dep.name) !== null) {
-      if (dep.version.length > 0 && prevVer !== null && prevVer.length > 0 && !matchesSemVerRange(prevVer, dep.version)) {
+      if (dep.version.length > 0 && prevVer.length > 0 && !matchesSemVerRange(prevVer, dep.version)) {
         return `version conflict for dependency '${dep.name}': resolved ${prevVer}, but required '${dep.version}'`;
       }
       continue;
@@ -1002,7 +1075,19 @@ function resolveDepList(
       ver = dm.version.length > 0 ? dm.version : "0.0.0";
       srcLabel = `git+${dep.git}#${commit}`;
     } else if (dep.version.length > 0) {
-      const [target, rver, rsrc, rerr] = ensureRegistryDep(dep.name, dep.version);
+      let pinnedVer = "";
+      let pinnedSha = "";
+      if (lockPins !== null) {
+        const pin = lockPins.get(dep.name);
+        if (pin !== null && pin.version.length > 0) {
+          if (dep.version !== "*" && dep.version !== "latest" && !matchesSemVerRange(pin.version, dep.version)) {
+            return `eris.lock pins '${dep.name}' at ${pin.version}, which does not satisfy '${dep.version}'`;
+          }
+          pinnedVer = pin.version;
+          pinnedSha = pin.sha256;
+        }
+      }
+      const [target, rver, rsrc, rerr] = ensureRegistryDepPinned(dep.name, dep.version, pinnedVer, pinnedSha);
       if (rerr.length > 0) {
         return rerr;
       }
@@ -1031,7 +1116,7 @@ function resolveDepList(
     const shaLine = pkgSha256.length > 0 ? `sha256 = "${pkgSha256}"\n` : "";
     lockChunks.push(`\n[[package]]\nname = "${dep.name}"\nversion = "${ver}"\nsource = "${srcLabel}"\nentry = "${canonEntry}"\n${urlLine}${shaLine}`);
     if (dm.deps.length > 0) {
-      const subErr = resolveDepList(canon, dm.deps, visited, visitedVer, resolved, lockChunks);
+      const subErr = resolveDepList(canon, dm.deps, visited, visitedVer, resolved, lockChunks, lockPins);
       if (subErr.length > 0) {
         return subErr;
       }
@@ -1049,12 +1134,14 @@ function resolveManifestFileMode(manifestPath: string, frozen: bool): [ResolvedD
   if (frozen && !existsSync(lockPath)) {
     return [[], `eris.lock not found in ${root} (required with --frozen)`];
   }
+  const existingLock = frozen ? readFileSync(lockPath).replaceAll("\r\n", "\n") : "";
+  const lockPins: Map<string, LockPin>? = frozen ? parseLockPins(existingLock) : null;
   const manifest = parseManifest(readFileSync(manifestPath));
   const resolved: ResolvedDep[] = [];
   const visited = new Map<string, bool>();
   const visitedVer = new Map<string, string>();
   const lockChunks: string[] = ["# eris.lock — generated by eris\n"];
-  const err = resolveDepList(root, manifest.deps, visited, visitedVer, resolved, lockChunks);
+  const err = resolveDepList(root, manifest.deps, visited, visitedVer, resolved, lockChunks, lockPins);
   if (err.length > 0) {
     return [[], err];
   }
@@ -1071,9 +1158,8 @@ function resolveManifestFileMode(manifestPath: string, frozen: bool): [ResolvedD
       lockChunks[minIdx] = tmpChunk;
     }
   }
-  const renderedLock = lockChunks.join("");
+  const renderedLock = lockChunks.join("").replaceAll("\r\n", "\n");
   if (frozen) {
-    const existingLock = readFileSync(lockPath);
     if (renderedLock !== existingLock) {
       return [[], `eris.lock is out of date in ${root} (re-run eris install without --frozen)`];
     }
