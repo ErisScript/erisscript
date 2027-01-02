@@ -25,11 +25,23 @@ static FILE *cur_stream(void) {
 }
 
 /* ---- Phase 12: Cross-platform crash diagnostics ---- */
+static void crash_write_eris_frames(void);
+#ifndef _WIN32
+static int64_t eris_current_frame_depth(void);
+#endif
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+
+static void crash_write_n(const char *s, int64_t n) {
+    if (!s || n <= 0) return;
+    HANDLE h = GetStdHandle(STD_ERROR_HANDLE);
+    if (!h || h == INVALID_HANDLE_VALUE) return;
+    DWORD written = 0;
+    WriteFile(h, s, (DWORD)n, &written, NULL);
+}
 
 static void crash_write_str(const char *s) {
     HANDLE h = GetStdHandle(STD_ERROR_HANDLE);
@@ -132,6 +144,11 @@ static LONG WINAPI eris_win_crash_handler(EXCEPTION_POINTERS *ep) {
         if (g_prev_unhandled_filter) return g_prev_unhandled_filter(ep);
         return EXCEPTION_CONTINUE_SEARCH;
     }
+    if (code == EXCEPTION_STACK_OVERFLOW) {
+        crash_write_str("panic: stack overflow\n");
+        crash_write_eris_frames();
+        ExitProcess(1);
+    }
     crash_write_str("\n[eris crash] ");
     crash_write_str(win_exc_name(code));
     crash_write_str(" (");
@@ -146,6 +163,7 @@ static LONG WINAPI eris_win_crash_handler(EXCEPTION_POINTERS *ep) {
         crash_write_str("]");
     }
     crash_write_str("\n");
+    crash_write_eris_frames();
     if (g_prev_unhandled_filter) return g_prev_unhandled_filter(ep);
     return EXCEPTION_CONTINUE_SEARCH;
 }
@@ -156,6 +174,8 @@ void eris_install_crash_handler(void) {
     const char *off = getenv("ERIS_NO_CRASH_HANDLER");
     if (off && off[0] == '1') return;
     g_crash_installed = 1;
+    ULONG guarantee = 32768;
+    SetThreadStackGuarantee(&guarantee);
     g_prev_unhandled_filter = SetUnhandledExceptionFilter(eris_win_crash_handler);
 }
 
@@ -170,11 +190,18 @@ static void eris_win_oom_ctor(void) {
 #endif
 #else
 #include <signal.h>
+#include <sys/resource.h>
 #include <unistd.h>
 #if defined(__GLIBC__) || defined(__APPLE__)
 #include <execinfo.h>
 #define ERIS_HAVE_BACKTRACE 1
 #endif
+
+static void crash_write_n(const char *s, int64_t n) {
+    if (!s || n <= 0) return;
+    ssize_t r = write(STDERR_FILENO, s, (size_t)n);
+    (void)r;
+}
 
 static void crash_write_str(const char *s) {
     size_t len = 0;
@@ -220,8 +247,30 @@ static const char *unix_sig_name(int sig) {
     }
 }
 
+static uintptr_t g_stack_top = 0;
+static size_t g_stack_limit = 8 * 1024 * 1024;
+
+static int is_probable_stack_overflow(int sig, siginfo_t *si) {
+    if (sig != SIGSEGV) return 0;
+    if (si && g_stack_top > 0 && g_stack_limit > 0) {
+        uintptr_t addr = (uintptr_t)si->si_addr;
+        uintptr_t est_bottom = (g_stack_top > g_stack_limit) ? (g_stack_top - g_stack_limit) : 0;
+        uintptr_t margin = 2 * 1024 * 1024;
+        uintptr_t lo = (est_bottom > margin) ? (est_bottom - margin) : 0;
+        uintptr_t hi = est_bottom + margin;
+        if (addr >= lo && addr <= hi) return 1;
+    }
+    if (eris_current_frame_depth() > 4096) return 1;
+    return 0;
+}
+
 static void eris_unix_crash_handler(int sig, siginfo_t *si, void *ucontext) {
     (void)ucontext;
+    if (is_probable_stack_overflow(sig, si)) {
+        crash_write_str("panic: stack overflow\n");
+        crash_write_eris_frames();
+        _exit(1);
+    }
     crash_write_str("\n[eris crash] ");
     crash_write_str(unix_sig_name(sig));
     if (si) {
@@ -235,6 +284,7 @@ static void eris_unix_crash_handler(int sig, siginfo_t *si, void *ucontext) {
         }
     }
     crash_write_str("\n");
+    crash_write_eris_frames();
 #ifdef ERIS_HAVE_BACKTRACE
     void *frames[32];
     int n = backtrace(frames, 32);
@@ -253,10 +303,28 @@ void eris_install_crash_handler(void) {
     const char *off = getenv("ERIS_NO_CRASH_HANDLER");
     if (off && off[0] == '1') return;
     g_crash_installed = 1;
+    int anchor = 0;
+    if (g_stack_top == 0) g_stack_top = (uintptr_t)&anchor;
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_STACK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY && rl.rlim_cur > 0) {
+        g_stack_limit = (size_t)rl.rlim_cur;
+    }
+    size_t alt_sz = 65536;
+#ifdef SIGSTKSZ
+    if ((size_t)SIGSTKSZ > alt_sz) alt_sz = (size_t)SIGSTKSZ;
+#endif
+    void *alt_mem = malloc(alt_sz);
+    if (alt_mem) {
+        stack_t ss;
+        ss.ss_sp = alt_mem;
+        ss.ss_size = alt_sz;
+        ss.ss_flags = 0;
+        sigaltstack(&ss, NULL);
+    }
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_sigaction = eris_unix_crash_handler;
-    sa.sa_flags = SA_SIGINFO | SA_RESETHAND;
+    sa.sa_flags = SA_SIGINFO | SA_RESETHAND | SA_ONSTACK;
     sigemptyset(&sa.sa_mask);
     sigaction(SIGSEGV, &sa, NULL);
     sigaction(SIGBUS,  &sa, NULL);
@@ -2368,6 +2436,57 @@ typedef struct ErisFrame {
 } ErisFrame;
 static ERIS_ABI_TLS ErisFrame g_frames[ERIS_FRAME_RING];
 static ERIS_ABI_TLS int64_t g_frame_depth = 0;
+
+#ifndef _WIN32
+static int64_t eris_current_frame_depth(void) {
+    return g_frame_depth;
+}
+#endif
+
+static void crash_write_int(int64_t v) {
+    char buf[32];
+    int i = 0;
+    uint64_t u;
+    if (v < 0) {
+        crash_write_n("-", 1);
+        u = (uint64_t)(-(v + 1)) + 1;
+    } else {
+        u = (uint64_t)v;
+    }
+    if (u == 0) {
+        crash_write_n("0", 1);
+        return;
+    }
+    while (u > 0 && i < 31) {
+        buf[i++] = (char)('0' + (u % 10));
+        u /= 10;
+    }
+    while (i > 0) {
+        i--;
+        crash_write_n(&buf[i], 1);
+    }
+}
+
+static void crash_write_eris_frames(void) {
+    int64_t depth = g_frame_depth;
+    if (depth <= 0) return;
+    int64_t show = depth > 16 ? 16 : depth;
+    for (int64_t i = 0; i < show; i++) {
+        const ErisFrame *f = &g_frames[(depth - 1 - i) % ERIS_FRAME_RING];
+        crash_write_str("  at ");
+        crash_write_n(f->name, f->nlen);
+        crash_write_str(" (");
+        crash_write_n(f->file, f->flen);
+        crash_write_str(":");
+        crash_write_int((int64_t)f->line);
+        crash_write_str(")\n");
+    }
+    if (depth > show) {
+        crash_write_str("  ... (");
+        crash_write_int(depth);
+        crash_write_str(" total frames)\n");
+    }
+}
 
 void eris_frame_push(const char *name, int64_t nlen, const char *file, int64_t flen) {
     ErisFrame *f = &g_frames[g_frame_depth % ERIS_FRAME_RING];
