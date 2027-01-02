@@ -1,0 +1,215 @@
+// std:arena — Deterministic frame/request-scoped Arena (region) allocator
+// (Roadmap #14 / Issue #18). Provides O(1) bump allocation, aligned slices,
+// save/restore sub-scopes, and O(1) bulk reset while keeping backing slabs
+// warm across frames to eliminate fragmentation and per-frame malloc churn.
+
+import { toU8 } from "std:bytes";
+import { TextEncoder, TextDecoder } from "std:encoding";
+
+// Offset + length slice within an Arena backing slab.
+export struct ArenaSlice {
+  slabIndex: int;
+  offset: int;
+  length: int;
+}
+
+// Saved watermark returned by Arena.save() for scoped Arena.restore().
+export struct ArenaMark {
+  slabIndex: int;
+  offset: int;
+  totalUsed: int;
+}
+
+function alignUp(v: int, align: int): int {
+  if (align <= 1) {
+    return v;
+  }
+  const mask = align - 1;
+  if ((align & mask) === 0) {
+    return (v + mask) & (mask ^ -1);
+  }
+  const rem = v % align;
+  return rem === 0 ? v : v + (align - rem);
+}
+
+export class Arena {
+  defaultSlabSize: int;
+  slabs: uint8[][];
+  slabIndex: int;
+  offset: int;
+  totalUsed: int;
+  peakUsed: int;
+
+  constructor(initialCapacity: int = 4096) {
+    const cap = initialCapacity > 0 ? initialCapacity : 4096;
+    this.defaultSlabSize = cap;
+    this.slabs = [Arena.makeSlab(cap)];
+    this.slabIndex = 0;
+    this.offset = 0;
+    this.totalUsed = 0;
+    this.peakUsed = 0;
+  }
+
+  static makeSlab(size: int): uint8[] {
+    const buf: uint8[] = [];
+    for (let i = 0; i < size; i++) {
+      buf.push(toU8(0));
+    }
+    return buf;
+  }
+
+  // Allocate `size` bytes aligned to `align` (default 8) in O(1) amortized time.
+  alloc(size: int, align: int = 8): ArenaSlice {
+    if (size < 0) {
+      throw new Error("Arena.alloc: negative size");
+    }
+    if (align <= 0) {
+      throw new Error("Arena.alloc: alignment must be positive");
+    }
+    let idx = this.slabIndex;
+    let aligned = alignUp(this.offset, align);
+    if (aligned + size > this.slabs[idx].length) {
+      // Try advancing into an already-allocated warm slab first.
+      let found = false;
+      for (let i = idx + 1; i < this.slabs.length; i++) {
+        if (this.slabs[i].length >= size) {
+          idx = i;
+          aligned = 0;
+          found = true;
+          break;
+        }
+      }
+      if (!found) {
+        const nextCap = size > this.defaultSlabSize ? size : this.defaultSlabSize;
+        this.slabs.push(Arena.makeSlab(nextCap));
+        idx = this.slabs.length - 1;
+        aligned = 0;
+      }
+    }
+    this.slabIndex = idx;
+    this.offset = aligned + size;
+    this.totalUsed = this.totalUsed + size;
+    if (this.totalUsed > this.peakUsed) {
+      this.peakUsed = this.totalUsed;
+    }
+    return { slabIndex: idx, offset: aligned, length: size };
+  }
+
+  // Allocate `size` zero-initialized bytes (safe across reset() reuse).
+  allocZeroed(size: int, align: int = 8): ArenaSlice {
+    const s = this.alloc(size, align);
+    const slab = this.slabs[s.slabIndex];
+    for (let i = 0; i < s.length; i++) {
+      slab[s.offset + i] = toU8(0);
+    }
+    return s;
+  }
+
+  // Copy raw bytes into the arena.
+  allocBytes(data: uint8[], align: int = 1): ArenaSlice {
+    const s = this.alloc(data.length, align);
+    const slab = this.slabs[s.slabIndex];
+    for (let i = 0; i < data.length; i++) {
+      slab[s.offset + i] = data[i];
+    }
+    return s;
+  }
+
+  // Read back a copy of bytes from an ArenaSlice.
+  readBytes(s: ArenaSlice): uint8[] {
+    const slab = this.slabs[s.slabIndex];
+    const out: uint8[] = [];
+    for (let i = 0; i < s.length; i++) {
+      out.push(slab[s.offset + i]);
+    }
+    return out;
+  }
+
+  // Copy a UTF-8 string into the arena.
+  allocString(text: string): ArenaSlice {
+    return this.allocBytes(new TextEncoder().encode(text), 1);
+  }
+
+  // Decode a UTF-8 string stored in an ArenaSlice.
+  readString(s: ArenaSlice): string {
+    return new TextDecoder().decode(this.readBytes(s));
+  }
+
+  // Write a single byte at `relOffset` inside `s`.
+  writeByte(s: ArenaSlice, relOffset: int, val: int): void {
+    if (relOffset < 0 || relOffset >= s.length) {
+      throw new Error("Arena.writeByte: offset out of bounds");
+    }
+    this.slabs[s.slabIndex][s.offset + relOffset] = toU8(val);
+  }
+
+  // Read a single byte at `relOffset` inside `s`.
+  readByte(s: ArenaSlice, relOffset: int): int {
+    if (relOffset < 0 || relOffset >= s.length) {
+      throw new Error("Arena.readByte: offset out of bounds");
+    }
+    return this.slabs[s.slabIndex][s.offset + relOffset] + 0;
+  }
+
+  // Save the current allocation watermark for later rollback.
+  save(): ArenaMark {
+    return {
+      slabIndex: this.slabIndex,
+      offset: this.offset,
+      totalUsed: this.totalUsed,
+    };
+  }
+
+  // Rewind to a previously saved watermark in O(1) without freeing slabs.
+  restore(mark: ArenaMark): void {
+    if (mark.slabIndex < 0 || mark.slabIndex >= this.slabs.length) {
+      throw new Error("Arena.restore: invalid mark");
+    }
+    this.slabIndex = mark.slabIndex;
+    this.offset = mark.offset;
+    this.totalUsed = mark.totalUsed;
+  }
+
+  // Reset all allocations in O(1), keeping backing slabs warm for reuse.
+  reset(): void {
+    this.slabIndex = 0;
+    this.offset = 0;
+    this.totalUsed = 0;
+  }
+
+  // Release extra slabs back to the RC allocator, retaining one default slab.
+  shrink(): void {
+    this.slabs = [Arena.makeSlab(this.defaultSlabSize)];
+    this.reset();
+  }
+
+  bytesUsed(): int {
+    return this.totalUsed;
+  }
+
+  bytesPeak(): int {
+    return this.peakUsed;
+  }
+
+  bytesCapacity(): int {
+    let cap = 0;
+    for (let i = 0; i < this.slabs.length; i++) {
+      cap = cap + this.slabs[i].length;
+    }
+    return cap;
+  }
+
+  slabCount(): int {
+    return this.slabs.length;
+  }
+}
+
+// Execute `fn` with a fresh Arena that is reset in `finally`.
+export function withArena<T>(initialCapacity: int, fn: (a: Arena) => T): T {
+  const arena = new Arena(initialCapacity);
+  try {
+    return fn(arena);
+  } finally {
+    arena.reset();
+  }
+}
