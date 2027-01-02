@@ -1,0 +1,158 @@
+// selfhost/mir_const_eval.ers — conservative single-block MIR constant folding (#8).
+// Evaluates pure integer/boolean constant expressions at compile time so bitmasks,
+// offsets, and constant arithmetic incur zero runtime cost.
+
+import { MirProgram, MirBody, OP, MSK, opConstInt, opConstBool } from "./mir.ers";
+import { BOP, UOP } from "./parser.ers";
+
+const FOLD_SAFE_LIMIT: int = 1073741824; // 2^30 (add/sub/mul stay well within int64)
+
+function isSafeInt(v: int): bool {
+  return v > -FOLD_SAFE_LIMIT && v < FOLD_SAFE_LIMIT;
+}
+
+function foldBinaryInt(op2: int, a: int, b: int): int? {
+  if (op2 === BOP.Add && isSafeInt(a) && isSafeInt(b)) { return a + b; }
+  if (op2 === BOP.Subtract && isSafeInt(a) && isSafeInt(b)) { return a - b; }
+  if (op2 === BOP.Multiply && isSafeInt(a) && isSafeInt(b)) { return a * b; }
+  if (op2 === BOP.Divide && b !== 0 && isSafeInt(a)) { return a / b; }
+  if (op2 === BOP.Remainder && b !== 0 && isSafeInt(a)) { return a % b; }
+  if (op2 === BOP.BitAnd) { return a & b; }
+  if (op2 === BOP.BitOr) { return a | b; }
+  if (op2 === BOP.BitXor) { return a ^ b; }
+  if (op2 === BOP.ShiftLeft && b >= 0 && b < 32 && isSafeInt(a)) { return a << b; }
+  if (op2 === BOP.ShiftRight && b >= 0 && b < 64) { return a >> b; }
+  return null;
+}
+
+function foldBinaryBool(op2: int, a: int, b: int): bool? {
+  if (op2 === BOP.StrictEqual) { return a === b; }
+  if (op2 === BOP.StrictNotEqual) { return a !== b; }
+  if (op2 === BOP.LessThan) { return a < b; }
+  if (op2 === BOP.LessThanOrEqual) { return a <= b; }
+  if (op2 === BOP.GreaterThan) { return a > b; }
+  if (op2 === BOP.GreaterThanOrEqual) { return a >= b; }
+  return null;
+}
+
+function parseConstIntStrict(s: string): int? {
+  if (s.length === 0 || s.length > 18) { return null; }
+  const start = s.startsWith("-") ? 1 : 0;
+  if (start >= s.length) { return null; }
+  for (let i = start; i < s.length; i++) {
+    const ch = s.slice(i, i + 1);
+    if (ch < "0" || ch > "9") { return null; }
+  }
+  return parseInt(s);
+}
+
+function foldBody(body: MirBody): int {
+  let folded = 0;
+  for (let bi = 0; bi < body.blocks.length; bi++) {
+    const stmts = body.blocks[bi].stmts;
+    const intKnown = new Map<int, int>();
+    const boolKnown = new Map<int, bool>();
+    for (let si = 0; si < stmts.length; si++) {
+      const sk = stmts[si].kind;
+      if (sk.kind === MSK.StoreLocal) {
+        intKnown.delete(sk.local);
+        boolKnown.delete(sk.local);
+        continue;
+      }
+      if (sk.kind === MSK.Assign) {
+        const dst = sk.dst;
+        const op = sk.op;
+        intKnown.delete(dst);
+        boolKnown.delete(dst);
+        if (op === null) { continue; }
+        if (op.kind === OP.ConstInt) {
+          const parsed = parseConstIntStrict(op.s1);
+          if (parsed !== null) {
+            intKnown.set(dst, parsed);
+          }
+        } else if (op.kind === OP.ConstBool) {
+          boolKnown.set(dst, op.flag);
+        } else if (op.kind === OP.RawLoad || op.kind === OP.Copy) {
+          const iv = intKnown.get(op.a);
+          if (iv !== null) {
+            intKnown.set(dst, iv);
+          } else {
+            const bv = boolKnown.get(op.a);
+            if (bv !== null) {
+              boolKnown.set(dst, bv);
+            }
+          }
+        } else if (op.kind === OP.Binary) {
+          const av = intKnown.get(op.a);
+          const bv = intKnown.get(op.b);
+          if (av !== null && bv !== null) {
+            const iv = foldBinaryInt(op.op2, av, bv);
+            if (iv !== null) {
+              sk.op = opConstInt(`${iv}`);
+              intKnown.set(dst, iv);
+              folded++;
+            } else {
+              const resB = foldBinaryBool(op.op2, av, bv);
+              if (resB !== null) {
+                sk.op = opConstBool(resB);
+                boolKnown.set(dst, resB);
+                folded++;
+              }
+            }
+          }
+        } else if (op.kind === OP.Unary) {
+          const av = intKnown.get(op.a);
+          if (av !== null) {
+            if (op.op2 === UOP.Negate && isSafeInt(av)) {
+              const r = 0 - av;
+              sk.op = opConstInt(`${r}`);
+              intKnown.set(dst, r);
+              folded++;
+            } else if (op.op2 === UOP.BitNot) {
+              const r = av ^ -1;
+              sk.op = opConstInt(`${r}`);
+              intKnown.set(dst, r);
+              folded++;
+            }
+          } else {
+            const bv = boolKnown.get(op.a);
+            if (bv !== null && op.op2 === UOP.Not) {
+              const r = !bv;
+              sk.op = opConstBool(r);
+              boolKnown.set(dst, r);
+              folded++;
+            }
+          }
+        } else if (
+          op.kind === OP.Bump ||
+          op.kind === OP.UpdateLocal ||
+          op.kind === OP.Compound ||
+          op.kind === OP.StrAppendLocal
+        ) {
+          intKnown.delete(op.a);
+          boolKnown.delete(op.a);
+        }
+      } else if (sk.kind === MSK.Op) {
+        const op = sk.op;
+        if (op !== null && (
+          op.kind === OP.Bump ||
+          op.kind === OP.UpdateLocal ||
+          op.kind === OP.Compound ||
+          op.kind === OP.StrAppendLocal
+        )) {
+          intKnown.delete(op.a);
+          boolKnown.delete(op.a);
+        }
+      }
+    }
+  }
+  return folded;
+}
+
+export function foldConstantsProgram(program: MirProgram): int {
+  let total = 0;
+  for (let i = 0; i < program.bodies.length; i++) {
+    total = total + foldBody(program.bodies[i]);
+  }
+  return total;
+}
