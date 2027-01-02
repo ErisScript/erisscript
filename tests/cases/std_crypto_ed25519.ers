@@ -1,0 +1,50 @@
+// FIPS 180-4 SHA-512 and RFC 8032 §7.1 Ed25519 test vectors.
+import { toU8 } from "std:bytes";
+import { sha512, ed25519PublicKey, ed25519Sign, ed25519Verify } from "std:crypto";
+
+function hexToBytes(hex: string): uint8[] {
+  const out: uint8[] = [];
+  const digits = "0123456789abcdef";
+  for (let i = 0; i < hex.length; i += 2) {
+    const hi = digits.indexOf(hex.slice(i, i + 1));
+    const lo = digits.indexOf(hex.slice(i + 1, i + 2));
+    out.push(toU8((hi << 4) | lo));
+  }
+  return out;
+}
+
+function bytesToHex(bs: uint8[]): string {
+  const hex = "0123456789abcdef";
+  let out = "";
+  for (let i = 0; i < bs.length; i++) {
+    const b = bs[i] + 0;
+    out = out + hex.slice((b >> 4) & 15, ((b >> 4) & 15) + 1) + hex.slice(b & 15, (b & 15) + 1);
+  }
+  return out;
+}
+
+function runTests(): void {
+  const empty: uint8[] = [];
+  const shaEmpty = bytesToHex(sha512(empty));
+  console.log("sha512_empty:", shaEmpty === "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e");
+
+  const seed1 = hexToBytes("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60");
+  const pk1 = ed25519PublicKey(seed1);
+  console.log("t1_pk:", bytesToHex(pk1) === "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a");
+  const sig1 = ed25519Sign(seed1, empty);
+  console.log("t1_sig:", bytesToHex(sig1) === "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b");
+  console.log("t1_ver:", ed25519Verify(pk1, empty, sig1));
+
+  const seed2 = hexToBytes("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb");
+  const msg2 = hexToBytes("72");
+  const pk2 = ed25519PublicKey(seed2);
+  console.log("t2_pk:", bytesToHex(pk2) === "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c");
+  const sig2 = ed25519Sign(seed2, msg2);
+  console.log("t2_sig:", bytesToHex(sig2) === "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00");
+  console.log("t2_ver:", ed25519Verify(pk2, msg2, sig2));
+
+  sig2[0] = toU8((sig2[0] + 0) ^ 1);
+  console.log("t2_tamper:", !ed25519Verify(pk2, msg2, sig2));
+}
+
+runTests();

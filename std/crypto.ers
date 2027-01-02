@@ -1064,3 +1064,412 @@ export function aes256GcmOpen(
   }
   return gcmCrypt(rk, sbox, j0, ct);
 }
+
+// ---- FIPS 180-4: SHA-512 (overflow-safe hi/lo 32-bit word pairs) ----
+
+class U64Word {
+  hi: int = 0;
+  lo: int = 0;
+  constructor(hi: int, lo: int) {
+    this.hi = hi & 0xffffffff;
+    this.lo = lo & 0xffffffff;
+  }
+}
+
+function u64wAdd(a: U64Word, b: U64Word): U64Word {
+  const lo = a.lo + b.lo;
+  const carry = (lo >> 32) & 1;
+  const hi = (a.hi + b.hi + carry) & 0xffffffff;
+  return new U64Word(hi, lo & 0xffffffff);
+}
+
+function u64wXor(a: U64Word, b: U64Word): U64Word {
+  return new U64Word(a.hi ^ b.hi, a.lo ^ b.lo);
+}
+
+function u64wAnd(a: U64Word, b: U64Word): U64Word {
+  return new U64Word(a.hi & b.hi, a.lo & b.lo);
+}
+
+function u64wNot(a: U64Word): U64Word {
+  return new U64Word(a.hi ^ 0xffffffff, a.lo ^ 0xffffffff);
+}
+
+function u64wRotr(a: U64Word, n: int): U64Word {
+  if (n < 32) {
+    const hi = ((a.hi >> n) | (a.lo << (32 - n))) & 0xffffffff;
+    const lo = ((a.lo >> n) | (a.hi << (32 - n))) & 0xffffffff;
+    return new U64Word(hi, lo);
+  }
+  const m = n - 32;
+  const hi = ((a.lo >> m) | (a.hi << (32 - m))) & 0xffffffff;
+  const lo = ((a.hi >> m) | (a.lo << (32 - m))) & 0xffffffff;
+  return new U64Word(hi, lo);
+}
+
+function u64wShr(a: U64Word, n: int): U64Word {
+  const hi = (a.hi >> n) & 0xffffffff;
+  const lo = ((a.lo >> n) | (a.hi << (32 - n))) & 0xffffffff;
+  return new U64Word(hi, lo);
+}
+
+function u32LoadBE(b: uint8[], off: int): int {
+  return (((b[off] + 0) << 24)
+    | ((b[off + 1] + 0) << 16)
+    | ((b[off + 2] + 0) << 8)
+    | (b[off + 3] + 0)) & 0xffffffff;
+}
+
+function sha512KTable(): U64Word[] {
+  const hex =
+    "428a2f98d728ae227137449123ef65cdb5c0fbcfec4d3b2fe9b5dba58189dbbc" +
+    "3956c25bf348b53859f111f1b605d019923f82a4af194f9bab1c5ed5da6d8118" +
+    "d807aa98a303024212835b0145706fbe243185be4ee4b28c550c7dc3d5ffb4e2" +
+    "72be5d74f27b896f80deb1fe3b1696b19bdc06a725c71235c19bf174cf692694" +
+    "e49b69c19ef14ad2efbe4786384f25e30fc19dc68b8cd5b5240ca1cc77ac9c65" +
+    "2de92c6f592b02754a7484aa6ea6e4835cb0a9dcbd41fbd476f988da831153b5" +
+    "983e5152ee66dfaba831c66d2db43210b00327c898fb213fbf597fc7beef0ee4" +
+    "c6e00bf33da88fc2d5a79147930aa72506ca6351e003826f142929670a0e6e70" +
+    "27b70a8546d22ffc2e1b21385c26c9264d2c6dfc5ac42aed53380d139d95b3df" +
+    "650a73548baf63de766a0abb3c77b2a881c2c92e47edaee692722c851482353b" +
+    "a2bfe8a14cf10364a81a664bbc423001c24b8b70d0f89791c76c51a30654be30" +
+    "d192e819d6ef5218d69906245565a910f40e35855771202a106aa07032bbd1b8" +
+    "19a4c116b8d2d0c81e376c085141ab532748774cdf8eeb9934b0bcb5e19b48a8" +
+    "391c0cb3c5c95a634ed8aa4ae3418acb5b9cca4f7763e373682e6ff3d6b2b8a3" +
+    "748f82ee5defb2fc78a5636f43172f6084c87814a1f0ab728cc702081a6439ec" +
+    "90befffa23631e28a4506cebde82bde9bef9a3f7b2c67915c67178f2e372532b" +
+    "ca273eceea26619cd186b8c721c0c207eada7dd6cde0eb1ef57d4f7fee6ed178" +
+    "06f067aa72176fba0a637dc5a2c898a6113f9804bef90dae1b710b35131c471b" +
+    "28db77f523047d8432caab7b40c724933c9ebe0a15c9bebc431d67c49c100d4c" +
+    "4cc5d4becb3e42b6597f299cfc657e2a5fcb6fab3ad6faec6c44198c4a475817";
+  const bs = aesHexToBytes(hex);
+  const out: U64Word[] = [];
+  for (let i = 0; i < 80; i++) {
+    out.push(new U64Word(u32LoadBE(bs, i * 8), u32LoadBE(bs, i * 8 + 4)));
+  }
+  return out;
+}
+
+// Compute SHA-512 digest (64 bytes, FIPS 180-4).
+export function sha512(data: uint8[]): uint8[] {
+  const k = sha512KTable();
+  const h: U64Word[] = [
+    new U64Word(0x6a09e667, 0xf3bcc908),
+    new U64Word(0xbb67ae85, 0x84caa73b),
+    new U64Word(0x3c6ef372, 0xfe94f82b),
+    new U64Word(0xa54ff53a, 0x5f1d36f1),
+    new U64Word(0x510e527f, 0xade682d1),
+    new U64Word(0x9b05688c, 0x2b3e6c1f),
+    new U64Word(0x1f83d9ab, 0xfb41bd6b),
+    new U64Word(0x5be0cd19, 0x137e2179),
+  ];
+  const msg: uint8[] = [];
+  for (let i = 0; i < data.length; i++) {
+    msg.push(data[i]);
+  }
+  const bitLenLo = (data.length * 8) & 0xffffffff;
+  const bitLenHi = ((data.length * 8) >> 32) & 0xffffffff;
+  msg.push(toU8(0x80));
+  while ((msg.length % 128) !== 112) {
+    msg.push(0);
+  }
+  for (let i = 0; i < 8; i++) {
+    msg.push(0);
+  }
+  for (let i = 3; i >= 0; i--) {
+    msg.push(toU8((bitLenHi >> (i * 8)) & 0xff));
+  }
+  for (let i = 3; i >= 0; i--) {
+    msg.push(toU8((bitLenLo >> (i * 8)) & 0xff));
+  }
+
+  let off = 0;
+  while (off < msg.length) {
+    const w: U64Word[] = [];
+    for (let i = 0; i < 16; i++) {
+      w.push(new U64Word(u32LoadBE(msg, off + i * 8), u32LoadBE(msg, off + i * 8 + 4)));
+    }
+    for (let i = 16; i < 80; i++) {
+      const s0 = u64wXor(u64wXor(u64wRotr(w[i - 15], 1), u64wRotr(w[i - 15], 8)), u64wShr(w[i - 15], 7));
+      const s1 = u64wXor(u64wXor(u64wRotr(w[i - 2], 19), u64wRotr(w[i - 2], 61)), u64wShr(w[i - 2], 6));
+      w.push(u64wAdd(u64wAdd(w[i - 16], s0), u64wAdd(w[i - 7], s1)));
+    }
+    let a = h[0]; let b = h[1]; let c = h[2]; let d = h[3];
+    let e = h[4]; let f = h[5]; let g = h[6]; let hh = h[7];
+    for (let i = 0; i < 80; i++) {
+      const S1 = u64wXor(u64wXor(u64wRotr(e, 14), u64wRotr(e, 18)), u64wRotr(e, 41));
+      const ch = u64wXor(u64wAnd(e, f), u64wAnd(u64wNot(e), g));
+      const t1 = u64wAdd(u64wAdd(u64wAdd(hh, S1), ch), u64wAdd(k[i], w[i]));
+      const S0 = u64wXor(u64wXor(u64wRotr(a, 28), u64wRotr(a, 34)), u64wRotr(a, 39));
+      const maj = u64wXor(u64wXor(u64wAnd(a, b), u64wAnd(a, c)), u64wAnd(b, c));
+      const t2 = u64wAdd(S0, maj);
+      hh = g; g = f; f = e; e = u64wAdd(d, t1);
+      d = c; c = b; b = a; a = u64wAdd(t1, t2);
+    }
+    h[0] = u64wAdd(h[0], a); h[1] = u64wAdd(h[1], b);
+    h[2] = u64wAdd(h[2], c); h[3] = u64wAdd(h[3], d);
+    h[4] = u64wAdd(h[4], e); h[5] = u64wAdd(h[5], f);
+    h[6] = u64wAdd(h[6], g); h[7] = u64wAdd(h[7], hh);
+    off = off + 128;
+  }
+
+  const out: uint8[] = [];
+  for (let i = 0; i < 8; i++) {
+    for (let j = 3; j >= 0; j--) { out.push(toU8((h[i].hi >> (j * 8)) & 0xff)); }
+    for (let j = 3; j >= 0; j--) { out.push(toU8((h[i].lo >> (j * 8)) & 0xff)); }
+  }
+  return out;
+}
+
+// ---- RFC 8032: Ed25519 Signatures ----
+
+function gfCopy(a: int[]): int[] {
+  const o: int[] = [];
+  for (let i = 0; i < 16; i++) { o.push(a[i]); }
+  return o;
+}
+
+function gfUnpackRaw(n: uint8[]): int[] {
+  const o = gfZero();
+  for (let i = 0; i < 16; i++) {
+    o[i] = (n[2 * i] + 0) + ((n[2 * i + 1] + 0) << 8);
+  }
+  return o;
+}
+
+function gfFromBytesLE(hex: string): int[] {
+  return gfUnpackRaw(aesHexToBytes(hex));
+}
+
+function gfEdD(): int[] { return gfFromBytesLE("a3785913ca4deb75abd841414d0a700098e879777940c78c73fe6f2bee6c0352"); }
+function gfEdD2(): int[] { return gfFromBytesLE("59f1b226949bd6eb56b183829a14e00030d1f3eef2808e19e7fcdf56dcd90624"); }
+function gfEdSqrtM1(): int[] { return gfFromBytesLE("b0a00e4a271beec478e42fad0618432fa7d7fb3d99004d2b0bdfc14f8024832b"); }
+function gfEdBaseX(): int[] { return gfFromBytesLE("1ad5258f602d56c9b2a7259560c72c695cdcd6fd31e2a4c0fe536ecdd3366921"); }
+function gfEdBaseY(): int[] { return gfFromBytesLE("5866666666666666666666666666666666666666666666666666666666666666"); }
+
+function gfPow2523(o: int[], i: int[]): void {
+  const c = gfCopy(i);
+  for (let a = 250; a >= 0; a--) {
+    gfSqr(c, c);
+    if (a !== 1) { gfMul(c, c, i); }
+  }
+  for (let a = 0; a < 16; a++) { o[a] = c[a]; }
+}
+
+function gfNeq(a: int[], b: int[]): bool {
+  const c = gfPack(a);
+  const d = gfPack(b);
+  let diff = 0;
+  for (let i = 0; i < 32; i++) { diff = diff | ((c[i] + 0) ^ (d[i] + 0)); }
+  return diff !== 0;
+}
+
+function edPar25519(a: int[]): int {
+  const p = gfPack(a);
+  return (p[0] + 0) & 1;
+}
+
+function edPackPoint(p: int[][]): uint8[] {
+  const zi = gfZero();
+  const tx = gfZero();
+  const ty = gfZero();
+  gfInv(zi, p[2]);
+  gfMul(tx, p[0], zi);
+  gfMul(ty, p[1], zi);
+  const r = gfPack(ty);
+  r[31] = toU8((r[31] + 0) ^ (edPar25519(tx) << 7));
+  return r;
+}
+
+function edUnpackNeg(s: uint8[]): int[][]? {
+  const r0 = gfZero();
+  const r1 = gfUnpackRaw(s);
+  const r2 = gfOne();
+  const r3 = gfZero();
+  const t = gfZero();
+  const chk = gfZero();
+  const num = gfZero();
+  const den = gfZero();
+  const den2 = gfZero();
+  const den4 = gfZero();
+  const den6 = gfZero();
+  const d = gfEdD();
+  const sM1 = gfEdSqrtM1();
+
+  gfSqr(num, r1);
+  gfMul(den, num, d);
+  gfSub(num, num, r2);
+  gfAdd(den, r2, den);
+  gfSqr(den2, den);
+  gfSqr(den4, den2);
+  gfMul(den6, den4, den2);
+  gfMul(t, den6, num);
+  gfMul(t, t, den);
+  gfPow2523(t, t);
+  gfMul(t, t, num);
+  gfMul(t, t, den);
+  gfMul(t, t, den);
+  gfMul(r0, t, den);
+
+  gfSqr(chk, r0);
+  gfMul(chk, chk, den);
+  if (gfNeq(chk, num)) { gfMul(r0, r0, sM1); }
+  gfSqr(chk, r0);
+  gfMul(chk, chk, den);
+  if (gfNeq(chk, num)) { return null; }
+  if (edPar25519(r0) === (((s[31] + 0) >> 7) & 1)) {
+    gfSub(r0, gfZero(), r0);
+  }
+  gfMul(r3, r0, r1);
+  return [r0, r1, r2, r3];
+}
+
+function edAdd(p: int[][], q: int[][]): void {
+  const a = gfZero(); const b = gfZero(); const c = gfZero(); const d = gfZero();
+  const e = gfZero(); const f = gfZero(); const g = gfZero(); const h = gfZero();
+  const t = gfZero();
+  const d2 = gfEdD2();
+
+  gfSub(a, p[1], p[0]);
+  gfSub(t, q[1], q[0]);
+  gfMul(a, a, t);
+  gfAdd(b, p[0], p[1]);
+  gfAdd(t, q[0], q[1]);
+  gfMul(b, b, t);
+  gfMul(c, p[3], q[3]);
+  gfMul(c, c, d2);
+  gfMul(d, p[2], q[2]);
+  gfAdd(d, d, d);
+  gfSub(e, b, a);
+  gfSub(f, d, c);
+  gfAdd(g, d, c);
+  gfAdd(h, b, a);
+  gfMul(p[0], e, f);
+  gfMul(p[1], h, g);
+  gfMul(p[2], g, f);
+  gfMul(p[3], e, h);
+}
+
+function edCswap(p: int[][], q: int[][], b: int): void {
+  for (let i = 0; i < 4; i++) { gfSel(p[i], q[i], b); }
+}
+
+function edScalarMult(q: int[][], s: uint8[]): int[][] {
+  const p: int[][] = [gfZero(), gfOne(), gfOne(), gfZero()];
+  const qc: int[][] = [gfCopy(q[0]), gfCopy(q[1]), gfCopy(q[2]), gfCopy(q[3])];
+  for (let i = 255; i >= 0; i--) {
+    const b = ((s[i >> 3] + 0) >> (i & 7)) & 1;
+    edCswap(p, qc, b);
+    edAdd(qc, p);
+    edAdd(p, p);
+    edCswap(p, qc, b);
+  }
+  return p;
+}
+
+function edBasePoint(): int[][] {
+  const bx = gfEdBaseX();
+  const by = gfEdBaseY();
+  const bt = gfZero();
+  gfMul(bt, bx, by);
+  return [bx, by, gfOne(), bt];
+}
+
+function edModL(x: int[]): uint8[] {
+  const L = aesHexToBytes("edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010");
+  for (let i = 63; i >= 32; i--) {
+    let carry = 0;
+    for (let j = i - 32; j < i - 12; j++) {
+      x[j] = x[j] + carry - 16 * x[i] * (L[j - (i - 32)] + 0);
+      carry = (x[j] + 128) >> 8;
+      x[j] = x[j] - (carry << 8);
+    }
+    x[i - 12] = x[i - 12] + carry;
+    x[i] = 0;
+  }
+  let carry = 0;
+  for (let j = 0; j < 32; j++) {
+    x[j] = x[j] + carry - (x[31] >> 4) * (L[j] + 0);
+    carry = x[j] >> 8;
+    x[j] = x[j] & 255;
+  }
+  for (let j = 0; j < 32; j++) {
+    x[j] = x[j] - carry * (L[j] + 0);
+  }
+  const r: uint8[] = [];
+  for (let i = 0; i < 32; i++) {
+    x[i + 1] = x[i + 1] + (x[i] >> 8);
+    r.push(toU8(x[i] & 255));
+  }
+  return r;
+}
+
+function edReduce(r64: uint8[]): uint8[] {
+  const x: int[] = [];
+  for (let i = 0; i < 64; i++) { x.push(r64[i] + 0); }
+  return edModL(x);
+}
+
+// Derive 32-byte Ed25519 public key from 32-byte secret seed (RFC 8032).
+export function ed25519PublicKey(seed: uint8[]): uint8[] {
+  const d = sha512(seed);
+  d[0] = toU8((d[0] + 0) & 248);
+  d[31] = toU8(((d[31] + 0) & 127) | 64);
+  return edPackPoint(edScalarMult(edBasePoint(), d));
+}
+
+// Sign message with 32-byte Ed25519 seed, returning 64-byte signature (RFC 8032).
+export function ed25519Sign(seed: uint8[], msg: uint8[]): uint8[] {
+  const d = sha512(seed);
+  d[0] = toU8((d[0] + 0) & 248);
+  d[31] = toU8(((d[31] + 0) & 127) | 64);
+  const pk = edPackPoint(edScalarMult(edBasePoint(), d));
+
+  const rIn: uint8[] = [];
+  for (let i = 32; i < 64; i++) { rIn.push(d[i]); }
+  for (let i = 0; i < msg.length; i++) { rIn.push(msg[i]); }
+  const r = edReduce(sha512(rIn));
+  const R = edPackPoint(edScalarMult(edBasePoint(), r));
+
+  const kIn: uint8[] = [];
+  for (let i = 0; i < 32; i++) { kIn.push(R[i]); }
+  for (let i = 0; i < 32; i++) { kIn.push(pk[i]); }
+  for (let i = 0; i < msg.length; i++) { kIn.push(msg[i]); }
+  const h = edReduce(sha512(kIn));
+
+  const x: int[] = [];
+  for (let i = 0; i < 64; i++) { x.push(0); }
+  for (let i = 0; i < 32; i++) { x[i] = r[i] + 0; }
+  for (let i = 0; i < 32; i++) {
+    for (let j = 0; j < 32; j++) {
+      x[i + j] = x[i + j] + (h[i] + 0) * (d[j] + 0);
+    }
+  }
+  const S = edModL(x);
+
+  const sig: uint8[] = [];
+  for (let i = 0; i < 32; i++) { sig.push(R[i]); }
+  for (let i = 0; i < 32; i++) { sig.push(S[i]); }
+  return sig;
+}
+
+// Verify 64-byte Ed25519 signature against 32-byte public key and message (RFC 8032).
+export function ed25519Verify(pubKey: uint8[], msg: uint8[], sig: uint8[]): bool {
+  if (pubKey.length !== 32 || sig.length !== 64) { return false; }
+  const q = edUnpackNeg(pubKey);
+  if (q === null) { return false; }
+  const s32: uint8[] = [];
+  for (let i = 0; i < 32; i++) { s32.push(sig[32 + i]); }
+  const kIn: uint8[] = [];
+  for (let i = 0; i < 32; i++) { kIn.push(sig[i]); }
+  for (let i = 0; i < 32; i++) { kIn.push(pubKey[i]); }
+  for (let i = 0; i < msg.length; i++) { kIn.push(msg[i]); }
+  const h = edReduce(sha512(kIn));
+  const p = edScalarMult(q, h);
+  const g = edScalarMult(edBasePoint(), s32);
+  edAdd(p, g);
+  const t = edPackPoint(p);
+  const givenR: uint8[] = [];
+  for (let i = 0; i < 32; i++) { givenR.push(sig[i]); }
+  return constantTimeEqual(t, givenR);
+}
