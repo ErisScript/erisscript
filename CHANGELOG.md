@@ -1,6 +1,7 @@
 # Unreleased
 
 ## General
+- Feat: モバイルパッケージング基盤を追加（`eris build --target android-apk` / `ios-ipa`）。Android は NativeActivity 方式で署名済み APK を生成（arm64-v8a + x86_64、要 Android SDK/NDK）。iOS は Xcode プロジェクトを生成し、macOS では未署名 IPA までビルド（署名はオーナーの Apple Developer アカウントで実施）。詳細は docs/mobile-packaging_ja.md
 - Feat: `std:crypto` にRFC 9562の `uuidv4()` とUnix時刻ベースの `uuidv7()` を追加
 - Feat: `std:net` の `TcpStream.connect` に省略可能なタイムアウト引数と `TcpStream.setTimeout` を追加し、読み書きのタイムアウトを検出できるようにしました
 - Security enhance: `std:crypto` の `constantTimeEqual` をCランタイムの volatile ループに移し、最適化による早期終了・`memcmp` 化を防止（長さ差も早期 return せず結果へ畳み込み）。CRC32 のデータ依存分岐も除去
