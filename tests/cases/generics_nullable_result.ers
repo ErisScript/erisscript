@@ -1,0 +1,50 @@
+import { Result, ok, err, mapResult, andThenResult } from "std:result";
+
+function mapOpt<T, U>(val: T?, fn: (x: T) => U): U? {
+  if (val === null) {
+    return null;
+  }
+  return fn(val);
+}
+
+function parsePositive(s: string): Result<int, string> {
+  const n = parseInt(s);
+  if (n === null) {
+    return err<int, string>("not an int");
+  }
+  if (n <= 0) {
+    return err<int, string>("must be positive");
+  }
+  return ok<int, string>(n);
+}
+
+function toNullable<T>(r: Result<T, string>): T? {
+  if (r.isOk()) {
+    return r.unwrap();
+  }
+  return null;
+}
+
+const a: int? = mapOpt<int, int>(21, (x: int): int => x * 2);
+const b: int? = mapOpt<int, int>(null, (x: int): int => x * 2);
+console.log(a ?? -1);
+console.log(b ?? -1);
+
+const xs: (int?)[] = [1, null, 3];
+let sum = 0;
+for (const item of xs) {
+  sum += item ?? 0;
+}
+console.log(sum);
+
+const m = new Map<string, int?>();
+m.set("hit", 99);
+m.set("miss", null);
+console.log(m.get("hit") ?? -1);
+console.log(m.get("miss") ?? -1);
+
+const r1 = mapResult<int, string, int>(parsePositive("12"), (x: int): int => x + 8);
+const r2 = andThenResult<int, string, int>(parsePositive("-5"), (x: int): Result<int, string> => ok<int, string>(x * 2));
+console.log(toNullable<int>(r1) ?? -1);
+console.log(toNullable<int>(r2) ?? -1);
+console.log(r2.isErr());

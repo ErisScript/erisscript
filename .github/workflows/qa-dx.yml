@@ -16,16 +16,30 @@ permissions:
 jobs:
   lsp-dap-smoke:
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - name: Install released ErisScript (v1.5.0)
+      - name: Install LLVM-18 toolchain & binutils
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y llvm-18 llvm-18-dev libclang-18-dev clang-18 lld-18 patchelf binutils libsqlite3-dev
+      - name: Build self-hosted C ABI runtime
+        run: bash ./selfhost/runtime/build.sh "selfhost/runtime/build/liberis_rt_self.a"
+      - name: Install ErisScript bootstrap (v1.5.0)
         run: |
           mkdir -p /tmp/eris-dx-bin
           curl -fSL "https://github.com/${{ github.repository }}/releases/download/v1.5.0/erisscript-linux-x64.tar.gz" -o /tmp/eris.tar.gz
           tar -xzf /tmp/eris.tar.gz -C /tmp/eris-dx-bin
-      - name: Run LSP / DAP stdio integration smoke test
+      - name: Build PR compiler for DX smoke
         env:
-          ERIS: /tmp/eris-dx-bin/erisscript-linux-x64/bin/eris
-          ERIS_STD_DIR: /tmp/eris-dx-bin/erisscript-linux-x64/std
-        run: python3 scripts/test_lsp_dap.py "$ERIS"
+          ERIS_RUNTIME: ${{ github.workspace }}/selfhost/runtime/build/liberis_rt_self.a
+          ERIS_STD_DIR: ${{ github.workspace }}/std
+          ERIS_C_INCLUDE: ${{ github.workspace }}/selfhost:/usr/lib/llvm-18/include:/usr/include
+        run: /tmp/eris-dx-bin/erisscript-linux-x64/bin/eris build selfhost/cli_main.ers -L /usr/lib/llvm-18/lib --link LLVM-18 --release -o ./eris_dx
+      - name: Run LSP / DAP multi-file smoke & DWARF debug info verification
+        env:
+          ERIS: ${{ github.workspace }}/eris_dx
+          ERIS_RUNTIME: ${{ github.workspace }}/selfhost/runtime/build/liberis_rt_self.a
+          ERIS_STD_DIR: ${{ github.workspace }}/std
+          ERIS_C_INCLUDE: ${{ github.workspace }}/selfhost:/usr/lib/llvm-18/include:/usr/include
+        run: python3 scripts/test_lsp_dap.py "$ERIS" --check-dwarf

@@ -37,7 +37,7 @@ If the bundled linker is not found, it falls back to `clang`.
 
 Uses `cc` (or `ld.lld` in the toolchain) and links `-lm -lpthread -ldl`.
 
-The Linux (x64) All-in-One package bundles LLVM together with its full dependency closure (libxml2 / libzstd / libffi / libedit / libtinfo / libbsd / libmd). It requires glibc 2.38 or newer (Ubuntu 23.10 / 24.04 or equivalent). Release CI verifies at packaging time that no dependency resolves outside the bundle (beyond the base-system set) and that no bundled file exceeds this GLIBC floor.
+The Linux (x64) All-in-One package bundles LLVM together with its full dependency closure (libxml2 / libzstd / libffi / libedit / libtinfo / libbsd / libmd). It requires glibc 2.34 or newer (Ubuntu 22.04 / Debian 12 / RHEL 9 or equivalent). Release CI builds on Ubuntu 22.04, verifies at packaging time that no dependency resolves outside the bundle (beyond the base-system set) and that no bundled file exceeds this GLIBC floor, and smoke-tests inside clean Ubuntu 22.04 and Debian 12 containers.
 
 Specify external C libraries explicitly with `--link <lib>` and, when needed, `-L <dir>`.
 

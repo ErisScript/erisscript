@@ -37,7 +37,7 @@
 
 `cc`（またはツールチェーン内の `ld.lld`）を使用し、`-lm -lpthread -ldl` をリンクします。
 
-Linux (x64) の All-in-One パッケージは、LLVM 本体に加えてその依存ライブラリ（libxml2 / libzstd / libffi / libedit / libtinfo / libbsd / libmd）をすべて同梱します。動作要件は glibc 2.38 以上です（Ubuntu 23.10 / 24.04 以降相当）。リリース CI では、依存がパッケージ外へ解決していないかと、同梱物の GLIBC 要件がこのフロアを超えていないかをパッケージ時に検証します。
+Linux (x64) の All-in-One パッケージは、LLVM 本体に加えてその依存ライブラリ（libxml2 / libzstd / libffi / libedit / libtinfo / libbsd / libmd）をすべて同梱します。動作要件は glibc 2.34 以上です（Ubuntu 22.04 / Debian 12 / RHEL 9 以降相当）。リリース CI は Ubuntu 22.04 上でビルドし、依存がパッケージ外へ解決していないか・同梱物の GLIBC 要件がこのフロアを超えていないかを検証したうえで、クリーンな Ubuntu 22.04 / Debian 12 コンテナでスモークテストを行います。
 
 外部 C ライブラリは `--link <lib>` と必要に応じて `-L <dir>` で明示します。
 

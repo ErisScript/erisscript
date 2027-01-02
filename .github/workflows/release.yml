@@ -15,7 +15,7 @@ jobs:
       matrix:
         include:
           - name: linux-x64
-            os: ubuntu-24.04
+            os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             build_compiler: true
             rt_cc: cc
@@ -58,9 +58,30 @@ jobs:
           mkdir -p .bootstrap dist/bin
           curl -fSL "https://github.com/${{ github.repository }}/releases/download/v1.5.0/erisscript-${{ matrix.name }}.tar.gz" -o .bootstrap/eris.tar.gz
           tar -xzf .bootstrap/eris.tar.gz -C .bootstrap
-          # Remove bundled libedit/libtinfo from older build if present so runner GLIBC matches.
-          rm -f ".bootstrap/erisscript-${{ matrix.name }}/lib/libedit.so.2" ".bootstrap/erisscript-${{ matrix.name }}/lib/libtinfo.so.6" || true
-          chmod +x ".bootstrap/erisscript-${{ matrix.name }}/bin/eris"
+          # Replace bundled shared libs with the runner's (Ubuntu 22.04 / glibc 2.35)
+          # LLVM-18 runtime so the GLIBC_2.34 bootstrap binary executes cleanly here.
+          BOOT=".bootstrap/erisscript-${{ matrix.name }}"
+          rm -f "$BOOT/lib/"*.so*
+          llvm_boot=""
+          for cand in /usr/lib/llvm-18/lib/libLLVM.so.18.1 /usr/lib/x86_64-linux-gnu/libLLVM.so.18.1 /usr/lib/llvm-18/lib/libLLVM-18.so /usr/lib/x86_64-linux-gnu/libLLVM-18.so; do
+            if [ -e "$cand" ]; then
+              llvm_boot="$(readlink -f "$cand")"
+              break
+            fi
+          done
+          if [ -z "$llvm_boot" ]; then
+            echo "error: runner libLLVM-18 was not found for bootstrap" >&2
+            exit 1
+          fi
+          ln -sf "$llvm_boot" "$BOOT/lib/libLLVM.so.18.1"
+          ln -sf "$llvm_boot" "$BOOT/lib/libLLVM-18.so"
+          ln -sf "$llvm_boot" "$BOOT/lib/libLLVM.so.1"
+          if [ -x /usr/lib/llvm-18/bin/ld.lld ]; then
+            rm -f "$BOOT/bin/ld.lld" "$BOOT/bin/lld"
+            ln -sf /usr/lib/llvm-18/bin/ld.lld "$BOOT/bin/ld.lld"
+            ln -sf ld.lld "$BOOT/bin/lld"
+          fi
+          chmod +x "$BOOT/bin/eris"
 
       - name: Build ErisScript compiler (Linux, zero-Rust self-host)
         if: matrix.build_compiler
@@ -107,6 +128,7 @@ jobs:
             cp -L /usr/lib/llvm-18/bin/ld.lld "$PKG/bin/ld.lld"
             chmod +x "$PKG/bin/ld.lld"
             ln -sf ld.lld "$PKG/bin/lld"
+            ln -sf ld.lld "$PKG/bin/wasm-ld"
             # Copy libLLVM once and symlink aliases so we don't duplicate ~117 MB.
             llvm_real=""
             for cand in /usr/lib/llvm-18/lib/libLLVM.so.18.1 /usr/lib/x86_64-linux-gnu/libLLVM.so.18.1 /usr/lib/llvm-18/lib/libLLVM-18.so /usr/lib/x86_64-linux-gnu/libLLVM-18.so; do
@@ -194,17 +216,11 @@ jobs:
             done
             # (2) The documented GLIBC floor (see README) must not drift upward
             #     silently when the runner image changes.
-            GLIBC_CEILING="2.38"
-            for elf in "$PKG/bin/eris" "$PKG/bin/ld.lld" "$PKG/bin/lld" "$PKG"/lib/*.so*; do
-              [ -f "$elf" ] || continue
-              maxv="$(readelf -V "$elf" 2>/dev/null | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -Vu | tail -n 1 | sed 's/GLIBC_//')"
-              if [ -n "$maxv" ] && [ "$(printf '%s\n%s\n' "$GLIBC_CEILING" "$maxv" | sort -V | tail -n 1)" != "$GLIBC_CEILING" ]; then
-                echo "error: $elf requires GLIBC_$maxv, above the documented floor GLIBC_$GLIBC_CEILING" >&2
-                exit 1
-              fi
-            done
+            GLIBC_CEILING="2.34"
+            python3 scripts/audit_glibc.py "$PKG" "$GLIBC_CEILING"
             # (3) Smoke test: the packaged compiler must build and run a
-            #     program, not just print its version.
+            #     program, not just print its version — on the runner and in
+            #     clean Ubuntu 22.04 (glibc 2.35) / Debian 12 (glibc 2.36) containers.
             SMOKE_DIR="$(mktemp -d)"
             PKG_ABS="$PWD/$PKG"
             printf 'console.log("hello from eris smoke")\n' > "$SMOKE_DIR/hello.ers"
@@ -214,7 +230,31 @@ jobs:
               smoke_out="$(./hello)"
               echo "smoke output: $smoke_out"
               [ "$smoke_out" = "hello from eris smoke" ]
+              env -i PATH="$PKG_ABS/bin:/usr/bin:/bin" ERIS_NO_CACHE=1 "$PKG_ABS/bin/eris" build hello.ers --target wasm32 -o hello.wasm
+              [ -s hello.wasm ]
+              echo "wasm32 smoke size: $(wc -c < hello.wasm) bytes"
             )
+            if [ "${{ matrix.name }}" = "linux-x64" ] && command -v docker >/dev/null 2>&1; then
+              for img in ubuntu:22.04 debian:12; do
+                echo "=== Container smoke: $img ==="
+                docker run --rm \
+                  -v "$PKG_ABS:/opt/eris:ro" \
+                  -v "$SMOKE_DIR:/work" \
+                  -w /work \
+                  "$img" \
+                  sh -eu -c '
+                    ldd --version | head -n 1
+                    env -i PATH=/opt/eris/bin:/usr/bin:/bin /opt/eris/bin/eris --version
+                    DEBIAN_FRONTEND=noninteractive apt-get update -qq
+                    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends gcc libc6-dev >/dev/null
+                    env -i PATH=/opt/eris/bin:/usr/bin:/bin ERIS_NO_CACHE=1 /opt/eris/bin/eris build hello.ers -o hello_ctr
+                    out="$(./hello_ctr)"
+                    echo "container smoke output: $out"
+                    [ "$out" = "hello from eris smoke" ]
+                    rm -f hello_ctr
+                  '
+              done
+            fi
             "$PKG/bin/eris" --version
           fi
 

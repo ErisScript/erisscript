@@ -1,0 +1,10 @@
+class P { s: string = "ok"; }
+function run(): void {
+  let x: P? = new P();
+  const kill = (): void => { x = null; };
+  if (x !== null) {
+    kill();
+    console.log(x.s);
+  }
+}
+run();
