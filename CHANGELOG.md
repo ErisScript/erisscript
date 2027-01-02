@@ -1,3 +1,18 @@
+# v1.5.1
+
+## General
+- Fix: `rt_abi.c` の非アトミック `eris_task_frame_retain` / `eris_task_frame_release` をロックフリー CAS 化し、空実装だった `eris_atomic_begin` / `eris_atomic_end` を再入対応クリティカルセクションとして実装。`sched_post` / `eris_promise_new` / `eris_promise_on_settle` の確保失敗 NULL チェックを追加（#213）
+- Fix: `rt_os.c` のプロセス `spawn` 経路で全パイプ FD に `FD_CLOEXEC` を設定（孫プロセスによる EOF 停滞防止）、`read`/`waitpid` に `EINTR` リトライ、OOM 時のバッファ解放漏れ修正、子環境変数 `kv` NULL ガードを追加（#213）
+- Perf: `buildCacheKey` が毎回約 6.7MB のコンパイラバイナリ全体をハッシュしていた処理を `statSync(selfExe)` シグネチャへ変更し、既存出力ファイルへの warm cache hit 時に不要な `chmod +x` サブプロセス起動を省略（#215）
+- Perf: `release.yml` の Linux x64 バンドルで `ldd` 閉包コピー＋シンボリックリンク保持へ変更し、`libLLVM` / `ld.lld` / `libicudata` 重複と未使用 ICU 70（約 215MB raw）を削減。Windows x64 では未使用の `ld.lld.exe`（88.5MB）を除外（#217）
+- Perf: `ci.yml` にドキュメント／サイトのみ PR 向け `paths-ignore` を追加し、`scripts/report_bundle_size.py` を同梱（#217）
+- CI/QA: 全ワークフローのブートストラップを `v1.5.0` へ引き上げ、`ci.yml` に `stage1`/`stage2` `--emit-ir` 決定性検証を追加（#214）
+- CI/QA: `security-sanitizers.yml` にマルチスレッド `eris_atomic`/`TaskFrame`・>128KB 交互 `spawn` 検証を追加（#213）。TSan ワークフロー・パーサ／チェッカファジングスモーク（#216）、LSP/DAP stdio 結合スモーク（#218）、週次エコシステムスモーク（#222）、GLIBC 上限監査 `scripts/audit_glibc.py`（#212）を追加
+- Bench: 120Hz GC フレームペーシング＆JSON パイプラインマクロベンチマーク・`scripts/bench_macro.py`・`bench-macro.yml` を追加（#220）
+- Docs/Pkg: `ErisScript/eris-wgpu` `v0.8.0` タグ・`eris-registry#4`・公式サイト `ecosystem.ts` を同期し `scripts/check_ecosystem_versions.py` を追加（#211）。`v1.x` 互換性ポリシー・`scripts/check_std_api_diff.py`（#221）とエラー処理／`eris derive` ガイドライン（#219）を追加
+
+v1.5.0からの全ての変更は[こちら](https://github.com/ErisScript/erisscript/compare/v1.5.0...v1.5.1)を参照してください。
+
 # v1.5.0
 
 ## General
