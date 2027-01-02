@@ -18,15 +18,15 @@ const benchFile = computed(() =>
   <div class="bench-page">
     <p class="bench-lead">
       {{ isJa
-        ? 'ErisScript は「あらゆる処理で Rust / C を上回る」ことを主張していません。小さなマイクロベンチマークにおける現時点のコード生成品質とランタイム特性を正直に公開します（Linux x64 / Ubuntu 24.04 VM、structs 9 回・その他 5 回、中央値 ± 標準偏差）。'
-        : 'ErisScript does not claim to beat Rust or C on every workload. We honestly publish current code generation quality and runtime characteristics on small microbenchmarks (Linux x64 / Ubuntu 24.04 VM; 9 runs for structs, 5 for others; median ± sd).' }}
+        ? 'ErisScript は「あらゆる処理で Rust / C を上回る」ことを主張していません。小さなマイクロベンチマークにおける現時点のコード生成品質とランタイム特性を正直に公開します（Linux x64 / GitHub Actions Ubuntu 24.04 VM、structs 7 回・その他 5 回、中央値 ± 標準偏差）。'
+        : 'ErisScript does not claim to beat Rust or C on every workload. We honestly publish current code generation quality and runtime characteristics on small microbenchmarks (Linux x64 / GitHub Actions Ubuntu 24.04 VM; 7 runs for structs, 5 for others; median ± sd).' }}
     </p>
     <div class="bench-callout">
       <strong>{{ isJa ? '計測バージョン:' : 'Measured version:' }}</strong>
       {{ BENCH_MEASURED_TAG }}（{{ BENCH_ENVIRONMENT }}）。
       {{ isJa
-        ? '最新の v1.4 系での再計測は未実施のため、BENCH リポジトリの最新計測値をそのまま掲載しています。'
-        : 'The v1.4 line has not been re-measured yet, so these are the latest measurements from the repository BENCH documents.' }}
+        ? 'bench-dev.yml run 53270581784 の実測値（PR #195 時点、クラシック 6 項目すべて Rust 比 1.04×〜36.93×）を掲載しています。PR #197 の早期 DCE は後続でマージ済みです。'
+        : 'Measurements from bench-dev.yml run 53270581784 (at PR #195; all 6 classic workloads run 1.04×–36.93× faster than Rust). Early DCE from PR #197 landed right after.' }}
     </div>
 
     <BenchChart full />
