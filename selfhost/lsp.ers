@@ -685,12 +685,21 @@ function pathToUri(p: string): string {
   return `file:///${norm}`;
 }
 
+class ImportedSym {
+  uri: string;
+  sym: LspSymbol;
+  constructor(uri: string, sym: LspSymbol) {
+    this.uri = uri;
+    this.sym = sym;
+  }
+}
+
 function resolveImportedSymbol(
   uri: string,
   text: string,
   word: string,
   docs: Map<string, string>,
-): [string, LspSymbol]? {
+): ImportedSym? {
   const parsed = parse(text);
   const prog = parsed[0];
   if (prog === null) {
@@ -731,8 +740,7 @@ function resolveImportedSymbol(
     const syms = collectSymbols(targetTextOpt);
     for (let k = 0; k < syms.length; k++) {
       if (syms[k].name === exportedName) {
-        const pair: [string, LspSymbol] = [targetUri, syms[k]];
-        return pair;
+        return new ImportedSym(targetUri, syms[k]);
       }
     }
   }
@@ -753,7 +761,7 @@ function handleHover(uri: string, text: string, lineIdx: int, colIdx: int, docs:
   }
   const imported = resolveImportedSymbol(uri, text, word, docs);
   if (imported !== null) {
-    const sym = imported[1];
+    const sym = imported.sym;
     const md = `\`\`\`erisscript\n${sym.detail}\n\`\`\``;
     return `{"contents":{"kind":"markdown","value":${jsonStr(md)}}}`;
   }
@@ -786,8 +794,8 @@ function handleDefinition(uri: string, text: string, lineIdx: int, colIdx: int, 
   }
   const imported = resolveImportedSymbol(uri, text, word, docs);
   if (imported !== null) {
-    const targetUri = imported[0];
-    const s = imported[1];
+    const targetUri = imported.uri;
+    const s = imported.sym;
     return `{"uri":${jsonStr(targetUri)},"range":{"start":{"line":${s.line},"character":${s.col}},"end":{"line":${s.line},"character":${s.col + s.name.length}}}}`;
   }
   return "null";
