@@ -7833,10 +7833,41 @@ export class Checker {
     }
   }
 
+  structOpOverloadName(structName: string, operator: int): string? {
+    let suffix = "";
+    if (operator === 0) { suffix = "add"; }
+    else if (operator === 1) { suffix = "sub"; }
+    else if (operator === 2) { suffix = "mul"; }
+    else if (operator === 3) { suffix = "div"; }
+    else if (operator === 4) { suffix = "rem"; }
+    else { return null; }
+    let lastDollar = -1;
+    for (let i = 0; i < structName.length; i++) {
+      if (structName.slice(i, i + 1) === "$") { lastDollar = i; }
+    }
+    if (lastDollar >= 0) {
+      const prefix = structName.slice(0, lastDollar + 1);
+      const base = structName.slice(lastDollar + 1, structName.length);
+      return `${prefix}__op_${base}_${suffix}`;
+    }
+    return `__op_${structName}_${suffix}`;
+  }
+
   numericResult(operator: int, left: Ty, right: Ty, span: Span): Ty {
     if (isNumericTy(left) && isNumericTy(right)) {
       const promoted = this.promoteNumeric(left, right);
       return promoted !== null ? promoted : tySimple(TY.Never);
+    }
+    if (left.kind === TY.Named && right.kind === TY.Named && left.name === right.name && this.valueDecls.has(left.name)) {
+      const opName = this.structOpOverloadName(left.name, operator);
+      if (opName !== null) {
+        const sym = this.lookup(opName);
+        if (sym !== null && sym.ty.kind === TY.Function && sym.ty.items.length === 2) {
+          if (this.isAssignable(left, sym.ty.items[0]) && this.isAssignable(right, sym.ty.items[1])) {
+            return sym.ty.inner ?? tySimple(TY.Never);
+          }
+        }
+      }
     }
     this.error(
       span,
