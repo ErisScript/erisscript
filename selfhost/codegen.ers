@@ -402,6 +402,8 @@ class Codegen {
   mir: MirProgram;
   sourceName: string;
   checked: bool;
+  optLevel: int;
+  targetTriple: string;
   isWasmTarget: bool;
   isAndroidTarget: bool;
   wasmImports: Map<string, string> = new Map<string, string>();
@@ -465,6 +467,8 @@ class Codegen {
     this.mir = mir;
     this.sourceName = sourceName;
     this.checked = opts.checked;
+    this.optLevel = opts.optLevel;
+    this.targetTriple = opts.targetTriple;
     this.isWasmTarget = opts.targetTriple.startsWith("wasm");
     this.isAndroidTarget = opts.targetTriple.includes("android");
     this.wasmImports = opts.wasmImports;
@@ -2849,7 +2853,7 @@ class Codegen {
     }
 
     if (env("ERIS_DEBUG_INFO") === "1") {
-      this.ll.initDebugInfo(this.sourceName, ".", this.opts.optLevel > 0, this.opts.targetTriple);
+      this.ll.initDebugInfo(this.sourceName, ".", this.optLevel > 0, this.targetTriple);
     }
     this.isMainPreamble = true;
     this.emitMirBody(this.mir.main, mainInfo);
@@ -4205,7 +4209,7 @@ class Codegen {
     if (body.blocks.length > 0 && body.blocks[0].stmts.length > 0 && body.blocks[0].stmts[0].span.line > 0) {
       firstLine = body.blocks[0].stmts[0].span.line;
     }
-    this.curDiScope = this.ll.attachDebugSubprogram(info.llvmFn, info.name, firstLine, this.opts.optLevel > 0);
+    this.curDiScope = this.ll.attachDebugSubprogram(info.llvmFn, info.name, firstLine, this.optLevel > 0);
     if (this.curDiScope !== null) {
       this.ll.setDebugLocation(firstLine, 1, this.curDiScope);
     }
