@@ -1,0 +1,229 @@
+// selfhost/js_codegen.ers — ErisScript -> ESM JavaScript output target (`--target js`, #71).
+// Runs after module linking & static type checking (zero `any` anywhere).
+// Strips TS-style type annotations and type-only declarations (struct/interface/type)
+// while rejecting native-only constructs (c: headers, declare function) explicitly.
+
+import { readFileSync, writeFileSync } from "std:fs";
+
+function isIdentChar(ch: string): bool {
+  return (ch >= "a" && ch <= "z")
+    || (ch >= "A" && ch <= "Z")
+    || (ch >= "0" && ch <= "9")
+    || ch === "_"
+    || ch === "$";
+}
+
+function skipBalancedBlock(src: string, openPos: int, openCh: string, closeCh: string): int {
+  let depth = 0;
+  let i = openPos;
+  while (i < src.length) {
+    const ch = src.slice(i, i + 1);
+    if (ch === "\"" || ch === "'" || ch === "`") {
+      const q = ch;
+      i++;
+      while (i < src.length) {
+        const sc = src.slice(i, i + 1);
+        if (sc === "\\" && i + 1 < src.length) { i = i + 2; continue; }
+        i++;
+        if (sc === q) { break; }
+      }
+      continue;
+    }
+    if (ch === openCh) { depth++; }
+    else if (ch === closeCh) {
+      depth--;
+      if (depth === 0) { return i + 1; }
+    }
+    i++;
+  }
+  return src.length;
+}
+
+function skipTypeAnnotation(src: string, pos: int): int {
+  let i = pos;
+  let angle = 0;
+  let paren = 0;
+  let bracket = 0;
+  let brace = 0;
+  while (i < src.length) {
+    const ch = src.slice(i, i + 1);
+    if (ch === "<") { angle++; }
+    else if (ch === ">") {
+      if (angle > 0) { angle--; }
+      else if (paren === 0 && bracket === 0 && brace === 0) { return i; }
+    } else if (ch === "(") { paren++; }
+    else if (ch === ")") {
+      if (paren > 0) { paren--; }
+      else { return i; }
+    } else if (ch === "[") { bracket++; }
+    else if (ch === "]") {
+      if (bracket > 0) { bracket--; }
+      else { return i; }
+    } else if (ch === "{") {
+      if (angle === 0 && paren === 0 && bracket === 0 && brace === 0) {
+        return i;
+      }
+      brace++;
+    } else if (ch === "}") {
+      if (brace > 0) { brace--; }
+      else { return i; }
+    } else if (angle === 0 && paren === 0 && bracket === 0 && brace === 0) {
+      if (ch === "," || ch === "=" || ch === ";" || ch === "\n") {
+        return i;
+      }
+    }
+    i++;
+  }
+  return i;
+}
+
+function matchKeywordAt(src: string, pos: int, kw: string): bool {
+  if (pos + kw.length > src.length) { return false; }
+  if (src.slice(pos, pos + kw.length) !== kw) { return false; }
+  if (pos > 0 && isIdentChar(src.slice(pos - 1, pos))) { return false; }
+  if (pos + kw.length < src.length && isIdentChar(src.slice(pos + kw.length, pos + kw.length + 1))) {
+    return false;
+  }
+  return true;
+}
+
+export function emitJsFromSource(src: string): [string?, string?] {
+  if (src.includes("\"c:") || src.includes("'c:")) {
+    return [null, "--target js does not support C header imports ('c:...')" ];
+  }
+  if (src.includes("declare function ")) {
+    return [null, "--target js does not support 'declare function' native bindings"];
+  }
+  let out = "// Emitted by ErisScript (--target js)\n";
+  let i = 0;
+  let inTernary = 0;
+  let expectTypeColon = false;
+  while (i < src.length) {
+    const ch = src.slice(i, i + 1);
+    const two = i + 1 < src.length ? src.slice(i, i + 2) : "";
+
+    // Line comment
+    if (two === "//") {
+      const nl = src.slice(i, src.length).indexOf("\n");
+      if (nl < 0) {
+        out = out + src.slice(i, src.length);
+        break;
+      }
+      out = out + src.slice(i, i + nl + 1);
+      i = i + nl + 1;
+      continue;
+    }
+    // Block comment
+    if (two === "/*") {
+      const end = src.slice(i + 2, src.length).indexOf("*/");
+      if (end < 0) {
+        out = out + src.slice(i, src.length);
+        break;
+      }
+      out = out + src.slice(i, i + 2 + end + 2);
+      i = i + 2 + end + 2;
+      continue;
+    }
+    // String / template literal
+    if (ch === "\"" || ch === "'" || ch === "`") {
+      const q = ch;
+      let j = i + 1;
+      while (j < src.length) {
+        const sc = src.slice(j, j + 1);
+        if (sc === "\\" && j + 1 < src.length) { j = j + 2; continue; }
+        j++;
+        if (sc === q) { break; }
+      }
+      out = out + src.slice(i, j);
+      i = j;
+      expectTypeColon = false;
+      continue;
+    }
+    // Strip type-only declarations: struct / interface / type alias
+    if (matchKeywordAt(src, i, "struct") || matchKeywordAt(src, i, "interface")) {
+      const brace = src.slice(i, src.length).indexOf("{");
+      if (brace >= 0) {
+        i = skipBalancedBlock(src, i + brace, "{", "}");
+        continue;
+      }
+    }
+    if (matchKeywordAt(src, i, "type")) {
+      const eq = src.slice(i, src.length).indexOf("=");
+      const semi = src.slice(i, src.length).indexOf(";");
+      const nl = src.slice(i, src.length).indexOf("\n");
+      const stop = semi >= 0 ? semi + 1 : (nl >= 0 ? nl + 1 : src.length - i);
+      if (eq >= 0 && eq < stop) {
+        i = i + stop;
+        continue;
+      }
+    }
+    // Strip `unsafe` keyword while keeping its block
+    if (matchKeywordAt(src, i, "unsafe")) {
+      i = i + 6;
+      continue;
+    }
+    // Track ternary `?` vs `:` type annotation
+    if (ch === "?") {
+      const next = i + 1 < src.length ? src.slice(i + 1, i + 2) : "";
+      if (next !== "?" && next !== ".") {
+        inTernary++;
+      }
+      out = out + ch;
+      i++;
+      continue;
+    }
+    if (ch === ":") {
+      if (inTernary > 0) {
+        inTernary--;
+        out = out + ch;
+        i++;
+        continue;
+      }
+      if (expectTypeColon) {
+        const end = skipTypeAnnotation(src, i + 1);
+        i = end;
+        expectTypeColon = false;
+        continue;
+      }
+      out = out + ch;
+      i++;
+      continue;
+    }
+    if (ch === ")" || ch === "]") {
+      expectTypeColon = true;
+      out = out + ch;
+      i++;
+      continue;
+    }
+    if (ch === "{" || ch === ";" || ch === "," || ch === "=") {
+      expectTypeColon = false;
+      out = out + ch;
+      i++;
+      continue;
+    }
+    if (isIdentChar(ch)) {
+      let j = i;
+      while (j < src.length && isIdentChar(src.slice(j, j + 1))) { j++; }
+      const word = src.slice(i, j);
+      out = out + word;
+      i = j;
+      if (word !== "return" && word !== "case" && word !== "default" && word !== "else") {
+        expectTypeColon = true;
+      }
+      continue;
+    }
+    out = out + ch;
+    i++;
+  }
+  return [out, null];
+}
+
+export function emitJsFile(inputPath: string, outPath: string): string? {
+  const src = readFileSync(inputPath);
+  const [js, err] = emitJsFromSource(src);
+  if (err !== null || js === null) {
+    return err !== null ? err : "failed to emit JavaScript";
+  }
+  writeFileSync(outPath, js);
+  return null;
+}

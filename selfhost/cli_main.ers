@@ -29,6 +29,7 @@ import { cmdDoc } from "./doc.ers";
 import { cmdLint } from "./lint.ers";
 import { cmdLsp } from "./lsp.ers";
 import { cmdDap } from "./dap.ers";
+import { emitJsFile } from "./js_codegen.ers";
 import { Cli, flagOption, valueOption } from "std:cli";
 import { parseWitPath, selectWorld } from "./wit_parser.ers";
 import { buildWitSymbolMaps, generateWitBindings } from "./wit_bindgen.ers";
@@ -757,6 +758,14 @@ function runBuild(
 ): bool {
   setExtraIncludeDirs(includeDirs);
   const useCache = !emitIr && !doDumpMir && env("ERIS_NO_CACHE") !== "1";
+  if (targetTriple === "js") {
+    const jsErr = emitJsFile(inputPath, outPath);
+    if (jsErr !== null) {
+      writeStderr(`error: ${jsErr}\n`);
+      return false;
+    }
+    return true;
+  }
   const isWasm = isWasmTarget(targetTriple);
   const isComp = isWasmComponentTarget(targetTriple);
   const isForeignObj = targetTriple.length > 0 && !isWasm && !isHostTarget(targetTriple);
