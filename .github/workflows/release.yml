@@ -107,21 +107,22 @@ jobs:
               cp -L "$lld_bin" "$PKG/bin/$(basename "$lld_bin")"
               chmod +x "$PKG/bin/$(basename "$lld_bin")"
             done
-            for so in /usr/lib/llvm-18/lib/libLLVM-18.so* /usr/lib/x86_64-linux-gnu/libLLVM-18.so*; do
+            for so in /usr/lib/llvm-18/lib/libLLVM-18.so* /usr/lib/x86_64-linux-gnu/libLLVM-18.so* /usr/lib/llvm-18/lib/libLLVM.so.18* /usr/lib/x86_64-linux-gnu/libLLVM.so.18*; do
               if [ -e "$so" ]; then
                 cp -L "$so" "$PKG/lib/"
               fi
             done
-            if ! ls "$PKG"/lib/libLLVM-18.so* >/dev/null 2>&1; then
+            if ! ls "$PKG"/lib/libLLVM-18.so* "$PKG"/lib/libLLVM.so.18* >/dev/null 2>&1; then
               echo "error: libLLVM-18 was not copied into the bundle" >&2
               exit 1
             fi
             # Bundle the full LLVM runtime dependency closure so the package
             # also starts on minimal systems: libLLVM needs libedit/libtinfo,
-            # libedit needs libbsd, and libbsd needs libmd. Their GLIBC
-            # requirements stay within the documented bundle floor (2.38);
-            # the ceiling check below fails the build if that ever changes.
-            for dep in libxml2.so.* libzstd.so.* libffi.so.* libedit.so.* libtinfo.so.* libbsd.so.* libmd.so.*; do
+            # libedit needs libbsd -> libmd, and libxml2 on Ubuntu 24.04 needs
+            # libicuuc -> libicudata and liblzma. Their GLIBC requirements stay
+            # within the documented bundle floor (2.38); the ceiling check below
+            # fails the build if that ever changes.
+            for dep in libxml2.so.* libicuuc.so.* libicudata.so.* liblzma.so.* libzstd.so.* libffi.so.* libedit.so.* libtinfo.so.* libbsd.so.* libmd.so.*; do
               for f in /usr/lib/x86_64-linux-gnu/$dep; do
                 if [ -e "$f" ]; then
                   cp -L "$f" "$PKG/lib/"
@@ -137,8 +138,8 @@ jobs:
             patchelf --set-rpath '$ORIGIN/../lib' "$PKG/bin/eris"
             patchelf --set-rpath '$ORIGIN/../lib' "$PKG/bin/ld.lld"
             # Bundled libraries must find each other in the same directory:
-            # the libedit -> libbsd -> libmd chain carries no rpath of its own.
-            for so in "$PKG"/lib/libedit.so.* "$PKG"/lib/libtinfo.so.* "$PKG"/lib/libbsd.so.* "$PKG"/lib/libmd.so.*; do
+            # libLLVM -> libxml2 -> libicuuc/liblzma and libedit -> libbsd -> libmd.
+            for so in "$PKG"/lib/*.so*; do
               if [ -f "$so" ]; then
                 patchelf --set-rpath '$ORIGIN' "$so"
               fi
