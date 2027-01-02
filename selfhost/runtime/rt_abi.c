@@ -371,6 +371,12 @@ void eris_panic_div_zero(void) {
     exit(1);
 }
 
+#if defined(_MSC_VER)
+#define ERIS_ABI_TLS __declspec(thread)
+#else
+#define ERIS_ABI_TLS _Thread_local
+#endif
+
 static void *g_atomic_mu = NULL;
 static ERIS_ABI_TLS int32_t g_atomic_depth = 0;
 
@@ -453,12 +459,6 @@ double eris_math_sign(double x) { return isnan(x) ? x : (x > 0.0 ? 1.0 : (x < 0.
 #define FLAG_GC_GRAY     128ULL
 #define FLAG_GC_WHITE    256ULL
 #define FLAG_GC_IN_WORK  512ULL
-
-#if defined(_MSC_VER)
-#define ERIS_ABI_TLS __declspec(thread)
-#else
-#define ERIS_ABI_TLS _Thread_local
-#endif
 
 static volatile int32_t g_cc_phase = 0;
 static void cc_on_retain(void *obj);
