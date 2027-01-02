@@ -800,6 +800,9 @@ function runBuild(
           const wantSig = `v1|${rtLibCached}|${stRt.size}:${stRt.mtimeMs}|${linkLibs.join(",")}|${linkDirs.join(",")}`;
           if (readFileSync(cBinMeta) === wantSig) {
             copyFileSync(cBin, outPath);
+            if (platform() !== "win32") {
+              runSync("chmod", ["+x", outPath], "", []);
+            }
             okCached = true;
             binHit = true;
           }
