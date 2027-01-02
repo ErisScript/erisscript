@@ -57,7 +57,7 @@ curl -fsSL https://github.com/ErisScript/erisscript/releases/download/v1.5.1/ins
 > [!NOTE]
 > アップデートは`eris update @latest`で可能です。
 
-Linux (x64) の動作要件: glibc 2.38 以上（Ubuntu 23.10 / 24.04 以降、または同等のディストリビューション）。コンパイラが使う LLVM とその依存ライブラリ（libedit / libtinfo など）はすべてパッケージに同梱されているため、別途インストールは不要です。
+Linux (x64) の動作要件: glibc 2.34 以上（Ubuntu 22.04 / Debian 12 / RHEL 9 以降、または同等のディストリビューション）。コンパイラが使う LLVM とその依存ライブラリ（libedit / libtinfo など）はすべてパッケージに同梱されているため、別途インストールは不要です。
 
 ---
 

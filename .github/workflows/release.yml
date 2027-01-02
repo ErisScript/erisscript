@@ -215,7 +215,7 @@ jobs:
             done
             # (2) The documented GLIBC floor (see README) must not drift upward
             #     silently when the runner image changes.
-            GLIBC_CEILING="2.35"
+            GLIBC_CEILING="2.34"
             python3 scripts/audit_glibc.py "$PKG" "$GLIBC_CEILING"
             # (3) Smoke test: the packaged compiler must build and run a
             #     program, not just print its version — on the runner and in
