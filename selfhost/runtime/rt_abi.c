@@ -1068,17 +1068,17 @@ static void cc_buffer_root(void *obj) {
     if (roots_now >= g_cc_max_threshold * 2) {
         should_step = 2; /* hard cap fallback to full collect */
     } else if (roots_now >= g_cc_threshold) {
-        if (g_cc_step_budget < 0) {
-            should_step = 2;
-        } else {
+        if (g_cc_step_budget > 0) {
             should_step = 1;
-            step_budget = g_cc_step_budget > 0 ? g_cc_step_budget : (g_cc_threshold / 4);
+            step_budget = g_cc_step_budget;
             if (step_budget < 128) step_budget = 128;
             if (step_budget > 2048) step_budget = 2048;
+        } else {
+            should_step = 2; /* default safe synchronous collect until full write barrier */
         }
-    } else if (g_cc_phase != CC_IDLE && (roots_now & 63) == 0 && g_cc_step_budget >= 0) {
+    } else if (g_cc_phase != CC_IDLE && (roots_now & 63) == 0 && g_cc_step_budget > 0) {
         should_step = 1;
-        step_budget = g_cc_step_budget > 0 ? g_cc_step_budget : 256;
+        step_budget = g_cc_step_budget;
         if (step_budget < 64) step_budget = 64;
         if (step_budget > 1024) step_budget = 1024;
     }
