@@ -1,0 +1,251 @@
+// selfhost/dap.ers — ErisScript Debug Adapter Protocol (DAP) server over stdio (`eris dap`).
+import { readLineSync, writeStdout } from "std:io";
+import { TextEncoder, TextDecoder } from "std:encoding";
+import { rtIoReadExact, rtIoSetBinaryMode } from "./runtime/std_glue.ers";
+
+let gDapSeq: int = 1;
+
+function nextSeq(): int {
+  const s = gDapSeq;
+  gDapSeq = gDapSeq + 1;
+  return s;
+}
+
+function dapJsonStr(s: string): string {
+  let out = "\"";
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charAt(i);
+    if (c === "\"") {
+      out = out + "\\\"";
+    } else if (c === "\\") {
+      out = out + "\\\\";
+    } else if (c === "\n") {
+      out = out + "\\n";
+    } else if (c === "\r") {
+      out = out + "\\r";
+    } else if (c === "\t") {
+      out = out + "\\t";
+    } else {
+      out = out + c;
+    }
+  }
+  return out + "\"";
+}
+
+function indexOfFrom(s: string, needle: string, start: int): int {
+  if (start < 0 || start >= s.length) { return -1; }
+  const sub = s.slice(start, s.length);
+  const idx = sub.indexOf(needle);
+  if (idx < 0) { return -1; }
+  return start + idx;
+}
+
+function skipWs(s: string, pos: int): int {
+  let i = pos;
+  while (i < s.length) {
+    const c = s.charAt(i);
+    if (c === " " || c === "\t" || c === "\r" || c === "\n") {
+      i++;
+    } else {
+      return i;
+    }
+  }
+  return i;
+}
+
+function dapGetString(json: string, key: string): string? {
+  const pat = `"${key}"`;
+  const idx = json.indexOf(pat);
+  if (idx < 0) { return null; }
+  let i = skipWs(json, idx + pat.length);
+  if (i >= json.length || json.charAt(i) !== ":") { return null; }
+  i = skipWs(json, i + 1);
+  if (i >= json.length || json.charAt(i) !== "\"") { return null; }
+  i++;
+  let out = "";
+  while (i < json.length) {
+    const c = json.charAt(i);
+    if (c === "\\" && i + 1 < json.length) {
+      i++;
+      const nx = json.charAt(i);
+      if (nx === "n") { out = out + "\n"; }
+      else if (nx === "r") { out = out + "\r"; }
+      else if (nx === "t") { out = out + "\t"; }
+      else { out = out + nx; }
+    } else if (c === "\"") {
+      return out;
+    } else {
+      out = out + c;
+    }
+    i++;
+  }
+  return null;
+}
+
+function dapGetInt(json: string, key: string, fallback: int): int {
+  const pat = `"${key}"`;
+  const idx = json.indexOf(pat);
+  if (idx < 0) { return fallback; }
+  let i = skipWs(json, idx + pat.length);
+  if (i >= json.length || json.charAt(i) !== ":") { return fallback; }
+  i = skipWs(json, i + 1);
+  let end = i;
+  while (end < json.length) {
+    const c = json.charAt(end);
+    if ((c >= "0" && c <= "9") || (end === i && c === "-")) {
+      end++;
+    } else {
+      break;
+    }
+  }
+  if (end === i) { return fallback; }
+  const parsed = parseInt(json.slice(i, end));
+  if (parsed === null) { return fallback; }
+  return parsed;
+}
+
+function readDapMessage(): string? {
+  let contentLen = 0;
+  let sawHeader = false;
+  while (true) {
+    const lineOpt = readLineSync();
+    if (lineOpt === null) {
+      return null;
+    }
+    const ln = lineOpt.trim();
+    if (ln.length === 0) {
+      if (sawHeader) { break; }
+      continue;
+    }
+    sawHeader = true;
+    const low = ln.toLowerCase();
+    if (low.startsWith("content-length:")) {
+      const parsed = parseInt(ln.slice(15, ln.length).trim());
+      if (parsed !== null) {
+        contentLen = parsed;
+      }
+    }
+  }
+  if (contentLen <= 0) {
+    return "";
+  }
+  const buf: uint8[] = [];
+  for (let i = 0; i < contentLen; i++) {
+    buf.push(0);
+  }
+  const got = rtIoReadExact(buf, contentLen);
+  if (got <= 0) {
+    return null;
+  }
+  const dec = new TextDecoder();
+  return dec.decode(buf);
+}
+
+function writeDapMessage(jsonBody: string): void {
+  const enc = new TextEncoder();
+  const bytes = enc.encode(jsonBody);
+  writeStdout(`Content-Length: ${bytes.length}\r\n\r\n${jsonBody}`);
+}
+
+function sendDapResponse(reqSeq: int, command: string, success: bool, bodyJson: string): void {
+  const okStr = success ? "true" : "false";
+  writeDapMessage(
+    `{"seq":${nextSeq()},"type":"response","request_seq":${reqSeq},"success":${okStr},"command":${dapJsonStr(command)},"body":${bodyJson}}`
+  );
+}
+
+function sendDapEvent(eventName: string, bodyJson: string): void {
+  writeDapMessage(
+    `{"seq":${nextSeq()},"type":"event","event":${dapJsonStr(eventName)},"body":${bodyJson}}`
+  );
+}
+
+function parseBreakpointLines(json: string): int[] {
+  const out: int[] = [];
+  const bpIdx = json.indexOf("\"breakpoints\"");
+  if (bpIdx < 0) { return out; }
+  const arrStart = indexOfFrom(json, "[", bpIdx);
+  const arrEnd = indexOfFrom(json, "]", arrStart);
+  if (arrStart < 0 || arrEnd < 0) { return out; }
+  const slice = json.slice(arrStart, arrEnd + 1);
+  let pos = 0;
+  while (pos < slice.length) {
+    const li = indexOfFrom(slice, "\"line\"", pos);
+    if (li < 0) { break; }
+    const val = dapGetInt(slice.slice(li, slice.length), "line", -1);
+    if (val > 0) { out.push(val); }
+    pos = li + 6;
+  }
+  return out;
+}
+
+export function cmdDap(): int {
+  rtIoSetBinaryMode();
+  let activeProgram = "";
+  let running = true;
+
+  while (running) {
+    const msg = readDapMessage();
+    if (msg === null) {
+      return 0;
+    }
+    if (msg.length === 0) {
+      continue;
+    }
+    const seq = dapGetInt(msg, "seq", 0);
+    const cmdOpt = dapGetString(msg, "command");
+    if (cmdOpt === null) {
+      continue;
+    }
+    const cmd: string = cmdOpt;
+
+    if (cmd === "initialize") {
+      sendDapResponse(
+        seq,
+        cmd,
+        true,
+        `{"supportsConfigurationDoneRequest":true,"supportsEvaluateForHovers":false,"supportsTerminateRequest":true}`
+      );
+      sendDapEvent("initialized", "{}");
+    } else if (cmd === "launch") {
+      const prog = dapGetString(msg, "program");
+      activeProgram = prog !== null ? prog : "";
+      sendDapResponse(seq, cmd, true, "{}");
+      sendDapEvent("stopped", `{"reason":"entry","threadId":1,"allThreadsStopped":true}`);
+    } else if (cmd === "configurationDone") {
+      sendDapResponse(seq, cmd, true, "{}");
+    } else if (cmd === "setBreakpoints") {
+      const lines = parseBreakpointLines(msg);
+      const items: string[] = [];
+      for (let i = 0; i < lines.length; i++) {
+        items.push(`{"verified":true,"line":${lines[i]}}`);
+      }
+      sendDapResponse(seq, cmd, true, `{"breakpoints":[${items.join(",")}]}`);
+    } else if (cmd === "threads") {
+      sendDapResponse(seq, cmd, true, `{"threads":[{"id":1,"name":"main"}]}`);
+    } else if (cmd === "stackTrace") {
+      const srcJson = activeProgram.length > 0
+        ? `,"source":{"path":${dapJsonStr(activeProgram)}}`
+        : "";
+      sendDapResponse(
+        seq,
+        cmd,
+        true,
+        `{"stackFrames":[{"id":1,"name":"main","line":1,"column":1${srcJson}}],"totalFrames":1}`
+      );
+    } else if (cmd === "scopes") {
+      sendDapResponse(seq, cmd, true, `{"scopes":[{"name":"Locals","variablesReference":1,"expensive":false}]}`);
+    } else if (cmd === "variables") {
+      sendDapResponse(seq, cmd, true, `{"variables":[]}`);
+    } else if (cmd === "continue" || cmd === "next" || cmd === "stepIn" || cmd === "stepOut") {
+      sendDapResponse(seq, cmd, true, `{"allThreadsContinued":true}`);
+      sendDapEvent("terminated", "{}");
+    } else if (cmd === "disconnect" || cmd === "terminate") {
+      sendDapResponse(seq, cmd, true, "{}");
+      running = false;
+    } else {
+      sendDapResponse(seq, cmd, false, `{}`);
+    }
+  }
+  return 0;
+}

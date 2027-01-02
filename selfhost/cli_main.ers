@@ -28,6 +28,7 @@ import { cmdFmt } from "./fmt.ers";
 import { cmdDoc } from "./doc.ers";
 import { cmdLint } from "./lint.ers";
 import { cmdLsp } from "./lsp.ers";
+import { cmdDap } from "./dap.ers";
 import { Cli, flagOption, valueOption } from "std:cli";
 import { parseWitPath, selectWorld } from "./wit_parser.ers";
 import { buildWitSymbolMaps, generateWitBindings } from "./wit_bindgen.ers";
@@ -50,6 +51,7 @@ function usage(): void {
   writeStderr("  eris lint [--fix] [--json] <file-or-dir ...>\n");
   writeStderr("  eris completions <bash|zsh|fish|powershell>\n");
   writeStderr("  eris lsp\n");
+  writeStderr("  eris dap\n");
   writeStderr("  eris pkg resolve [<dir>]\n");
   writeStderr("  eris new <name> [--template <cli|lib|wasm|http|wgpui|eriten>]\n");
   writeStderr("  eris init [--template <cli|lib|wasm|http|wgpui|eriten>]\n");
@@ -2033,6 +2035,10 @@ function main(): void {
   }
   if (cmd === "lsp") {
     exit(cmdLsp());
+    return;
+  }
+  if (cmd === "dap") {
+    exit(cmdDap());
     return;
   }
   if (cmd === "wit") {
