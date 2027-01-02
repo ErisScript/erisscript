@@ -1,0 +1,224 @@
+// std:ws — RFC 6455 WebSocket handshake and binary frame codec
+// (Roadmap #21 / Issue #24). Pure ErisScript implementation including SHA-1
+// for Sec-WebSocket-Accept and masked/unmasked frame encode/decode.
+
+import { toU8, toBase64 } from "std:bytes";
+import { TextEncoder, TextDecoder } from "std:encoding";
+
+export const WS_OPCODE_CONT: int = 0x0;
+export const WS_OPCODE_TEXT: int = 0x1;
+export const WS_OPCODE_BINARY: int = 0x2;
+export const WS_OPCODE_CLOSE: int = 0x8;
+export const WS_OPCODE_PING: int = 0x9;
+export const WS_OPCODE_PONG: int = 0xA;
+
+const WS_GUID: string = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+function u8Int(b: uint8): int {
+  return b + 0;
+}
+
+function rotl32(v: int, n: int): int {
+  const u = v & 0xffffffff;
+  return ((u << n) | (u >> (32 - n))) & 0xffffffff;
+}
+
+function readU32BE(b: uint8[], off: int): int {
+  return ((u8Int(b[off]) << 24)
+    | (u8Int(b[off + 1]) << 16)
+    | (u8Int(b[off + 2]) << 8)
+    | u8Int(b[off + 3])) & 0xffffffff;
+}
+
+function pushU32BE(out: uint8[], v: int): void {
+  out.push(toU8((v >> 24) & 0xff));
+  out.push(toU8((v >> 16) & 0xff));
+  out.push(toU8((v >> 8) & 0xff));
+  out.push(toU8(v & 0xff));
+}
+
+// FIPS 180-4 SHA-1 (used exclusively for RFC 6455 Sec-WebSocket-Accept handshake).
+export function sha1(data: uint8[]): uint8[] {
+  const msg: uint8[] = [];
+  for (let i = 0; i < data.length; i++) {
+    msg.push(data[i]);
+  }
+  const bitLen = data.length * 8;
+  msg.push(toU8(0x80));
+  while (msg.length % 64 !== 56) {
+    msg.push(toU8(0));
+  }
+  for (let i = 7; i >= 0; i--) {
+    msg.push(toU8((bitLen >> (i * 8)) & 0xff));
+  }
+
+  let h0 = 0x67452301;
+  let h1 = 0xefcdab89;
+  let h2 = 0x98badcfe;
+  let h3 = 0x10325476;
+  let h4 = 0xc3d2e1f0;
+  const w: int[] = [];
+  for (let i = 0; i < 80; i++) { w.push(0); }
+
+  for (let off = 0; off < msg.length; off = off + 64) {
+    for (let i = 0; i < 16; i++) {
+      w[i] = readU32BE(msg, off + i * 4);
+    }
+    for (let i = 16; i < 80; i++) {
+      w[i] = rotl32(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+    }
+    let a = h0;
+    let b = h1;
+    let c = h2;
+    let d = h3;
+    let e = h4;
+    for (let i = 0; i < 80; i++) {
+      let f = 0;
+      let k = 0;
+      if (i < 20) {
+        f = (b & c) | (((b ^ 0xffffffff) & 0xffffffff) & d);
+        k = 0x5a827999;
+      } else if (i < 40) {
+        f = b ^ c ^ d;
+        k = 0x6ed9eba1;
+      } else if (i < 60) {
+        f = (b & c) | (b & d) | (c & d);
+        k = 0x8f1bbcdc;
+      } else {
+        f = b ^ c ^ d;
+        k = 0xca62c1d6;
+      }
+      const temp = (rotl32(a, 5) + f + e + k + w[i]) & 0xffffffff;
+      e = d;
+      d = c;
+      c = rotl32(b, 30);
+      b = a;
+      a = temp;
+    }
+    h0 = (h0 + a) & 0xffffffff;
+    h1 = (h1 + b) & 0xffffffff;
+    h2 = (h2 + c) & 0xffffffff;
+    h3 = (h3 + d) & 0xffffffff;
+    h4 = (h4 + e) & 0xffffffff;
+  }
+
+  const out: uint8[] = [];
+  pushU32BE(out, h0);
+  pushU32BE(out, h1);
+  pushU32BE(out, h2);
+  pushU32BE(out, h3);
+  pushU32BE(out, h4);
+  return out;
+}
+
+// Compute RFC 6455 Sec-WebSocket-Accept header value for a client Sec-WebSocket-Key.
+export function wsAcceptKey(clientKey: string): string {
+  const raw = new TextEncoder().encode(clientKey + WS_GUID);
+  return toBase64(sha1(raw));
+}
+
+export class WsFrame {
+  fin: bool;
+  opcode: int;
+  masked: bool;
+  payload: uint8[];
+
+  constructor(fin: bool, opcode: int, masked: bool, payload: uint8[]) {
+    this.fin = fin;
+    this.opcode = opcode;
+    this.masked = masked;
+    this.payload = payload;
+  }
+
+  text(): string {
+    return new TextDecoder().decode(this.payload);
+  }
+}
+
+// Encode a WebSocket frame (pass empty maskKey for unmasked server->client frames,
+// or a 4-byte maskKey for client->server frames).
+export function encodeWsFrame(
+  opcode: int,
+  payload: uint8[],
+  fin: bool = true,
+  maskKey: uint8[] = [],
+): uint8[] {
+  const out: uint8[] = [];
+  const b0 = (fin ? 0x80 : 0x00) | (opcode & 0x0f);
+  out.push(toU8(b0));
+  const useMask = maskKey.length === 4;
+  const maskBit = useMask ? 0x80 : 0x00;
+  const len = payload.length;
+  if (len <= 125) {
+    out.push(toU8(maskBit | len));
+  } else if (len <= 65535) {
+    out.push(toU8(maskBit | 126));
+    out.push(toU8((len >> 8) & 0xff));
+    out.push(toU8(len & 0xff));
+  } else {
+    out.push(toU8(maskBit | 127));
+    for (let i = 7; i >= 0; i--) {
+      out.push(toU8((len >> (i * 8)) & 0xff));
+    }
+  }
+  if (useMask) {
+    for (let i = 0; i < 4; i++) {
+      out.push(maskKey[i]);
+    }
+    for (let i = 0; i < len; i++) {
+      out.push(toU8(u8Int(payload[i]) ^ u8Int(maskKey[i & 3])));
+    }
+  } else {
+    for (let i = 0; i < len; i++) {
+      out.push(payload[i]);
+    }
+  }
+  return out;
+}
+
+export function encodeWsText(text: string, maskKey: uint8[] = []): uint8[] {
+  return encodeWsFrame(WS_OPCODE_TEXT, new TextEncoder().encode(text), true, maskKey);
+}
+
+// Decode one WebSocket frame starting at offset 0. Returns [frame, bytesConsumed].
+export function decodeWsFrame(data: uint8[]): [WsFrame, int] {
+  if (data.length < 2) {
+    throw new Error("WebSocket frame too short");
+  }
+  const b0 = u8Int(data[0]);
+  const b1 = u8Int(data[1]);
+  const fin = (b0 & 0x80) !== 0;
+  const opcode = b0 & 0x0f;
+  const masked = (b1 & 0x80) !== 0;
+  let payloadLen = b1 & 0x7f;
+  let off = 2;
+  if (payloadLen === 126) {
+    if (data.length < 4) { throw new Error("truncated WebSocket 16-bit length"); }
+    payloadLen = (u8Int(data[2]) << 8) | u8Int(data[3]);
+    off = 4;
+  } else if (payloadLen === 127) {
+    if (data.length < 10) { throw new Error("truncated WebSocket 64-bit length"); }
+    payloadLen = 0;
+    for (let i = 0; i < 8; i++) {
+      payloadLen = (payloadLen << 8) | u8Int(data[2 + i]);
+    }
+    off = 10;
+  }
+  const maskKey: uint8[] = [];
+  if (masked) {
+    if (off + 4 > data.length) { throw new Error("truncated WebSocket mask key"); }
+    for (let i = 0; i < 4; i++) {
+      maskKey.push(data[off + i]);
+    }
+    off = off + 4;
+  }
+  if (off + payloadLen > data.length) {
+    throw new Error("truncated WebSocket payload");
+  }
+  const payload: uint8[] = [];
+  for (let i = 0; i < payloadLen; i++) {
+    const raw = u8Int(data[off + i]);
+    payload.push(masked ? toU8(raw ^ u8Int(maskKey[i & 3])) : toU8(raw));
+  }
+  return [new WsFrame(fin, opcode, masked, payload), off + payloadLen];
+}

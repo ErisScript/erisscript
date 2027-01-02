@@ -1,0 +1,27 @@
+// std:ws: RFC 6455 Sec-WebSocket-Accept handshake vector and frame encode/decode.
+import {
+  WS_OPCODE_TEXT, WS_OPCODE_PING,
+  wsAcceptKey, encodeWsFrame, encodeWsText, decodeWsFrame,
+} from "std:ws";
+import { toU8 } from "std:bytes";
+import { TextEncoder } from "std:encoding";
+
+// Official RFC 6455 §1.3 test vector
+console.log("accept:", wsAcceptKey("dGhlIHNhbXBsZSBub25jZQ=="));
+
+const mask: uint8[] = [toU8(0x37), toU8(0xfa), toU8(0x21), toU8(0x3d)];
+const wire = encodeWsText("Hello, WebSocket!", mask);
+const [f1, n1] = decodeWsFrame(wire);
+console.log("masked:", f1.fin, f1.opcode === WS_OPCODE_TEXT, f1.masked, f1.text(), n1 === wire.length);
+
+// 16-bit extended length (> 125 bytes)
+let big = "";
+for (let i = 0; i < 200; i++) { big = big + "A"; }
+const bigWire = encodeWsFrame(WS_OPCODE_TEXT, new TextEncoder().encode(big), true, []);
+const [f2, n2] = decodeWsFrame(bigWire);
+console.log("ext16:", f2.payload.length, f2.masked, n2 === bigWire.length);
+
+// Ping control frame
+const pingWire = encodeWsFrame(WS_OPCODE_PING, new TextEncoder().encode("hi"), true, []);
+const [f3, _n3] = decodeWsFrame(pingWire);
+console.log("ping:", f3.opcode === WS_OPCODE_PING, f3.text());
