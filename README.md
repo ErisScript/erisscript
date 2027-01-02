@@ -47,7 +47,7 @@ curl -fsSL https://github.com/ErisScript/erisscript/releases/download/v1.5.1/ins
 バージョンを固定する場合は `--version` を渡します（`ERIS_VERSION=v1.5.1` でも指定可能です）。
 
 ```sh
-curl -fsSL https://github.com/ErisScript/erisscript/releases/download/v1.5.1/install.sh | sh -s -- --version v1.5.1
+curl -fsSL https://github.com/ErisScript/erisscript/releases/download/v1.5.2/install.sh | sh -s -- --version v1.5.2
 ```
 
 アーカイブを展開して `./install.sh` を実行する方法も利用できます。
@@ -58,6 +58,8 @@ curl -fsSL https://github.com/ErisScript/erisscript/releases/download/v1.5.1/ins
 > アップデートは`eris update @latest`で可能です。
 
 Linux (x64) の動作要件: glibc 2.34 以上（Ubuntu 22.04 / Debian 12 / RHEL 9 以降、または同等のディストリビューション）。コンパイラが使う LLVM とその依存ライブラリ（libedit / libtinfo など）はすべてパッケージに同梱されているため、別途インストールは不要です。
+
+`eris check` はモジュール依存グラフと公開 API 指紋（`contentHash` / `apiHash`、循環 import・再 export・ファイル追加/削除対応）をキャッシュし、変更なし時は診断・終了コードをそのまま再生します。`--explain`（または `ERIS_CHECK_EXPLAIN=1`）で再チェック対象と理由を表示でき、`ERIS_NO_CACHE=1` でキャッシュを無効化できます。`eris test` は依存が変わらない成功済みの純粋テストのみを省略し（失敗テストや時刻・乱数・環境変数・ファイル・通信・FFI・`unsafe` に依存するテストは必ず再実行）、省略件数を表示します。
 
 ---
 
