@@ -1234,7 +1234,7 @@ function runAndroidApk(
       return false;
     }
     const soPath = join(abiDir, "liberis_app.so");
-    const linkArgs: string[] = [`--target=${triple}`, "-shared", "-Wl,-soname,liberis_app.so", "-Wl,-u,ANativeActivity_onCreate"];
+    const linkArgs: string[] = [`--target=${triple}`, "-shared", "-Wl,-soname,liberis_app.so", "-Wl,-u,ANativeActivity_onCreate", "-Wl,-z,max-page-size=16384"];
     for (const o of linkObjs) {
       linkArgs.push(o);
     }
@@ -1269,7 +1269,7 @@ function runAndroidApk(
     android:versionCode="${versionCodeFrom(appVersion)}"
     android:versionName="${appVersion}">
     <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="34" />
-    <application android:label="@string/app_name" android:hasCode="false" android:extractNativeLibs="true">
+    <application android:label="@string/app_name" android:hasCode="false" android:extractNativeLibs="false">
         <activity android:name="android.app.NativeActivity"
             android:exported="true"
             android:configChanges="orientation|keyboardHidden|screenSize">
@@ -1293,7 +1293,7 @@ function runAndroidApk(
     return false;
   }
   // 6. Add the native libraries to the APK.
-  const jarArgs: string[] = ["uf", unsignedApk];
+  const jarArgs: string[] = ["uf0", unsignedApk];
   for (const abi of abis) {
     jarArgs.push("-C");
     jarArgs.push(stageDir);
