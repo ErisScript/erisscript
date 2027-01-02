@@ -592,6 +592,7 @@ static ERIS_ABI_TLS int32_t g_sso_free_count = 0;
 #define CC_MAP_KEY_SIZE 96
 #define CC_MAP_VAL_KIND 104
 #define CC_MAP_VAL_SIZE 112
+#define CC_MAP_BUCKETS  120
 #define CC_EK_NULLABLE  256ULL
 
 static void *g_cc_mu = NULL;
@@ -1166,6 +1167,7 @@ int64_t eris_gc_step(int64_t budget) {
                     free(rd_ptr(obj, ARR_DATA));
                 } else if (tag == TAG_MAP || tag == TAG_SET) {
                     free(rd_ptr(obj, CC_MAP_ENTRIES));
+                    free(rd_ptr(obj, CC_MAP_BUCKETS));
                 }
                 free(obj);
                 reclaimed++;
@@ -3273,7 +3275,10 @@ void eris_channel_close(void *ch) {
 #define MAP_KEY_SIZE  96
 #define MAP_VAL_KIND  104
 #define MAP_VAL_SIZE  112
-#define MAP_OBJ_SIZE  120
+#define MAP_BUCKETS   120
+#define MAP_BCAP      128
+#define MAP_TOMBS     136
+#define MAP_OBJ_SIZE  144
 #define EK_STRING     15
 #define EK_ARRAY      16
 #define EK_ERROR      17
@@ -3330,6 +3335,7 @@ static void rt_release_map_or_set(void *obj) {
         }
     }
     free(entries);
+    free(rd_ptr(obj, MAP_BUCKETS));
 }
 
 static void key_str_bytes(uint64_t kk, const uint8_t *slot, const uint8_t **p, int64_t *l) {
@@ -3361,7 +3367,52 @@ static int key_equal(uint64_t kk, uint64_t ks, const uint8_t *a, const uint8_t *
     return memcmp(a, b, (size_t)ks) == 0;
 }
 
-static int64_t map_find(const void *obj, const uint8_t *key) {
+static uint64_t rt_hash_mix64(uint64_t x) {
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+
+static uint64_t rt_hash_bytes(const uint8_t *p, size_t n) {
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < n; i++) {
+        h ^= (uint64_t)p[i];
+        h *= 1099511628211ULL;
+    }
+    return rt_hash_mix64(h);
+}
+
+static uint64_t key_hash(uint64_t kk, uint64_t ks, const uint8_t *k) {
+    if (!k) return 0;
+    uint64_t base = kk & ~EK_NULLABLE;
+    if (base == EK_STRING || base == EK_STRVIEW) {
+        const uint8_t *p = NULL;
+        int64_t l = 0;
+        key_str_bytes(kk, k, &p, &l);
+        return rt_hash_bytes(p, l > 0 ? (size_t)l : 0);
+    }
+    if (ks == 8) {
+        uint64_t v = 0;
+        memcpy(&v, k, 8);
+        return rt_hash_mix64(v);
+    }
+    if (ks == 4) {
+        uint32_t v = 0;
+        memcpy(&v, k, 4);
+        return rt_hash_mix64((uint64_t)v);
+    }
+    if (ks == 1) {
+        return rt_hash_mix64((uint64_t)k[0]);
+    }
+    return rt_hash_bytes(k, (size_t)ks);
+}
+
+static void map_rebuild_buckets(void *obj, int64_t new_bcap) {
+    int64_t bcap = new_bcap < 16 ? 16 : new_bcap;
+    int64_t *nb = (int64_t *)calloc((size_t)bcap, sizeof(int64_t));
+    if (!nb) { eris_oom_abort("eris_map_buckets", (size_t)bcap * sizeof(int64_t)); }
+    uint64_t mask = (uint64_t)(bcap - 1);
     int64_t len = rd_i64(obj, MAP_LEN);
     uint64_t kk = (uint64_t)rd_i64(obj, MAP_KEY_KIND);
     uint64_t ks = (uint64_t)rd_i64(obj, MAP_KEY_SIZE);
@@ -3369,9 +3420,57 @@ static int64_t map_find(const void *obj, const uint8_t *key) {
     uint64_t stride = ks + vs;
     const uint8_t *entries = (const uint8_t *)rd_ptr(obj, MAP_ENTRIES);
     for (int64_t i = 0; i < len; i++) {
-        if (key_equal(kk, ks, entries + (size_t)i * stride, key)) return i;
+        uint64_t h = key_hash(kk, ks, entries + (size_t)i * stride);
+        uint64_t pos = h & mask;
+        while (nb[pos] != 0) {
+            pos = (pos + 1) & mask;
+        }
+        nb[pos] = i + 1;
     }
-    return -1;
+    free(rd_ptr(obj, MAP_BUCKETS));
+    wr_ptr(obj, MAP_BUCKETS, nb);
+    wr_i64(obj, MAP_BCAP, bcap);
+    wr_i64(obj, MAP_TOMBS, 0);
+}
+
+/* Returns entry index (>= 0) if found, or -1 if absent.
+ * If out_bucket is non-null, writes the target bucket index (for insert/delete). */
+static int64_t map_find_slot(const void *obj, const uint8_t *key, int64_t *out_bucket) {
+    int64_t bcap = rd_i64(obj, MAP_BCAP);
+    int64_t *buckets = (int64_t *)rd_ptr(obj, MAP_BUCKETS);
+    if (!buckets || bcap <= 0) {
+        if (out_bucket) *out_bucket = -1;
+        return -1;
+    }
+    uint64_t kk = (uint64_t)rd_i64(obj, MAP_KEY_KIND);
+    uint64_t ks = (uint64_t)rd_i64(obj, MAP_KEY_SIZE);
+    uint64_t vs = (uint64_t)rd_i64(obj, MAP_VAL_SIZE);
+    uint64_t stride = ks + vs;
+    const uint8_t *entries = (const uint8_t *)rd_ptr(obj, MAP_ENTRIES);
+    uint64_t mask = (uint64_t)(bcap - 1);
+    uint64_t pos = key_hash(kk, ks, key) & mask;
+    int64_t first_tomb = -1;
+    for (;;) {
+        int64_t slot = buckets[pos];
+        if (slot == 0) {
+            if (out_bucket) *out_bucket = (first_tomb >= 0) ? first_tomb : (int64_t)pos;
+            return -1;
+        }
+        if (slot == -1) {
+            if (first_tomb < 0) first_tomb = (int64_t)pos;
+        } else {
+            int64_t idx = slot - 1;
+            if (key_equal(kk, ks, entries + (size_t)idx * stride, key)) {
+                if (out_bucket) *out_bucket = (int64_t)pos;
+                return idx;
+            }
+        }
+        pos = (pos + 1) & mask;
+    }
+}
+
+static int64_t map_find(const void *obj, const uint8_t *key) {
+    return map_find_slot(obj, key, NULL);
 }
 
 static void *map_new_tag(int64_t tag, uint64_t kk, uint64_t ks, uint64_t vk, uint64_t vs) {
@@ -3397,7 +3496,8 @@ static uint8_t map_put(void *obj, const uint8_t *key, const uint8_t *val) {
     uint64_t vk = (uint64_t)rd_i64(obj, MAP_VAL_KIND);
     uint64_t vs = (uint64_t)rd_i64(obj, MAP_VAL_SIZE);
     uint64_t stride = ks + vs;
-    int64_t idx = map_find(obj, key);
+    int64_t bpos = -1;
+    int64_t idx = map_find_slot(obj, key, &bpos);
     if (idx >= 0) {
         if (vs > 0 && val) {
             uint8_t *entries = (uint8_t *)rd_ptr(obj, MAP_ENTRIES);
@@ -3412,7 +3512,7 @@ static uint8_t map_put(void *obj, const uint8_t *key, const uint8_t *val) {
     int64_t cap = rd_i64(obj, MAP_CAP);
     uint8_t *entries = (uint8_t *)rd_ptr(obj, MAP_ENTRIES);
     if (len >= cap) {
-        int64_t ncap = cap == 0 ? 8 : cap * 2;
+        int64_t ncap = cap == 0 ? 16 : cap * 2;
         uint8_t *ne = (uint8_t *)realloc(entries, (size_t)ncap * stride);
         if (!ne) { eris_oom_abort("eris_map_grow", (size_t)ncap * stride); }
         entries = ne;
@@ -3429,6 +3529,25 @@ static uint8_t map_put(void *obj, const uint8_t *key, const uint8_t *val) {
         slot_retain(vk, val);
     }
     wr_i64(obj, MAP_LEN, len + 1);
+
+    int64_t bcap = rd_i64(obj, MAP_BCAP);
+    int64_t tombs = rd_i64(obj, MAP_TOMBS);
+    if (bcap <= 0 || (len + 1 + tombs) * 10 >= bcap * 7) {
+        int64_t nbcap = bcap <= 0 ? 32 : ((len * 2 < bcap) ? bcap : bcap * 2);
+        map_rebuild_buckets(obj, nbcap);
+    } else {
+        int64_t *buckets = (int64_t *)rd_ptr(obj, MAP_BUCKETS);
+        if (bpos < 0) {
+            uint64_t mask = (uint64_t)(bcap - 1);
+            uint64_t pos = key_hash(kk, ks, key) & mask;
+            while (buckets[pos] > 0) pos = (pos + 1) & mask;
+            bpos = (int64_t)pos;
+        }
+        if (buckets[bpos] == -1) {
+            wr_i64(obj, MAP_TOMBS, tombs > 0 ? tombs - 1 : 0);
+        }
+        buckets[bpos] = len + 1;
+    }
     return 1;
 }
 
@@ -3465,7 +3584,8 @@ uint8_t eris_map_get(const void *obj, const uint8_t *key, uint8_t *out) {
 
 uint8_t eris_map_delete(void *obj, const uint8_t *key) {
     if (!obj) return 0;
-    int64_t idx = map_find(obj, key);
+    int64_t bpos = -1;
+    int64_t idx = map_find_slot(obj, key, &bpos);
     if (idx < 0) return 0;
     int64_t len = rd_i64(obj, MAP_LEN);
     uint64_t kk = (uint64_t)rd_i64(obj, MAP_KEY_KIND);
@@ -3479,8 +3599,23 @@ uint8_t eris_map_delete(void *obj, const uint8_t *key) {
     slot_release(vk, slot + ks);
     if (idx < len - 1) {
         memmove(slot, slot + stride, (size_t)(len - 1 - idx) * stride);
+        wr_i64(obj, MAP_LEN, len - 1);
+        int64_t bcap = rd_i64(obj, MAP_BCAP);
+        if (bcap > 0) map_rebuild_buckets(obj, bcap);
+    } else {
+        wr_i64(obj, MAP_LEN, len - 1);
+        int64_t *buckets = (int64_t *)rd_ptr(obj, MAP_BUCKETS);
+        if (buckets && bpos >= 0) {
+            if (len - 1 == 0) {
+                int64_t bcap = rd_i64(obj, MAP_BCAP);
+                memset(buckets, 0, (size_t)bcap * sizeof(int64_t));
+                wr_i64(obj, MAP_TOMBS, 0);
+            } else {
+                buckets[bpos] = -1;
+                wr_i64(obj, MAP_TOMBS, rd_i64(obj, MAP_TOMBS) + 1);
+            }
+        }
     }
-    wr_i64(obj, MAP_LEN, len - 1);
     return 1;
 }
 
@@ -3499,6 +3634,12 @@ void eris_map_clear(void *obj) {
         slot_release(vk, slot + ks);
     }
     wr_i64(obj, MAP_LEN, 0);
+    int64_t *buckets = (int64_t *)rd_ptr(obj, MAP_BUCKETS);
+    int64_t bcap = rd_i64(obj, MAP_BCAP);
+    if (buckets && bcap > 0) {
+        memset(buckets, 0, (size_t)bcap * sizeof(int64_t));
+    }
+    wr_i64(obj, MAP_TOMBS, 0);
 }
 
 uint8_t eris_map_entry_at(const void *obj, int64_t idx, uint8_t *kout, uint8_t *vout) {
