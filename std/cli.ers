@@ -53,6 +53,13 @@ export function optionSpec(
   };
 }
 
+function concatOptionSpecs(a: OptionSpec[], b: OptionSpec[]): OptionSpec[] {
+  const out: OptionSpec[] = [];
+  for (let i = 0; i < a.length; i++) { out.push(a[i]); }
+  for (let i = 0; i < b.length; i++) { out.push(b[i]); }
+  return out;
+}
+
 export class CommandDef {
   name: string;
   description: string;
@@ -100,6 +107,10 @@ export class ParseResult {
 }
 
 type Handler = (res: ParseResult) => int;
+
+function invokeHandler(fn: Handler, res: ParseResult): int {
+  return fn(res);
+}
 
 export class Cli {
   prog: string;
@@ -221,7 +232,7 @@ export class Cli {
       const def = this.findCommand(args[cmdIndex]);
       if (def !== null) {
         res.command = def.name;
-        activeSpecs = def.options.concat(this.globalOptions);
+        activeSpecs = concatOptionSpecs(def.options, this.globalOptions);
         this.parseTokens(args.slice(0, cmdIndex), this.globalOptions, res, false);
         this.parseTokens(args.slice(cmdIndex + 1), activeSpecs, res, false);
       }
@@ -361,7 +372,7 @@ export class Cli {
     if (res.command === "") {
       const rh = this.rootHandler;
       if (rh !== null) {
-        return rh(res);
+        return invokeHandler(rh, res);
       }
       console.log(this.helpText());
       return 0;
@@ -370,7 +381,7 @@ export class Cli {
     if (handler === null) {
       throw new Error("no handler registered for command: " + res.command);
     }
-    return handler(res);
+    return invokeHandler(handler, res);
   }
 
   optionUsage(spec: OptionSpec): string {
@@ -382,7 +393,7 @@ export class Cli {
   }
 
   optionsBlock(specs: OptionSpec[]): string {
-    const all = specs.concat([flagOption("help", "h", "Show this help")]);
+    const all = concatOptionSpecs(specs, [flagOption("help", "h", "Show this help")]);
     let width = 0;
     for (const s of all) {
       const w = this.optionUsage(s).length;
@@ -449,7 +460,7 @@ export class Cli {
     if (def.description !== "") {
       out += "\n\n" + def.description;
     }
-    out += "\n\nOptions:\n" + this.optionsBlock(def.options.concat(this.globalOptions));
+    out += "\n\nOptions:\n" + this.optionsBlock(concatOptionSpecs(def.options, this.globalOptions));
     return out;
   }
 
