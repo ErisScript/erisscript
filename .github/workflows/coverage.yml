@@ -1,0 +1,88 @@
+name: Coverage (LLVM LCOV)
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [dev]
+    paths:
+      - 'selfhost/runtime/**'
+      - 'scripts/coverage.py'
+      - '.github/workflows/coverage.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  runtime-lcov:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install clang & llvm coverage tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang llvm
+
+      - name: Self-test coverage summary script
+        run: python3 scripts/coverage.py self-test
+
+      - name: Build instrumented C runtime smoke binary
+        run: |
+          mkdir -p /tmp/eris-cov
+          for f in rt_abi rt_os sync_shim wasm_host rt_net; do
+            clang -std=gnu11 -O0 -g -fprofile-instr-generate -fcoverage-mapping \
+              -c "selfhost/runtime/${f}.c" -o "/tmp/eris-cov/${f}.o"
+          done
+          cat <<'EOF' > /tmp/eris-cov/smoke_cov.c
+          #include <assert.h>
+          #include <stdint.h>
+          #include <stdio.h>
+
+          void eris_gc_set_threshold(int64_t min_roots, int64_t max_roots);
+          void eris_gc_set_step_budget(int64_t budget);
+          void eris_gc_set_target_fps(int64_t fps);
+          int64_t eris_gc_tick_frame(int64_t frame_time_us);
+          int64_t eris_gc_get_roots_len(void);
+          int64_t eris_gc_get_threshold(void);
+          int64_t eris_gc_step(int64_t budget);
+          int64_t eris_gc_collect(void);
+
+          int main(void) {
+            eris_gc_set_threshold(128, 8192);
+            assert(eris_gc_get_threshold() >= 128);
+            eris_gc_set_step_budget(0);
+            eris_gc_set_target_fps(60);
+            assert(eris_gc_tick_frame(8000) == 0);
+            assert(eris_gc_get_roots_len() == 0);
+            assert(eris_gc_step(256) == 0);
+            assert(eris_gc_collect() == 0);
+            puts("coverage smoke OK");
+            return 0;
+          }
+          EOF
+          clang -std=gnu11 -O0 -g -fprofile-instr-generate -fcoverage-mapping \
+            /tmp/eris-cov/smoke_cov.c \
+            /tmp/eris-cov/rt_abi.o /tmp/eris-cov/rt_os.o \
+            /tmp/eris-cov/sync_shim.o /tmp/eris-cov/wasm_host.o \
+            /tmp/eris-cov/rt_net.o \
+            -lpthread -ldl -lm \
+            -o /tmp/eris-cov/smoke_cov
+
+      - name: Run and export LCOV report
+        run: |
+          LLVM_PROFILE_FILE=/tmp/eris-cov/default.profraw /tmp/eris-cov/smoke_cov
+          llvm-profdata merge -sparse /tmp/eris-cov/default.profraw -o /tmp/eris-cov/default.profdata
+          llvm-cov export --format=lcov /tmp/eris-cov/smoke_cov \
+            -instr-profile=/tmp/eris-cov/default.profdata \
+            > /tmp/eris-cov/lcov.info
+          python3 scripts/coverage.py summary /tmp/eris-cov/lcov.info --json /tmp/eris-cov/summary.json
+
+      - name: Upload LCOV artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: runtime-lcov
+          path: |
+            /tmp/eris-cov/lcov.info
+            /tmp/eris-cov/summary.json
+          retention-days: 14
