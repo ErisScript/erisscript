@@ -770,3 +770,297 @@ export function x25519PublicKey(secretKey: uint8[]): uint8[] {
   }
   return x25519(secretKey, base);
 }
+
+// ---- FIPS 197 + NIST SP 800-38D: AES-256-GCM ----
+
+function aesHexToBytes(hex: string): uint8[] {
+  const out: uint8[] = [];
+  const digits = "0123456789abcdef";
+  for (let i = 0; i < hex.length; i += 2) {
+    const hi = digits.indexOf(hex.slice(i, i + 1));
+    const lo = digits.indexOf(hex.slice(i + 1, i + 2));
+    out.push(toU8((hi << 4) | lo));
+  }
+  return out;
+}
+
+function aesSboxTable(): int[] {
+  const h =
+    "637c777bf26b6fc53001672bfed7ab76ca82c97dfa5947f0add4a2af9ca472c0" +
+    "b7fd9326363ff7cc34a5e5f171d8311504c723c31896059a071280e2eb27b275" +
+    "09832c1a1b6e5aa0523bd6b329e32f8453d100ed20fcb15b6acbbe394a4c58cf" +
+    "d0efaafb434d338545f9027f503c9fa851a3408f929d38f5bcb6da2110fff3d2" +
+    "cd0c13ec5f974417c4a77e3d645d197360814fdc222a908846eeb814de5e0bdb" +
+    "e0323a0a4906245cc2d3ac629195e479e7c8376d8dd54ea96c56f4ea657aae08" +
+    "ba78252e1ca6b4c6e8dd741f4bbd8b8a703eb5664803f60e613557b986c11d9e" +
+    "e1f8981169d98e949b1e87e9ce5528df8ca1890dbfe6426841992d0fb054bb16";
+  const bs = aesHexToBytes(h);
+  const out: int[] = [];
+  for (let i = 0; i < bs.length; i++) {
+    out.push(bs[i] + 0);
+  }
+  return out;
+}
+
+function gfMul2(x: int): int {
+  const y = (x << 1) & 0xff;
+  return (x & 0x80) !== 0 ? (y ^ 0x1b) : y;
+}
+
+function aes256KeySchedule(key: uint8[], sbox: int[]): int[] {
+  const rk: int[] = [];
+  for (let i = 0; i < 32; i++) {
+    rk.push(key[i] + 0);
+  }
+  let rcon = 1;
+  let bytes = 32;
+  while (bytes < 240) {
+    let t0 = rk[bytes - 4];
+    let t1 = rk[bytes - 3];
+    let t2 = rk[bytes - 2];
+    let t3 = rk[bytes - 1];
+    const mod = bytes & 31;
+    if (mod === 0) {
+      const old0 = t0;
+      t0 = sbox[t1] ^ rcon;
+      t1 = sbox[t2];
+      t2 = sbox[t3];
+      t3 = sbox[old0];
+      rcon = gfMul2(rcon);
+    } else if (mod === 16) {
+      t0 = sbox[t0];
+      t1 = sbox[t1];
+      t2 = sbox[t2];
+      t3 = sbox[t3];
+    }
+    rk.push(rk[bytes - 32] ^ t0);
+    rk.push(rk[bytes - 31] ^ t1);
+    rk.push(rk[bytes - 30] ^ t2);
+    rk.push(rk[bytes - 29] ^ t3);
+    bytes = bytes + 4;
+  }
+  return rk;
+}
+
+function aes256EncryptWithSchedule(rk: int[], sbox: int[], block: uint8[]): uint8[] {
+  const s: int[] = [];
+  for (let i = 0; i < 16; i++) {
+    s.push((block[i] + 0) ^ rk[i]);
+  }
+  for (let round = 1; round <= 14; round++) {
+    for (let i = 0; i < 16; i++) {
+      s[i] = sbox[s[i]];
+    }
+    let tmp = s[1];
+    s[1] = s[5]; s[5] = s[9]; s[9] = s[13]; s[13] = tmp;
+    tmp = s[2]; s[2] = s[10]; s[10] = tmp;
+    tmp = s[6]; s[6] = s[14]; s[14] = tmp;
+    tmp = s[15];
+    s[15] = s[11]; s[11] = s[7]; s[7] = s[3]; s[3] = tmp;
+    if (round < 14) {
+      for (let c = 0; c < 4; c++) {
+        const o = c * 4;
+        const a0 = s[o];
+        const a1 = s[o + 1];
+        const a2 = s[o + 2];
+        const a3 = s[o + 3];
+        const xr = a0 ^ a1 ^ a2 ^ a3;
+        s[o] = a0 ^ xr ^ gfMul2(a0 ^ a1);
+        s[o + 1] = a1 ^ xr ^ gfMul2(a1 ^ a2);
+        s[o + 2] = a2 ^ xr ^ gfMul2(a2 ^ a3);
+        s[o + 3] = a3 ^ xr ^ gfMul2(a3 ^ a0);
+      }
+    }
+    const base = round * 16;
+    for (let i = 0; i < 16; i++) {
+      s[i] = s[i] ^ rk[base + i];
+    }
+  }
+  const out: uint8[] = [];
+  for (let i = 0; i < 16; i++) {
+    out.push(toU8(s[i] & 0xff));
+  }
+  return out;
+}
+
+// Encrypt a single 16-byte block with AES-256 (FIPS 197).
+export function aes256EncryptBlock(key: uint8[], block: uint8[]): uint8[] {
+  const sbox = aesSboxTable();
+  const rk = aes256KeySchedule(key, sbox);
+  return aes256EncryptWithSchedule(rk, sbox, block);
+}
+
+function ghashMul(x: uint8[], h: uint8[]): uint8[] {
+  const z: int[] = [];
+  const v: int[] = [];
+  for (let i = 0; i < 16; i++) {
+    z.push(0);
+    v.push(h[i] + 0);
+  }
+  for (let i = 0; i < 128; i++) {
+    const bit = ((x[i >> 3] + 0) >> (7 - (i & 7))) & 1;
+    const mask = 0 - bit;
+    for (let k = 0; k < 16; k++) {
+      z[k] = z[k] ^ (v[k] & mask);
+    }
+    const lsb = v[15] & 1;
+    for (let k = 15; k > 0; k--) {
+      v[k] = ((v[k] >> 1) | ((v[k - 1] & 1) << 7)) & 0xff;
+    }
+    v[0] = (v[0] >> 1) & 0xff;
+    if (lsb !== 0) {
+      v[0] = v[0] ^ 0xe1;
+    }
+  }
+  const out: uint8[] = [];
+  for (let i = 0; i < 16; i++) {
+    out.push(toU8(z[i] & 0xff));
+  }
+  return out;
+}
+
+function ghashUpdateBlocks(state: uint8[], h: uint8[], data: uint8[]): uint8[] {
+  let y = state;
+  let off = 0;
+  while (off < data.length) {
+    const blk: uint8[] = [];
+    for (let i = 0; i < 16; i++) {
+      const db = (off + i < data.length) ? (data[off + i] + 0) : 0;
+      blk.push(toU8((y[i] + 0) ^ db));
+    }
+    y = ghashMul(blk, h);
+    off = off + 16;
+  }
+  return y;
+}
+
+function ghash(h: uint8[], aad: uint8[], ct: uint8[]): uint8[] {
+  let y: uint8[] = [];
+  for (let i = 0; i < 16; i++) {
+    y.push(0);
+  }
+  y = ghashUpdateBlocks(y, h, aad);
+  y = ghashUpdateBlocks(y, h, ct);
+  const lens: uint8[] = [];
+  const aadBits = aad.length * 8;
+  const ctBits = ct.length * 8;
+  for (let i = 7; i >= 0; i--) {
+    lens.push(toU8((aadBits >> (i * 8)) & 0xff));
+  }
+  for (let i = 7; i >= 0; i--) {
+    lens.push(toU8((ctBits >> (i * 8)) & 0xff));
+  }
+  return ghashUpdateBlocks(y, h, lens);
+}
+
+function gcmInc32(ctr: uint8[]): void {
+  let carry = 1;
+  for (let i = 15; i >= 12; i--) {
+    const sum = (ctr[i] + 0) + carry;
+    ctr[i] = toU8(sum & 0xff);
+    carry = sum >> 8;
+  }
+}
+
+function gcmInitJ0(iv: uint8[], h: uint8[]): uint8[] {
+  const j0: uint8[] = [];
+  if (iv.length === 12) {
+    for (let i = 0; i < 12; i++) {
+      j0.push(iv[i]);
+    }
+    j0.push(0);
+    j0.push(0);
+    j0.push(0);
+    j0.push(toU8(1));
+    return j0;
+  }
+  const empty: uint8[] = [];
+  return ghash(h, empty, iv);
+}
+
+function gcmCrypt(rk: int[], sbox: int[], j0: uint8[], input: uint8[]): uint8[] {
+  const ctr: uint8[] = [];
+  for (let i = 0; i < 16; i++) {
+    ctr.push(j0[i]);
+  }
+  const out: uint8[] = [];
+  let off = 0;
+  while (off < input.length) {
+    gcmInc32(ctr);
+    const ks = aes256EncryptWithSchedule(rk, sbox, ctr);
+    for (let i = 0; i < 16 && off + i < input.length; i++) {
+      out.push(toU8((input[off + i] + 0) ^ (ks[i] + 0)));
+    }
+    off = off + 16;
+  }
+  return out;
+}
+
+// Encrypt and authenticate with AES-256-GCM (NIST SP 800-38D).
+// Returns ciphertext || 16-byte authentication tag.
+export function aes256GcmSeal(
+  key: uint8[],
+  iv: uint8[],
+  aad: uint8[],
+  plaintext: uint8[],
+): uint8[] {
+  const sbox = aesSboxTable();
+  const rk = aes256KeySchedule(key, sbox);
+  const zero: uint8[] = [];
+  for (let i = 0; i < 16; i++) {
+    zero.push(0);
+  }
+  const h = aes256EncryptWithSchedule(rk, sbox, zero);
+  const j0 = gcmInitJ0(iv, h);
+  const ct = gcmCrypt(rk, sbox, j0, plaintext);
+  const s = ghash(h, aad, ct);
+  const ej0 = aes256EncryptWithSchedule(rk, sbox, j0);
+  const out: uint8[] = [];
+  for (let i = 0; i < ct.length; i++) {
+    out.push(ct[i]);
+  }
+  for (let i = 0; i < 16; i++) {
+    out.push(toU8((s[i] + 0) ^ (ej0[i] + 0)));
+  }
+  return out;
+}
+
+// Verify and decrypt AES-256-GCM ciphertext || 16-byte tag (NIST SP 800-38D).
+// Returns null if authentication fails (verified in constant time).
+export function aes256GcmOpen(
+  key: uint8[],
+  iv: uint8[],
+  aad: uint8[],
+  ciphertextAndTag: uint8[],
+): uint8[]? {
+  if (ciphertextAndTag.length < 16) {
+    return null;
+  }
+  const sbox = aesSboxTable();
+  const rk = aes256KeySchedule(key, sbox);
+  const zero: uint8[] = [];
+  for (let i = 0; i < 16; i++) {
+    zero.push(0);
+  }
+  const h = aes256EncryptWithSchedule(rk, sbox, zero);
+  const j0 = gcmInitJ0(iv, h);
+  const ctLen = ciphertextAndTag.length - 16;
+  const ct: uint8[] = [];
+  for (let i = 0; i < ctLen; i++) {
+    ct.push(ciphertextAndTag[i]);
+  }
+  const givenTag: uint8[] = [];
+  for (let i = 0; i < 16; i++) {
+    givenTag.push(ciphertextAndTag[ctLen + i]);
+  }
+  const s = ghash(h, aad, ct);
+  const ej0 = aes256EncryptWithSchedule(rk, sbox, j0);
+  const expectedTag: uint8[] = [];
+  for (let i = 0; i < 16; i++) {
+    expectedTag.push(toU8((s[i] + 0) ^ (ej0[i] + 0)));
+  }
+  if (!constantTimeEqual(givenTag, expectedTag)) {
+    return null;
+  }
+  return gcmCrypt(rk, sbox, j0, ct);
+}

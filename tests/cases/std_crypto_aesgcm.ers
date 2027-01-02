@@ -1,0 +1,57 @@
+// NIST SP 800-38D AES-256-GCM test vectors (TC13, TC15, TC16).
+import { toU8 } from "std:bytes";
+import { aes256GcmSeal, aes256GcmOpen } from "std:crypto";
+
+function hexToBytes(hex: string): uint8[] {
+  const out: uint8[] = [];
+  const digits = "0123456789abcdef";
+  for (let i = 0; i < hex.length; i += 2) {
+    const hi = digits.indexOf(hex.slice(i, i + 1));
+    const lo = digits.indexOf(hex.slice(i + 1, i + 2));
+    out.push(toU8((hi << 4) | lo));
+  }
+  return out;
+}
+
+function bytesToHex(bs: uint8[]): string {
+  const hex = "0123456789abcdef";
+  let out = "";
+  for (let i = 0; i < bs.length; i++) {
+    const b = bs[i] + 0;
+    out = out + hex.slice((b >> 4) & 15, ((b >> 4) & 15) + 1) + hex.slice(b & 15, (b & 15) + 1);
+  }
+  return out;
+}
+
+function runTests(): void {
+  const zkey = hexToBytes("0000000000000000000000000000000000000000000000000000000000000000");
+  const ziv = hexToBytes("000000000000000000000000");
+  const empty: uint8[] = [];
+  console.log("tc13_tag:", bytesToHex(aes256GcmSeal(zkey, ziv, empty, empty)) === "530f8afbc74536b9a963b4f1c4cb738b");
+
+  const k15 = hexToBytes("feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308");
+  const iv15 = hexToBytes("cafebabefacedbaddecaf888");
+  const pt15 = hexToBytes(
+    "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a72" +
+    "1c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b391aafd255"
+  );
+  const expCt15 =
+    "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa" +
+    "8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662898015ad";
+  const expTag15 = "b094dac5d93471bdec1a502270e3cc6c";
+  console.log("tc15_ct_tag:", bytesToHex(aes256GcmSeal(k15, iv15, empty, pt15)) === expCt15 + expTag15);
+
+  const pt16 = hexToBytes(
+    "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a72" +
+    "1c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39"
+  );
+  const aad16 = hexToBytes("feedfacedeadbeeffeedfacedeadbeefabaddad2");
+  const sealed16 = aes256GcmSeal(k15, iv15, aad16, pt16);
+  console.log("tc16_tag:", bytesToHex(sealed16).slice(120) === "76fc6ece0f4e1768cddf8853bb2d551b");
+  const opened16 = aes256GcmOpen(k15, iv15, aad16, sealed16);
+  console.log("tc16_open:", opened16 !== null && bytesToHex(opened16) === bytesToHex(pt16));
+  sealed16[0] = toU8((sealed16[0] + 0) ^ 1);
+  console.log("tc16_tamper:", aes256GcmOpen(k15, iv15, aad16, sealed16) === null);
+}
+
+runTests();
