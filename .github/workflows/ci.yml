@@ -3,6 +3,12 @@ name: CI (Multi-OS Zero-Rust Self-Host Build)
 on:
   pull_request:
     branches: [main, dev]
+    paths-ignore:
+      - "website/**"
+      - "docs/**"
+      - "**.md"
+      - "LICENSE"
+      - "sponsors.json"
   workflow_dispatch:
 
 env:
