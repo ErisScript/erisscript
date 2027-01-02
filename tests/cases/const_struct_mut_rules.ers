@@ -1,0 +1,15 @@
+struct Vec2 {
+  x: int;
+  y: int;
+}
+class Box {
+  v: int = 1;
+}
+let p: Vec2 = { x: 1, y: 2 };
+p.x = 10;
+p.y += 5;
+const arr: Vec2[] = [{ x: 1, y: 2 }];
+arr[0].x = 42;
+const b = new Box();
+b.v = 99;
+console.log(p.x, p.y, arr[0].x, b.v);

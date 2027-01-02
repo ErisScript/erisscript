@@ -1,0 +1,6 @@
+struct Vec2 {
+  x: int;
+  y: int;
+}
+const p: Vec2 = { x: 1, y: 2 };
+p.x = 3;

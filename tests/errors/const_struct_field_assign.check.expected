@@ -1,0 +1,1 @@
+const_struct_field_assign.check.ers:6:1: error: cannot assign to field `x` of `const` value struct `p`; declare it with `let` to mutate locally, or use a `class` for shared mutable state

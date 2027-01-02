@@ -8829,6 +8829,21 @@ export class Checker {
           this.errorCoded(expr.span, "E3011", [new DiagArg("name", memberName)]);
           return null;
         }
+        // Option A (#261): direct field mutation on a `const`-bound value struct
+        // is rejected. Use `let` to mutate locally, or `class` for shared state.
+        if (object !== null && object.kind === EK.Identifier) {
+          const objIdent = object.ident;
+          if (objIdent !== null) {
+            const sym = this.lookup(objIdent.name);
+            if (sym !== null && sym.kind === SK3.Variable && !sym.mutable && sym.ty.kind === TY.ValueStruct) {
+              this.error(
+                expr.span,
+                `cannot assign to field \`${memberName}\` of \`const\` value struct \`${objIdent.name}\`; declare it with \`let\` to mutate locally, or use a \`class\` for shared mutable state`,
+              );
+              return null;
+            }
+          }
+        }
       }
       if (ty.kind === TY.Function) {
         const obj = expr.object;
