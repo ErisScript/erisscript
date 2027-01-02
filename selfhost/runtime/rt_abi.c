@@ -521,6 +521,7 @@ static void cc_load_env_config_once(void) {
         int64_t v = (int64_t)strtoll(s, NULL, 10);
         if (v >= g_cc_min_threshold) g_cc_max_threshold = v;
     }
+    if (g_cc_max_threshold < g_cc_min_threshold) g_cc_max_threshold = g_cc_min_threshold;
     if (g_cc_threshold < g_cc_min_threshold) g_cc_threshold = g_cc_min_threshold;
     if (g_cc_threshold > g_cc_max_threshold) g_cc_threshold = g_cc_max_threshold;
     s = getenv("ERIS_GC_STEP_BUDGET");
@@ -1025,7 +1026,9 @@ int64_t eris_gc_step(int64_t budget) {
 
 int64_t eris_gc_collect(void) {
     rt_ensure_init();
+    eris_rt_mutex_lock(g_cc_mu);
     cc_load_env_config_once();
+    eris_rt_mutex_unlock(g_cc_mu);
     int64_t total = 0;
     g_cc_last_visited = 0;
     while (g_cc_phase != CC_IDLE || g_cc_roots_len > 0) {
