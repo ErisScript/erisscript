@@ -1,0 +1,40 @@
+// std:math: Vec2/Vec3/Vec4, Mat4, Quat, and Xoshiro256++ PRNG.
+import {
+  PI, degToRad, clamp, lerp, approxEq,
+  Vec2, vec2Add, vec2Dot, vec2Length, vec2Normalize,
+  Vec3, vec3Cross, vec3Length, vec3Normalize,
+  Vec4, Mat4,
+  quatFromAxisAngle, quatRotateVec3, quatMul,
+  Xoshiro256PlusPlus,
+} from "std:math";
+
+const v2 = vec2Add({ x: 3.0, y: 0.0 }, { x: 0.0, y: 4.0 });
+console.log("v2_len:", approxEq(vec2Length(v2), 5.0));
+console.log("v2_norm:", approxEq(vec2Length(vec2Normalize(v2)), 1.0));
+console.log("v2_dot:", approxEq(vec2Dot(v2, { x: 2.0, y: 3.0 }), 18.0));
+
+const cx = vec3Cross({ x: 1.0, y: 0.0, z: 0.0 }, { x: 0.0, y: 1.0, z: 0.0 });
+console.log("cross_z:", approxEq(cx.x, 0.0) && approxEq(cx.y, 0.0) && approxEq(cx.z, 1.0));
+console.log("v3_norm:", approxEq(vec3Length(vec3Normalize({ x: 1.0, y: 2.0, z: 2.0 })), 1.0));
+
+const tm = Mat4.translation(10.0, 20.0, 30.0).mul(Mat4.scaling(2.0, 3.0, 4.0));
+const tv = tm.mulVec4({ x: 1.0, y: 2.0, z: 3.0, w: 1.0 });
+console.log("mat4:", approxEq(tv.x, 12.0) && approxEq(tv.y, 26.0) && approxEq(tv.z, 42.0) && approxEq(tv.w, 1.0));
+
+const q90 = quatFromAxisAngle({ x: 0.0, y: 0.0, z: 1.0 }, degToRad(90.0));
+const r1 = quatRotateVec3(q90, { x: 1.0, y: 0.0, z: 0.0 });
+const r2 = quatRotateVec3(quatMul(q90, q90), { x: 1.0, y: 0.0, z: 0.0 });
+console.log("quat90:", approxEq(r1.x, 0.0) && approxEq(r1.y, 1.0) && approxEq(r1.z, 0.0));
+console.log("quat180:", approxEq(r2.x, -1.0) && approxEq(r2.y, 0.0) && approxEq(r2.z, 0.0));
+
+console.log("scalar:", approxEq(clamp(15.0, 0.0, 10.0), 10.0) && approxEq(lerp(0.0, 10.0, 0.25), 2.5) && approxEq(degToRad(180.0), PI));
+
+const rngA = new Xoshiro256PlusPlus(42);
+const rngB = new Xoshiro256PlusPlus(42);
+const a1 = rngA.nextInt();
+const a2 = rngA.nextInt();
+const b1 = rngB.nextInt();
+const b2 = rngB.nextInt();
+const f = rngA.nextFloat();
+console.log("rng_det:", a1 === b1 && a2 === b2 && a1 !== a2);
+console.log("rng_unit:", f >= 0.0 && f < 1.0);
