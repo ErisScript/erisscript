@@ -247,6 +247,7 @@ export class Llvm {
   tbaaKind: uint32 = 0;
   tbaaArrHdr: ptr<void>? = null;
   tbaaArrElem: ptr<void>? = null;
+  tbaaStructField: ptr<void>? = null;
   encoder: TextEncoder = new TextEncoder();
 
   constructor(moduleName: string) {
@@ -549,6 +550,15 @@ export class Llvm {
       const elemTagMd = LLVMMDNodeInContext2(this.ctx, elemTagArr, 3);
       freePtrArr(elemTagArr);
       this.tbaaArrElem = LLVMMetadataAsValue(this.ctx, elemTagMd);
+
+      const fldStr = LLVMMDStringInContext2(this.ctx, "eris_struct_field", 17);
+      const fldTypeArr = allocPtrArr([fldStr, rootMd, zeroMd]);
+      const fldTypeMd = LLVMMDNodeInContext2(this.ctx, fldTypeArr, 3);
+      freePtrArr(fldTypeArr);
+      const fldTagArr = allocPtrArr([fldTypeMd, fldTypeMd, zeroMd]);
+      const fldTagMd = LLVMMDNodeInContext2(this.ctx, fldTagArr, 3);
+      freePtrArr(fldTagArr);
+      this.tbaaStructField = LLVMMetadataAsValue(this.ctx, fldTagMd);
     }
   }
   setTbaaArrHdr(inst: ptr<void>): void {
@@ -561,6 +571,13 @@ export class Llvm {
   setTbaaArrElem(inst: ptr<void>): void {
     this.ensureTbaa();
     const md = this.tbaaArrElem;
+    if (md !== null) {
+      unsafe { LLVMSetMetadata(inst, this.tbaaKind, md); }
+    }
+  }
+  setTbaaStructField(inst: ptr<void>): void {
+    this.ensureTbaa();
+    const md = this.tbaaStructField;
     if (md !== null) {
       unsafe { LLVMSetMetadata(inst, this.tbaaKind, md); }
     }
