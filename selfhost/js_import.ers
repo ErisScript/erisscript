@@ -1,0 +1,121 @@
+// selfhost/js_import.ers — AOT static analyzer for local `.js` imports (#72).
+// Node modules, bare package specifiers, `node:*` built-ins, `eval`, `Function`,
+// prototype mutation, and untyped dynamic exports are explicitly rejected.
+// Never synthesizes `any`.
+
+import { existsSync, readFileSync } from "std:fs";
+
+function isForbiddenSpecifier(spec: string): bool {
+  if (spec.startsWith("node:") || spec.includes("node_modules")) {
+    return true;
+  }
+  if (!spec.startsWith("./") && !spec.startsWith("../")) {
+    return true;
+  }
+  return false;
+}
+
+function isIdent(ch: string): bool {
+  return (ch >= "a" && ch <= "z")
+    || (ch >= "A" && ch <= "Z")
+    || (ch >= "0" && ch <= "9")
+    || ch === "_"
+    || ch === "$";
+}
+
+function checkForbiddenConstructs(src: string): string? {
+  if (src.includes("eval(")) {
+    return "static JS import error: `eval(...)` is forbidden (cannot be statically typed)";
+  }
+  if (src.includes("new Function(") || src.includes("Function(")) {
+    return "static JS import error: `Function(...)` is forbidden (cannot be statically typed)";
+  }
+  if (src.includes(".prototype.")) {
+    return "static JS import error: prototype mutation is forbidden";
+  }
+  if (src.includes("module.exports") || src.includes("exports.")) {
+    return "static JS import error: dynamic CommonJS exports are unsupported";
+  }
+  if (src.includes("node_modules")) {
+    return "static JS import error: Node modules are unsupported";
+  }
+  return null;
+}
+
+function extractExportedSignatureLine(line: string): [string?, string?] {
+  const tr = line.trim();
+  if (tr.startsWith("export function ")) {
+    const open = tr.indexOf("(");
+    const close = tr.indexOf(")");
+    const brace = tr.indexOf("{");
+    if (open < 0 || close < 0 || close < open) {
+      return [null, `static JS import error: malformed export function: ${tr}`];
+    }
+    const name = tr.slice(16, open).trim();
+    const params = tr.slice(open + 1, close).trim();
+    const afterParen = brace >= 0 ? tr.slice(close + 1, brace).trim() : tr.slice(close + 1, tr.length).trim();
+    if (!afterParen.startsWith(":")) {
+      return [null, `static JS import error: exported function '${name}' lacks an explicit return type annotation (no \`any\` fallback)`];
+    }
+    if (params.length > 0) {
+      const ps = params.split(",");
+      for (let i = 0; i < ps.length; i++) {
+        if (!ps[i].includes(":")) {
+          return [null, `static JS import error: parameter '${ps[i].trim()}' of '${name}' lacks an explicit type annotation (no \`any\` fallback)`];
+        }
+      }
+    }
+    const retTy = afterParen.slice(1, afterParen.length).trim();
+    if (retTy === "any" || retTy === "unknown") {
+      return [null, `static JS import error: forbidden type '${retTy}' on '${name}'`];
+    }
+    return [line, null];
+  }
+  if (tr.startsWith("export const ")) {
+    const eq = tr.indexOf("=");
+    if (eq < 0) {
+      return [null, `static JS import error: malformed export const: ${tr}`];
+    }
+    const head = tr.slice(13, eq).trim();
+    if (!head.includes(":")) {
+      return [null, `static JS import error: exported const '${head}' lacks an explicit type annotation (no \`any\` fallback)`];
+    }
+    if (head.includes(": any") || head.includes(": unknown")) {
+      return [null, `static JS import error: forbidden dynamic type on '${head}'`];
+    }
+    return [line, null];
+  }
+  return [null, null];
+}
+
+export function generateJsImportSource(jsPath: string, spec: string): [string?, string?] {
+  if (isForbiddenSpecifier(spec)) {
+    return [null, `Node modules and bare specifiers are unsupported ('${spec}'); import local relative .js files only`];
+  }
+  if (!existsSync(jsPath)) {
+    return [null, `local JS module not found: '${jsPath}'`];
+  }
+  const src = readFileSync(jsPath);
+  const bad = checkForbiddenConstructs(src);
+  if (bad !== null) {
+    return [null, bad];
+  }
+  const lines = src.replaceAll("\r", "").split("\n");
+  let sawExport = false;
+  for (let i = 0; i < lines.length; i++) {
+    const tr = lines[i].trim();
+    if (tr.startsWith("export function ") || tr.startsWith("export const ")) {
+      sawExport = true;
+      const [_ok, err] = extractExportedSignatureLine(tr);
+      if (err !== null) {
+        return [null, `${jsPath}:${i + 1}: ${err}`];
+      }
+    } else if (tr.startsWith("export default ") || tr.startsWith("export * ")) {
+      return [null, `${jsPath}:${i + 1}: static JS import error: dynamic/default/star re-export unsupported`];
+    }
+  }
+  if (!sawExport) {
+    return [null, `${jsPath}: static JS import error: no statically typed exports found`];
+  }
+  return [src, null];
+}
