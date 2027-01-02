@@ -42,6 +42,7 @@
 #define BLOG(...) __android_log_print(ANDROID_LOG_INFO, "eris-bridge", __VA_ARGS__)
 
 extern int main(int argc, char **argv);
+extern void eris_wgpu_android_on_term_window(void) __attribute__((weak));
 
 static struct android_app *eris_android_state = 0;
 
@@ -128,6 +129,11 @@ static void eris_apply_immersive(struct android_app *state) {
 static void eris_on_app_cmd(struct android_app *state, int32_t cmd) {
     if (cmd == APP_CMD_INIT_WINDOW || cmd == APP_CMD_GAINED_FOCUS) {
         eris_apply_immersive(state);
+    } else if (cmd == APP_CMD_TERM_WINDOW) {
+        if (eris_wgpu_android_on_term_window) {
+            BLOG("APP_CMD_TERM_WINDOW: detaching wgpu surface synchronously");
+            eris_wgpu_android_on_term_window();
+        }
     }
 }
 
