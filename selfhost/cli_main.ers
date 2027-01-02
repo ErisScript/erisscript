@@ -44,7 +44,7 @@ function usage(): void {
   writeStderr("  eris search [<query>]\n");
   writeStderr("  eris update [@latest | vX.Y.Z | --check | --force | --dir <path>]\n");
   writeStderr("  eris fmt [--write|-w] [--check] <file.ers ...>\n");
-  writeStderr("  eris doc [--format md|json] [-o <out>] <file.ers ...>\n");
+  writeStderr("  eris doc [--format md|json|html] [-o <out>] <file-or-dir ...>\n");
   writeStderr("  eris lsp\n");
   writeStderr("  eris pkg resolve [<dir>]\n");
   writeStderr("  eris new <name> [--template <cli|lib|wasm|http|wgpui|eriten>]\n");
