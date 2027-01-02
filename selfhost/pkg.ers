@@ -162,6 +162,7 @@ export class Manifest {
   edition: string = "";
   entry: string = "";
   deps: Dep[] = [];
+  workspaceMembers: string[] = [];
   build: BuildConfig = new BuildConfig();
 }
 
@@ -481,6 +482,8 @@ export function parseManifest(text: string): Manifest {
       if (line.includes("]")) {
         if (section === "build") {
           applyBuildKV(m.build, pendingKey, pendingVal);
+        } else if (section === "workspace" && pendingKey === "members") {
+          m.workspaceMembers = parseTomlStringArray(pendingVal);
         }
         pendingKey = "";
         pendingVal = "";
@@ -516,6 +519,15 @@ export function parseManifest(text: string): Manifest {
         pendingVal = val;
       } else {
         applyBuildKV(m.build, key, val);
+      }
+    } else if (section === "workspace") {
+      if (key === "members") {
+        if (val.startsWith("[") && !val.endsWith("]")) {
+          pendingKey = key;
+          pendingVal = val;
+        } else {
+          m.workspaceMembers = parseTomlStringArray(val);
+        }
       }
     }
   }
@@ -615,6 +627,69 @@ export function projectOutput(dir: string): string? {
   }
   const ext = platform() === "win32" ? ".exe" : "";
   return join(root, `${m.name}${ext}`);
+}
+
+export function packageEntryAt(dir: string): string? {
+  const mp = join(dir, "eris.toml");
+  if (!existsSync(mp)) {
+    return null;
+  }
+  const m = parseManifest(readFileSync(mp));
+  return packageEntry(dir, m);
+}
+
+export function packageOutputAt(dir: string): string? {
+  const mp = join(dir, "eris.toml");
+  if (!existsSync(mp)) {
+    return null;
+  }
+  const m = parseManifest(readFileSync(mp));
+  if (m.name.length === 0) {
+    return null;
+  }
+  const ext = platform() === "win32" ? ".exe" : "";
+  return join(dir, `${m.name}${ext}`);
+}
+
+export function resolveWorkspaceMembers(startPath: string): string[] {
+  const out: string[] = [];
+  const root = findProjectRoot(startPath);
+  if (root === null) {
+    return out;
+  }
+  const mp = join(root, "eris.toml");
+  if (!existsSync(mp)) {
+    return out;
+  }
+  const m = parseManifest(readFileSync(mp));
+  for (let i = 0; i < m.workspaceMembers.length; i++) {
+    const raw = m.workspaceMembers[i].trim();
+    if (raw.length === 0) {
+      continue;
+    }
+    if (raw.endsWith("/*")) {
+      const baseRel = raw.slice(0, raw.length - 2);
+      const baseDir = resolveDepPath(root, baseRel);
+      if (existsSync(baseDir)) {
+        try {
+          const entries = readdirSync(baseDir);
+          entries.sort();
+          for (let j = 0; j < entries.length; j++) {
+            const sub = join(baseDir, entries[j]);
+            if (existsSync(join(sub, "eris.toml"))) {
+              pushUniqueStr(out, sub);
+            }
+          }
+        } catch (e) {}
+      }
+      continue;
+    }
+    const memberDir = resolveDepPath(root, raw);
+    if (existsSync(join(memberDir, "eris.toml"))) {
+      pushUniqueStr(out, memberDir);
+    }
+  }
+  return out;
 }
 
 function hashGitKey(s: string): string {
