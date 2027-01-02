@@ -21,6 +21,7 @@ import { dumpProgram } from "./mir.ers";
 import { lowerProgramRaw } from "./mir_lower.ers";
 import { markShared, transformProgram } from "./mir_async_lower.ers";
 import { optimizeProgram } from "./mir_rc_opt.ers";
+import { foldConstantsProgram } from "./mir_const_eval.ers";
 import { CompileOptions, compileToIr, compileToObject } from "./codegen.ers";
 import { setExtraIncludeDirs } from "./cheader.ers";
 import { ERIS_VERSION, erisHome, detectInstallRoot, projectEntry, projectOutput, packageEntryAt, packageOutputAt, resolveWorkspaceMembers, loadProjectManifest, collectDependencyBuildFlags, cmdPkg, cmdCache, cmdInstall, cmdSearch, cmdUpdate, cmdNew } from "./pkg.ers";
@@ -824,6 +825,7 @@ function runBuild(
   }
   markShared(mir);
   transformProgram(mir);
+  foldConstantsProgram(mir);
   optimizeProgram(mir);
   const tMir = now();
 
