@@ -1,0 +1,8 @@
+blk_prefix: 10f1e7e4d13b5915500fdd1fa32071c4
+poly1305: a8061dc1305136c6c22b8baf0c0127a9
+aead_len: 130
+aead_tag: 1ae10b594f09e26a7e902ecbd0600691
+open_ok: true
+tamper_tag_null: true
+tamper_aad_null: true
+xor_rt: true

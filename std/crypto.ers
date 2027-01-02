@@ -247,3 +247,329 @@ export function randomBytes(n: int): uint8[] {
   }
   return out;
 }
+
+// ---- RFC 8439: ChaCha20, Poly1305, and ChaCha20-Poly1305 AEAD ----
+
+function u32LoadLE(b: uint8[], off: int): int {
+  return ((b[off] + 0)
+    | ((b[off + 1] + 0) << 8)
+    | ((b[off + 2] + 0) << 16)
+    | ((b[off + 3] + 0) << 24)) & 0xffffffff;
+}
+
+function u32StoreLE(out: uint8[], off: int, v: int): void {
+  out[off] = toU8(v & 0xff);
+  out[off + 1] = toU8((v >> 8) & 0xff);
+  out[off + 2] = toU8((v >> 16) & 0xff);
+  out[off + 3] = toU8((v >> 24) & 0xff);
+}
+
+function rotl32(v: int, n: int): int {
+  const u = v & 0xffffffff;
+  return ((u << n) | (u >> (32 - n))) & 0xffffffff;
+}
+
+function chachaQuarter(s: int[], a: int, b: int, c: int, d: int): void {
+  s[a] = (s[a] + s[b]) & 0xffffffff;
+  s[d] = rotl32(s[d] ^ s[a], 16);
+  s[c] = (s[c] + s[d]) & 0xffffffff;
+  s[b] = rotl32(s[b] ^ s[c], 12);
+  s[a] = (s[a] + s[b]) & 0xffffffff;
+  s[d] = rotl32(s[d] ^ s[a], 8);
+  s[c] = (s[c] + s[d]) & 0xffffffff;
+  s[b] = rotl32(s[b] ^ s[c], 7);
+}
+
+// Compute a single 64-byte ChaCha20 keystream block (RFC 8439 §2.3).
+export function chacha20Block(key: uint8[], counter: int, nonce: uint8[]): uint8[] {
+  if (key.length !== 32) {
+    throw new Error("chacha20Block: key must be 32 bytes");
+  }
+  if (nonce.length !== 12) {
+    throw new Error("chacha20Block: nonce must be 12 bytes");
+  }
+  const init: int[] = [
+    0x61707865, 0x3320646e, 0x79622d32, 0x6b206574,
+    u32LoadLE(key, 0), u32LoadLE(key, 4), u32LoadLE(key, 8), u32LoadLE(key, 12),
+    u32LoadLE(key, 16), u32LoadLE(key, 20), u32LoadLE(key, 24), u32LoadLE(key, 28),
+    counter & 0xffffffff,
+    u32LoadLE(nonce, 0), u32LoadLE(nonce, 4), u32LoadLE(nonce, 8),
+  ];
+  const st: int[] = [];
+  for (let i = 0; i < 16; i++) {
+    st.push(init[i]);
+  }
+  for (let i = 0; i < 10; i++) {
+    chachaQuarter(st, 0, 4, 8, 12);
+    chachaQuarter(st, 1, 5, 9, 13);
+    chachaQuarter(st, 2, 6, 10, 14);
+    chachaQuarter(st, 3, 7, 11, 15);
+    chachaQuarter(st, 0, 5, 10, 15);
+    chachaQuarter(st, 1, 6, 11, 12);
+    chachaQuarter(st, 2, 7, 8, 13);
+    chachaQuarter(st, 3, 4, 9, 14);
+  }
+  const out: uint8[] = [];
+  for (let i = 0; i < 64; i++) {
+    out.push(0);
+  }
+  for (let i = 0; i < 16; i++) {
+    u32StoreLE(out, i * 4, (st[i] + init[i]) & 0xffffffff);
+  }
+  return out;
+}
+
+// Encrypt or decrypt arbitrary data using ChaCha20 (RFC 8439 §2.4).
+export function chacha20Xor(key: uint8[], counter: int, nonce: uint8[], data: uint8[]): uint8[] {
+  if (key.length !== 32) {
+    throw new Error("chacha20Xor: key must be 32 bytes");
+  }
+  if (nonce.length !== 12) {
+    throw new Error("chacha20Xor: nonce must be 12 bytes");
+  }
+  const out: uint8[] = [];
+  let off = 0;
+  let ctr = counter;
+  while (off < data.length) {
+    const block = chacha20Block(key, ctr, nonce);
+    ctr = (ctr + 1) & 0xffffffff;
+    const rem = data.length - off;
+    const take = rem < 64 ? rem : 64;
+    for (let i = 0; i < take; i++) {
+      out.push(toU8((data[off + i] + 0) ^ (block[i] + 0)));
+    }
+    off = off + take;
+  }
+  return out;
+}
+
+// Compute a 16-byte Poly1305 authentication tag (RFC 8439 §2.5) using 26-bit limbs.
+export function poly1305Tag(key: uint8[], msg: uint8[]): uint8[] {
+  if (key.length !== 32) {
+    throw new Error("poly1305Tag: key must be 32 bytes");
+  }
+  const t0 = u32LoadLE(key, 0);
+  const t1 = u32LoadLE(key, 4);
+  const t2 = u32LoadLE(key, 8);
+  const t3 = u32LoadLE(key, 12);
+  const r0 = t0 & 0x03ffffff;
+  const r1 = ((t0 >> 26) | (t1 << 6)) & 0x03ffff03;
+  const r2 = ((t1 >> 20) | (t2 << 12)) & 0x03ffc0ff;
+  const r3 = ((t2 >> 14) | (t3 << 18)) & 0x03f03fff;
+  const r4 = (t3 >> 8) & 0x000fffff;
+  const s1 = r1 * 5;
+  const s2 = r2 * 5;
+  const s3 = r3 * 5;
+  const s4 = r4 * 5;
+
+  let h0 = 0;
+  let h1 = 0;
+  let h2 = 0;
+  let h3 = 0;
+  let h4 = 0;
+
+  let off = 0;
+  while (off < msg.length) {
+    const rem = msg.length - off;
+    const n = rem < 16 ? rem : 16;
+    const blk: uint8[] = [];
+    for (let i = 0; i < 17; i++) {
+      blk.push(0);
+    }
+    for (let i = 0; i < n; i++) {
+      blk[i] = msg[off + i];
+    }
+    blk[n] = 1;
+    const m0 = u32LoadLE(blk, 0);
+    const m1 = u32LoadLE(blk, 4);
+    const m2 = u32LoadLE(blk, 8);
+    const m3 = u32LoadLE(blk, 12);
+    const m4 = blk[16] + 0;
+
+    h0 = h0 + (m0 & 0x03ffffff);
+    h1 = h1 + (((m0 >> 26) | (m1 << 6)) & 0x03ffffff);
+    h2 = h2 + (((m1 >> 20) | (m2 << 12)) & 0x03ffffff);
+    h3 = h3 + (((m2 >> 14) | (m3 << 18)) & 0x03ffffff);
+    h4 = h4 + ((m3 >> 8) | (m4 << 24));
+
+    const d0 = h0 * r0 + h1 * s4 + h2 * s3 + h3 * s2 + h4 * s1;
+    let d1 = h0 * r1 + h1 * r0 + h2 * s4 + h3 * s3 + h4 * s2;
+    let d2 = h0 * r2 + h1 * r1 + h2 * r0 + h3 * s4 + h4 * s3;
+    let d3 = h0 * r3 + h1 * r2 + h2 * r1 + h3 * r0 + h4 * s4;
+    let d4 = h0 * r4 + h1 * r3 + h2 * r2 + h3 * r1 + h4 * r0;
+
+    let c = d0 >> 26;
+    h0 = d0 & 0x03ffffff;
+    d1 = d1 + c;
+    c = d1 >> 26;
+    h1 = d1 & 0x03ffffff;
+    d2 = d2 + c;
+    c = d2 >> 26;
+    h2 = d2 & 0x03ffffff;
+    d3 = d3 + c;
+    c = d3 >> 26;
+    h3 = d3 & 0x03ffffff;
+    d4 = d4 + c;
+    c = d4 >> 26;
+    h4 = d4 & 0x03ffffff;
+    h0 = h0 + c * 5;
+    c = h0 >> 26;
+    h0 = h0 & 0x03ffffff;
+    h1 = h1 + c;
+
+    off = off + n;
+  }
+
+  // Final full carry and conditional subtraction of p = 2^130 - 5.
+  let c = h1 >> 26;
+  h1 = h1 & 0x03ffffff;
+  h2 = h2 + c;
+  c = h2 >> 26;
+  h2 = h2 & 0x03ffffff;
+  h3 = h3 + c;
+  c = h3 >> 26;
+  h3 = h3 & 0x03ffffff;
+  h4 = h4 + c;
+  c = h4 >> 26;
+  h4 = h4 & 0x03ffffff;
+  h0 = h0 + c * 5;
+  c = h0 >> 26;
+  h0 = h0 & 0x03ffffff;
+  h1 = h1 + c;
+
+  let g0 = h0 + 5;
+  c = g0 >> 26;
+  g0 = g0 & 0x03ffffff;
+  let g1 = h1 + c;
+  c = g1 >> 26;
+  g1 = g1 & 0x03ffffff;
+  let g2 = h2 + c;
+  c = g2 >> 26;
+  g2 = g2 & 0x03ffffff;
+  let g3 = h3 + c;
+  c = g3 >> 26;
+  g3 = g3 & 0x03ffffff;
+  const g4 = h4 + c - (1 << 26);
+
+  const nmask = g4 >> 63;
+  const mask = nmask ^ -1;
+  h0 = (h0 & nmask) | (g0 & mask);
+  h1 = (h1 & nmask) | (g1 & mask);
+  h2 = (h2 & nmask) | (g2 & mask);
+  h3 = (h3 & nmask) | (g3 & mask);
+  h4 = (h4 & nmask) | (g4 & mask);
+
+  // Convert 5 x 26-bit limbs to 4 x 32-bit words and add s (key[16..32]).
+  const f0 = (h0 | (h1 << 26)) & 0xffffffff;
+  const f1 = ((h1 >> 6) | (h2 << 20)) & 0xffffffff;
+  const f2 = ((h2 >> 12) | (h3 << 14)) & 0xffffffff;
+  const f3 = ((h3 >> 18) | (h4 << 8)) & 0xffffffff;
+
+  let acc = f0 + u32LoadLE(key, 16);
+  const w0 = acc & 0xffffffff;
+  acc = f1 + u32LoadLE(key, 20) + (acc >> 32);
+  const w1 = acc & 0xffffffff;
+  acc = f2 + u32LoadLE(key, 24) + (acc >> 32);
+  const w2 = acc & 0xffffffff;
+  acc = f3 + u32LoadLE(key, 28) + (acc >> 32);
+  const w3 = acc & 0xffffffff;
+
+  const tag: uint8[] = [];
+  for (let i = 0; i < 16; i++) {
+    tag.push(0);
+  }
+  u32StoreLE(tag, 0, w0);
+  u32StoreLE(tag, 4, w1);
+  u32StoreLE(tag, 8, w2);
+  u32StoreLE(tag, 12, w3);
+  return tag;
+}
+
+function pushPad16(out: uint8[], len: int): void {
+  const rem = len & 15;
+  if (rem !== 0) {
+    const pad = 16 - rem;
+    for (let i = 0; i < pad; i++) {
+      out.push(0);
+    }
+  }
+}
+
+function pushU64LE(out: uint8[], v: int): void {
+  for (let i = 0; i < 8; i++) {
+    out.push(toU8((v >> (i * 8)) & 0xff));
+  }
+}
+
+function buildAeadMacInput(aad: uint8[], ct: uint8[]): uint8[] {
+  const mac: uint8[] = [];
+  for (let i = 0; i < aad.length; i++) {
+    mac.push(aad[i]);
+  }
+  pushPad16(mac, aad.length);
+  for (let i = 0; i < ct.length; i++) {
+    mac.push(ct[i]);
+  }
+  pushPad16(mac, ct.length);
+  pushU64LE(mac, aad.length);
+  pushU64LE(mac, ct.length);
+  return mac;
+}
+
+function poly1305KeyGen(key: uint8[], nonce: uint8[]): uint8[] {
+  const blk = chacha20Block(key, 0, nonce);
+  const otk: uint8[] = [];
+  for (let i = 0; i < 32; i++) {
+    otk.push(blk[i]);
+  }
+  return otk;
+}
+
+// Encrypt and authenticate with ChaCha20-Poly1305 (RFC 8439 §2.8).
+// Returns ciphertext || 16-byte authentication tag.
+export function chacha20Poly1305Seal(
+  key: uint8[],
+  nonce: uint8[],
+  aad: uint8[],
+  plaintext: uint8[],
+): uint8[] {
+  const otk = poly1305KeyGen(key, nonce);
+  const ct = chacha20Xor(key, 1, nonce, plaintext);
+  const tag = poly1305Tag(otk, buildAeadMacInput(aad, ct));
+  const out: uint8[] = [];
+  for (let i = 0; i < ct.length; i++) {
+    out.push(ct[i]);
+  }
+  for (let i = 0; i < 16; i++) {
+    out.push(tag[i]);
+  }
+  return out;
+}
+
+// Verify and decrypt ChaCha20-Poly1305 ciphertext || 16-byte tag (RFC 8439 §2.8).
+// Returns null if authentication fails (verified in constant time).
+export function chacha20Poly1305Open(
+  key: uint8[],
+  nonce: uint8[],
+  aad: uint8[],
+  ciphertextAndTag: uint8[],
+): uint8[]? {
+  if (ciphertextAndTag.length < 16) {
+    return null;
+  }
+  const ctLen = ciphertextAndTag.length - 16;
+  const ct: uint8[] = [];
+  for (let i = 0; i < ctLen; i++) {
+    ct.push(ciphertextAndTag[i]);
+  }
+  const givenTag: uint8[] = [];
+  for (let i = 0; i < 16; i++) {
+    givenTag.push(ciphertextAndTag[ctLen + i]);
+  }
+  const otk = poly1305KeyGen(key, nonce);
+  const expectedTag = poly1305Tag(otk, buildAeadMacInput(aad, ct));
+  if (!constantTimeEqual(givenTag, expectedTag)) {
+    return null;
+  }
+  return chacha20Xor(key, 1, nonce, ct);
+}
