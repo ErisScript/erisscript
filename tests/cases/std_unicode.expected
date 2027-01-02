@@ -1,0 +1,9 @@
+ascii: 5
+cjk: 6
+mixed: 4
+combining: true 1
+wide_cp: true false 2
+trunc: a日
+padEnd: 3 4
+padStart: 3 4
+wrap: 2 日本 語AB
