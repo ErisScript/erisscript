@@ -88,4 +88,4 @@ jobs:
             /tmp/eris-san/rt_net.o \
             -lpthread -ldl -lm \
             -o /tmp/eris-san/smoke_gc
-          /tmp/eris-san/smoke_gcname: Security & Sanitizers (ASan/UBSan)
+          /tmp/eris-san/smoke_gc
