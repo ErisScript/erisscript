@@ -1068,6 +1068,51 @@ export const STD_MODULES: ApiModule[] = [
       },
     ],
   },
+  {
+    id: 'collections',
+    title: 'std:collections',
+    since: '1.5',
+    summary: l('Comparable<T> インターフェースと汎用順序ヘルパー', 'Comparable<T> interface and generic ordering helpers'),
+    groups: [
+      {
+        title: l('インターフェース・関数', 'Interfaces & functions'),
+        items: [
+          { name: 'Comparable', sig: 'interface Comparable<T>', d: l('比較可能インターフェース', 'Comparable interface') },
+          { name: 'sort', sig: 'sort<T extends Comparable<T>>(arr: T[]): T[]', d: l('in-place ソート', 'In-place sort') },
+          { name: 'max', sig: 'max<T extends Comparable<T>>(a: T, b: T): T', d: l('最大値', 'Maximum value') },
+          { name: 'min', sig: 'min<T extends Comparable<T>>(a: T, b: T): T', d: l('最小値', 'Minimum value') },
+          { name: 'clamp', sig: 'clamp<T extends Comparable<T>>(v: T, lo: T, hi: T): T', d: l('範囲クランプ', 'Clamp value to range') },
+        ],
+      },
+    ],
+  },
+  {
+    id: 'gc',
+    title: 'std:gc',
+    since: '1.5',
+    summary: l('増分サイクル GC のポーズ上限・ルート閾値・FPS 自動連動制御', 'Incremental cycle GC pacing, pause caps, root limits, and FPS-driven collection'),
+    groups: [
+      {
+        title: l('関数', 'Functions'),
+        items: [
+          { name: 'gcConfigure', sig: 'gcConfigure(minRoots: int, maxRoots: int, stepBudget: int, targetFps: int, maxPauseUs: int): void', d: l('増分 GC 制御パラメータ一括設定', 'Configure all incremental GC pacing controls') },
+          { name: 'gcSetThreshold', sig: 'gcSetThreshold(minRoots: int, maxRoots: int): void', d: l('適応ルートバッファ範囲設定', 'Set adaptive root buffer bounds') },
+          { name: 'gcSetStepBudget', sig: 'gcSetStepBudget(budget: int): void', d: l('1 ステップあたりノード予算設定', 'Set per-step node budget') },
+          { name: 'gcSetTargetFps', sig: 'gcSetTargetFps(fps: int): void', d: l('FPS 自動連動ターゲット設定', 'Set target FPS for automatic pacing') },
+          { name: 'gcSetMaxPauseUs', sig: 'gcSetMaxPauseUs(maxPauseUs: int): void', d: l('1 スライスあたり時間上限（マイクロ秒）', 'Set wall-clock pause cap in microseconds') },
+          { name: 'gcStep', sig: 'gcStep(budget: int): int', d: l('指定ノード数だけ増分回収', 'Advance cycle collector by node budget') },
+          { name: 'gcStepPaced', sig: 'gcStepPaced(budget: int, maxPauseUs: int): int', d: l('ノード数と時間上限付き増分回収', 'Advance cycle collector with pause cap') },
+          { name: 'gcTickFrame', sig: 'gcTickFrame(frameTimeUs: int): int', d: l('フレーム経過時間に応じた増分回収', 'Drive incremental collection per frame') },
+          { name: 'gcCollect', sig: 'gcCollect(): int', d: l('同期フル回収を実行', 'Run a full collection cycle') },
+          { name: 'gcRootsLen', sig: 'gcRootsLen(): int', d: l('現在の候補ルート数', 'Current buffered root count') },
+          { name: 'gcThreshold', sig: 'gcThreshold(): int', d: l('現在の回収閾値', 'Current collection threshold') },
+          { name: 'gcMaxPauseUs', sig: 'gcMaxPauseUs(): int', d: l('設定中のポーズ上限（マイクロ秒）', 'Configured pause cap in microseconds') },
+          { name: 'gcLastPauseUs', sig: 'gcLastPauseUs(): int', d: l('直近ステップの実測時間（マイクロ秒）', 'Last step pause duration in microseconds') },
+          { name: 'gcLastReclaimed', sig: 'gcLastReclaimed(): int', d: l('直近ステップの回収オブジェクト数', 'Objects reclaimed in last step') },
+        ],
+      },
+    ],
+  },
 ]
 
 export const STD_MODULE_IDS = STD_MODULES.map((m) => m.id)
