@@ -862,13 +862,20 @@ export class Llvm {
       if (optLevel > 0) {
         const ltoEnv = env("ERIS_LTO");
         const isThinLto = ltoEnv !== null && ltoEnv === "thin" && optLevel >= 2;
+        const pipeEnv = env("ERIS_OPT_PIPELINE");
+        const extraSlp = env("ERIS_EXTRA_SLP") === "1";
         let passName = optLevel === 1
           ? "default<O1>"
-          : (optLevel === 2 ? "default<O2>" : "default<O3>,function(slp-vectorizer,slp-vectorizer,instcombine)");
+          : (optLevel === 2
+            ? "default<O2>"
+            : (extraSlp ? "default<O3>,function(slp-vectorizer,slp-vectorizer,instcombine)" : "default<O3>"));
         if (isThinLto) {
           passName = optLevel === 2
             ? "thinlto-pre-link<O2>"
-            : "thinlto-pre-link<O3>,function(slp-vectorizer,slp-vectorizer,instcombine)";
+            : (extraSlp ? "thinlto-pre-link<O3>,function(slp-vectorizer,slp-vectorizer,instcombine)" : "thinlto-pre-link<O3>");
+        }
+        if (pipeEnv !== null && pipeEnv.length > 0) {
+          passName = pipeEnv;
         }
         const pgoEnv = env("ERIS_PGO");
         if (pgoEnv !== null && pgoEnv === "gen") {

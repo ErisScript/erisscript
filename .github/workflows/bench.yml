@@ -27,9 +27,12 @@ jobs:
           ERIS: ${{ github.workspace }}/.bench-eris/bin/eris
         run: |
           python3 scripts/bench_check.py --eris "$ERIS" --runs 5 --warmup 1 --out bench-results-linux-x64.json
+          python3 scripts/bench_compile.py "$ERIS" bench-compile-linux-x64.json
 
       - name: Upload benchmark JSON artifact
         uses: actions/upload-artifact@v4
         with:
           name: bench-results-linux-x64
-          path: bench-results-linux-x64.json
+          path: |
+            bench-results-linux-x64.json
+            bench-compile-linux-x64.json
