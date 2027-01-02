@@ -716,9 +716,20 @@ export class Llvm {
       }
 
       if (optLevel > 0) {
-        const passName = optLevel === 1
+        const ltoEnv = env("ERIS_LTO");
+        const isThinLto = ltoEnv !== null && ltoEnv === "thin" && optLevel >= 2;
+        let passName = optLevel === 1
           ? "default<O1>"
           : (optLevel === 2 ? "default<O2>" : "default<O3>,function(slp-vectorizer,slp-vectorizer,instcombine)");
+        if (isThinLto) {
+          passName = optLevel === 2
+            ? "thinlto-pre-link<O2>"
+            : "thinlto-pre-link<O3>,function(slp-vectorizer,slp-vectorizer,instcombine)";
+        }
+        const pgoEnv = env("ERIS_PGO");
+        if (pgoEnv !== null && pgoEnv === "gen") {
+          passName = `${passName},pgo-instr-gen`;
+        }
         const opts = LLVMCreatePassBuilderOptions();
         const perr = LLVMRunPasses(this.mod, passName, tm, opts);
         LLVMDisposePassBuilderOptions(opts);
