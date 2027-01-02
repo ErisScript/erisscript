@@ -5369,6 +5369,30 @@ class Lowerer {
     return [-1, tySimple(TY.Never)];
   }
 
+  findStructOpOverload(structName: string, operator: int): int {
+    let suffix = "";
+    if (operator === BOP.Add) { suffix = "add"; }
+    else if (operator === BOP.Subtract) { suffix = "sub"; }
+    else if (operator === BOP.Multiply) { suffix = "mul"; }
+    else if (operator === BOP.Divide) { suffix = "div"; }
+    else if (operator === BOP.Remainder) { suffix = "rem"; }
+    else { return -1; }
+    let lastDollar = -1;
+    for (let i = 0; i < structName.length; i++) {
+      if (structName.slice(i, i + 1) === "$") { lastDollar = i; }
+    }
+    const opName = lastDollar >= 0
+      ? `${structName.slice(0, lastDollar + 1)}__op_${structName.slice(lastDollar + 1, structName.length)}_${suffix}`
+      : `__op_${structName}_${suffix}`;
+    for (let i = 0; i < this.fnDecls.length; i++) {
+      const d = this.fnDecls[i];
+      if (d.name !== null && d.name === opName && d.params.length === 2) {
+        return i;
+      }
+    }
+    return -1;
+  }
+
   genBinary(b: BodyB, operator: int, left: Expr, right: Expr, e: Expr): [int, Ty] {
     const span = e.span;
     if (operator === BOP.InstanceOf) {
@@ -5440,6 +5464,17 @@ class Lowerer {
         span,
       );
       return [v, resultTy];
+    }
+    if ((lty.kind === TY.ValueStruct || lty.kind === TY.Named)
+      && rty.kind === lty.kind
+      && lty.name === rty.name) {
+      const opDecl = this.findStructOpOverload(lty.name, operator);
+      if (opDecl >= 0) {
+        const resTy = this.exprTy(e);
+        const callArgs: MirCallArg[] = [callArgValue(l, span), callArgValue(r, span)];
+        const vOp = b.produce(resTy, opCallPlain(opDecl, callArgs), span);
+        return [vOp, resTy];
+      }
     }
     let resultTy: Ty;
     if (isPointerish(lty) || isPointerish(rty)) {

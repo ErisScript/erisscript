@@ -1,0 +1,30 @@
+// Value struct operator overloading via __op_<Struct>_<add|sub|mul|div|rem> (#13).
+struct Vec2 {
+  x: number;
+  y: number;
+}
+
+function __op_Vec2_add(a: Vec2, b: Vec2): Vec2 {
+  return { x: a.x + b.x, y: a.y + b.y };
+}
+
+function __op_Vec2_sub(a: Vec2, b: Vec2): Vec2 {
+  return { x: a.x - b.x, y: a.y - b.y };
+}
+
+function __op_Vec2_mul(a: Vec2, b: Vec2): Vec2 {
+  return { x: a.x * b.x, y: a.y * b.y };
+}
+
+function runTest(): void {
+  const a: Vec2 = { x: 1.0, y: 2.0 };
+  const b: Vec2 = { x: 3.0, y: 5.0 };
+  const sum = a + b;
+  const diff = b - a;
+  const prod = a * b;
+  console.log("add:", sum.x, sum.y);
+  console.log("sub:", diff.x, diff.y);
+  console.log("mul:", prod.x, prod.y);
+}
+
+runTest();
