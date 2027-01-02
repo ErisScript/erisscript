@@ -8,7 +8,7 @@ ErisScript is a statically typed language with JavaScript syntax that AOT-compil
 - Targets: Windows / Linux / macOS (x64, arm64), Android (Termux), wasm32 (browser), wasm32-wasip2.
 - Packages: one machine-wide shared store for dependency sources and a shared, size-capped build cache. Never copy dependencies per project (not the Cargo way).
 - SCM/CI: Git, GitHub (`ErisScript/erisscript`), GitHub Actions. CI bootstraps the compiler from the previous release binary; no Rust toolchain is involved.
-- Site: https://erisscript.github.io/ (source: `ErisScript/ErisScript.github.io`)
+- Site: `ErisScript/erisscript` `website/` (VitePress; `github.io` is no longer used)
 
 ## Language rules
 - Surface syntax is JavaScript, exactly. Do not import notation from other languages. Type annotations are TS-style `: Type`.
