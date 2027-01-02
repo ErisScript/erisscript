@@ -428,6 +428,7 @@ class Codegen {
   // Current function/body state.
   currentFn: ptr<void> = null;
   currentFnName: string = "main";
+  curDiScope: ptr<void> = null;
   retTy: Ty = tySimple(TY.Void);
   isMainPreamble: bool = false;
   wasmInitFn: ptr<void> = null;
@@ -2847,6 +2848,9 @@ class Codegen {
       this.ll.buildRetVoid();
     }
 
+    if (env("ERIS_DEBUG_INFO") === "1") {
+      this.ll.initDebugInfo(this.sourceName, ".", this.opts.optLevel > 0, this.opts.targetTriple);
+    }
     this.isMainPreamble = true;
     this.emitMirBody(this.mir.main, mainInfo);
   }
@@ -4196,6 +4200,16 @@ class Codegen {
       this.emitEmptyReturn();
     }
 
+    const savedDiScope = this.curDiScope;
+    let firstLine = 1;
+    if (body.blocks.length > 0 && body.blocks[0].stmts.length > 0 && body.blocks[0].stmts[0].span.line > 0) {
+      firstLine = body.blocks[0].stmts[0].span.line;
+    }
+    this.curDiScope = this.ll.attachDebugSubprogram(info.llvmFn, info.name, firstLine, this.opts.optLevel > 0);
+    if (this.curDiScope !== null) {
+      this.ll.setDebugLocation(firstLine, 1, this.curDiScope);
+    }
+
     for (let i = 0; i < body.blocks.length; i++) {
       this.wCurBlockIdx = i;
       const blk = body.blocks[i];
@@ -4207,6 +4221,11 @@ class Codegen {
       if (curBB !== null && this.ll.getBBTerminator(curBB) === null) {
         this.emitTerm(blk.term);
       }
+    }
+
+    this.curDiScope = savedDiScope;
+    if (savedDiScope === null) {
+      this.ll.clearDebugLocation();
     }
 
     this.currentFn = savedFn;
@@ -4286,6 +4305,9 @@ class Codegen {
   }
 
   emitStmt(st: MirStmt): void {
+    if (this.curDiScope !== null && st.span.line > 0) {
+      this.ll.setDebugLocation(st.span.line, st.span.col, this.curDiScope);
+    }
     const k = st.kind;
     switch (k.kind) {
       case MSK.Assign: {
@@ -8086,6 +8108,7 @@ export function compileToIr(mir: MirProgram, moduleName: string, opts: CompileOp
   try {
     const cg = new Codegen(ll, mir, moduleName, opts);
     cg.generate();
+    ll.finalizeDebugInfo();
     const err = ll.verifyModule();
     if (err !== null) {
       throw new Error(`LLVM verification failed: ${err}\n${ll.printModule()}`);
@@ -8104,6 +8127,7 @@ export function compileToObject(mir: MirProgram, moduleName: string, outPath: st
     const t0 = now();
     const cg = new Codegen(ll, mir, moduleName, opts);
     cg.generate();
+    ll.finalizeDebugInfo();
     const t1 = now();
     if (verifyIr) {
       const verr = ll.verifyModule();
