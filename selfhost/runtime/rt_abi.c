@@ -499,9 +499,40 @@ static int64_t g_cc_black_cap = 0;
 static int64_t g_cc_scan_idx = 0;
 static int64_t g_cc_collect_idx = 0;
 static int64_t g_cc_last_visited = 0;
+static int64_t g_cc_min_threshold = 4096;
+static int64_t g_cc_max_threshold = 262144;
 static int64_t g_cc_threshold = 4096;
+static int64_t g_cc_step_budget = 0;    /* 0 = auto incremental, <0 = legacy full collect, >0 = fixed step budget */
+static int64_t g_cc_target_fps = 0;     /* 0 = disabled, >0 = target FPS for eris_gc_tick_frame */
+static int32_t g_cc_cfg_loaded = 0;
 static int32_t g_cc_abort = 0;
 static ERIS_ABI_TLS int32_t g_cc_in_step = 0;
+
+static void cc_load_env_config_once(void) {
+    if (g_cc_cfg_loaded) return;
+    g_cc_cfg_loaded = 1;
+    const char *s = getenv("ERIS_GC_MIN_ROOTS");
+    if (s && s[0]) {
+        int64_t v = (int64_t)strtoll(s, NULL, 10);
+        if (v >= 64) g_cc_min_threshold = v;
+    }
+    s = getenv("ERIS_GC_MAX_ROOTS");
+    if (s && s[0]) {
+        int64_t v = (int64_t)strtoll(s, NULL, 10);
+        if (v >= g_cc_min_threshold) g_cc_max_threshold = v;
+    }
+    if (g_cc_threshold < g_cc_min_threshold) g_cc_threshold = g_cc_min_threshold;
+    if (g_cc_threshold > g_cc_max_threshold) g_cc_threshold = g_cc_max_threshold;
+    s = getenv("ERIS_GC_STEP_BUDGET");
+    if (s && s[0]) {
+        g_cc_step_budget = (int64_t)strtoll(s, NULL, 10);
+    }
+    s = getenv("ERIS_GC_TARGET_FPS");
+    if (s && s[0]) {
+        int64_t v = (int64_t)strtoll(s, NULL, 10);
+        if (v > 0 && v <= 1000) g_cc_target_fps = v;
+    }
+}
 
 static void rt_once_init_impl(void) {
     memset(g_empty_str, 0, sizeof(g_empty_str));
@@ -881,8 +912,9 @@ int64_t eris_gc_step(int64_t budget) {
         }
         if (g_cc_phase == CC_IDLE) {
             if (g_cc_roots_len <= 0) break;
-            while (g_cc_roots_len > 0) {
+            while (g_cc_roots_len > 0 && rem > 0) {
                 void *root = g_cc_roots[--g_cc_roots_len];
+                rem--;
                 if (!root) continue;
                 int64_t rf = rd_i64(root, OFF_FLAGS);
                 wr_i64(root, OFF_GC_ROOT_SLOT, 0);
@@ -901,7 +933,6 @@ int64_t eris_gc_step(int64_t budget) {
             if (g_cc_gray_len > 0) {
                 g_cc_phase = CC_MARK_GRAY;
             }
-            rem--;
         } else if (g_cc_phase == CC_MARK_GRAY) {
             if (g_cc_gray_head >= g_cc_gray_len) {
                 g_cc_gray_head = 0;
@@ -994,6 +1025,7 @@ int64_t eris_gc_step(int64_t budget) {
 
 int64_t eris_gc_collect(void) {
     rt_ensure_init();
+    cc_load_env_config_once();
     int64_t total = 0;
     g_cc_last_visited = 0;
     while (g_cc_phase != CC_IDLE || g_cc_roots_len > 0) {
@@ -1001,11 +1033,11 @@ int64_t eris_gc_collect(void) {
         if (g_cc_phase == CC_IDLE && g_cc_roots_len <= 0) break;
     }
     if (total > 0 && total * 4 >= g_cc_last_visited) {
-        g_cc_threshold = 4096;
+        g_cc_threshold = g_cc_min_threshold;
     } else {
         int64_t next = g_cc_last_visited > g_cc_threshold ? g_cc_last_visited : (g_cc_threshold * 2);
-        if (next < 4096) next = 4096;
-        if (next > 262144) next = 262144;
+        if (next < g_cc_min_threshold) next = g_cc_min_threshold;
+        if (next > g_cc_max_threshold) next = g_cc_max_threshold;
         g_cc_threshold = next;
     }
     return total;
@@ -1027,12 +1059,31 @@ static void cc_buffer_root(void *obj) {
     } else if ((flags & (int64_t)FLAG_GC_PURPLE) == 0) {
         wr_i64(obj, OFF_FLAGS, flags | (int64_t)FLAG_GC_PURPLE);
     }
-    if (g_cc_roots_len >= g_cc_threshold) {
+    cc_load_env_config_once();
+    int64_t step_budget = 0;
+    int64_t roots_now = g_cc_roots_len;
+    if (roots_now >= g_cc_max_threshold * 2) {
+        should_step = 2; /* hard cap fallback to full collect */
+    } else if (roots_now >= g_cc_threshold) {
+        if (g_cc_step_budget < 0) {
+            should_step = 2;
+        } else {
+            should_step = 1;
+            step_budget = g_cc_step_budget > 0 ? g_cc_step_budget : (g_cc_threshold / 4);
+            if (step_budget < 128) step_budget = 128;
+            if (step_budget > 2048) step_budget = 2048;
+        }
+    } else if (g_cc_phase != CC_IDLE && (roots_now & 63) == 0 && g_cc_step_budget >= 0) {
         should_step = 1;
+        step_budget = g_cc_step_budget > 0 ? g_cc_step_budget : 256;
+        if (step_budget < 64) step_budget = 64;
+        if (step_budget > 1024) step_budget = 1024;
     }
     eris_rt_mutex_unlock(g_cc_mu);
-    if (should_step) {
+    if (should_step == 2) {
         eris_gc_collect();
+    } else if (should_step == 1) {
+        eris_gc_step(step_budget);
     }
 }
 
@@ -1042,6 +1093,79 @@ void eris_cc_buffer_root(void *obj) {
     if ((rf & (int64_t)(FLAG_SLAB_CHILD | FLAG_SSO_SLOT)) == 0 && rt_obj_is_cycle_candidate(obj)) {
         cc_buffer_root(obj);
     }
+}
+
+void eris_gc_set_threshold(int64_t min_roots, int64_t max_roots) {
+    rt_ensure_init();
+    eris_rt_mutex_lock(g_cc_mu);
+    cc_load_env_config_once();
+    if (min_roots < 64) min_roots = 64;
+    if (max_roots < min_roots) max_roots = min_roots;
+    g_cc_min_threshold = min_roots;
+    g_cc_max_threshold = max_roots;
+    if (g_cc_threshold < min_roots) g_cc_threshold = min_roots;
+    if (g_cc_threshold > max_roots) g_cc_threshold = max_roots;
+    eris_rt_mutex_unlock(g_cc_mu);
+}
+
+void eris_gc_set_step_budget(int64_t budget) {
+    rt_ensure_init();
+    eris_rt_mutex_lock(g_cc_mu);
+    cc_load_env_config_once();
+    g_cc_step_budget = budget;
+    eris_rt_mutex_unlock(g_cc_mu);
+}
+
+void eris_gc_set_target_fps(int64_t fps) {
+    rt_ensure_init();
+    eris_rt_mutex_lock(g_cc_mu);
+    cc_load_env_config_once();
+    g_cc_target_fps = (fps > 0 && fps <= 1000) ? fps : 0;
+    eris_rt_mutex_unlock(g_cc_mu);
+}
+
+int64_t eris_gc_tick_frame(int64_t frame_time_us) {
+    rt_ensure_init();
+    eris_rt_mutex_lock(g_cc_mu);
+    cc_load_env_config_once();
+    int64_t fps = g_cc_target_fps;
+    int64_t pending = (g_cc_phase != CC_IDLE || g_cc_roots_len > 0) ? 1 : 0;
+    int64_t roots_now = g_cc_roots_len;
+    int64_t base_budget = g_cc_step_budget > 0 ? g_cc_step_budget : 256;
+    int64_t max_thresh = g_cc_max_threshold;
+    eris_rt_mutex_unlock(g_cc_mu);
+    if (!pending) return 0;
+    int64_t budget = base_budget;
+    if (fps > 0 && frame_time_us > 0) {
+        int64_t target_us = 1000000 / fps;
+        if (frame_time_us >= target_us) {
+            if (roots_now < max_thresh) return 0; /* skip non-urgent GC on over-budget frame */
+            budget = 64;
+        } else {
+            int64_t slack_pct = ((target_us - frame_time_us) * 100) / target_us;
+            budget = (base_budget * (slack_pct + 25)) / 100;
+            if (budget < 64) budget = 64;
+            if (budget > 2048) budget = 2048;
+        }
+    }
+    return eris_gc_step(budget);
+}
+
+int64_t eris_gc_get_roots_len(void) {
+    rt_ensure_init();
+    eris_rt_mutex_lock(g_cc_mu);
+    int64_t n = g_cc_roots_len;
+    eris_rt_mutex_unlock(g_cc_mu);
+    return n;
+}
+
+int64_t eris_gc_get_threshold(void) {
+    rt_ensure_init();
+    eris_rt_mutex_lock(g_cc_mu);
+    cc_load_env_config_once();
+    int64_t t = g_cc_threshold;
+    eris_rt_mutex_unlock(g_cc_mu);
+    return t;
 }
 
 void eris_release(void *obj) {
