@@ -9,7 +9,7 @@ import { args, cwd, env, pid, spawnSync } from "std:process";
 import { sha256 } from "std:crypto";
 import { rtProcessArgv0, rtProcessSelfExe } from "./runtime/std_glue.ers";
 
-export const ERIS_VERSION: string = "1.5.2";
+export const ERIS_VERSION: string = "1.5.3";
 export const DEFAULT_REGISTRY_REPO: string = "ErisScript/eris-registry";
 export const DEFAULT_UPDATE_REPO: string = "ErisScript/erisscript";
 

@@ -47,7 +47,7 @@ curl -fsSL https://github.com/ErisScript/erisscript/releases/download/v1.5.1/ins
 To pin a version, pass `--version` (`ERIS_VERSION=v1.5.1` also works).
 
 ```sh
-curl -fsSL https://github.com/ErisScript/erisscript/releases/download/v1.5.1/install.sh | sh -s -- --version v1.5.1
+curl -fsSL https://github.com/ErisScript/erisscript/releases/download/v1.5.2/install.sh | sh -s -- --version v1.5.2
 ```
 
 Extracting the archive and running `./install.sh` also works.
@@ -58,6 +58,8 @@ The installer verifies the downloaded archive against the release's `SHA256SUMS`
 > You can update with `eris update @latest`.
 
 Linux (x64) requirement: glibc 2.34 or newer (Ubuntu 22.04 / Debian 12 / RHEL 9 or later, or an equivalent distribution). The LLVM libraries the compiler uses, including their dependencies (libedit / libtinfo and friends), are all bundled in the package, so there is nothing extra to install.
+
+`eris check` caches the module dependency graph together with separate content and public-API fingerprints (supporting re-exports, circular imports, additions, and deletions) and replays exact diagnostics and exit codes when unchanged. Use `--explain` (or `ERIS_CHECK_EXPLAIN=1`) to inspect why each file was rechecked, or `ERIS_NO_CACHE=1` to bypass caching. `eris test` skips only previously passed pure tests whose transitive dependencies are unchanged (always re-running failed tests and tests that may depend on time, randomness, environment variables, filesystem, networking, FFI, or `unsafe`) and reports the skipped count.
 
 ---
 

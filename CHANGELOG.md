@@ -1,3 +1,14 @@
+# v1.5.3（未リリース・`dev` 統合済み）
+
+## General
+- Fix (module_link): 循環 import および再 export の解決時に post-order 順に依存して `'... does not export ...'` エラーになる不具合を修正。全モジュールの `exportFinals` を固定点事前計算してからリネームするよう変更（PR #258）
+- Feat (check): モジュール依存グラフ `CheckGraphNode` と二重指紋（ファイル内容 `contentHash` / 公開 API シグネチャ `apiHash`、関数・メソッド本体を除外し再 export・循環 import・追加/削除に対応）を導入（`selfhost/check_cache.ers`、PR #258）
+- Feat (check): `check-v1` 増分チェックキャッシュを実装。変更なし時は未変更ファイルのエラー・警告を含めて完全再生、関数本体のみ変更時は依存元へ `dep-api-changed` を伝播せず、コンパイラ版/実体変更・設定変更・キャッシュ破損時は全チェック、`ERIS_NO_CACHE=1` を尊重（PR #258）
+- Feat (check): `--explain`（`--verbose-cache` / `ERIS_CHECK_EXPLAIN=1`）オプションを追加し、ファイル別の再チェック理由を表示可能にした（PR #258）
+- Feat (test): `eris test` に `test-v1` 省略キャッシュを追加。依存が変わらない成功済みの純粋テストのみ `SKIP` して省略件数を表示し、失敗テストおよび時刻・乱数・環境変数・ファイル・通信・FFI・`unsafe` に依存し得るテストは必ず再実行（PR #258）
+- Test/CI: `tests/cases/map_linear_scaling.ers` と `scripts/verify_check_cache_parity.py`（Stage 0 null 絞り込み拒否＋`Map` 40k 件 `2.6ms`、および cold / unchanged / body-only / re-export 越し公開型エラー / エラー再生 / 循環 import / 破損回復 / 削除・再追加 / `ERIS_LANG=ja` 設定変更の `ERIS_NO_CACHE=1` 完全一致、Stage 4 テスト省略検証）を `ci.yml` に統合（PR #258: 152/152 passed, stage1/stage2 IR 決定性 OK）
+- Bench: `scripts/bench_incremental_check.py` を追加（12 モジュール構成 Linux x64 実測: `cold=9.1ms`, `unchanged=6.8ms`, `1-line body edit=8.3ms`, `public-type change=7.7ms`）
+
 # v1.5.2
 
 ## General
