@@ -1,0 +1,6 @@
+init: false 0
+after: true stop 1
+caught_cancel: true
+timed_out: true true
+ok_group: 2
+fail_group: 1 boom false true

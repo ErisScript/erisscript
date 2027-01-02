@@ -1,0 +1,44 @@
+// std:concurrency: CancelSource, CancelToken, timeout deadline, and TaskGroup cancellation.
+import { CancelSource, TaskGroup, CancelToken } from "std:concurrency";
+import { sleep } from "std:time";
+
+const src = CancelSource.create();
+const tok = src.token();
+let fired = 0;
+tok.onCancel(() => {
+  fired = fired + 1;
+});
+console.log("init:", tok.isCancelled(), fired);
+src.cancel("stop");
+console.log("after:", tok.isCancelled(), tok.reason(), fired);
+
+let caughtCancel = false;
+try {
+  tok.throwIfCancelled();
+} catch (e) {
+  caughtCancel = e.message === "stop";
+}
+console.log("caught_cancel:", caughtCancel);
+
+const tsrc = CancelSource.withTimeout(15);
+sleep(25);
+console.log("timed_out:", tsrc.token().isCancelled(), tsrc.token().remainingMs() === 0);
+
+const okGroup = new TaskGroup();
+okGroup.spawn((t: CancelToken) => { t.throwIfCancelled(); });
+okGroup.spawn((t: CancelToken) => { t.throwIfCancelled(); });
+okGroup.runAll();
+console.log("ok_group:", okGroup.completedCount());
+
+const failGroup = new TaskGroup();
+let ranThird = false;
+failGroup.spawn((t: CancelToken) => { t.throwIfCancelled(); });
+failGroup.spawn((_t: CancelToken) => { throw new Error("boom"); });
+failGroup.spawn((_t: CancelToken) => { ranThird = true; });
+let failMsg = "";
+try {
+  failGroup.runAll();
+} catch (e) {
+  failMsg = e.message;
+}
+console.log("fail_group:", failGroup.completedCount(), failMsg, ranThird, failGroup.token().isCancelled());
