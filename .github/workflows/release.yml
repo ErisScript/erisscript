@@ -15,7 +15,7 @@ jobs:
       matrix:
         include:
           - name: linux-x64
-            os: ubuntu-latest
+            os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             build_compiler: true
             rt_cc: cc
@@ -52,11 +52,11 @@ jobs:
             CLANG=clang-18 AR=llvm-ar-18 bash ./selfhost/runtime/wasm/build_wasm.sh "dist/lib/liberis_rt_wasm.a"
           fi
 
-      - name: Download ErisScript bootstrap (v1.2.1)
+      - name: Download ErisScript bootstrap (v1.4.3)
         if: matrix.build_compiler
         run: |
           mkdir -p .bootstrap dist/bin
-          curl -fSL "https://github.com/${{ github.repository }}/releases/download/v1.2.1/erisscript-${{ matrix.name }}.tar.gz" -o .bootstrap/eris.tar.gz
+          curl -fSL "https://github.com/${{ github.repository }}/releases/download/v1.4.3/erisscript-${{ matrix.name }}.tar.gz" -o .bootstrap/eris.tar.gz
           tar -xzf .bootstrap/eris.tar.gz -C .bootstrap
           # Remove bundled libedit/libtinfo from older build if present so runner GLIBC matches.
           rm -f ".bootstrap/erisscript-${{ matrix.name }}/lib/libedit.so.2" ".bootstrap/erisscript-${{ matrix.name }}/lib/libtinfo.so.6" || true
@@ -274,12 +274,12 @@ jobs:
             llvm-ar rcs dist\lib\liberis_rt_wasm_component.a rt_wasm_comp.o
           }
 
-      - name: Download ErisScript bootstrap (v1.2.1)
+      - name: Download ErisScript bootstrap (v1.4.3)
         if: matrix.build_compiler
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path ".bootstrap" | Out-Null
-          $url = "https://github.com/${{ github.repository }}/releases/download/v1.2.1/erisscript-windows-x64.zip"
+          $url = "https://github.com/${{ github.repository }}/releases/download/v1.4.3/erisscript-windows-x64.zip"
           Invoke-WebRequest -Uri $url -OutFile ".bootstrap\eris.zip"
           Expand-Archive -Path ".bootstrap\eris.zip" -DestinationPath ".bootstrap" -Force
 
