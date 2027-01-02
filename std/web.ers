@@ -1,0 +1,206 @@
+// std:web — Lightweight typed web framework router & middleware over HTTP
+// (Roadmap #51 / Issue #54). Supports GET/POST/PUT/DELETE/PATCH routes,
+// `:param` path parameters, query string parsing, composable middleware,
+// and text/JSON/HTML response helpers.
+
+import { HttpResponse } from "std:http";
+
+export class WebRequest {
+  method: string;
+  rawPath: string;
+  path: string;
+  body: string;
+  headers: Map<string, string>;
+  params: Map<string, string>;
+  query: Map<string, string>;
+
+  constructor(method: string, rawPath: string, body: string) {
+    this.method = method.toUpperCase();
+    this.rawPath = rawPath;
+    this.body = body;
+    this.headers = new Map<string, string>();
+    this.params = new Map<string, string>();
+    this.query = new Map<string, string>();
+    const qIdx = rawPath.indexOf("?");
+    if (qIdx >= 0) {
+      this.path = rawPath.slice(0, qIdx);
+      const qStr = rawPath.slice(qIdx + 1, rawPath.length);
+      this.query = parseQueryString(qStr);
+    } else {
+      this.path = rawPath;
+    }
+  }
+
+  param(name: string): string {
+    return this.params.get(name) ?? "";
+  }
+
+  queryParam(name: string): string {
+    return this.query.get(name) ?? "";
+  }
+
+  header(name: string): string {
+    return this.headers.get(name.toLowerCase()) ?? "";
+  }
+}
+
+export function parseQueryString(qs: string): Map<string, string> {
+  const out = new Map<string, string>();
+  if (qs.length === 0) {
+    return out;
+  }
+  const pairs = qs.split("&");
+  for (let i = 0; i < pairs.length; i++) {
+    const p = pairs[i];
+    if (p.length === 0) {
+      continue;
+    }
+    const eq = p.indexOf("=");
+    if (eq >= 0) {
+      out.set(p.slice(0, eq), p.slice(eq + 1, p.length));
+    } else {
+      out.set(p, "");
+    }
+  }
+  return out;
+}
+
+function statusReason(status: int): string {
+  if (status === 200) { return "OK"; }
+  if (status === 201) { return "Created"; }
+  if (status === 204) { return "No Content"; }
+  if (status === 400) { return "Bad Request"; }
+  if (status === 401) { return "Unauthorized"; }
+  if (status === 403) { return "Forbidden"; }
+  if (status === 404) { return "Not Found"; }
+  if (status === 500) { return "Internal Server Error"; }
+  return "OK";
+}
+
+export function textResponse(status: int, body: string): HttpResponse {
+  return new HttpResponse(status, statusReason(status), "text/plain; charset=utf-8", body);
+}
+
+export function jsonResponse(status: int, jsonBody: string): HttpResponse {
+  return new HttpResponse(status, statusReason(status), "application/json; charset=utf-8", jsonBody);
+}
+
+export function htmlResponse(status: int, htmlBody: string): HttpResponse {
+  return new HttpResponse(status, statusReason(status), "text/html; charset=utf-8", htmlBody);
+}
+
+type RouteHandler = (req: WebRequest) => HttpResponse;
+type MiddlewareFn = (req: WebRequest, next: RouteHandler) => HttpResponse;
+
+class RouteEntry {
+  method: string;
+  segments: string[];
+  handler: RouteHandler;
+
+  constructor(method: string, pattern: string, handler: RouteHandler) {
+    this.method = method.toUpperCase();
+    this.segments = splitPath(pattern);
+    this.handler = handler;
+  }
+}
+
+function splitPath(p: string): string[] {
+  const raw = p.split("/");
+  const out: string[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    if (raw[i].length > 0) {
+      out.push(raw[i]);
+    }
+  }
+  return out;
+}
+
+function matchRoute(route: RouteEntry, reqMethod: string, reqSegs: string[]): Map<string, string>? {
+  if (route.method !== reqMethod && route.method !== "*") {
+    return null;
+  }
+  if (route.segments.length !== reqSegs.length) {
+    return null;
+  }
+  const params = new Map<string, string>();
+  for (let i = 0; i < route.segments.length; i++) {
+    const pat = route.segments[i];
+    const seg = reqSegs[i];
+    if (pat.startsWith(":")) {
+      params.set(pat.slice(1, pat.length), seg);
+    } else if (pat !== seg) {
+      return null;
+    }
+  }
+  return params;
+}
+
+function callHandler(fn: RouteHandler, req: WebRequest): HttpResponse {
+  return fn(req);
+}
+
+function callMiddleware(mw: MiddlewareFn, req: WebRequest, next: RouteHandler): HttpResponse {
+  return mw(req, next);
+}
+
+export class WebApp {
+  routes: RouteEntry[];
+  middlewares: MiddlewareFn[];
+
+  constructor() {
+    this.routes = [];
+    this.middlewares = [];
+  }
+
+  use(mw: MiddlewareFn): void {
+    this.middlewares.push(mw);
+  }
+
+  route(method: string, pattern: string, handler: RouteHandler): void {
+    this.routes.push(new RouteEntry(method, pattern, handler));
+  }
+
+  get(pattern: string, handler: RouteHandler): void {
+    this.route("GET", pattern, handler);
+  }
+
+  post(pattern: string, handler: RouteHandler): void {
+    this.route("POST", pattern, handler);
+  }
+
+  put(pattern: string, handler: RouteHandler): void {
+    this.route("PUT", pattern, handler);
+  }
+
+  del(pattern: string, handler: RouteHandler): void {
+    this.route("DELETE", pattern, handler);
+  }
+
+  handle(req: WebRequest): HttpResponse {
+    const reqSegs = splitPath(req.path);
+    let matched: RouteEntry? = null;
+    for (let i = 0; i < this.routes.length; i++) {
+      const r = this.routes[i];
+      const params = matchRoute(r, req.method, reqSegs);
+      if (params !== null) {
+        req.params = params;
+        matched = r;
+        break;
+      }
+    }
+    const baseHandler: RouteHandler = matched !== null
+      ? matched.handler
+      : (_r: WebRequest) => textResponse(404, "Not Found");
+    let chain: RouteHandler = baseHandler;
+    for (let i = this.middlewares.length - 1; i >= 0; i--) {
+      const mw = this.middlewares[i];
+      const prev = chain;
+      chain = (r: WebRequest) => callMiddleware(mw, r, prev);
+    }
+    return callHandler(chain, req);
+  }
+
+  dispatch(method: string, rawPath: string, body: string): HttpResponse {
+    return this.handle(new WebRequest(method, rawPath, body));
+  }
+}

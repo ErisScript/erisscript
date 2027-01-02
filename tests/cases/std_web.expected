@@ -1,0 +1,5 @@
+r1: 200 ok
+r2: 200 {"id":"42","fmt":"short"}
+r3: 201 ping
+r4: 404 Not Found
+trace: 4 mw1:GET mw1:GET
