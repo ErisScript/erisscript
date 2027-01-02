@@ -180,29 +180,70 @@ function checkBuildCache(manifestPath: string, cacheObjPath: string): bool {
   try {
     const text = readFileSync(manifestPath);
     const lines = text.split("\n");
-    if (lines.length < 2 || lines[0] !== "v1") {
+    if (lines.length < 2) {
       return false;
     }
+    const ver = lines[0];
+    if (ver !== "v1" && ver !== "v2") {
+      return false;
+    }
+    const nowMs = now();
     let checked = 0;
     for (let i = 1; i < lines.length; i++) {
       const ln = lines[i];
       if (ln.length === 0) {
         continue;
       }
-      const tab = ln.indexOf("\t");
-      if (tab <= 0) {
-        return false;
+      if (ver === "v2") {
+        // v2: <size>\t<mtimeMs>\t<hash>\t<depPath>
+        const t1 = ln.indexOf("\t");
+        if (t1 <= 0) { return false; }
+        const rest1 = ln.slice(t1 + 1);
+        const t2 = rest1.indexOf("\t");
+        if (t2 <= 0) { return false; }
+        const rest2 = rest1.slice(t2 + 1);
+        const t3 = rest2.indexOf("\t");
+        if (t3 <= 0) { return false; }
+        const wantSize = ln.slice(0, t1);
+        const wantMtimeStr = rest1.slice(0, t2);
+        const wantHash = rest2.slice(0, t3);
+        const depPath = rest2.slice(t3 + 1);
+        if (!existsSync(depPath)) {
+          return false;
+        }
+        try {
+          const st = statSync(depPath);
+          const curSize = `${st.size}`;
+          const curMtimeStr = `${st.mtimeMs}`;
+          const ageMs = nowMs - st.mtimeMs;
+          // Fast path: skip full file read & UTF-8 hashing when size/mtime match
+          // and the file is older than 1s (Git-style racy-timestamp guard, #215).
+          if (curSize === wantSize && curMtimeStr === wantMtimeStr && (ageMs > 1000 || ageMs < -1000)) {
+            checked++;
+            continue;
+          }
+        } catch (e) {}
+        const curHash = hashStrPair(readFileSync(depPath));
+        if (curHash !== wantHash) {
+          return false;
+        }
+        checked++;
+      } else {
+        const tab = ln.indexOf("\t");
+        if (tab <= 0) {
+          return false;
+        }
+        const wantHash = ln.slice(0, tab);
+        const depPath = ln.slice(tab + 1);
+        if (!existsSync(depPath)) {
+          return false;
+        }
+        const curHash = hashStrPair(readFileSync(depPath));
+        if (curHash !== wantHash) {
+          return false;
+        }
+        checked++;
       }
-      const wantHash = ln.slice(0, tab);
-      const depPath = ln.slice(tab + 1);
-      if (!existsSync(depPath)) {
-        return false;
-      }
-      const curHash = hashStrPair(readFileSync(depPath));
-      if (curHash !== wantHash) {
-        return false;
-      }
-      checked++;
     }
     return checked > 0;
   } catch (e) {
@@ -218,13 +259,14 @@ function saveBuildCache(cacheDir: string, manifestPath: string, cacheObjPath: st
     if (!existsSync(cacheDir)) {
       mkdirSync(cacheDir);
     }
-    let body = "v1\n";
+    let body = "v2\n";
     for (const depPath of deps) {
       if (!existsSync(depPath)) {
         return;
       }
+      const st = statSync(depPath);
       const h = hashStrPair(readFileSync(depPath));
-      body += `${h}\t${depPath}\n`;
+      body += `${st.size}\t${st.mtimeMs}\t${h}\t${depPath}\n`;
     }
     copyFileSync(objPath, cacheObjPath);
     writeFileSync(manifestPath, body);
