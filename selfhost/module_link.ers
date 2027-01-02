@@ -8,6 +8,7 @@ import { dirname, join, normalize } from "std:path";
 import { env } from "std:process";
 import { generateCHeaderSource, prefetchCHeaders } from "./cheader.ers";
 import { generateWasmImportSource } from "./wasm_import.ers";
+import { generateJsImportSource, isJsImportPath } from "./js_import.ers";
 import { detectInstallRoot, resolveBare } from "./pkg.ers";
 import { Span, diagLang, messageFor, helpFor, renderRich } from "./diag.ers";
 import { LexError } from "./lexer.ers";
@@ -924,6 +925,8 @@ class ModuleLoader {
           const wanted: string[] = [];
           for (const pair of imp.names) { wanted.push(pair.a); }
           depIdx = this.loadWasm(rp, wanted);
+        } else if (isJsImportPath(rp)) {
+          depIdx = this.loadJs(rp, imp.source);
         } else {
           depIdx = this.load(rp, "");
         }
@@ -1017,6 +1020,31 @@ class ModuleLoader {
       }
     }
     this.cWanted.set(key, saved);
+    this.order.push(idx);
+    return idx;
+  }
+
+  loadJs(jsPath: string, spec: string): int {
+    const key = `js:${normalize(jsPath)}`;
+    const existing = this.byPath.get(key);
+    if (existing !== null) { return existing; }
+    const [src, err] = generateJsImportSource(jsPath, spec);
+    if (err !== null || src === null) {
+      this.errors.push(err !== null ? err : `failed to import JS module '${jsPath}'`);
+      return -1;
+    }
+    const [prog, perrs] = parse(src);
+    if (perrs.length > 0 || prog === null) {
+      for (const e of perrs) {
+        this.errors.push(renderParseError(jsPath, src, e));
+      }
+      return -1;
+    }
+    const idx = this.mods.length;
+    const mod = new LoadedMod(key, prog, "", "", src);
+    mod.topNames = collectTopNames(prog);
+    this.mods.push(mod);
+    this.byPath.set(key, idx);
     this.order.push(idx);
     return idx;
   }
