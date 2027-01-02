@@ -1,0 +1,31 @@
+// std:web: routing, :param extraction, query parsing, middleware chain, and 404 handling.
+import { WebApp, WebRequest, textResponse, jsonResponse } from "std:web";
+import { HttpResponse } from "std:http";
+
+const app = new WebApp();
+const trace: string[] = [];
+
+app.use((req: WebRequest, next: (r: WebRequest) => HttpResponse) => {
+  trace.push("mw1:" + req.method);
+  return next(req);
+});
+
+app.get("/health", (_req: WebRequest) => textResponse(200, "ok"));
+app.get("/users/:id", (req: WebRequest) => {
+  const fmt = req.queryParam("fmt");
+  return jsonResponse(200, `{"id":"${req.param("id")}","fmt":"${fmt}"}`);
+});
+app.post("/echo", (req: WebRequest) => textResponse(201, req.body));
+
+const r1 = app.dispatch("GET", "/health", "");
+console.log("r1:", r1.status, r1.body);
+
+const r2 = app.dispatch("GET", "/users/42?fmt=short", "");
+console.log("r2:", r2.status, r2.body);
+
+const r3 = app.dispatch("POST", "/echo", "ping");
+console.log("r3:", r3.status, r3.body);
+
+const r4 = app.dispatch("GET", "/missing", "");
+console.log("r4:", r4.status, r4.body);
+console.log("trace:", trace.length, trace[0], trace[3]);
