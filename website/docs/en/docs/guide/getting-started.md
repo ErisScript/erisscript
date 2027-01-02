@@ -24,7 +24,7 @@ ErisScript is a statically typed language that keeps JavaScript / TypeScript syn
 
 ## Installation
 
-All-in-One packages are available from [GitHub Releases](https://github.com/ErisScript/erisscript/releases/tag/v1.5.0). Update an existing install with `eris update @latest`.
+All-in-One packages are available from [GitHub Releases](https://github.com/ErisScript/erisscript/releases/tag/v1.5.1). Update an existing install with `eris update @latest`.
 
 | Platform | Method |
 | --- | --- |

@@ -14,7 +14,7 @@ export const VERSIONS: SiteVersion[] = [
   {
     id: 'v1.5.x',
     label: 'v1.5.x',
-    tag: 'v1.5.0',
+    tag: 'v1.5.1',
     status: 'current',
     statusLabel: '最新',
     released: '2027-01-02',
